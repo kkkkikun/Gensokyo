@@ -24,6 +24,7 @@ for arch in riscv64 loongarch64; do
             continue
         fi
         grep -Fq "Gensokyo: entered Rust (arch=$arch)" "$log"
+        grep -Fq "Gensokyo: trap handler ready (arch=$arch)" "$log"
         grep -Fq 'Gensokyo: BSS/data checks passed' "$log"
         if [[ "$mode" == boot ]]; then
             [[ "$status" == 0 ]]
@@ -36,6 +37,23 @@ for arch in riscv64 loongarch64; do
             if grep -Fq 'Gensokyo: boot ok' "$log"; then cat "$log"; exit 1; fi
         fi
         echo "PASS: $arch/$mode (exit=$status, log=$log)"
+    done
+done
+
+for arch in riscv64 loongarch64; do
+    kernel=kernel-rv
+    if [[ "$arch" == loongarch64 ]]; then kernel=kernel-la; fi
+    for profile in release debug; do
+        for kind in illegal breakpoint; do
+            bash scripts/build.sh "$arch" "$profile" "trap-$kind"
+            log="logs/$arch-trap-$kind-$profile.log"
+            status=0
+            timeout --foreground 15s bash scripts/run.sh "$arch" >"$log" 2>&1 || status=$?
+            if [[ "$status" != 0 && "$status" != 1 ]]; then cat "$log"; exit 1; fi
+            if ! python3 scripts/check-trap.py "$arch" "$kind" "$log" "$kernel"; then
+                cat "$log"; exit 1
+            fi
+        done
     done
 done
 

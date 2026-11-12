@@ -65,4 +65,4 @@ docker pull docker.educg.net/cg/os-contest@sha256:8d501be54f4d8391d53037ef4d0dba
 
 项目选择 `nightly-2025-05-20`：rustc `1.89.0-nightly (60dabef95 2025-05-19)`，cargo `1.89.0-nightly (47c911e9e 2025-05-14)`。该工具链的 rustfmt、Clippy 及两个目标的预编译 core 均已在镜像中，构建保持离线。内核目标为 RV `riscv64imac-unknown-none-elf` 和 LA `loongarch64-unknown-none-softfloat`，Rust cfg 显示两者均未启用 F/D 浮点特性。
 
-最小内核现已完成十二项 QEMU 启动检查与两个 ELF 的 ABI/LOAD 段检查，并通过 rustfmt 和双架构 Clippy。BSS/data 检查已改为真实内存访问，早期探针被优化掉的问题及修复见 debug-log.md。尚未运行比赛测试。
+最小内核已完成二十项 QEMU 检查（十二项启动回归和八项真实同步异常检查）、两个 ELF 的 ABI/LOAD 段检查，以及格式和双架构默认特性 Clippy。详见 debug-log.md。尚未运行比赛测例。

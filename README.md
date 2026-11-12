@@ -1,8 +1,8 @@
 # Gensokyo
 
-用于操作系统比赛与学习的 Rust 内核。当前是可以在 RISC-V / LoongArch QEMU virt 上启动、打印、检查 BSS/data 并关机的最小系统。
+用于操作系统比赛与学习的 Rust 内核。当前可以在 RISC-V / LoongArch QEMU virt 上启动、检查 BSS/data、诊断致命同步异常并关机。
 
-当前仅支持单核启动，尚无异常处理、分页、堆、进程、文件系统或用户态，尚不能运行比赛测例。核心代码没有第三方 crate 依赖。
+当前仅支持单核内核态，尚无异常返回、中断处理、分页、堆、进程、文件系统或用户态，尚不能运行比赛测例。核心代码没有第三方 crate 依赖。
 
 ## 在服务器构建
 
@@ -14,7 +14,7 @@ cp config/remote.env.example config/remote.env
 # 填入目标 SSH 别名或 user@host、端口等个人参数。
 
 bash scripts/remote.sh build   # make all，生成两种架构 ELF
-bash scripts/remote.sh smoke   # 双架构正常启动、panic、BSS 清零反向测试
+bash scripts/remote.sh smoke   # 启动回归 + 双架构真实异常和现场验证
 bash scripts/remote.sh check   # rustfmt + 双架构 Clippy
 ```
 
@@ -32,7 +32,8 @@ bash scripts/remote.sh check   # rustfmt + 双架构 Clippy
 make all                         # kernel-rv、kernel-la，ELF 格式
 make run ARCH=riscv64             # 编译并单核启动
 make run ARCH=loongarch64
-make smoke                       # 十二项启动检查 + ELF ABI 检查，恢复正常 release ELF
+make smoke                       # 二十项 QEMU 检查 + ELF ABI 检查，恢复正常 release ELF
+make run ARCH=loongarch64 FEATURES=trap-illegal  # 查看真实非法指令异常现场
 make run ARCH=riscv64 GDB=1       # 暂停启动，等待容器内 1234 端口的 GDB
 ```
 
@@ -47,7 +48,7 @@ make run ARCH=riscv64 GDB=1       # 暂停启动，等待容器内 1234 端口�
 3. `kernel/src/main.rs`：清 BSS、检查数据、打印、关机与 panic。
 4. `kernel/src/console.rs` 与 `kernel/src/arch/`：格式化输出和平台操作。
 
-目前只有 `arch`、`console` 两个实际模块，没有预建空的进程/文件系统框架。它们会随可验证的功能逐步引入。
+异常路径可从 `kernel/src/arch/{riscv64,loongarch64}/trap.S` 的寄存器保存入口读起，对应的 `trap.rs` 定义各自现场与 CSR 解码。公共 `kernel/src/trap.rs` 负责输出和递归报告保护。现在没有异常返回路径，不可用于用户态陷入或调度。
 
 ## 文档
 
@@ -58,4 +59,4 @@ make run ARCH=riscv64 GDB=1       # 暂停启动，等待容器内 1234 端口�
 - [AI 使用记录](docs/ai-usage.md)
 - [参考来源](docs/references.md)
 
-下一阶段先做同步异常入口、现场保存与错误输出，再推进物理页分配和页表。正式比赛提交前还需确定代码许可证并完善提交材料。
+下一阶段推进物理内存布局发现与页分配，再实现页表。用户态进入、异常返回、中断和完整上下文切换将分阶段验证。正式比赛提交前还需确定代码许可证并完善提交材料。

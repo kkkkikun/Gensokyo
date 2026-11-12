@@ -54,3 +54,19 @@
 最终启动快照 `runs/run.O8N3teLs`：共十二项 QEMU 检查通过——每架构 release 正常启动、主动 panic、缺少 BSS 清零检测、debug 正常启动，以及 512 MiB / 2 GiB 正常启动（原正常启动为 1 GiB）。最终恢复默认 release ELF，两个 ELF 的整数 ABI、机器类型、物理入口、LOAD 段分离检查也通过。
 
 `scripts/check-elf.py` 校验 RV e_flags 的浮点 ABI 位为 soft，以及 LA ABI modifier 为 LP64S，避免仅凭程序启动就认为编译目标正确。尚未运行比赛测例，也未声称实现用户态硬浮点兼容。
+
+## 2026-11-12：双架构致命同步异常
+
+实现 RV stvec 与 LA EENTRY/ECFG 初始化、全部整数寄存器和架构 CSR 保存、原因解码及现场输出。汇编使用 Rust 提供的结构体偏移和帧大小；当前有效内核栈上保存后进入不可返回的 Rust 诊断路径。报告递归有原子标记保护，但无效栈和保存阶段的双异常仍不在支持范围。
+
+首次运行快照 `runs/run.8daxSGDw`：RV 非法指令已进入真实处理器并输出完整现场，但宿主校验脚本误把 readelf 的 Num: 表头当符号行解析，导致校验失败。修复为只解析数字索引的符号行，内核异常入口无需修改。
+
+完整验证快照 `runs/run.3TDNo06E`：原有十二项启动回归全部通过；新增两架构 × release/debug × 非法指令/断点共八项真实异常检查通过，总计二十项 QEMU 检查。ELF ABI/段检查通过，最终产物恢复正常 release 构建。
+
+新检查按对应 ELF 符号验证精确故障 PC，核对 scause 或 ESTAT.Ecode、权限状态、全部 32 个 GPR、临时寄存器和 a0 哨兵，确认保存的 SP 等于触发前复制的原始 SP 且在启动栈范围内。非法指令/断点下不会将原始 trap value 误标为故障地址。宿主验证摘要保存在各日志旁的 `.check.json` 中，不进入 Git。
+
+示例：LA release 非法指令输出 `ecode=13`、`esubcode=0`、`crmd=0x8`、`ecfg=0`，ERA 与本次 ELF 的故障指令符号一致。RV 非法指令 scause=2，断点为 3；LA 断点 Ecode=12。
+
+格式与双架构默认特性 Clippy（`-D warnings`）快照 `runs/run.PzdBdcJ8` 通过。自检特性实际在 release/debug QEMU 中构建并运行，未宣称运行了这些特性的 Clippy。
+
+本阶段未暂存、未提交、未推送。尚未实现异常返回、用户态陷入、定时器/外部中断和访存异常实测。

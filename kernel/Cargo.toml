@@ -9,3 +9,6 @@ publish = false
 boot-panic = []
 # Negative check: deliberately omit BSS clearing; boot must report the failure.
 boot-skip-bss-clear = []
+# Trigger real CPU exceptions after installing the fatal trap handler.
+trap-illegal = []
+trap-breakpoint = []

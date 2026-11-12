@@ -15,3 +15,5 @@
 指定镜像还包含 Rust、GCC、QEMU 等开发工具，使用版本见 evaluation-environment.md。这些工具不作为本队独立实现的代码贡献。
 
 后续每次引入库或复制/改写源码时，记录具体 URL、commit、许可证、用途、修改范围，并在对应源码保留来源信息。项目代码许可证尚待开发者确定。
+- [Linux v6.12 LoongArch CSR 定义](https://github.com/torvalds/linux/blob/v6.12/arch/loongarch/include/asm/loongarch.h)：核对 ECFG、ESTAT、ERA、BADV、PRMD、EENTRY 编号及 Ecode/ESubCode 位域；未复制 Linux 异常处理实现。
+- [QEMU v10.0.2 LoongArch CPU 定义](https://github.com/qemu/qemu/blob/v10.0.2/target/loongarch/cpu.h)：核对 INE、BRK 等异常码，与实际 QEMU 输出交叉验证。

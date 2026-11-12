@@ -4,7 +4,7 @@
 
 一颗 CPU、关闭中断、不启用分页、不进行动态内存分配。先验证固件/模拟器 → 汇编入口 → Rust → 串口 → 关机这一条路径。此版本不声称具备 Linux ABI 或通过比赛用例的能力。
 
-两个架构共用一个 kernel crate、链接布局、Rust 入口和控制台格式化；架构模块只处理入口、UART 地址和关机方式。暂不引入可插拔 HAL trait 或大量 crate。
+两个架构共用一个 kernel crate、链接布局、Rust 入口和控制台格式化；架构模块处理入口、异常、UART 地址和关机方式。暂不引入可插拔 HAL trait 或大量 crate。
 
 ## 内存布局与不变量
 
@@ -24,7 +24,7 @@ RISC-V 使用 SBI SRST。LoongArch 使用 QEMU virt 的 ACPI GED sleep-control �
 
 LoongArch GED 不能携带失败原因；实际镜像中 RISC-V 的主动 panic 也以 QEMU 状态 0 退出。因此 panic 检查同时检查串口中的实际 panic 信息，不能只依赖宿主退出码。普通启动检查则要求状态 0、BSS/data 检查通过、正确的架构标记、成功标记、关机标记以及没有 panic。
 
-当前还没有 trap vector。运行时 CPU 异常可能导致超时而非 Rust panic；这是下一阶段需要补齐的第一项功能。单核多 hart 启动也尚未验证，启动脚本固定 `-smp 1`。
+清 BSS 后安装 trap vector，内核同步异常可以进入现场记录与关机路径。清 BSS 前、无效栈或保存现场时发生的二次异常仍可能超时。单核多 hart 启动尚未验证，启动脚本固定 `-smp 1`。
 
 启动自检特性 `boot-skip-bss-clear` 故意跳过清零循环，用于证明非零探针会触发 `BSS clearing failed`，不会输出启动成功。它只用于内核自检，不识别比赛程序或伪造测例结果。smoke 结束后重新生成默认特性的正常 ELF。
 
@@ -47,3 +47,19 @@ LoongArch GED 不能携带失败原因；实际镜像中 RISC-V 的主动 panic 
 trap 入口、现场结构与异常寄存器同样分架构实现。QEMU RV 的 VirtIO MMIO 与 QEMU LA 的 PCI 设备发现/传输也属于不同平台路径，不因 UART 已工作而视为已支持块设备。当前模块里的 UART/GED 常量仅适用于 QEMU virt；VisionFive 2、2K1000LA 等实板还需要独立适配，未进行实板兼容性声明。
 
 当前已验证：QEMU 10.0.2、单核、512 MiB / 1 GiB / 2 GiB、release/debug 正常启动；两架构 panic 和 BSS 清零反向测试；最终 ELF 的机器类型、整数 ABI、物理入口和非 W+X LOAD 段。ELF 段检查不等于硬件页权限隔离已实现。尚未验证：MMU、用户态、SMP、设备 I/O 或完整 Linux ABI。
+
+## 第二阶段：致命同步异常
+
+初始化顺序为清 BSS → 安装架构入口 → 输出启动与布局信息。RISC-V 使用 stvec Direct 模式；LoongArch 使用 EENTRY，清 ECFG 选择 VS=0 的统一入口并屏蔽本地中断。全局中断仍关闭。
+
+硬件不会替内核保存全部通用寄存器。两个 trap.S 在有效的当前内核栈上分配 16 字节对齐的现场，先保存所有整数寄存器，再用已保存的临时寄存器读取 CSR，最后将现场指针交给 Rust。原 SP 由现场地址加帧大小还原，保存的不是调整后的 SP。RISC-V 现场包含 sstatus/sepc/scause/stval；LoongArch 包含 ERA/ESTAT/BADV/PRMD/CRMD/ECFG。
+
+两个现场结构均为 repr(C, align(16))，汇编 CSR 偏移和帧大小由 Rust 的 offset_of!/size_of 提供，避免两处分别维护结构布局。GPR 按硬件编号保存，slot 0 为零寄存器，SP 的槽位分别是 RV x2 和 LA r3。结构刻意保留架构差异，没有预设一份用户态/调度通用现场。
+
+Rust 处理器解码异常原因、打印原始 CSR 和全部 32 个 GPR 槽位，随后关机。非法指令、断点的 trap value 不统一称为故障地址：stval 可能表示指令内容，BADV 对不同异常的意义也不同；只有已识别的访存类原因才输出 fault-address，其他原因标记 not-applicable。原始寄存器值始终保留。
+
+公共 AtomicBool 防止进入 Rust 报告后再次递归格式化，二次报告直接尝试关机。它不保护无效 SP、压栈失败、硬件双异常或多核情况；当前没有独立异常栈、用户栈切换、SMP 支持或异常返回指令。Rust panic 仍走独立的 panic_handler，并不冒充硬件异常。
+
+验证使用真实非法指令和 breakpoint，分别覆盖两架构 release/debug。探针在触发指令前写入临时/参数寄存器哨兵，并将原始 SP 复制到另一个 GPR。宿主脚本根据本次构建 ELF 中的触发点符号核对 PC，再校验异常码、全部 GPR 输出、哨兵、原 SP、栈对齐/范围及来源权限态。内核处理器不识别探针名称、地址或哨兵，不为测试走特殊处理路径。
+
+当前尚未测试访存故障地址的实际路径；后续打开分页后用真实缺页完善验证。未启用定时器/外部中断，也没有 sret/ertn 恢复路径，不能宣称已有用户态 syscall 或可抢占调度。

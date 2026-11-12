@@ -3,6 +3,7 @@
 
 mod arch;
 mod console;
+mod trap;
 
 use core::panic::PanicInfo;
 
@@ -24,6 +25,7 @@ unsafe extern "C" {
 #[no_mangle]
 extern "C" fn rust_main() -> ! {
     initialize_bss();
+    trap::initialize();
     println!("Gensokyo: entered Rust (arch={})", arch::NAME);
     println!("Gensokyo: BSS/data checks passed");
 
@@ -61,7 +63,17 @@ extern "C" fn rust_main() -> ! {
     #[cfg(feature = "boot-panic")]
     panic!("intentional boot panic");
 
-    #[cfg(not(feature = "boot-panic"))]
+    #[cfg(feature = "trap-illegal")]
+    arch::trap::trigger_illegal();
+
+    #[cfg(feature = "trap-breakpoint")]
+    arch::trap::trigger_breakpoint();
+
+    #[cfg(not(any(
+        feature = "boot-panic",
+        feature = "trap-illegal",
+        feature = "trap-breakpoint"
+    )))]
     {
         println!("Gensokyo: boot ok (arch={})", arch::NAME);
         println!("Gensokyo: shutdown");
