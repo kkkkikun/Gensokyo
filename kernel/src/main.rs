@@ -3,6 +3,7 @@
 
 mod arch;
 mod console;
+mod memory;
 mod trap;
 
 use core::panic::PanicInfo;
@@ -23,7 +24,7 @@ unsafe extern "C" {
 
 /// Entered with an aligned boot stack, interrupts disabled, and physical addressing.
 #[no_mangle]
-extern "C" fn rust_main() -> ! {
+extern "C" fn rust_main(arg0: usize, arg1: usize, arg2: usize) -> ! {
     initialize_bss();
     trap::initialize();
     println!("Gensokyo: entered Rust (arch={})", arch::NAME);
@@ -59,6 +60,27 @@ extern "C" fn rust_main() -> ! {
         "bss/stack overlap = {}",
         bss_end_addr > boot_stack_bottom_addr && bss_start_addr < boot_stack_top_addr
     );
+
+    println!("boot args = {:#x}, {:#x}, {:#x}", arg0, arg1, arg2);
+    // SAFETY: these are the original supported firmware arguments, preserved by
+    // the entry stub/compiler; paging is still off and the firmware data is stable.
+    let mut boot_info = unsafe { arch::boot::discover([arg0, arg1, arg2]) }
+        .expect("firmware memory discovery failed");
+    boot_info
+        .reserve(gensokyo::boot::Region {
+            start: kernel_start_addr,
+            end: kernel_end_addr,
+        })
+        .expect("reserve kernel image and boot stack");
+    // SAFETY: the firmware map describes actual RAM; platform boot data, the
+    // kernel and current stack are reserved. One CPU owns all remaining RAM and
+    // is still using physical addressing, with no DMA or other memory users.
+    let mut frames =
+        unsafe { memory::initialize(&mut boot_info) }.expect("physical allocator bootstrap");
+    // SAFETY: the allocator just bootstrapped from that exclusive mapped RAM.
+    unsafe { memory::check_basic(&mut frames, &boot_info) };
+    #[cfg(feature = "memory-stress")]
+    memory::check_exhaustion(&mut frames);
 
     #[cfg(feature = "boot-panic")]
     panic!("intentional boot panic");

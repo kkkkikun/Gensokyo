@@ -1,6 +1,10 @@
 use std::{env, fs, path::PathBuf};
 
 fn main() {
+    // Host library tests use normal std linking, not the bare-metal link script.
+    if env::var("CARGO_CFG_TARGET_OS").unwrap() != "none" {
+        return;
+    }
     let arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap();
     // Board-specific physical load addresses, not a shared virtual-memory model.
     // QEMU LA virt maps RAM above 256 MiB starting at physical 0x80000000.

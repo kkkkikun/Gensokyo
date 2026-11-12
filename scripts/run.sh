@@ -4,6 +4,8 @@ cd "$(dirname "$0")/.."
 arch=${1:-riscv64}
 gdb=${2:-0}
 memory=${MEMORY:-1G}
+initrd_args=()
+if [[ -n "${INITRD:-}" ]]; then initrd_args=(-initrd "$INITRD"); fi
 debug_args=()
 case "$gdb" in
     0) ;;
@@ -17,4 +19,4 @@ case "$arch" in
 esac
 # Bring-up configuration only: not yet the complete competition device setup.
 exec "$qemu" -machine virt -kernel "$kernel" -m "$memory" -smp 1 \
-    -nographic -no-reboot -nic none "${firmware[@]}" "${debug_args[@]}"
+    -nographic -no-reboot -nic none "${firmware[@]}" "${debug_args[@]}" "${initrd_args[@]}"

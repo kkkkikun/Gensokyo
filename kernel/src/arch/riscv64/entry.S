@@ -14,6 +14,8 @@ _start:
     la gp, __global_pointer$
     .option pop
     la sp, boot_stack_top
+    # Preserve OpenSBI a0=hart ID and a1=DTB; no third boot argument on RV.
+    li a2, 0
     call rust_main
 1:
     wfi

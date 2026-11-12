@@ -12,3 +12,5 @@ boot-skip-bss-clear = []
 # Trigger real CPU exceptions after installing the fatal trap handler.
 trap-illegal = []
 trap-breakpoint = []
+# Exhaust and recycle all discovered usable physical frames without touching them.
+memory-stress = []

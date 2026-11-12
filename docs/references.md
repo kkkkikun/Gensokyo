@@ -11,9 +11,18 @@
 - [RISC-V SBI specification](https://github.com/riscv-non-isa/riscv-sbi-doc)：SRST 系统复位接口。
 - [Rust LoongArch bare-metal targets](https://doc.rust-lang.org/rustc/platform-support/loongarch-none.html)：hard-float / soft-float 目标的 ABI 与内核寄存器使用约束。
 - [原工具链 LoongArch 目标定义](https://github.com/rust-lang/rust/blob/6067b3631/compiler/rustc_target/src/spec/targets/loongarch64_unknown_none.rs)：核对原 none 目标的 `+f,+d` 和 `lp64d`；随后在镜像内核对新工具链整数目标的实际 cfg 与 ELF ABI。
+- [Linux v6.12 LoongArch CSR 定义](https://github.com/torvalds/linux/blob/v6.12/arch/loongarch/include/asm/loongarch.h)：核对 ECFG、ESTAT、ERA、BADV、PRMD、EENTRY 编号及 Ecode/ESubCode 位域；未复制 Linux 异常处理实现。
+- [QEMU v10.0.2 LoongArch CPU 定义](https://github.com/qemu/qemu/blob/v10.0.2/target/loongarch/cpu.h)：核对 INE、BRK 等异常码，与实际 QEMU 输出交叉验证。
 
 指定镜像还包含 Rust、GCC、QEMU 等开发工具，使用版本见 evaluation-environment.md。这些工具不作为本队独立实现的代码贡献。
 
 后续每次引入库或复制/改写源码时，记录具体 URL、commit、许可证、用途、修改范围，并在对应源码保留来源信息。项目代码许可证尚待开发者确定。
-- [Linux v6.12 LoongArch CSR 定义](https://github.com/torvalds/linux/blob/v6.12/arch/loongarch/include/asm/loongarch.h)：核对 ECFG、ESTAT、ERA、BADV、PRMD、EENTRY 编号及 Ecode/ESubCode 位域；未复制 Linux 异常处理实现。
-- [QEMU v10.0.2 LoongArch CPU 定义](https://github.com/qemu/qemu/blob/v10.0.2/target/loongarch/cpu.h)：核对 INE、BRK 等异常码，与实际 QEMU 输出交叉验证。
+
+## 启动内存与 DTB
+
+- [DTSpec Flattened Format](https://devicetree-specification.readthedocs.io/en/stable/flattened-format.html)：header、reservation map、结构 token、字符串与对齐规则。
+- [DTSpec Device Nodes](https://devicetree-specification.readthedocs.io/en/stable/devicenodes.html)：memory 节点及地址/长度 cells。
+- [QEMU v10.0.2 boot.h](https://github.com/qemu/qemu/blob/v10.0.2/include/hw/loongarch/boot.h) 与上述 boot.c：EFI 系统/配置表布局、DTB/initrd GUID 和 direct-boot 参数；只使用接口定义，未复制 QEMU 实现。
+- [QEMU v10.0.2 virt-fdt-build.c](https://github.com/qemu/qemu/blob/v10.0.2/hw/loongarch/virt-fdt-build.c)：核对 DTB 生成与内存节点；和 EFI initrd 来源分别处理。
+
+区间、DTB 子集解析与位图代码由 AI 按本项目边界实现，并以合成数据及实际 QEMU 交叉验证；仍无第三方 crate 依赖。

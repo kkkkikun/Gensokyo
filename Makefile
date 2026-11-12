@@ -22,5 +22,6 @@ fmt:
 	cargo +nightly-2025-05-20 fmt --all --check
 
 check: fmt
+	cargo +nightly-2025-05-20 test --lib --offline --locked
 	cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target riscv64imac-unknown-none-elf -- -D warnings
 	cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target loongarch64-unknown-none-softfloat -- -D warnings

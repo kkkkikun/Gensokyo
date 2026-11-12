@@ -2,7 +2,7 @@
 
 用于操作系统比赛与学习的 Rust 内核。当前可以在 RISC-V / LoongArch QEMU virt 上启动、检查 BSS/data、诊断致命同步异常并关机。
 
-当前仅支持单核内核态，尚无异常返回、中断处理、分页、堆、进程、文件系统或用户态，尚不能运行比赛测例。核心代码没有第三方 crate 依赖。
+当前支持单核内核态、启动内存发现、物理页分配/回收和致命异常诊断，尚无异常返回、中断处理、分页、堆、进程、文件系统或用户态，尚不能运行比赛测例。核心代码没有第三方 crate 依赖。
 
 ## 在服务器构建
 
@@ -15,7 +15,7 @@ cp config/remote.env.example config/remote.env
 
 bash scripts/remote.sh build   # make all，生成两种架构 ELF
 bash scripts/remote.sh smoke   # 启动回归 + 双架构真实异常和现场验证
-bash scripts/remote.sh check   # rustfmt + 双架构 Clippy
+bash scripts/remote.sh check   # rustfmt + 宿主算法测试 + 双架构 Clippy
 ```
 
 `config/remote.env`、日志和二进制不进入版本控制。远端脚本使用固定摘要的比赛镜像，不自动安装软件或拉取其他镜像。
@@ -32,7 +32,7 @@ bash scripts/remote.sh check   # rustfmt + 双架构 Clippy
 make all                         # kernel-rv、kernel-la，ELF 格式
 make run ARCH=riscv64             # 编译并单核启动
 make run ARCH=loongarch64
-make smoke                       # 二十项 QEMU 检查 + ELF ABI 检查，恢复正常 release ELF
+make smoke                       # 启动/异常/内存回归 + ELF 检查，恢复正常 release ELF
 make run ARCH=loongarch64 FEATURES=trap-illegal  # 查看真实非法指令异常现场
 make run ARCH=riscv64 GDB=1       # 暂停启动，等待容器内 1234 端口的 GDB
 ```
@@ -55,8 +55,11 @@ make run ARCH=riscv64 GDB=1       # 暂停启动，等待容器内 1234 端口�
 - [开发路线](docs/roadmap.md)
 - [评测环境与镜像摘要](docs/evaluation-environment.md)
 - [启动设计与边界](docs/design.md)
+- [内存发现与物理页分配](docs/design/memory.md)
 - [验证记录](docs/debug-log.md)
 - [AI 使用记录](docs/ai-usage.md)
 - [参考来源](docs/references.md)
 
-下一阶段推进物理内存布局发现与页分配，再实现页表。用户态进入、异常返回、中断和完整上下文切换将分阶段验证。正式比赛提交前还需确定代码许可证并完善提交材料。
+算法库宿主测试通过 `cargo +nightly-2025-05-20 test --lib --offline --locked` 运行，不访问真实物理地址。正常启动执行基本内存检查，`FEATURES=memory-stress` 耗尽并回收所有可用帧。
+
+下一阶段实现页表和内核虚拟地址布局。用户态进入、异常返回、中断和完整上下文切换将分阶段验证。正式比赛提交前还需确定代码许可证并完善提交材料。
