@@ -1,0 +1,11 @@
+[package]
+name = "gensokyo"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[features]
+# Deliberately trigger the panic path during a separate boot smoke check.
+boot-panic = []
+# Negative check: deliberately omit BSS clearing; boot must report the failure.
+boot-skip-bss-clear = []

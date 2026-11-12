@@ -1,0 +1,8 @@
+/target/
+/logs/
+/kernel-rv
+/kernel-la
+/config/remote.env
+*.img
+*.img.xz
+*.img.gz

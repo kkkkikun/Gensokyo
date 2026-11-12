@@ -1,0 +1,61 @@
+# Gensokyo
+
+用于操作系统比赛与学习的 Rust 内核。当前是可以在 RISC-V / LoongArch QEMU virt 上启动、打印、检查 BSS/data 并关机的最小系统。
+
+当前仅支持单核启动，尚无异常处理、分页、堆、进程、文件系统或用户态，尚不能运行比赛测例。核心代码没有第三方 crate 依赖。
+
+## 在服务器构建
+
+在本地 WSL/Linux 项目目录执行。服务器需要已验证的 SSH 登录、Docker 与 rsync，本地需要 SSH、tar、rsync。
+
+```sh
+# 首次配置；如果 config/remote.env 已存在，请直接编辑它。
+cp config/remote.env.example config/remote.env
+# 填入目标 SSH 别名或 user@host、端口等个人参数。
+
+bash scripts/remote.sh build   # make all，生成两种架构 ELF
+bash scripts/remote.sh smoke   # 双架构正常启动、panic、BSS 清零反向测试
+bash scripts/remote.sh check   # rustfmt + 双架构 Clippy
+```
+
+`config/remote.env`、日志和二进制不进入版本控制。远端脚本使用固定摘要的比赛镜像，不自动安装软件或拉取其他镜像。
+
+每次运行上传独立源码快照，放在服务器 `~/Competition/Gensokyo/runs/` 下；共享编译缓存放在 `cache/target/`。每次任务限用 8 CPU、16 GiB 内存，不联网、不使用特权容器。结果取回到本地 `logs/remote/run.XXXXXXXX/`，其中包含 `kernel-rv`、`kernel-la`、`run.txt` 和测试日志。失败的任务也会尝试取回日志。
+
+快照和缓存会保留，便于复现；当前未实现自动清理。容器以 root 运行，会在快照和缓存中生成 root 拥有的文件，但不会挂载本地原始源码或服务器其他工作目录。
+
+## 在已有工具链的环境中构建
+
+在比赛镜像内，或已安装指定 Rust 裸机目标与 QEMU 的 Linux 环境中：
+
+```sh
+make all                         # kernel-rv、kernel-la，ELF 格式
+make run ARCH=riscv64             # 编译并单核启动
+make run ARCH=loongarch64
+make smoke                       # 十二项启动检查 + ELF ABI 检查，恢复正常 release ELF
+make run ARCH=riscv64 GDB=1       # 暂停启动，等待容器内 1234 端口的 GDB
+```
+
+`make all` 使用离线且锁定依赖的构建。Cargo 配置放在非隐藏目录 `config/`，不依赖 `.cargo/`。当前启动命令只用于内核初始化验证，尚未接入比赛磁盘和网络设备配置。GDB 的跨服务器端口转发尚未封装。
+
+内核使用镜像已有的 `nightly-2025-05-20`，目标为 `riscv64imac-unknown-none-elf` 和 `loongarch64-unknown-none-softfloat`，当前保持 FPU 关闭。内核不生成浮点代码；用户程序以后使用硬浮点 ABI 时，需另行实现浮点权限和上下文管理。不同内存大小可通过 `MEMORY=512M make run ARCH=loongarch64` 等方式验证。
+
+## 从哪里开始读
+
+1. `kernel/src/arch/riscv64/entry.S`：固件跳转后如何设置栈并进入 Rust。
+2. `kernel/linker.ld.in`：代码、只读数据、data、BSS 和启动栈的布局。
+3. `kernel/src/main.rs`：清 BSS、检查数据、打印、关机与 panic。
+4. `kernel/src/console.rs` 与 `kernel/src/arch/`：格式化输出和平台操作。
+
+目前只有 `arch`、`console` 两个实际模块，没有预建空的进程/文件系统框架。它们会随可验证的功能逐步引入。
+
+## 文档
+
+- [开发路线](docs/roadmap.md)
+- [评测环境与镜像摘要](docs/evaluation-environment.md)
+- [启动设计与边界](docs/design.md)
+- [验证记录](docs/debug-log.md)
+- [AI 使用记录](docs/ai-usage.md)
+- [参考来源](docs/references.md)
+
+下一阶段先做同步异常入口、现场保存与错误输出，再推进物理页分配和页表。正式比赛提交前还需确定代码许可证并完善提交材料。

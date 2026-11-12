@@ -1,0 +1,42 @@
+OUTPUT_ARCH(@ARCH@)
+ENTRY(_start)
+
+/* Physical entry: RV virt DRAM, or LA virt high-memory window. No MMU yet. */
+BASE = @PHYSICAL_BASE@;
+
+PHDRS {
+    text PT_LOAD FLAGS(5);
+    rodata PT_LOAD FLAGS(4);
+    data PT_LOAD FLAGS(6);
+}
+
+SECTIONS {
+    . = BASE;
+    kernel_start = .;
+    .text : {
+        KEEP(*(.text.entry))
+        *(.text .text.*)
+    } :text
+    .rodata ALIGN(4096) : {
+        *(.rodata .rodata.* .srodata .srodata.*)
+    } :rodata
+    .data ALIGN(4096) : {
+        PROVIDE(__global_pointer$ = . + 0x800);
+        *(.data .data.* .sdata .sdata.*)
+        *(.got .got.*)
+    } :data
+    .bss ALIGN(4096) (NOLOAD) : {
+        bss_start = .;
+        *(.bss .bss.* .sbss .sbss.*)
+        *(COMMON)
+        bss_end = .;
+    } :data
+    /* Excluded from BSS clearing: Rust is already using this stack. */
+    .boot_stack ALIGN(4096) (NOLOAD) : {
+        boot_stack_bottom = .;
+        . += 64K;
+        boot_stack_top = .;
+    } :data
+    kernel_end = .;
+    /DISCARD/ : { *(.eh_frame .eh_frame_hdr) }
+}

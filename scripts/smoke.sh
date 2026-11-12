@@ -1,0 +1,72 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+mkdir -p logs
+for arch in riscv64 loongarch64; do
+    for mode in boot panic bss-failure; do
+        features=
+        if [[ "$mode" == panic ]]; then features=boot-panic; fi
+        if [[ "$mode" == bss-failure ]]; then features=boot-skip-bss-clear; fi
+        bash scripts/build.sh "$arch" release "$features"
+        log="logs/$arch-$mode.log"
+        status=0
+        timeout --foreground 15s bash scripts/run.sh "$arch" >"$log" 2>&1 || status=$?
+        if [[ "$status" != 0 && "$status" != 1 ]]; then
+            cat "$log"; echo "FAIL: $arch/$mode exited with $status" >&2; exit 1
+        fi
+        if [[ "$mode" == bss-failure ]]; then
+            grep -Fq 'Gensokyo: PANIC:' "$log"
+            grep -Fq 'BSS clearing failed' "$log"
+            if grep -Eq 'Gensokyo: boot ok|Gensokyo: BSS/data checks passed' "$log"; then
+                cat "$log"; exit 1
+            fi
+            echo "PASS: $arch/$mode (missing BSS clearing detected, log=$log)"
+            continue
+        fi
+        grep -Fq "Gensokyo: entered Rust (arch=$arch)" "$log"
+        grep -Fq 'Gensokyo: BSS/data checks passed' "$log"
+        if [[ "$mode" == boot ]]; then
+            [[ "$status" == 0 ]]
+            grep -Fq "Gensokyo: boot ok (arch=$arch)" "$log"
+            grep -Fq 'Gensokyo: shutdown' "$log"
+            if grep -Fq 'Gensokyo: PANIC:' "$log"; then cat "$log"; exit 1; fi
+        else
+            grep -Fq 'Gensokyo: PANIC:' "$log"
+            grep -Fq 'intentional boot panic' "$log"
+            if grep -Fq 'Gensokyo: boot ok' "$log"; then cat "$log"; exit 1; fi
+        fi
+        echo "PASS: $arch/$mode (exit=$status, log=$log)"
+    done
+done
+
+for arch in riscv64 loongarch64; do
+    bash scripts/build.sh "$arch" debug
+    log="logs/$arch-boot-debug.log"
+    status=0
+    timeout --foreground 15s bash scripts/run.sh "$arch" >"$log" 2>&1 || status=$?
+    if [[ "$status" != 0 ]]; then cat "$log"; exit 1; fi
+    grep -Fq "Gensokyo: boot ok (arch=$arch)" "$log"
+    grep -Fq 'Gensokyo: BSS/data checks passed' "$log"
+    grep -Fq 'Gensokyo: shutdown' "$log"
+    if grep -Fq 'Gensokyo: PANIC:' "$log"; then cat "$log"; exit 1; fi
+    echo "PASS: $arch/debug boot (log=$log)"
+done
+# Leave the competition-named ELF files as normal boot builds, not panic builds.
+make all
+python3 scripts/check-elf.py
+
+# Probe the same physical boot layout at two additional RAM sizes. Each QEMU
+# instance is still single-core; this does not claim SMP or real-board support.
+for arch in riscv64 loongarch64; do
+    for memory in 512M 2G; do
+        log="logs/$arch-boot-$memory.log"
+        status=0
+        MEMORY="$memory" timeout --foreground 15s bash scripts/run.sh "$arch" >"$log" 2>&1 || status=$?
+        if [[ "$status" != 0 ]]; then cat "$log"; exit 1; fi
+        grep -Fq "Gensokyo: boot ok (arch=$arch)" "$log"
+        grep -Fq 'Gensokyo: BSS/data checks passed' "$log"
+        grep -Fq 'Gensokyo: shutdown' "$log"
+        if grep -Fq 'Gensokyo: PANIC:' "$log"; then cat "$log"; exit 1; fi
+        echo "PASS: $arch/boot with $memory RAM (log=$log)"
+    done
+done
