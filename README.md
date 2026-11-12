@@ -20,7 +20,7 @@ bash scripts/remote.sh check   # rustfmt + 宿主算法测试 + 双架构 Clippy
 
 `config/remote.env`、日志和二进制不进入版本控制。远端脚本使用固定摘要的比赛镜像，不自动安装软件或拉取其他镜像。
 
-每次运行上传独立源码快照，放在服务器 `~/Competition/Gensokyo/runs/` 下；共享编译缓存放在 `cache/target/`。每次任务限用 8 CPU、16 GiB 内存，不联网、不使用特权容器。结果取回到本地 `logs/remote/run.XXXXXXXX/`，其中包含 `kernel-rv`、`kernel-la`、`run.txt` 和测试日志。失败的任务也会尝试取回日志。
+每次运行上传独立源码快照，放在服务器 `~/Competition/Gensokyo/runs/` 下；共享编译缓存放在 `cache/target/`。每次任务限用 8 CPU、16 GiB 内存，不联网、不使用特权容器。结果取回到本地 `logs/remote/run.XXXXXXXX/`，包含生成的 ELF、`run.txt`、完整构建/检查 `task.log` 和测试日志。`run.txt` 记录基线 commit、工作区是否有未提交修改和实际上传源码归档的 SHA256；归档保留在远端快照中，上传后校验摘要。失败的任务也会尝试取回日志。
 
 快照和缓存会保留，便于复现；当前未实现自动清理。容器以 root 运行，会在快照和缓存中生成 root 拥有的文件，但不会挂载本地原始源码或服务器其他工作目录。
 
@@ -52,6 +52,7 @@ make run ARCH=riscv64 GDB=1       # 暂停启动，等待容器内 1234 端口�
 
 ## 文档
 
+- [文档资产维护指南与阶段索引](docs/documentation.md)
 - [开发路线](docs/roadmap.md)
 - [评测环境与镜像摘要](docs/evaluation-environment.md)
 - [启动设计与边界](docs/design.md)

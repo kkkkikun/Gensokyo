@@ -35,21 +35,32 @@ remote_root=$(ssh_run "mkdir -p '$root/runs' '$root/cache/target' && realpath '$
 }
 run_dir=$(ssh_run "mktemp -d '$remote_root/runs/run.XXXXXXXX'")
 echo "Source snapshot: $run_dir"
+# Record the actual uploaded bytes, including uncommitted/untracked source.
+# The archive is retained on the server, not accumulated on the local machine.
+archive=$(mktemp)
+trap 'rm -f -- "$archive"' EXIT
+base_commit=$(git rev-parse HEAD 2>/dev/null || printf 'unborn')
+dirty=false
+if [[ -n "$(git status --porcelain --untracked-files=all 2>/dev/null)" ]]; then dirty=true; fi
 tar --exclude=.git --exclude=target --exclude=logs \
     --exclude=kernel-rv --exclude=kernel-la --exclude=config/remote.env \
     --exclude='*.img' --exclude='*.img.xz' --exclude='*.img.gz' \
-    -czf - . | ssh_run "tar -xzf - --touch -C '$run_dir'"
+    -czf "$archive" .
+archive_sha256=$(sha256sum "$archive" | cut -d ' ' -f 1)
+ssh_run "cat > '$run_dir/source.tar.gz'" <"$archive"
+ssh_run "printf '%s  %s\n' '$archive_sha256' '$run_dir/source.tar.gz' | sha256sum -c - >/dev/null && tar -xzf '$run_dir/source.tar.gz' --touch -C '$run_dir'"
 
 status=0
-ssh_run "docker run --rm --pull=never --network=none --cpus=$cpus --memory=$memory --pids-limit=512 -v '$run_dir:/work' -v '$remote_root/cache/target:/target' -e CARGO_TARGET_DIR=/target -w /work --entrypoint /bin/bash '$image' -lc '$task'" || status=$?
+remote_task="docker run --rm --pull=never --network=none --cpus=$cpus --memory=$memory --pids-limit=512 -v '$run_dir:/work' -v '$remote_root/cache/target:/target' -e CARGO_TARGET_DIR=/target -w /work --entrypoint /bin/bash '$image' -lc '$task' 2>&1 | tee '$run_dir/task.log'"
+ssh_run "bash -o pipefail -c \"$remote_task\"" || status=$?
 
 # Fetch only generated files, including failure logs; never overwrite local code.
 result_dir="$project_root/logs/remote/$(basename "$run_dir")"
 mkdir -p "$result_dir"
 rsync -az -e "ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=10 -p $port" \
-    --include=/kernel-rv --include=/kernel-la --include=/logs/ --include='/logs/**' \
+    --include=/kernel-rv --include=/kernel-la --include=/task.log --include=/logs/ --include='/logs/**' \
     --exclude='*' "$destination:$run_dir/" "$result_dir/"
-printf 'Image: %s\nTask: %s\nStatus: %s\nRemote snapshot: %s\n' \
-    "$image" "$task" "$status" "$run_dir" >"$result_dir/run.txt"
+printf 'Image: %s\nTask: %s\nStatus: %s\nRemote snapshot: %s\nBase commit: %s\nWorktree dirty: %s\nSource archive SHA256: %s\n' \
+    "$image" "$task" "$status" "$run_dir" "$base_commit" "$dirty" "$archive_sha256" >"$result_dir/run.txt"
 echo "Results: $result_dir"
 exit "$status"
