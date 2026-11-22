@@ -17,6 +17,9 @@ esac
 feature_args=()
 if [[ -n "$features" ]]; then feature_args=(--features "$features"); fi
 export RUSTUP_TOOLCHAIN=nightly-2025-05-20
+# Restore exact original registered inputs after hidden-file filtering. Cargo
+# must validate its full manifests; no hashes or file entries are removed.
+python3 scripts/prepare-vendor.py
 cargo build --config config/cargo.toml --offline --locked \
     --target "$target" "${profile_args[@]}" "${feature_args[@]}"
 cp "${CARGO_TARGET_DIR:-target}/$target/$profile/gensokyo" "$output"

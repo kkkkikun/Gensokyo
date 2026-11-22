@@ -1,3 +1,6 @@
 * text=auto eol=lf
 *.png binary
 *.pdf binary
+# Cargo verifies original package bytes, including non-text test fixtures.
+vendor/** -text
+config/vendor-hidden/** -text

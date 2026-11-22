@@ -6,3 +6,6 @@
 *.img
 *.img.xz
 *.img.gz
+/tests-artifacts/
+__pycache__/
+*.pyc

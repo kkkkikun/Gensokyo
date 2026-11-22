@@ -1,3 +1,26 @@
 # Kept outside .cargo because the competition may remove hidden directories.
-[build]
+
+# The flags of the kernel image.
+#
+# They are set per target and not with `build.rustflags`, because a host build
+# needs a position independent binary: the static relocation model of the
+# kernel breaks the link of a host proc macro, and the vendored crates bring
+# proc macros (proc-macro2, quote, syn, enumn, zerocopy-derive). The flags
+# reach every crate that is built for the kernel, and no host artifact.
+[target.riscv64imac-unknown-none-elf]
 rustflags = ["-C", "force-frame-pointers=yes", "-C", "relocation-model=static"]
+
+[target.loongarch64-unknown-none-softfloat]
+rustflags = ["-C", "force-frame-pointers=yes", "-C", "relocation-model=static"]
+
+# The crates of the build come from the local directory `vendor/`, so that the
+# build needs no network and no hidden configuration directory. The directory
+# holds the sources, the licence and the checksum of every crate.
+#
+# The path of a source directory is relative to the directory that the build
+# runs in, and every build of this project runs in the root of the project.
+[source.crates-io]
+replace-with = "vendored-sources"
+
+[source.vendored-sources]
+directory = "vendor"

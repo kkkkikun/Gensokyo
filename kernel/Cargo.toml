@@ -4,6 +4,15 @@ version = "0.1.0"
 edition = "2021"
 publish = false
 
+[dependencies]
+# The VirtIO guest driver library. It is vendored in `vendor/` and it is
+# optional in Cargo: `virtio-blk` enables it for the block device path.
+# The default Makefile `contest` feature includes that path; FEATURES= keeps
+# a boot-only development build available without the driver dependency.
+# The library is MIT licensed; its sources and its licence are in
+# `vendor/virtio-drivers`.
+virtio-drivers = { version = "0.7.5", optional = true, default-features = false, features = ["alloc"] }
+
 [features]
 # Deliberately trigger the panic path during a separate boot smoke check.
 boot-panic = []
@@ -14,3 +23,72 @@ trap-illegal = []
 trap-breakpoint = []
 # Exhaust and recycle all discovered usable physical frames without touching them.
 memory-stress = []
+# Real paging/protection probes. LA NX currently hits a documented QEMU failure.
+paging-unmapped = []
+paging-text-write = []
+paging-ro-write = []
+paging-noexec = []
+# Exhaust the actual fixed heap through Vec's infallible allocation path.
+heap-oom = []
+# Run the restricted single-process user-mode probes (RISC-V only).
+user-probe = []
+# Fault again inside the trap handler to observe the nested trap path.
+trap-nested = []
+# Load a user program from the initrd and run it (RISC-V only).
+user-elf = []
+# Observe the memory mapped VirtIO slots of the platform (RISC-V only).
+virtio-probe = []
+# Compile the vendored VirtIO guest driver library into the kernel.
+#
+# The feature turns on the library alone: it brings the transport and the
+# block device of the library, but no queue, no DMA request and no access to
+# a device. The default build of the kernel does not contain the library.
+virtio-blk = ["dep:virtio-drivers"]
+# Read a few sectors of the block device of the platform.
+#
+# The feature needs the observation of the slots of the platform, so that the
+# probe finds the device behind a slot that the kernel has already checked.
+block-probe = ["virtio-probe", "virtio-blk"]
+# The test of the budget of the arena of the memory of the devices.
+#
+# The feature takes a lease of the arena, so that its pages or its records run
+# out, and it checks that the driver refuses the request before it builds it.
+# A build without the feature has no injection of any kind.
+block-budget = ["block-probe"]
+# The test of a request that the driver did not confirm.
+#
+# The feature makes the driver wait for the real deadline of a request, even
+# when the device reports the completion, so that the path of a request that
+# the driver did not confirm can be exercised. A build without the feature
+# always trusts the completion of the device.
+block-timeout = ["block-probe"]
+# The bounded reader of the format of ext4.
+#
+# The feature reads the superblock, the inode of the root directory and the
+# entries of that directory of the file system of the block device of the
+# platform. It reads only and it never writes a sector. The feature does not
+# contain the block probe, so that only one probe takes the device over.
+ext4-probe = ["virtio-probe", "virtio-blk"]
+# The probe of the files of a file system of ext4.
+#
+# The feature looks a path up in the file system of the block device of the
+# platform and reads a regular file of it through the generic reader. It
+# reads only and it never writes a sector. The feature does not contain the
+# block probe and it does not contain the probe of the root directory: the two
+# probes of the file system take the device over, so that only one of them is
+# built into a kernel.
+ext4-file-probe = ["virtio-probe", "virtio-blk"]
+# Run a user program that comes from a disk.
+#
+# The feature takes the block device of the platform over, opens the volume
+# of the file system that the device holds, reads the bytes of the program
+# through the generic reader of the format and hands them to the loader of
+# the kernel. It reads only, it never writes a sector and it never mounts
+# anything. The feature does not contain an initrd loader and it does not
+# fall back to one.
+disk-elf = ["virtio-probe", "virtio-blk"]
+# Discover ELF content on one volume and run the programs serially in one
+# boot. This is a development boot policy, not a shell or a scored suite.
+disk-suite = ["disk-elf"]
+# Use the explicit external boot plan rather than scanning every ELF on disk.
+contest = ["disk-suite"]
