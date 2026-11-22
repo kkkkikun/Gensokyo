@@ -1,5 +1,23 @@
 # 文档资产维护指南
 
+2026-11-22发布进展：用户已明确授权本轮候选逻辑拆分commit/push及试测，身份/远程仅本项目设置；具体提交和官网结果分列见[发布记录](stages/2026-11-22-publication.md)。此前“未获授权/未提交”仅对应当时阶段，不能覆盖后续实际状态。
+
+当前初步交付：[候选独立验收](stages/2026-11-22-candidate.md)、[当前逐项门槛](submission-readiness.md)、[提交范围与正文草案](candidate-commit.md)。旧阶段结果保留，但当前README/验收表不再使用其未实现判断。
+
+当前推进：[线程登记设计](design/thread-exit.md)。记录真实任务状态、退出次序、Linux独占mm规则与聚焦回归；原盘两组各19/32通过，见[阶段审查](stages/2026-11-22-thread-exit.md)，不代表平台得分。
+
+当前阶段：[VM设计](design/vm.md)、[启动熵/AT_RANDOM](design/startup-random.md)、[阶段审查](stages/2026-11-20-vm-startup.md)。原盘已有真程序运行/匹配checker19接受，但96/99缺口使支持尚未收口；源夹具/原盘/注入/真正硬件行为与未验证安全属性分开。所有来源/AI/失败/Conventional草案同步，未提交。
+
+动态最新阶段：[PIE/解释器与auxv](design/elf-runtime.md)、[阶段验收](stages/2026-11-20-elf-runtime.md)。包含227门/真实链/旧回归、原盘由拒绝到解释器执行、writev诊断、ABI目标与项目版本分离、最新mmap/TLS失败；原始失败和当前原盘0完成/无判分的边界保留。
+
+11/20当前：[元数据阶段](stages/2026-11-20-file-metadata.md)与[真实metadata/目录](design/file-metadata.md)记录220宿主、真实盘stat/cookie、源夹具19/32及时间夹具失败；[原始官方盘](platform-image-audit.md)记录新发现的66装载拒绝，当前仍不可据此宣称可提交。两套证据/版本/二进制摘要分开，后续优先级已按实际缺口校准。
+
+2026-11-20：[文件阶段](stages/2026-11-20-file-descriptors.md)与[FD设计](design/files.md)记录kernel-root文件事件、共享offset/RAII、路径/只读边界、孤儿探针补正和真实17/32矩阵；AI/来源/过程与提交草案同步，未暂存提交。
+
+最新阶段入口：[RV进程族与独立内存](design/process.md)，包含真实fork/wait、架构取舍、所有权/错误/双架构边界、逐项证据与提交草案。此前整数现场是前置阶段，不能据历史“未实现”覆盖后续成果，也不能把本阶段扩写为LTP/LA/平台通过。
+
+验收索引：[进程阶段](stages/2026-11-19-process-family.md)、[32项更新矩阵](basic-baseline.md)、[校准排期](roadmap.md)、[LTP来源盘点与定向循环](ltp-plan.md)。LTP仅源审方案，无构建/执行结果。
+
 ## 目标与依据
 
 按区域赛下发技术方案的参考权重，文档撰写占 20%、文档与代码注释的工程规范占 20%、AI 工具说明占 10%、演示视频占 10%。这些材料应建立在真实实现、版本历史和实验之上，具体评审要求仍以本届通知为准，不承诺材料数量或格式能保证得分。
@@ -17,6 +35,7 @@
 | `docs/ai-usage.md` | 工具和实际模型版本、目的、代表交互、采纳范围、人工与实验验证；每阶段更新 | AI 使用说明与贡献边界 |
 | `docs/references.md` | 规范、源码、版本/commit、许可证、用途和改动；引入时更新 | 第三方来源与授权说明 |
 | `docs/roadmap.md` | 目标、优先级、依赖与当前进展；阶段结束后校准 | 开发计划及演进依据 |
+| `docs/stages/<日期>-<主题>.md` | 单个阶段的委派范围、亲自验证的证据、外部材料盘点与下一阶段验收条件；阶段结束即写 | 阶段评审材料、决策依据 |
 | 源码注释/Rustdoc | 接口契约、安全依据、汇编/硬件约定；与代码同步修改 | 工程规范与关键实现解释 |
 | Git 历史 | 经用户授权的完整逻辑变更、验证与限制 | 持续演进与贡献的真实记录 |
 | 原始实验产物 | 本地/服务器日志、源码快照、测试摘要；每次实际运行产生 | 验证证据、演示素材；不直接全部提交 Git |
@@ -46,7 +65,7 @@
 - 结果是什么：通过、失败、跳过和超时分别记录；指出实际断言覆盖的行为。
 - 证据在哪里：日志、快照、校验摘要和相关设计/调试条目。
 
-目前 `run.txt` 自动记录镜像、任务、状态、远端快照、基线 commit、工作区是否有未提交改动及实际上传源码归档的 SHA256。归档保留在远端 `source.tar.gz`，传输后核对摘要；基线 commit 不冒充脏工作区的实际版本。完整编译/检查输出为 `task.log`，QEMU 日志及 `.check.json`/`.memory.json` 在本地 `logs/remote/` 中。尚未自动记录 ELF/磁盘等所有产物的校验值，不把它们描述为已存在。
+目前 `run.txt` 自动记录镜像、任务、状态、远端快照、基线 commit、工作区是否有未提交改动及实际上传源码归档的 SHA256。归档保留在远端 `source.tar.gz`，传输后核对摘要；基线 commit 不冒充脏工作区的实际版本。完整编译/检查输出为 `task.log`，QEMU 日志及 `.check.json`/`.memory.json`/`.paging.json`/`.heap.json` 在本地 `logs/remote/` 中，LA NX 另有有界 `.qemu.log`。尚未自动记录 ELF/磁盘等所有产物的校验值，不把它们描述为已存在。
 
 原始日志和二进制继续放在 Git 忽略的产物目录中。重要现象在过程文档中保留必要的脱敏摘录、预期/实际对照和复现命令。清理缓存可以独立进行；清理被文档引用的源码快照或日志前，应确认已有可重新构建的代码版本及所需环境/测例，或在受控位置保留证据。
 
@@ -58,11 +77,39 @@
 | 双架构启动基线 | `cb707fe` | `run.O8N3teLs`：十二项 QEMU 检查与 ELF 检查；`run.7o11mTWi`：格式/双架构 Clippy。仅 QEMU 单核启动，不代表完整 ABI |
 | 致命同步异常 | `98193c2` | 独立暂存树：`run.7v9rHwKZ` 二十项 QEMU；`run.vVe52aSf` 格式/双架构默认特性 Clippy。无异常返回和用户态支持 |
 | 启动内存与物理页 | `d10898a`，依赖上述异常提交 | 独立暂存树：`run.q7fwZy9V` 二十八项 QEMU；`run.OUvo2AD2` 十二项宿主测试、格式/双架构 Clippy。无分页/内核堆 |
-| 证据采集与文档规范 | 本文档所在的工作流提交 | 源码归档/摘要、基线与 dirty 状态、完整 task.log，以及文档/注释/提交要求。不新增内核能力 |
+| 证据采集与文档规范 | `7b6965e` | 源码归档/摘要、基线与 dirty 状态、完整 task.log，以及文档/注释/提交要求。不新增内核能力 |
+| 内核分页与真实访存异常 | 基于 `7b6965e` 的未提交工作区 | `run.wsWidoIL`：42 项 QEMU 通过、2 项 LA NX 已知失败，ELF 检查通过；`run.UwhPS4e9`：17 项宿主测试、格式/双架构默认特性 Clippy。过渡恒等布局，无用户态与完整回收 |
+| 帧所有权与最小堆 | 同一基线上的未提交工作区，包含上述分页阶段 | `run.454Ja8SX`：46 项 QEMU 通过、2 项已知失败、ELF；`run.lQbJjrqj`：24 项宿主测试、格式/默认特性双架构 Clippy。固定 2 MiB 堆，无高地址内核迁移/IRQ-safe 同步 |
+| 基础测例前置盘点与基线复现 | 同一基线上的未提交工作区，本阶段未改实现 | `run.AL5ryz9Y`：46 项 QEMU 通过、2 项 LA NX 已知失败；`run.8aywyNtX`：24 项宿主测试、格式/双架构 Clippy。阶段记录见 [2026-11-13 基线复现](stages/2026-11-13-baseline-audit.md)。仍未运行比赛测例 |
+| 受限 RV 用户态机制 | 同一基线上的未提交工作区，包含分页/堆依赖 | `run.pcMXh1Nk` check/聚焦及 `run.bjCd1kpv` 完整 smoke 同摘要 `8f4f4afa…`：标准 46/2 保持，新增 RV 两 profile 的三轮六场景/两定向项和嵌套探针通过。指挥方直接审查后接受；无官方 basic。两次超时与失败修正见 [阶段记录](stages/2026-11-13-user-mode.md) |
+| 静态 ELF/initrd 与官方 write | 同一基线上的未提交工作区；外部测试快照/ELF不入Git | `run.YAr1ptH0`，归档`230534ee…`：官方适配C write真实运行、原checker2/2/退出0/回收平衡，55项宿主、标准46/2与新探针通过。仅1个用例，其他basic未运行；失败/修正、构建适配与复现见 [ELF 阶段](stages/2026-11-14-elf.md) 和 [设计](design/elf.md) |
+| 基础测例整体目标接续（进行中） | 保留以上未提交成果 | 原总目标被过早标completed，现已纠正并标准流程接续。固定集合实际32项，当前RV6项/LA0项；清单/完成条件见 [接续记录](stages/2026-11-14-basic-continuation.md)。少量通过不结束总目标 |
+| 身份/getpid与uname（总目标内阶段） | 同一基线未提交工作区 | 固定集合计数纠正为32。run.yJZ5GzQC/run.zbGRSf65同ba780e31…：76项宿主、原46/2/新探针，RV write/getpid/uname三例原checker通过，LA0。父链成环修复与有限语义见task/syscall设计；当时brk未完成 |
+| 有界用户brk | 同一基线未提交工作区 | run.F1khXSxA/run.PAXuK2en同a18db233…，原四项、76项宿主和完整回归；失败回滚/TLB后释放经修正与复审，见 [brk设计](design/brk.md)。受控注入不等于整机内存耗尽 |
+| 时钟与单任务nanosleep | 同一基线未提交工作区 | run.nCsKV6FU/run.OA1J1wbu同8d758ea6…，88项宿主、六项官方原checker、46通过/2 LA NX XFAIL及用户探针；1ms/1s定向检查。轮询占CPU，无RTC校时/调度/LA用户态，见 [时间设计](design/time.md) |
+| RV受限设备发现（已审） | 同一基线未提交工作区 | run.Z7doFVeF/run.u8E0rXnF同6410faa0…，带/无盘探针、14个checker样例和默认双构建；104宿主check为独立65ac678c…快照。FDT/映射/失败传播复审见[块设备设计](design/block.md)。无DMA/块读/ext4/LA PCI/v2实跑 |
+| 可选VirtIO离线闭包（已审） | 同一基线未提交工作区；11第三方包保留许可证 | run.rPrgr9sh/8afaad85…，feature104宿主/双Clippy/双构建及默认产物恢复；Codex独立核对695登记文件。来源与限制见[引用清单](references.md)及[块设备设计](design/block.md)，无设备请求 |
+| RV只读块设备与有界DMA（已审） | 同一基线未提交工作区 | run.iqYG0yze/run.ADz5YLxp同ab661d44…，104宿主/四块探针/六例原checker/46通过+2 XFAIL及user/nested。固定64页arena、到关机保留、无reset/FS/LA PCI/v2，见[块设备设计](design/block.md) |
+| ext4候选实证与有界目录（已审） | 块读基线保持；候选只在忽略实验目录 | 候选readonly panic/overlay成功分列，集成被拒；自有格式层run.qwm74zKo/b01fa916…：158项、真实3块505条目录、56请求、默认双构建。CRC未校验，无路径/文件/ELF，见[只读层设计](design/ext4-ro.md) |
+| ext4只读路径与文件（已审） | 同一未提交基线 | run.Z0ze51Lf/0e2739ad…：194项、嵌套路径、13568B三方字节对照、EOF/空文件/错误和跨卷拒绝，默认双构建。CRC/HTree/深extent/写/FD/磁盘ELF未验收，见[只读层设计](design/ext4-ro.md) |
 
 快照指远端 `runs/` 及对应验证产物。独立暂存树的本地产物在 `.git/review-trees/<tree>/logs/remote/`，不入 Git；可从上述 commit 重新构建。原开发工作区的快照、源码摘要和失败过程仍保留在 debug-log.md，不将后来的逻辑拆分伪装为当时已提交。文档行号和二进制地址随变更可能变化。
 
 ## Commit 与注释的协同
+
+2026-11-19用户切片：run.e6ff1a98/5507c42e…含211项/core6/user/nested；run.4a09a18c/72946fc4…强化两轮64槽、SP0、原预算和载荷透明，同kernel SHA46e37fe4…，不混淆整个归档。机制/失败/提交草案见[用户现场](design/user-context.md)，WSL故障后的受限临时身份与原任务恢复见[native运输](native-transport.md)。无父子进程/平台通过声明。
+
+2026-11-19稀疏普通文件：run.d1FzXeBv（211项/真实稀疏13568字节三方比较/默认双构建）与run.mn9sHEkL（32项全执行但仍部分失败）同c1fcea16…，含32位回卷修正、未实现格式和目录/I/O错误保留。Codex定稿设计、源/日志证据和提交草案于design/ext4-ro.md；无新增支持通过项或平台分数。
+
+2026-11-19默认入口与基线：run.nVMEMi8V（205项/default/contest双Clippy、配置两组六例、设备组合/空无盘/双启动）、run.iszGwRoD（18项Python/过滤空缓存构建）和run.WbftVwk3（32项部分失败收集）同511dae58…归档。标签和执行目录是外部策略，源码无成功名单；原checker7通过与机制6通过分开，clone稀疏拒绝及原收集失败保留。见[启动计划](design/boot-plan.md)和[全项基线](basic-baseline.md)，目标未完成。
+
+2026-11-19执行预算：RunOptions与SBI timer独占守卫、U中断/S合作检查；run.VabeWYr6/71fd8531…含SP0死循环在可信栈终止、三超时后六例和回收，兼容run.efSLCsyY/48404e21…，用户/nested探针run.V0wM0Zgz/ce46e0c9…分列。当前/初版边界及提交草案见[watchdog](design/watchdog.md)。
+
+2026-11-19交付构建：隐藏过滤首轮缺.github登记输入失败后，Codex保留原校验值并备份/恢复22项原内容；最终run.OgP6kmos/98070c2c…通过16项Python契约、独立过滤源树和空target的feature/默认双ELF构建。无运行结论，设计、失败与提交草案见[交付构建](delivery-build.md)。
+
+2026-11-19串行磁盘阶段：201宿主、同机六例原checker、坏ELF/真实cause2后继续、页/堆/身份回收及无/坏盘，run.rMBZALQE/1feb49d0…；兼容run.mm7aUl65/6fde99f8…含initrd六例和原/init。设计、失败取回和提交草案由Codex定稿于[串行入口](design/disk-suite.md)。默认/正式盘/LTP/LA用户态未完成。
+
+2026-11-19新增 [分层测试循环](testing-cycle.md) 和 [首次提交验收](submission-readiness.md)：Codex按用户直接实现授权编写运行器，11项契约测试与服务器核心六例、失败后继续/失败选择/实际超时分列；追回df30da0b…磁盘六例原日志并重跑checker，完整smoke未收口。原始日志仍不入Git，默认构建尚未具备正式测试盘执行链路。
 
 提交以一个完整逻辑变更为单位，包含解释该变更所需的文档、注释和必要验证。遵循 AGENTS.md 的 Conventional Commits 规范，并在正文写明目的、主要变化、实际验证和限制。AI 相关贡献在提交说明中简要指向过程记录；不复制包含连接参数或其他敏感信息的完整会话。
 

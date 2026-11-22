@@ -1,0 +1,18 @@
+{
+  "schema": 1,
+  "suite": "basic",
+  "source_ref": "8b58dd16d26d30f7c74d48d5832d870d3051b703",
+  "aliases": {"mkdir_": "mkdir"},
+  "end_markers": {"execve": "main"},
+  "groups": {
+    "core": ["write", "getpid", "uname", "brk", "gettimeofday", "sleep"],
+    "process": ["clone", "execve", "exit", "fork", "getpid", "getppid", "wait", "waitpid", "yield"],
+    "memory": ["brk", "mmap", "munmap"],
+    "file": ["close", "dup", "dup2", "fstat", "open", "openat", "read", "write"],
+    "directory": ["chdir", "getcwd", "getdents", "mkdir_", "mount", "umount", "unlink"],
+    "ipc": ["pipe"],
+    "time": ["gettimeofday", "sleep", "times"],
+    "identity": ["getpid", "getppid", "uname"]
+  },
+  "cases": ["brk", "chdir", "clone", "close", "dup2", "dup", "execve", "exit", "fork", "fstat", "getcwd", "getdents", "getpid", "getppid", "gettimeofday", "mkdir_", "mmap", "mount", "munmap", "openat", "open", "pipe", "read", "sleep", "times", "umount", "uname", "unlink", "wait", "waitpid", "write", "yield"]
+}

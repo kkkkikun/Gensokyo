@@ -1,0 +1,22 @@
+# 首次有限功能候选的独立验收
+
+本阶段由 Codex 在用户授权内直接审查、补充验证脚本、执行服务器验收并撰写文档。没有重新启动 AgentHub，没有暂存/commit/push/提交平台。原分页/堆等未提交成果保留。
+
+按去年提交说明逐项核对，而不是要求全部测例通过后才形成首次候选。去年明确允许跳过测试；初步候选的技术门槛和最终比赛的有效成绩、设计报告、AI说明、演示视频分列于 [验收表](../submission-readiness.md)。LA用户态0、LTP未运行，不据19项推导省赛资格或平台得分。
+
+此前 run.765dfce0 仅证明过滤源码的独立构建。带debug路径的独立产物与普通构建摘要不同，补真正运行的验收有必要，不能直接复用旧普通产物日志。
+
+新入口 `candidate-check`：18项Linux Python契约；在独立树删除所有隐藏路径分量、无私有env/测试资产/缓存/二进制输入；空target离线构建disk-suite与默认contest双ELF；用该独立源码/构建入口运行固定公开原盘；另外直接启动这份默认RV/LA内核并关机。两种build模式不是两个伪造开发阶段，只用于验证依赖闭包。实际文件SHA清单保留。
+
+原盘压缩资产仅在新原项目run中从已有公开资产硬链接后验证固定SHA，不复用旧执行状态。4GiB raw生成在新run的tests-artifacts，独立树和日志中不夹带大盘。每例仍有族预算、readonly磁盘、串行组协议、完整失败记录；上游checker读取固定tag重新判定，不重启程序或改写原结果。
+
+失败保留：run.2157cea8，独立离线双构建通过，但新增外部runtime绝对路径又被前缀PWD，首次原盘打开前失败，QEMU未启动。修复为先解析runtime目录再拼文件名。run.852d55fd，归档 `bbf00dc6897ae8ef09623c007109bf0ea1626b0c830c84d22f18594118e0568b`，独立真实66程序执行、raw前后摘要相同，原tag checker两组19通过/12失败/1fault，资源全部平衡。未因此假定它的LA产物也已运行。
+
+该轮RV内核SHA `63a41ca4b1803e51360a36b1f57bba6ed9e0dbe6578a79c6a5c4f1051ee43a31`，LA `c4dac1c26ca5c7a56967256ba598370871ed9ad650c54d42743f17368d1a3d14`；观察摘要 `506c65e4b5bcb318ab70dad54a0098b6cf09e306725d6342ddc67259eb22b1f0`，判定摘要 `3c1bf968df48443163ec13e4991dbec99f88fafe434fe42f91c4d42578e046ac`。原始完整日志/manifest/candidate-audit在忽略logs/remote下，不入Git。
+
+最终run.ab4c57bf，dirty归档8b5874db4daad14a206e5d4e28514fb7cba8cc4f2a6009fdeddf282fcd7d2b4e，task/fetch/overall0。18项Linux契约全通过、过滤源码/空target离线双构建通过；原盘66程序真实执行、raw摘要未变、两组各19 passed/12 failed/1 fault，所有资源平衡，通过项unknown0。匹配checker独立判定adjudication-7d454c79，因保留失败返回1（不把CLI1当运行器故障或篡改成0）。同一组默认内核随后RV/LA无盘直接启动并正常关机，无PANIC/TRAP。RV SHA249221ac6f43d98898ba3e3123fc80796d645be78a6d60fcdcc929a9a3352cfe，LA SHA4564d920bf95c69282a5053f1e1b4cf921f83ff1b125be87a20d4d97ceb66317。审查结果存本run/candidate-audit.json；它们与本轮default-kernels.sha256一致。固定镜像/工具链/资源限制同线程阶段；所有运行均为dirty源码快照，基线7b6965e不冒充被测commit。
+
+提交范围与Conventional草案见 [提交审阅](../candidate-commit.md)。只读review-candidate.py核对Git可见输入、测试树manifest、现有暂存区、公开根目录及产物/私有key头排除；保留逐文件hash，不执行git add。该静态排除不是完整安全审计，也不取代逐阶段实际代码审查。项目自己开源许可由开发者决定，不擅自授予；11包第三方声明和许可随源码保留。
+
+
+候选定稿时仅修正Makefile与kernel/Cargo.toml两处过时默认feature注释；构建命令逐行及TOML解析值与实测输入相同，review脚本专门记录该非语义差异，不把修改后的字节伪称原测试字节，不为注释重跑内核。后续文档/只读审阅脚本变化另列。

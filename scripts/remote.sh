@@ -17,12 +17,131 @@ image=docker.educg.net/cg/os-contest@sha256:8d501be54f4d8391d53037ef4d0dba746311
     echo 'Remote root must be a simple relative path without dot components' >&2; exit 2;
 }
 case "${1:-smoke}" in
+    candidate-check) task='python3 -m unittest discover -s tests/regression -v && bash scripts/check-delivery.sh platform' ;;
+    contest-boot) task='bash scripts/contest-boot.sh' ;;
+    thread-core) task='make check && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target riscv64imac-unknown-none-elf --features contest -- -D warnings && bash scripts/probe-user.sh && make all' ;;
+    thread-probe) task='bash scripts/thread-probe.sh && make all' ;;
+    thread-check) task='bash scripts/thread-probe.sh && bash scripts/process-probe.sh && bash scripts/resume-probe.sh && bash scripts/vm-probe.sh && bash scripts/basic-baseline.sh' ;;
     build) task='make all' ;;
     smoke) task='make smoke' ;;
     check) task='make check' ;;
+    delivery-check) task='python3 -m unittest discover -s tests/regression -v && bash scripts/check-delivery.sh' ;;
+    contest-check) task='make check && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target riscv64imac-unknown-none-elf --features contest -- -D warnings && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target loongarch64-unknown-none-softfloat --features contest -- -D warnings && bash scripts/contest-boot.sh' ;;
+    basic-baseline) task='bash scripts/basic-baseline.sh' ;;
+    metadata-accept) task='bash scripts/metadata-probe.sh && bash scripts/fd-probe.sh && bash scripts/basic-baseline.sh' ;;
+    vm-probe) task='bash scripts/vm-probe.sh && make all' ;;
+    vm-core) task='make check && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target riscv64imac-unknown-none-elf --features contest -- -D warnings && bash scripts/probe-user.sh && make all' ;;
+    vm-check) task='make check && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target riscv64imac-unknown-none-elf --features contest -- -D warnings && bash scripts/probe-user.sh && bash scripts/vm-probe.sh && bash scripts/elf-chain-probe.sh && bash scripts/process-probe.sh && bash scripts/resume-probe.sh && bash scripts/metadata-probe.sh && bash scripts/fd-probe.sh && bash scripts/basic-baseline.sh' ;;
+    elf-chain) task='cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target riscv64imac-unknown-none-elf --features contest -- -D warnings && bash scripts/elf-chain-probe.sh && make all' ;;
+    elf-check) task='make check && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target riscv64imac-unknown-none-elf --features contest -- -D warnings && bash scripts/elf-chain-probe.sh && bash scripts/process-probe.sh && bash scripts/resume-probe.sh && python3 scripts/regression.py --group core && bash scripts/metadata-probe.sh && bash scripts/fd-probe.sh && bash scripts/basic-baseline.sh' ;;
+    metadata-probe) task='bash scripts/metadata-probe.sh && make all' ;;
+    metadata-check) task='make check && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target riscv64imac-unknown-none-elf --features contest -- -D warnings && bash scripts/metadata-probe.sh && bash scripts/fd-probe.sh && bash scripts/basic-baseline.sh' ;;
+    fd-baseline) task='make check && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target riscv64imac-unknown-none-elf --features contest -- -D warnings && bash scripts/fd-probe.sh && bash scripts/basic-baseline.sh' ;;
+    fd-check) task='make check && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target riscv64imac-unknown-none-elf --features contest -- -D warnings && bash scripts/fd-probe.sh && make all' ;;
+    fd-probe) task='bash scripts/fd-probe.sh && make all' ;;
+    process-check) task='make check && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target riscv64imac-unknown-none-elf --features contest -- -D warnings && bash scripts/process-probe.sh && bash scripts/resume-probe.sh && python3 scripts/regression.py clone exit fork wait waitpid yield && python3 scripts/regression.py --group core && bash scripts/probe-user.sh && make all' ;;
+    resume-check) task='make check && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target riscv64imac-unknown-none-elf --features contest -- -D warnings && bash scripts/resume-probe.sh && python3 scripts/regression.py --group core && bash scripts/probe-user.sh && make all' ;;
+    disk-suite) task='make check && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target riscv64imac-unknown-none-elf --features disk-suite -- -D warnings && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target loongarch64-unknown-none-softfloat --features disk-suite -- -D warnings && bash scripts/disk-suite.sh && make all' ;;
+    disk-compat) task='python3 scripts/regression.py --group core && bash scripts/disk-compat.sh && make all' ;;
+    watchdog-check) task='make check && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target riscv64imac-unknown-none-elf --features disk-suite -- -D warnings && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target loongarch64-unknown-none-softfloat --features disk-suite -- -D warnings && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target riscv64imac-unknown-none-elf --features disk-suite,user-probe -- -D warnings && bash scripts/disk-suite.sh && python3 scripts/regression.py --group core && bash scripts/probe-user.sh && make all' ;;
+    # Resolve only case names locally, so --failed-from can use a fetched
+    # summary without uploading logs or allowing shell text in the task.
+    # Each new snapshot builds once and runs the selected cases independently.
+    regression)
+        shift
+        selected=$(python3 scripts/regression.py --list "$@")
+        [[ "$selected" =~ ^[a-z0-9_]+(\ [a-z0-9_]+)*$ ]] || {
+            echo 'Regression selection is empty or invalid' >&2; exit 2;
+        }
+        if [[ " $* " == *" --list "* ]]; then printf '%s\n' "$selected"; exit 0; fi
+        limits=$(python3 scripts/regression.py --print-timeouts "$@")
+        [[ "$limits" =~ ^[0-9.eE+-]+\ [0-9.eE+-]+$ ]] || {
+            echo 'Invalid regression timeouts' >&2; exit 2;
+        }
+        read -r case_timeout build_timeout <<<"$limits"
+        task="python3 -m unittest discover -s tests/regression -v && python3 scripts/regression.py --timeout $case_timeout --build-timeout $build_timeout $selected"
+        ;;
+    # Acceptance run: the format, host test and clippy gates and the complete
+    # smoke suite in one source snapshot, so the final evidence belongs to one
+    # frozen source tree.
+    compile) task='make all && bash scripts/build.sh riscv64 release user-probe && bash scripts/build.sh riscv64 debug user-probe' ;;
+    probe) task='make check && bash scripts/probe-user.sh' ;;
+    # Build the official basic programs with the upstream rules and check
+    # the resulting images with the in-tree ELF validator.
+    official) task='make check && make all && bash scripts/official-basic.sh' ;;
+    # Run the official basic programs from the initrd and judge them with the
+    # unmodified upstream checkers.
+    official-run) task='make check && make all && bash scripts/official-basic.sh && bash scripts/official-run.sh && bash scripts/probe-user.sh' ;;
+    # Build the official basic programs and run them from the initrd with the
+    # upstream checkers, without the other gates.
+    official-exec) task='make all && bash scripts/official-basic.sh && bash scripts/official-run.sh' ;;
+    # The same, with the three programs of this stage, followed by the user
+    # mode probes.
+    official-three) task='make all && bash scripts/official-basic.sh write getpid uname && bash scripts/official-run.sh write getpid uname && bash scripts/probe-user.sh' ;;
+    # The four programs of the earlier stage, with the user mode probes.
+    official-four) task='make all && bash scripts/official-basic.sh write getpid uname brk && bash scripts/official-run.sh write getpid uname brk && bash scripts/probe-user.sh' ;;
+    # The six programs of this stage, with the user mode probes.
+    official-six) task='make all && bash scripts/official-basic.sh write getpid uname brk gettimeofday sleep && bash scripts/official-run.sh write getpid uname brk gettimeofday sleep && bash scripts/probe-user.sh' ;;
+    # The gates and the six official programs in one frozen source, ending
+    # with the default dual architecture build.
+    final-official) task='make check && bash scripts/official-basic.sh write getpid uname brk gettimeofday sleep && bash scripts/official-run.sh write getpid uname brk gettimeofday sleep && make all' ;;
+    # The complete smoke suite of the same frozen source.
+    final-smoke) task='make smoke' ;;
+    # Final acceptance in one snapshot: the gates, the official programs from
+    # the initrd with the upstream checkers, the complete smoke suite and the
+    # default build at the end.
+    final) task='make check && VARIANTS=adapted bash scripts/official-basic.sh && bash scripts/official-run.sh && bash scripts/smoke.sh && make all' ;;
+    focused) task='bash scripts/focused-user.sh' ;;
+    # The focused probe of the memory mapped VirtIO slots of the platform.
+    virtio) task='bash scripts/virtio-probe.sh' ;;
+    # The optional VirtIO driver library: the default build of both
+    # architectures and the gates of the library itself. The feature build
+    # must really carry the library, and the default build must not.
+    virtio-lib) task='make check-virtio && bash scripts/build.sh riscv64 release virtio-blk && bash scripts/build.sh loongarch64 release virtio-blk && grep -c virtio_drivers kernel-rv kernel-la && make all && ! grep -q virtio_drivers kernel-rv && ! grep -q virtio_drivers kernel-la' ;;
+    # Resolve the dependency graph from the local vendor directory and write
+    # the lock file. The resolution is offline and uses the vendored sources.
+    lock) task='cargo +nightly-2025-05-20 generate-lockfile --config config/cargo.toml --offline' ;;
+    # The host isolation experiment of the read only file system candidate. It
+    # builds its own ext4 image with the tools of the image and reads it back
+    # through a device that refuses every write.
+    fs-candidate) task='bash tests-artifacts/fs-candidate/run.sh' ;;
+    # The bounded reader of the format of ext4: the kernel reads the
+    # superblock, the inode of the root directory and the entries of that
+    # directory of a real file system on a real disk.
+    ext4-probe) task='bash scripts/ext4-probe.sh' ;;
+    # The probe of the files of a file system of ext4: the kernel looks a path
+    # up in a real file system on a real disk and reads a regular file of it.
+    ext4-file-probe) task='bash scripts/ext4-file-probe.sh' ;;
+    ext4-sparse) task='EXT4_FILE_SPARSE=1 bash scripts/ext4-file-probe.sh' ;;
+    # Run an official basic program from a disk: the program is read from a
+    # real file system of ext4 with the generic reader of the format and it is
+    # judged with the unmodified upstream checker.
+    disk-elf) task='bash scripts/disk-elf.sh' ;;
+    # The six official basic programs from a disk, with the unmodified
+    # upstream checkers, followed by the negative cases, the initrd
+    # regression, the smoke of the machine and the default build. One source
+    # archive carries the whole stage.
+    official-disk) task='bash scripts/official-disk.sh' ;;
+    # The block probe of the platform: the kernel with the feature, the run
+    # with a read only disk and the run without a disk.
+    block) task='bash scripts/block-probe.sh' ;;
+    # The first half of the regression of the frozen sources: the gate of the
+    # host, the four block runs and the six official cases with their own
+    # checkers.
+    freeze-check) task='make check && bash scripts/block-probe.sh && VARIANTS=adapted bash scripts/official-basic.sh write getpid uname brk gettimeofday sleep && bash scripts/official-run.sh write getpid uname brk gettimeofday sleep' ;;
+    # The second half of the regression of the frozen sources: the smoke of
+    # the machine and the default kernels of both architectures.
+    freeze-smoke) task='make smoke && make all' ;;
+    # Format the snapshot with the pinned toolchain and fetch the formatted
+    # sources back. The toolchain of the image is the only formatter used, so
+    # the tree stays in the shape the format gate requires.
+    format) task='cargo +nightly-2025-05-20 fmt --all' ;;
+    # Format the snapshot and then run the whole check gate on it, so the
+    # format, the host tests and the clippy gates describe one source state.
+    fmtcheck) task='cargo +nightly-2025-05-20 fmt --all && make check' ;;
     run-rv) task='make run ARCH=riscv64' ;;
     run-la) task='make run ARCH=loongarch64' ;;
-    *) echo 'Usage: bash scripts/remote.sh {build|smoke|check|run-rv|run-la}' >&2; exit 2 ;;
+    *) echo 'Usage: bash scripts/remote.sh {build|smoke|check|regression [cases|--group name|--failed-from summary.json]|official|official-run|official-six|final-official|final-smoke|final|format|focused|virtio|virtio-lib|lock|block|freeze-check|freeze-smoke|fs-candidate|ext4-probe|ext4-file-probe|run-rv|run-la}' >&2; exit 2 ;;
 esac
 ssh_args=(-o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=10 -p "$port")
 destination=$GENSOKYO_SSH_TARGET
@@ -44,6 +163,8 @@ dirty=false
 if [[ -n "$(git status --porcelain --untracked-files=all 2>/dev/null)" ]]; then dirty=true; fi
 tar --exclude=.git --exclude=target --exclude=logs \
     --exclude=kernel-rv --exclude=kernel-la --exclude=config/remote.env \
+    --exclude=tests-artifacts/official-basic/out \
+    --exclude=tests-artifacts/platform \
     --exclude='*.img' --exclude='*.img.xz' --exclude='*.img.gz' \
     -czf "$archive" .
 archive_sha256=$(sha256sum "$archive" | cut -d ' ' -f 1)
@@ -57,10 +178,22 @@ ssh_run "bash -o pipefail -c \"$remote_task\"" || status=$?
 # Fetch only generated files, including failure logs; never overwrite local code.
 result_dir="$project_root/logs/remote/$(basename "$run_dir")"
 mkdir -p "$result_dir"
+# The lock file belongs to the project and follows the resolution of the
+# dependencies, so it is fetched back with every run.
+fetch=(--include=/kernel-rv --include=/kernel-la --include=/task.log --include=/logs/ --include='/logs/**'
+       --include=/Cargo.lock --include=/Cargo.toml)
+if [[ "${FETCH_SOURCES:-0}" == "1" ]]; then
+    # Only the format task asks for the sources, because it rewrote them.
+    fetch+=(--include='/kernel/' --include='/kernel/src/' --include='/kernel/src/**')
+fi
+fetch_status=0
 rsync -az -e "ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=10 -p $port" \
-    --include=/kernel-rv --include=/kernel-la --include=/task.log --include=/logs/ --include='/logs/**' \
-    --exclude='*' "$destination:$run_dir/" "$result_dir/"
-printf 'Image: %s\nTask: %s\nStatus: %s\nRemote snapshot: %s\nBase commit: %s\nWorktree dirty: %s\nSource archive SHA256: %s\n' \
-    "$image" "$task" "$status" "$run_dir" "$base_commit" "$dirty" "$archive_sha256" >"$result_dir/run.txt"
+    "${fetch[@]}" --exclude='*' "$destination:$run_dir/" "$result_dir/" || fetch_status=$?
+overall_status=$status
+if [[ "$overall_status" == 0 && "$fetch_status" != 0 ]]; then overall_status=$fetch_status; fi
+# Even a failed fetch needs its snapshot and separate task/transport outcome.
+# Never label a partially retrieved evidence bundle as an overall success.
+printf 'Image: %s\nTask: %s\nStatus: %s\nTask status: %s\nEvidence fetch status: %s\nRemote snapshot: %s\nBase commit: %s\nWorktree dirty: %s\nSource archive SHA256: %s\n' \
+    "$image" "$task" "$overall_status" "$status" "$fetch_status" "$run_dir" "$base_commit" "$dirty" "$archive_sha256" >"$result_dir/run.txt"
 echo "Results: $result_dir"
-exit "$status"
+exit "$overall_status"

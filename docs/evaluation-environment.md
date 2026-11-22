@@ -1,5 +1,7 @@
 # 评测环境
 
+2026-11-22：截图仍指20260510；沿用下述已核对digest。run.e80629b3补RV 2GiB/smp2真实原盘：HART Count2/Boot HART0、66程序、两组各19通过，资源/磁盘完整，见[发布记录](stages/2026-11-22-publication.md)。默认开发仍smp1；QEMU_SMP仅为运行器参数，不宣称内核SMP；本届平台实际参数仍待官网日志确认。当前SSH目标与用户指定Xshell学校服务器会话hostname已只读比对相同，无连接细节入Git。
+
 ## 镜像来源
 
 开发基线是 `zhouzhouyi/os-contest:20260510`。学校服务器直连 Docker Hub 被重置，可从教育平台仓库拉取：
@@ -65,4 +67,8 @@ docker pull docker.educg.net/cg/os-contest@sha256:8d501be54f4d8391d53037ef4d0dba
 
 项目选择 `nightly-2025-05-20`：rustc `1.89.0-nightly (60dabef95 2025-05-19)`，cargo `1.89.0-nightly (47c911e9e 2025-05-14)`。该工具链的 rustfmt、Clippy 及两个目标的预编译 core 均已在镜像中，构建保持离线。内核目标为 RV `riscv64imac-unknown-none-elf` 和 LA `loongarch64-unknown-none-softfloat`，Rust cfg 显示两者均未启用 F/D 浮点特性。
 
-现已完成二十八项 QEMU 检查（原二十项加六项物理页耗尽/回收、两项 initrd 保留）和两个 ELF 的 ABI/LOAD 段检查，并通过十二项宿主算法测试、rustfmt 和双架构默认特性 Clippy。常规与压力配置覆盖 512 MiB / 1 GiB / 2 GiB；LA initrd 验证单独使用 4 GiB，原因见内存设计。尚未运行比赛测试。
+当前四十八项 QEMU 用例中四十六项通过，两项 LA NX（debug/release）为已知失败 XFAIL，不计通过；新增两架构 release/debug 的四项真实堆 OOM 路径。同时通过两个 ELF 的 ABI/LOAD 段检查、二十四项宿主算法测试、rustfmt 和双架构默认特性 Clippy。常规与压力配置覆盖 512 MiB / 1 GiB / 2 GiB；LA initrd 验证单独使用 4 GiB，原因见内存设计。NX 模拟器问题和有界 trace 方法见 design/paging.md。尚未运行比赛测试。
+
+2026-11-14 用户态阶段：`run.pcMXh1Nk`（check/聚焦探针）与 `run.bjCd1kpv`（完整 smoke）归档摘要均为 `8f4f4afa31a6a8827f94676e0c379259a629206138ed1cd692927386df8403a5`，基于 `7b6965e` 的 dirty 工作区，镜像/工具链不变。原 46/2 口径保持；另列 RV user-probe debug/release 两项（每项三轮六场景及两项定向检查）和 nested-trap 一项。只有 RV 用户态自写探针，无官方测例或 LA 用户态证据；失败及审查过程见用户态阶段记录。
+
+同日后续 ELF 阶段：`run.YAr1ptH0` 的 dirty归档 `230534ee86cafa99a742cc88a1868967e6664198b1f9b70f9a29ad6108d06043`，镜像/资源不变，宿主库测试增加为55项；默认双架构检查/构建、标准46/2和新探针保持。官方源write适配C的静态ELF以initrd投送，原checker2/2、退出0、回收平衡。适配C选项为-static -no-pie -Wl,--build-id=none，不等于原默认产物或比赛ext4参数；其他30个basic、LA用户态和平台得分未验证。完整复现见design/elf.md。

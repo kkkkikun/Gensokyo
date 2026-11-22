@@ -1,10 +1,30 @@
 # Gensokyo
 
-用于操作系统比赛与学习的 Rust 内核。当前可以在 RISC-V / LoongArch QEMU virt 上启动、检查 BSS/data、诊断致命同步异常并关机。
+2026-11-22发布进展：用户已明确授权本轮候选逻辑拆分commit/push及试测，身份/远程仅本项目设置；具体提交和官网结果分列见[发布记录](docs/stages/2026-11-22-publication.md)。此前“未获授权/未提交”仅对应当时阶段，不能覆盖后续实际状态。
 
-当前支持单核内核态、启动内存发现、物理页分配/回收和致命异常诊断，尚无异常返回、中断处理、分页、堆、进程、文件系统或用户态，尚不能运行比赛测例。核心代码没有第三方 crate 依赖。
+按去年技术规则的初步有限功能候选已准备就绪：最终run.ab4c57bf验证过滤独立源码/空缓存离线双构建、独立产物官方原盘及同产物RV/LA启动关机。见[逐项验收](docs/submission-readiness.md)与[提交范围和正文草案](docs/candidate-commit.md)。没有Git或平台提交；完整比赛能力/材料/有效成绩仍未完成。
+
+2026-11-22最新：线程登记/退出清理已完成。固定pre-20250615原盘（run.33d22ddc）66程序均实际运行，两组各19通过/12失败/1fault；匹配tag原checker接受的19项现unknown0、exit0且资源平衡，不是平台得分。234宿主/双Clippy/用户与线程/进程/恢复/VM回归、源夹具19/32保持；过滤隐藏文件/空缓存离线双ELF构建run.765dfce0通过。LA官方0、LTP未执行；默认协议run.9ed8e4b2也通过（两组/空盘/无盘/双启动）；公开候选文件清单已审阅，尚未暂存或获准提交。见[线程阶段](docs/stages/2026-11-22-thread-exit.md)。
+
+用于操作系统比赛与学习的 Rust 内核。默认 make all 生成 RISC-V 与 LoongArch 内核；RV可从固定比赛ext4盘串行运行有限的真实Linux ABI程序，LA目前限内核构建与启动。
+
+当前支持单核启动、内存发现、物理页分配/回收、分页、固定堆和异常诊断。RV支持受限用户态、静态ELF/PIE与真实解释器/有限auxv、独立地址空间fork/clone、协作调度、exit/wait、真实身份、uname、有界brk、gettimeofday/nanosleep，及FD/只读文件、真实stat/目录、私有匿名/文件mmap、munmap/mprotect事务和受信启动熵派生的AT_RANDOM。固定pre-2025 basic **静态构建适配源夹具：RV 19通过、12失败、1用户fault，LA 0/32**。尚无共享/COW/按需VM、可写VFS、exec/pipe、完整共享线程/futex、抢占调度或LA用户态；nanosleep仍轮询占CPU，ext4有界且元数据CRC未校验。LTP/平台得分未验证，总目标继续。
+
+**原盘有限子集已经实跑通过**：未改写的pre-20250615盘66个程序（含辅助）有50 exit0/14失败退出/2fault。匹配release tag的原checker两组各19/32通过，通过项同时满足exit0、unknown0、资源平衡；其余12失败/1fault明确保留。未提交平台，不能据此报告得分。见[原盘证据](docs/platform-image-audit.md)与[候选验收](docs/submission-readiness.md)。
+
+RV/Linux进程人格声明ABI目标4.15，项目身份仍Gensokyo0.1.0；uname.release标明compat目标，version保留实际项目版本。这不是宿主Linux版本或完整Linux4.15支持保证；未实现接口继续明确失败。
+
+定向回归与失败集合复跑见 [测试循环](docs/testing-cycle.md)，当前交付门槛见 [首次提交验收](docs/submission-readiness.md)。2026-11-19已追回并独立复核六例磁盘执行证据；完整smoke未收口。当前32项完整状态及弱checker限制见 [基础基线](docs/basic-baseline.md)，尚无LTP执行能力。
 
 ## 在服务器构建
+
+进程机制与取舍见 [独立进程族](docs/design/process.md)，汇编恢复前置见 [拥有型用户现场](docs/design/user-context.md)。包含父子内存/heap隔离、Zombie上限与回收、wait错误顺序、子fault及族超时后的继续验证。WSL命令启动故障期间的可审阅临时服务器通道及凭据处理披露见 [native运输](docs/native-transport.md)。
+
+文件机制见 [共享打开描述](docs/design/files.md)：父子/dup共享偏移、独立open、局部close/cwd、路径类型和FD容量错误经真实磁盘探针验证；只读范围和剩余失败明确保留。日常用fd-check/fd-probe定向循环，fd-baseline仅在机制里程碑刷新32项。
+
+[RV执行预算](docs/design/watchdog.md) 可终止无ecall死循环并在S态轮询合作退出后继续下一项；它不充当调度时间片或通用S态抢占。默认make all已接 [配置组启动](docs/design/boot-plan.md)，RV预编译原盘已有上述验证；LA用户执行仍缺失。
+
+过滤隐藏文件的独立离线交付构建已验证；精确vendor输入恢复、否定实验与复现命令见 [交付构建](docs/delivery-build.md)。默认产物已接配置目录/组协议，构建和自制夹具通过不代表平台预编译盘或得分已验收。
 
 在本地 WSL/Linux 项目目录执行。服务器需要已验证的 SSH 登录、Docker 与 rsync，本地需要 SSH、tar、rsync。
 
@@ -34,10 +54,12 @@ make run ARCH=riscv64             # 编译并单核启动
 make run ARCH=loongarch64
 make smoke                       # 启动/异常/内存回归 + ELF 检查，恢复正常 release ELF
 make run ARCH=loongarch64 FEATURES=trap-illegal  # 查看真实非法指令异常现场
+make run ARCH=riscv64 FEATURES=paging-text-write  # 查看真实代码页写保护异常
+make run ARCH=loongarch64 FEATURES=heap-oom      # 查看真实全局堆耗尽处理
 make run ARCH=riscv64 GDB=1       # 暂停启动，等待容器内 1234 端口的 GDB
 ```
 
-`make all` 使用离线且锁定依赖的构建。Cargo 配置放在非隐藏目录 `config/`，不依赖 `.cargo/`。当前启动命令只用于内核初始化验证，尚未接入比赛磁盘和网络设备配置。GDB 的跨服务器端口转发尚未封装。
+`make all` 使用离线且锁定依赖的构建，VirtIO的11包可选依赖源码与许可证在vendor。Cargo配置放在非隐藏目录config，不依赖.cargo。默认启动不挂盘；DISK仅为RV可选只读raw后端，仍不是完整比赛磁盘/网络启动配置。GDB的跨服务器端口转发尚未封装。
 
 内核使用镜像已有的 `nightly-2025-05-20`，目标为 `riscv64imac-unknown-none-elf` 和 `loongarch64-unknown-none-softfloat`，当前保持 FPU 关闭。内核不生成浮点代码；用户程序以后使用硬浮点 ABI 时，需另行实现浮点权限和上下文管理。不同内存大小可通过 `MEMORY=512M make run ARCH=loongarch64` 等方式验证。
 
@@ -48,7 +70,7 @@ make run ARCH=riscv64 GDB=1       # 暂停启动，等待容器内 1234 端口�
 3. `kernel/src/main.rs`：清 BSS、检查数据、打印、关机与 panic。
 4. `kernel/src/console.rs` 与 `kernel/src/arch/`：格式化输出和平台操作。
 
-异常路径可从 `kernel/src/arch/{riscv64,loongarch64}/trap.S` 的寄存器保存入口读起，对应的 `trap.rs` 定义各自现场与 CSR 解码。公共 `kernel/src/trap.rs` 负责输出和递归报告保护。现在没有异常返回路径，不可用于用户态陷入或调度。
+异常路径可从 `kernel/src/arch/{riscv64,loongarch64}/trap.S` 读起，对应 `trap.rs` 定义现场与 CSR 解码。RV 用户 ecall 可返回，用户异常结束当次运行并回收资源；内核异常仍致命。LA TLB 重填单独使用 ertn 重试，没有 LA 用户态或调度支持。
 
 ## 文档
 
@@ -57,10 +79,24 @@ make run ARCH=riscv64 GDB=1       # 暂停启动，等待容器内 1234 端口�
 - [评测环境与镜像摘要](docs/evaluation-environment.md)
 - [启动设计与边界](docs/design.md)
 - [内存发现与物理页分配](docs/design/memory.md)
+- [内核分页、TLB 与权限验证](docs/design/paging.md)
+- [帧所有权与最小内核堆](docs/design/heap.md)
+- [受限 RV 用户态、陷入与回收](docs/design/user-mode.md)
+- [静态 ELF、官方 write 与复现入口](docs/design/elf.md)
+- [进程身份](docs/design/task.md)与[当前 syscall 子集](docs/design/syscall.md)
+- [用户 brk](docs/design/brk.md)与[时钟](docs/design/time.md)
+- [RV块设备与DMA](docs/design/block.md)、[ext4只读层设计与候选取舍](docs/design/ext4-ro.md)
+- [32项 basic 接续状态](docs/stages/2026-11-14-basic-continuation.md)
 - [验证记录](docs/debug-log.md)
 - [AI 使用记录](docs/ai-usage.md)
 - [参考来源](docs/references.md)
 
 算法库宿主测试通过 `cargo +nightly-2025-05-20 test --lib --offline --locked` 运行，不访问真实物理地址。正常启动执行基本内存检查，`FEATURES=memory-stress` 耗尽并回收所有可用帧。
 
-下一阶段实现页表和内核虚拟地址布局。用户态进入、异常返回、中断和完整上下文切换将分阶段验证。正式比赛提交前还需确定代码许可证并完善提交材料。
+堆由 512 个连续物理帧提供 2 MiB 固定 arena，支持 Box/Vec、对齐、空闲块复用与合并；物理句柄 Drop 回收和堆对象释放是两层生命周期，堆后备页当前长期保留。中断仍须关闭，不具备自动扩容或 SMP/IRQ-safe 内存管理。实际验证快照见调试记录。
+
+当前已审查阶段回归：46项原QEMU通过、2项LA NX已知失败（不计通过），83项宿主、格式与双架构默认Clippy通过；另列RV两profile的三轮十一场景/两定向项与nested。证据run.JiE5Jdm8/run.FrCcUk1d同dirty源码快照；LA NX报告路径仍未验证。正在实现的nanosleep尚未记通过。
+
+当前 RAM 恒等映射是过渡布局，RV 用户区暂限于 `[0x1000, 0x40000000)`。首个官方源 write 闭环已跑通，但依赖 initrd 和静态非 PIE/关闭 build-id 的构建适配；不代表原默认产物、比赛 ext4 路径或完整 basic 已兼容。高地址布局、物理访问与 LA 重填栈仍需后续设计。
+
+`bash scripts/remote.sh probe` 做聚焦自测；已有固定官方测试源快照时，`bash scripts/remote.sh final-official` 检查/构建并运行write/getpid/uname，`bash scripts/remote.sh final-smoke` 做完整回归。测试源提取与适配C限制见ELF设计，源码/命令变更后以阶段对应快照为准。日志/测试源码/二进制不入Git，代码尚未提交。

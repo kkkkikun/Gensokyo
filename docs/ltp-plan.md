@@ -1,0 +1,33 @@
+# LTP 早期接入与定向修复
+
+2026-11-19。当前 **LTP 未构建、未运行，无通过数**。basic 的分层运行器不能直接称作 LTP 运行器。先固定实际来源和启动阻塞，随后从少量真实 LTP 开始；不等赛末才运行，也不在每次修复后重跑完整集合。
+
+## 已直接读取的来源
+
+本机官方套件 Git 对象固定 `8b58dd16d26d30f7c74d48d5832d870d3051b703`：`ltp-full-20240524/VERSION` 为 `20240524`。这固定的是比赛仓库中的 LTP 源快照，不擅称等同于未改动的 LTP 上游 tag。读取该ref的 build-oscomp.sh、include/tst_res_flags.h、exit/exit01.c、getpid/getpid01.c、getppid/getppid01.c 和 scripts/ltp/ltp_testcode.sh；未切换/修改参考仓库分支，未安装、全量构建或新增内核第三方依赖。
+
+源码入口：[固定比赛源树](https://github.com/oscomp/testsuits-for-oskernel/tree/8b58dd16d26d30f7c74d48d5832d870d3051b703/ltp-full-20240524)。源文件保留原GPL-2.0-only或GPL-2.0-or-later声明；测试作为外部验证资产，不能复制其实现进内核后称原创。
+
+build-oscomp.sh 分musl/glibc与RV/LA交叉工具链，RV musl有-march=rv64gc，还记录sysinfo头替换/过滤目录等比赛适配。不会直接照跑其make clean/不受限-j/全安装流程；需先在独立忽略构建目录、固定现有服务器镜像中完成单目标构建，记录原源码、实际适配和命令。未引入动态loader/FPU/auxv/TLS时，真实ELF可能在主体前失败，必须记为装载/启动ABI阻塞而非目标syscall测试失败。
+
+## 首批候选（尚未运行）
+
+| 稳定ID | 已读源码中的真实需求 | 放入首批的用途 |
+| --- | --- | --- |
+| exit01 | 旧test.h框架、libc初始化/退出、fork、wait与退出状态；setup/信号等辅助路径还需完整审查 | 接到当前已实现进程族，先揭示真实libc/harness启动阻塞 |
+| getpid01 | 新tst_test.h框架；setup读取/proc/sys/kernel/pid_max；100次fork+wait；框架结果共享内存 | 不因名字简单就假定只需getpid；等待通用proc/文件及框架需求后运行 |
+| getppid01 | 新框架；同一proc读取；检查父PID上界 | 不能把basic正父PID断言直接套用，也不能为测试名构造/proc常量 |
+
+这些候选不修改内核对测试名的行为。`/proc/sys/kernel/pid_max`若实现应来自真实PID分配上界和通用proc节点；缺失时保留BROK/CONF等实际结果，不造文件内容让case过。
+
+## 运行器验收与日常循环
+
+登记每个case的稳定ID、完整argv、架构/libc、源ref、ELF/依赖SHA、机制标签、前置能力、超时和原日志。参数属于测试身份，不能只按文件名合并；每批构建一次，源码/配置变化使结果失效，不复用未核对的旧二进制。启动失败、not_run、用户fault、宿主timeout、runner_error单列，不能统称LTP FAIL。
+
+该版本tst_res_flags定义TPASS0、TFAIL1、TBROK2、TWARN4、TDEBUG8、TINFO16、TCONF32。这只是消息flag，**不能未经核对就当作所有旧/新框架的最终进程退出协议**。新框架头说明共享内存立即累计子结果，当前私有fork不等于支持该共享区域。运行器应同时保存实际消息/汇总/退出码，核对该版本旧/新lib终态实现，并拒绝空结果、截断和矛盾证据；TPASS不能覆盖FAIL/BROK，CONF不是通过，WARN不能悄悄丢弃。
+
+比赛脚本对每个程序不论ret值都输出 `FAIL LTP CASE <name> : <ret>`，因此不能见到字面FAIL就判失败，也不能只凭ret0判成功；需按固定版本框架和实际比赛judge协议分别保留判定，不能套basic START/END规则。
+
+修复循环：单失败/启动阻塞→同机制代表小组→稳定核心→关键共享机制/候选版本的广覆盖。结果至少按memory/process/file、架构/libc和BROK/CONF原因聚合；修复进程等待不重跑无关网络，改页表/用户拷贝则扩大关联组。重跑失败集合从上一份完整终态摘要选取，不能用运行中摘要或删除失败达到“全绿”。全套仅在候选里程碑和交付前、具备条件后运行，日志与源码快照不清理。
+
+下一实际工作为FD/exec与基本用户启动ABI、首个LTP真实ELF小批；不是已经完成自动选择或LTP判定器。当前已可用的basic循环见testing-cycle.md，日历目标见roadmap.md；Codex完成本次来源盘点和方案，未运行LTP，不描述成开发者已独立掌握。

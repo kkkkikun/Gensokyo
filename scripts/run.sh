@@ -4,6 +4,8 @@ cd "$(dirname "$0")/.."
 arch=${1:-riscv64}
 gdb=${2:-0}
 memory=${MEMORY:-1G}
+smp=${QEMU_SMP:-1}
+[[ "$smp" =~ ^[1-8]$ ]] || { echo 'QEMU_SMP must be 1..8' >&2; exit 2; }
 network_args=(-nic none)
 case "${QEMU_CONTEST_DEVICES:-0}" in
     0) ;;
@@ -60,7 +62,7 @@ if [[ -n "${DISK:-}" ]]; then
     disk_args=(-drive "file=$DISK,if=none,format=raw,id=virtio0,readonly=$disk_readonly"
                -device virtio-blk-device,drive=virtio0,bus=virtio-mmio-bus.0)
 fi
-args=(-machine virt -kernel "$kernel" -m "$memory" -smp 1
+args=(-machine virt -kernel "$kernel" -m "$memory" -smp "$smp"
       -nographic -no-reboot
       "${firmware[@]}" "${debug_args[@]}" "${initrd_args[@]}" "${trace_args[@]}"
       "${disk_args[@]}" "${network_args[@]}")

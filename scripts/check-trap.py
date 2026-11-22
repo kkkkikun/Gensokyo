@@ -55,7 +55,7 @@ else:
     assert (csr("estat") >> 16) & 0x3F == (13 if kind == "illegal" else 12)
     assert (csr("estat") >> 22) & 0x1FF == 0
     assert csr("era") == expected_pc and csr("prmd") & 3 == 0
-    assert csr("crmd") & 0x1F == 8 and csr("ecfg") & 0x70000 == 0
+    assert csr("crmd") & 0x1F == 16 and csr("ecfg") & 0x70000 == 0
 
 Path(log_path).with_suffix(".check.json").write_text(
     json.dumps({"arch": arch, "cause": reason, "pc": hex(expected_pc), "registers": 32}, indent=2)
