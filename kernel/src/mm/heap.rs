@@ -1,0 +1,315 @@
+//! First-fit arena with an address-ordered intrusive free list and coalescing.
+//! Owns an exclusive borrowed byte arena; metadata lives only in free blocks.
+//! No growth, external metadata allocation, locking or physical-address knowledge.
+
+use core::{alloc::Layout, marker::PhantomData, mem::MaybeUninit, ptr::null_mut};
+
+const GRANULE: usize = 16;
+#[repr(C, align(16))]
+#[derive(Clone, Copy)]
+struct FreeNode {
+    size: usize,
+    next: *mut FreeNode,
+}
+const _: () = assert!(size_of::<FreeNode>() == GRANULE);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HeapError {
+    InvalidArena,
+    InvalidFree,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HeapStats {
+    pub capacity: usize,
+    pub free: usize,
+    pub allocations: usize,
+    pub largest_free: usize,
+}
+
+pub struct Heap<'arena> {
+    head: *mut FreeNode,
+    start: usize,
+    end: usize,
+    free: usize,
+    allocations: usize,
+    _arena: PhantomData<&'arena mut [MaybeUninit<u8>]>,
+}
+
+// SAFETY: all pointers stay within the exclusively borrowed arena. Moving the
+// allocator transfers that ownership; access still requires &mut or an outer lock.
+unsafe impl Send for Heap<'_> {}
+
+fn align_up(value: usize, alignment: usize) -> Option<usize> {
+    value
+        .checked_add(alignment - 1)
+        .map(|v| v & !(alignment - 1))
+}
+
+fn request(layout: Layout) -> Option<(usize, usize)> {
+    Some((
+        align_up(layout.size().max(GRANULE), GRANULE)?,
+        layout.align().max(GRANULE),
+    ))
+}
+
+impl<'arena> Heap<'arena> {
+    /// The arena stays exclusively borrowed until this allocator is dropped.
+    /// At most 15 bytes at either end are discarded for metadata alignment.
+    pub fn new(arena: &'arena mut [MaybeUninit<u8>]) -> Result<Self, HeapError> {
+        let address = arena.as_mut_ptr() as usize;
+        let start = align_up(address, GRANULE).ok_or(HeapError::InvalidArena)?;
+        let end = address
+            .checked_add(arena.len())
+            .ok_or(HeapError::InvalidArena)?
+            & !(GRANULE - 1);
+        if end.checked_sub(start).is_none_or(|size| size < GRANULE) {
+            return Err(HeapError::InvalidArena);
+        }
+        let head = start as *mut FreeNode;
+        // SAFETY: align/length checks establish one complete aligned metadata
+        // slot within the exclusive byte arena. No initialized contents required.
+        unsafe {
+            head.write(FreeNode {
+                size: end - start,
+                next: null_mut(),
+            })
+        };
+        Ok(Self {
+            head,
+            start,
+            end,
+            free: end - start,
+            allocations: 0,
+            _arena: PhantomData,
+        })
+    }
+
+    /// Returns null on exhaustion/overflow without altering existing allocations.
+    /// Returned storage is uninitialized and valid until matching deallocation
+    /// or the allocator/arena is destroyed; dereferencing it remains the caller's
+    /// responsibility. No internal reference aliases an allocated block.
+    pub fn allocate(&mut self, layout: Layout) -> *mut u8 {
+        let Some((size, alignment)) = request(layout) else {
+            return null_mut();
+        };
+        let mut link = &mut self.head as *mut *mut FreeNode;
+        // SAFETY: list links reference only aligned, initialized free nodes in
+        // this exclusive arena. Nodes are copied, not borrowed across mutation.
+        // All splits use 16-byte units, so no unusable prefix/suffix is lost.
+        unsafe {
+            while !(*link).is_null() {
+                let node = *link;
+                let hole = node.read();
+                let begin = node as usize;
+                let end = begin + hole.size;
+                let Some(start) = align_up(begin, alignment) else {
+                    return null_mut();
+                };
+                let Some(stop) = start.checked_add(size) else {
+                    return null_mut();
+                };
+                if stop > end {
+                    link = core::ptr::addr_of_mut!((*node).next);
+                    continue;
+                }
+                let mut next = hole.next;
+                if stop < end {
+                    let suffix = stop as *mut FreeNode;
+                    suffix.write(FreeNode {
+                        size: end - stop,
+                        next,
+                    });
+                    next = suffix;
+                }
+                if start > begin {
+                    node.write(FreeNode {
+                        size: start - begin,
+                        next,
+                    });
+                } else {
+                    *link = next;
+                }
+                self.free -= size;
+                self.allocations += 1;
+                return start as *mut u8;
+            }
+        }
+        null_mut()
+    }
+
+    /// Return a block and merge with either/both adjacent free blocks.
+    /// Rejected basic bounds/overlap errors preserve the list and counters.
+    ///
+    /// # Safety
+    /// Pointer/layout must match one current allocation from this heap, and all
+    /// references/users must have ended. Bounds checks cannot prove its layout,
+    /// ownership or freshness after reuse; they do not make arbitrary frees safe.
+    pub unsafe fn deallocate(&mut self, pointer: *mut u8, layout: Layout) -> Result<(), HeapError> {
+        let (size, alignment) = request(layout).ok_or(HeapError::InvalidFree)?;
+        let start = pointer as usize;
+        let end = start.checked_add(size).ok_or(HeapError::InvalidFree)?;
+        if start < self.start || end > self.end || start % alignment != 0 || self.allocations == 0 {
+            return Err(HeapError::InvalidFree);
+        }
+        let mut previous: *mut FreeNode = null_mut();
+        let mut next = self.head;
+        // SAFETY: existing free nodes satisfy the arena/list invariant. The
+        // caller supplies a dead allocated block; overlap checks run before its
+        // contents are reused for metadata. Adjacent nodes have no live clients.
+        unsafe {
+            while !next.is_null() && (next as usize) < start {
+                previous = next;
+                next = (*next).next;
+            }
+            if (!previous.is_null() && previous as usize + (*previous).size > start)
+                || (!next.is_null() && end > next as usize)
+            {
+                return Err(HeapError::InvalidFree);
+            }
+            let node = pointer.cast::<FreeNode>();
+            let mut released = FreeNode { size, next };
+            if !next.is_null() && end == next as usize {
+                released.size += (*next).size;
+                released.next = (*next).next;
+            }
+            node.write(released);
+            if previous.is_null() {
+                self.head = node;
+            } else if previous as usize + (*previous).size == start {
+                (*previous).size += released.size;
+                (*previous).next = released.next;
+            } else {
+                (*previous).next = node;
+            }
+        }
+        self.free += size;
+        self.allocations -= 1;
+        Ok(())
+    }
+
+    pub fn stats(&self) -> HeapStats {
+        let mut node = self.head;
+        let mut largest_free = 0;
+        // SAFETY: immutable traversal of initialized free nodes; &self prevents
+        // concurrent list mutation unless the surrounding synchronization fails.
+        unsafe {
+            while !node.is_null() {
+                largest_free = largest_free.max((*node).size);
+                node = (*node).next;
+            }
+        }
+        HeapStats {
+            capacity: self.end - self.start,
+            free: self.free,
+            allocations: self.allocations,
+            largest_free,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{vec, vec::Vec};
+
+    #[test]
+    fn alignment_exhaustion_and_two_sided_coalescing_preserve_live_bytes() {
+        let mut arena = [MaybeUninit::uninit(); 65536];
+        let mut heap = Heap::new(&mut arena).unwrap();
+        let initial = heap.stats();
+        let mut live = Vec::new();
+        for (size, alignment) in [(1, 1), (31, 64), (512, 4096), (17, 16), (1000, 256)] {
+            let layout = Layout::from_size_align(size, alignment).unwrap();
+            let pointer = heap.allocate(layout);
+            assert!(!pointer.is_null());
+            assert_eq!(pointer as usize % alignment, 0);
+            // SAFETY: owned allocated bytes, initialized before reading.
+            unsafe { pointer.write_bytes(live.len() as u8 + 1, size) };
+            live.push((pointer, layout));
+        }
+        let before = heap.stats();
+        assert!(heap
+            .allocate(Layout::from_size_align(65536, 1).unwrap())
+            .is_null());
+        assert_eq!(heap.stats(), before);
+        // Free middle blocks before their neighbors, then check both-side merge.
+        for index in [2, 0, 4, 1, 3] {
+            let (pointer, layout) = live[index];
+            // SAFETY: allocation is still live; read only initialized payload,
+            // then return that exact block once, after all reads have ended.
+            unsafe {
+                for byte in 0..layout.size() {
+                    assert_eq!(*pointer.add(byte), index as u8 + 1);
+                }
+                heap.deallocate(pointer, layout).unwrap();
+            }
+        }
+        assert_eq!(heap.stats(), initial);
+        let layout = Layout::from_size_align(initial.capacity, 16).unwrap();
+        let pointer = heap.allocate(layout);
+        assert!(!pointer.is_null());
+        assert_eq!(heap.stats().free, 0);
+        unsafe { heap.deallocate(pointer, layout).unwrap() };
+        assert_eq!(heap.stats(), initial);
+    }
+
+    #[test]
+    fn deterministic_mixed_lifetimes_do_not_overlap_or_lose_space() {
+        let mut arena = vec![MaybeUninit::uninit(); 131072];
+        let mut heap = Heap::new(&mut arena).unwrap();
+        let initial = heap.stats();
+        let mut live: Vec<(*mut u8, Layout, u8)> = Vec::new();
+        let mut seed = 0x12345678u64;
+        for step in 0..4000 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            if seed & 3 == 0 && !live.is_empty() {
+                let index = (seed >> 32) as usize % live.len();
+                let (pointer, layout, value) = live.swap_remove(index);
+                // SAFETY: each pointer is a unique live allocation with known
+                // initialized contents; the original layout is retained.
+                unsafe {
+                    for i in 0..layout.size() {
+                        assert_eq!(*pointer.add(i), value);
+                    }
+                    heap.deallocate(pointer, layout).unwrap();
+                }
+            } else {
+                let layout = Layout::from_size_align(
+                    1 + (seed >> 16) as usize % 1024,
+                    1 << ((seed >> 48) % 10),
+                )
+                .unwrap();
+                let pointer = heap.allocate(layout);
+                if pointer.is_null() {
+                    continue;
+                }
+                assert_eq!(pointer as usize % layout.align(), 0);
+                for &(other, other_layout, _) in &live {
+                    assert!(
+                        (pointer as usize + layout.size() <= other as usize)
+                            || (other as usize + other_layout.size() <= pointer as usize)
+                    );
+                }
+                unsafe { pointer.write_bytes(step as u8, layout.size()) };
+                live.push((pointer, layout, step as u8));
+            }
+        }
+        for (pointer, layout, _) in live {
+            // SAFETY: remaining live allocations are returned exactly once.
+            unsafe { heap.deallocate(pointer, layout).unwrap() };
+        }
+        assert_eq!(heap.stats(), initial);
+    }
+
+    #[test]
+    fn undersized_arena_and_unrepresentable_request_are_rejected() {
+        assert!(Heap::new(&mut [MaybeUninit::uninit(); 8]).is_err());
+        let mut arena = [MaybeUninit::uninit(); 64];
+        let mut heap = Heap::new(&mut arena).unwrap();
+        let initial = heap.stats();
+        let huge = Layout::from_size_align(isize::MAX as usize - 15, 16).unwrap();
+        assert!(heap.allocate(huge).is_null());
+        assert_eq!(heap.stats(), initial);
+    }
+}

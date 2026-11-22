@@ -1,0 +1,175 @@
+//! The block device of the platform as a device of blocks.
+//!
+//! The driver of the platform reads one sector at a time, so a block of the
+//! file system is eight requests of the driver. The module finds the block
+//! device behind a slot of the platform and adapts it to the reader of the
+//! file system.
+//!
+//! The module belongs to the entry that reads a program from a disk. The
+//! probes of the file system carry their own copy of the same helper, because
+//! each of them was written before this module existed; the copy was not
+//! merged, so that a change here does not touch a probe that was verified
+//! earlier.
+
+use core::fmt;
+
+use virtio_drivers::device::blk::SECTOR_SIZE;
+
+use gensokyo::boot::BootInfo;
+use gensokyo::fs::ext4_ro::{BlockRead, FsError, BLOCK_SIZE, SECTORS_PER_BLOCK};
+use gensokyo::mm::paging::PageError;
+
+use crate::arch::block::{BlockDevice, BlockError};
+use crate::arch::virtio;
+use crate::paging::KernelPaging;
+
+/// Why the device of the platform could not be used.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeviceFailure {
+    /// The window of a slot could not be mapped.
+    MappingFailed {
+        /// The address of the slot.
+        address: usize,
+    },
+    /// A slot answered with a magic value that is not the magic value of the
+    /// transport.
+    UnexpectedMagic {
+        /// The address of the slot.
+        address: usize,
+        /// The value that the slot answered with.
+        magic: u32,
+    },
+    /// More than one slot holds a block device.
+    MoreThanOneBlock,
+    /// A slot holds a device of a transport that this kernel does not drive.
+    UnsupportedTransport {
+        /// The address of the slot.
+        address: usize,
+        /// The version of the transport that the device reported.
+        version: u32,
+    },
+    /// The device could not be taken over.
+    OpenFailed {
+        /// The reason of the failure.
+        error: BlockError,
+    },
+    /// There is no block device behind a slot of the platform.
+    NoDevice,
+    /// The format of the file system could not be read.
+    Format(FsError),
+}
+
+impl fmt::Display for DeviceFailure {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::MappingFailed { address } => {
+                write!(
+                    formatter,
+                    "the window of the slot at {address:#x} could not be mapped"
+                )
+            }
+            Self::UnexpectedMagic { address, magic } => write!(
+                formatter,
+                "the slot at {address:#x} answered with the magic value {magic:#x}"
+            ),
+            Self::MoreThanOneBlock => write!(
+                formatter,
+                "more than one slot of the platform holds a block device"
+            ),
+            Self::UnsupportedTransport { address, version } => write!(
+                formatter,
+                "the slot at {address:#x} holds a device of the transport version {version}"
+            ),
+            Self::OpenFailed { error } => {
+                write!(formatter, "the device could not be taken over: {error:?}")
+            }
+            Self::NoDevice => {
+                write!(formatter, "no block device behind a slot of the platform")
+            }
+            Self::Format(error) => write!(formatter, "the format could not be read: {error}"),
+        }
+    }
+}
+
+/// The block device of the platform, seen as a device of blocks.
+///
+/// The driver of the platform reads one sector at a time, so a block of the
+/// file system is eight requests of the driver. The requests are not larger
+/// than the ones of the other probes.
+pub struct SectorDevice {
+    /// The driver of the platform.
+    pub device: BlockDevice,
+}
+
+impl SectorDevice {
+    /// The number of the requests that the driver of the platform received.
+    pub fn submitted(&self) -> usize {
+        self.device.submitted()
+    }
+}
+
+impl BlockRead for SectorDevice {
+    fn block_count(&self) -> u64 {
+        self.device.capacity() / SECTORS_PER_BLOCK
+    }
+
+    fn read_block(&mut self, block: u64, out: &mut [u8; BLOCK_SIZE]) -> Result<(), FsError> {
+        let first = block
+            .checked_mul(SECTORS_PER_BLOCK)
+            .ok_or(FsError::Overflow)?;
+        for index in 0..SECTORS_PER_BLOCK {
+            let sector = first + index;
+            let start = index as usize * SECTOR_SIZE;
+            self.device
+                .read_sector(sector, &mut out[start..start + SECTOR_SIZE])
+                .map_err(|_| FsError::IoError)?;
+        }
+        Ok(())
+    }
+}
+
+/// Find the block device behind a slot of the platform.
+pub fn find_device(
+    kernel: &mut KernelPaging<'_, '_>,
+    info: &BootInfo,
+) -> Result<usize, DeviceFailure> {
+    let mut address = None;
+    for candidate in info.virtio_mmio.as_slice() {
+        if !virtio::is_platform_slot(candidate.address, candidate.size) {
+            continue;
+        }
+        match kernel.map_device(candidate.address, candidate.size) {
+            Ok(()) => {}
+            Err(PageError::AlreadyMapped) => {}
+            Err(_) => {
+                return Err(DeviceFailure::MappingFailed {
+                    address: candidate.address,
+                })
+            }
+        }
+        // SAFETY: the slot was just mapped as a device window of the kernel
+        // half, so the four registers are mapped, aligned and belong to the
+        // device.
+        let identity = unsafe { virtio::read_identity(candidate.address) };
+        if identity.magic != virtio::MAGIC {
+            return Err(DeviceFailure::UnexpectedMagic {
+                address: candidate.address,
+                magic: identity.magic,
+            });
+        }
+        if !identity.present() || !identity.is_block() {
+            continue;
+        }
+        if identity.version != virtio::VERSION_LEGACY {
+            return Err(DeviceFailure::UnsupportedTransport {
+                address: candidate.address,
+                version: identity.version,
+            });
+        }
+        if address.is_some() {
+            return Err(DeviceFailure::MoreThanOneBlock);
+        }
+        address = Some(candidate.address);
+    }
+    address.ok_or(DeviceFailure::NoDevice)
+}

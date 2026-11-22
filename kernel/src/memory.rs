@@ -5,6 +5,25 @@ use gensokyo::{
     mm::{FrameAllocator, FreeError, PhysAddr, FRAME_SIZE},
 };
 
+pub fn check_owned(pool: &gensokyo::mm::owned::FramePool<'_>) {
+    let before = pool.free_frames();
+    let first = pool.allocate().expect("owned test frame");
+    let second = pool
+        .allocate_contiguous(3, 4)
+        .expect("owned contiguous test frames");
+    assert_eq!(second.address().0 % (4 * FRAME_SIZE), 0);
+    assert_eq!(pool.free_frames(), before - 4);
+    assert!(
+        first.address().0 < second.address().0
+            || first.address().0 >= second.address().0 + 3 * FRAME_SIZE
+    );
+    drop((first, second));
+    assert_eq!(pool.free_frames(), before);
+    crate::println!(
+        "Gensokyo: owned-frame checks passed (simultaneous handles, aligned run, Drop recycle)"
+    );
+}
+
 /// Bootstrap bitmap storage from the physical map without an existing heap.
 ///
 /// # Safety

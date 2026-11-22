@@ -1,0 +1,427 @@
+//! The conversion of the ticks of a time counter into a wall clock.
+//!
+//! The conversion is free of any architecture: the architecture only reads
+//! the counter and hands the ticks over. The frequency of the counter comes
+//! from the device tree, so the kernel never guesses it.
+//!
+//! The clock of this kernel starts at the Unix epoch when it reads the
+//! counter for the first time, because this project has no driver for a real
+//! time clock and no external source of time. The time that the kernel
+//! reports is therefore the time that passed since the boot, counted from
+//! 1970-01-01. It is not the time of the host and there is no way to set it.
+//! The epoch is a software choice of this kernel, not a statement about the
+//! hardware of the machine.
+
+/// The size of the `timeval` structure of the raw call.
+///
+/// The upstream basic test declares the structure itself
+/// (`basic/user/include/stddef.h`): `TimeVal { uint64 sec; uint64 usec; }`,
+/// so the layout of the raw call is fixed by that declaration and not by this
+/// kernel.
+pub const TIMEVAL_SIZE: usize = 16;
+
+/// The size of the `timezone` structure of the raw call.
+///
+/// The upstream test passes a null pointer for the time zone, so the kernel
+/// only needs the size for the rule that a non null pointer is written.
+pub const TIMEZONE_SIZE: usize = 8;
+
+/// The size of the `timespec` structure of the raw sleep call.
+///
+/// The structure holds two 64 bit values, so it is sixteen bytes on every
+/// machine this kernel supports.
+pub const TIMESPEC_SIZE: usize = 16;
+
+/// The number of nanoseconds in a second.
+const NANOSECONDS_PER_SECOND: u128 = 1_000_000_000;
+
+/// The number of microseconds in a second.
+const MICROSECONDS_PER_SECOND: u128 = 1_000_000;
+
+/// A duration of the raw sleep call.
+///
+/// The fields are the fields of the `timespec` structure of the raw call: the
+/// seconds and the nanoseconds that belong to the second. Both are signed,
+/// because the raw convention refuses a negative duration instead of reading
+/// it as a very large one.
+///
+/// The fields are private, so a duration can only be built through
+/// [`Timespec::new`], which refuses a duration that is not a length of time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Timespec {
+    /// The whole seconds of the duration.
+    seconds: i64,
+    /// The nanoseconds that belong to the second.
+    nanoseconds: i64,
+}
+
+/// Why a sleep request cannot be served.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SleepError {
+    /// The counter has no known frequency, so no duration can be measured.
+    NoTimebase,
+    /// The request does not describe a valid duration.
+    Invalid,
+    /// The duration does not fit into the counter of the machine.
+    Overflow,
+}
+
+impl Timespec {
+    /// A duration that the raw call accepts.
+    ///
+    /// A negative number of seconds or nanoseconds and a number of
+    /// nanoseconds that is not below a billion are refused: they do not
+    /// describe a length of time.
+    pub fn new(seconds: i64, nanoseconds: i64) -> Result<Self, SleepError> {
+        if seconds < 0 || nanoseconds < 0 || nanoseconds >= NANOSECONDS_PER_SECOND as i64 {
+            return Err(SleepError::Invalid);
+        }
+        Ok(Self {
+            seconds,
+            nanoseconds,
+        })
+    }
+
+    /// The whole seconds of the duration.
+    pub fn seconds(&self) -> i64 {
+        self.seconds
+    }
+
+    /// The nanoseconds that belong to the second.
+    pub fn nanoseconds(&self) -> i64 {
+        self.nanoseconds
+    }
+
+    /// Whether the duration is a length of time.
+    ///
+    /// The conversion checks this again, so a duration that was built in any
+    /// other way cannot reach the arithmetic of the conversion as a negative
+    /// number that turns into a very large one.
+    pub fn is_valid(&self) -> bool {
+        self.seconds >= 0
+            && self.nanoseconds >= 0
+            && self.nanoseconds < NANOSECONDS_PER_SECOND as i64
+    }
+
+    /// The whole duration in nanoseconds.
+    ///
+    /// The wide integer holds the largest duration that the raw call accepts
+    /// without any risk of an overflow.
+    pub fn total_nanoseconds(&self) -> u128 {
+        u128::from(self.seconds as u64) * NANOSECONDS_PER_SECOND
+            + u128::from(self.nanoseconds as u64)
+    }
+}
+
+/// The number of ticks of a counter with the given frequency that cover the
+/// duration.
+///
+/// The result is rounded up, so a wait for the duration never ends before the
+/// duration is over. A duration that does not fit into the counter is refused
+/// instead of being shortened.
+///
+/// The duration is checked again here, so a duration that was not built
+/// through [`Timespec::new`] cannot reach the arithmetic as a negative number
+/// that would turn into a very large one.
+pub fn ticks_for_duration(frequency: u64, duration: &Timespec) -> Result<u64, SleepError> {
+    if !duration.is_valid() {
+        return Err(SleepError::Invalid);
+    }
+    if frequency == 0 {
+        return Err(SleepError::NoTimebase);
+    }
+    let scaled = duration
+        .total_nanoseconds()
+        .checked_mul(u128::from(frequency))
+        .ok_or(SleepError::Overflow)?;
+    // The addition rounds the division up, so the last tick of the duration
+    // is not cut off.
+    let ticks = scaled
+        .checked_add(NANOSECONDS_PER_SECOND - 1)
+        .ok_or(SleepError::Overflow)?
+        / NANOSECONDS_PER_SECOND;
+    u64::try_from(ticks).map_err(|_| SleepError::Overflow)
+}
+
+/// Why the clock cannot report a time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClockError {
+    /// The frequency of the counter is not known or is not usable.
+    NoTimebase,
+    /// The counter is behind the value that started the clock.
+    CounterWentBackwards,
+    /// The conversion does not fit into the reported values.
+    Overflow,
+}
+
+/// The clock of the kernel.
+///
+/// The clock counts from the Unix epoch, and the origin is the value of the
+/// counter when the clock was started.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Timebase {
+    /// The frequency of the counter in ticks per second.
+    frequency: u64,
+    /// The value of the counter when the clock was started.
+    origin_ticks: u64,
+}
+
+impl Timebase {
+    /// A clock that counts the ticks of a counter with the given frequency.
+    ///
+    /// The frequency must not be zero, because a counter without a frequency
+    /// cannot be converted into a time.
+    pub const fn new(frequency: u64, origin_ticks: u64) -> Result<Self, ClockError> {
+        if frequency == 0 {
+            return Err(ClockError::NoTimebase);
+        }
+        Ok(Self {
+            frequency,
+            origin_ticks,
+        })
+    }
+
+    /// The frequency of the counter in ticks per second.
+    pub const fn frequency(&self) -> u64 {
+        self.frequency
+    }
+
+    /// The value of the counter when the clock was started.
+    pub const fn origin_ticks(&self) -> u64 {
+        self.origin_ticks
+    }
+
+    /// The seconds and the microseconds since the Unix epoch.
+    ///
+    /// The whole computation uses a wide integer, so a counter that runs fast
+    /// and a long time cannot overflow the multiplication.
+    pub fn now(&self, ticks: u64) -> Result<(u64, u64), ClockError> {
+        let elapsed = ticks
+            .checked_sub(self.origin_ticks)
+            .ok_or(ClockError::CounterWentBackwards)?;
+        let frequency = u128::from(self.frequency);
+        let elapsed = u128::from(elapsed);
+        let seconds = elapsed / frequency;
+        let rest = elapsed % frequency;
+        let microseconds = rest * MICROSECONDS_PER_SECOND / frequency;
+        let seconds = u64::try_from(seconds).map_err(|_| ClockError::Overflow)?;
+        let microseconds = u64::try_from(microseconds).map_err(|_| ClockError::Overflow)?;
+        Ok((seconds, microseconds))
+    }
+
+    /// The seconds and the microseconds since the Unix epoch, in the signed
+    /// form that the raw call writes into the user structure.
+    ///
+    /// The raw call writes a signed time, so a number of seconds that does not
+    /// fit into a signed 64 bit value is refused instead of being written as
+    /// a positive number that is far in the future.
+    pub fn now_signed(&self, ticks: u64) -> Result<(i64, u64), ClockError> {
+        let (seconds, microseconds) = self.now(ticks)?;
+        let seconds = i64::try_from(seconds).map_err(|_| ClockError::Overflow)?;
+        Ok((seconds, microseconds))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_clock_without_a_frequency_is_refused() {
+        assert_eq!(Timebase::new(0, 0), Err(ClockError::NoTimebase));
+    }
+
+    #[test]
+    fn the_clock_starts_at_the_epoch() {
+        let clock = Timebase::new(10_000_000, 1_000).expect("a usable clock");
+        assert_eq!(clock.now(1_000).expect("the origin"), (0, 0));
+    }
+
+    #[test]
+    fn a_frequency_that_does_not_divide_the_ticks_gives_the_remainder() {
+        // Two megahertz: two ticks are one microsecond.
+        let clock = Timebase::new(2_000_000, 0).expect("a usable clock");
+        assert_eq!(clock.now(1_000_000).expect("half a second"), (0, 500_000));
+        assert_eq!(clock.now(2_000_000).expect("a second"), (1, 0));
+        assert_eq!(
+            clock.now(3_000_000).expect("a second and a half"),
+            (1, 500_000)
+        );
+    }
+
+    #[test]
+    fn the_seconds_carry_into_the_next_minute_and_hour() {
+        let clock = Timebase::new(1_000_000, 0).expect("a usable clock");
+        assert_eq!(
+            clock.now(59_999_999).expect("a second short"),
+            (59, 999_999)
+        );
+        assert_eq!(clock.now(60_000_000).expect("a minute"), (60, 0));
+        assert_eq!(
+            clock.now(3_599_999_999).expect("an hour minus a tick"),
+            (3599, 999999)
+        );
+        assert_eq!(clock.now(3_600_000_000).expect("an hour"), (3600, 0));
+    }
+
+    #[test]
+    fn a_counter_that_went_backwards_is_reported() {
+        let clock = Timebase::new(10_000_000, 100).expect("a usable clock");
+        assert_eq!(
+            clock.now(99),
+            Err(ClockError::CounterWentBackwards),
+            "a counter behind the origin must not be reported as a time"
+        );
+    }
+
+    #[test]
+    fn a_long_run_does_not_overflow() {
+        // The largest possible elapsed time with the smallest possible
+        // frequency: the seconds still fit into the reported value.
+        let clock = Timebase::new(1, 0).expect("a usable clock");
+        let (seconds, microseconds) = clock.now(u64::MAX).expect("the largest elapsed time");
+        assert_eq!(seconds, u64::MAX);
+        assert_eq!(microseconds, 0);
+    }
+
+    #[test]
+    fn a_fast_counter_does_not_overflow_the_multiplication() {
+        // The largest frequency with the largest remainder: the product of
+        // the remainder and a million still fits into the wide integer.
+        let clock = Timebase::new(u64::MAX, 0).expect("a usable clock");
+        let (seconds, microseconds) = clock.now(u64::MAX - 1).expect("the largest remainder");
+        assert_eq!(seconds, 0);
+        assert_eq!(microseconds, 999_999);
+    }
+
+    #[test]
+    fn a_time_that_does_not_fit_into_a_signed_value_is_refused() {
+        // One tick per second: the largest counter value is a number of
+        // seconds that no signed 64 bit value can hold.
+        let clock = Timebase::new(1, 0).expect("a usable clock");
+        assert_eq!(
+            clock.now_signed(u64::MAX),
+            Err(ClockError::Overflow),
+            "a time that does not fit into a signed value must not be reported"
+        );
+        let clock = Timebase::new(1_000_000, 0).expect("a usable clock");
+        let (seconds, microseconds) = clock.now_signed(1_000_000).expect("one second");
+        assert_eq!(seconds, 1);
+        assert_eq!(microseconds, 0);
+    }
+
+    #[test]
+    fn a_duration_that_is_not_a_length_of_time_is_refused() {
+        assert_eq!(
+            Timespec::new(-1, 0),
+            Err(SleepError::Invalid),
+            "a negative number of seconds is not a duration"
+        );
+        assert_eq!(
+            Timespec::new(0, -1),
+            Err(SleepError::Invalid),
+            "a negative number of nanoseconds is not a duration"
+        );
+        assert_eq!(
+            Timespec::new(0, 1_000_000_000),
+            Err(SleepError::Invalid),
+            "a billion nanoseconds are a whole second, not a part of one"
+        );
+        assert_eq!(
+            Timespec::new(1, 999_999_999),
+            Ok(Timespec {
+                seconds: 1,
+                nanoseconds: 999_999_999
+            })
+        );
+        assert_eq!(
+            Timespec::new(0, 0),
+            Ok(Timespec {
+                seconds: 0,
+                nanoseconds: 0
+            }),
+            "a duration of zero is a valid duration"
+        );
+    }
+
+    #[test]
+    fn a_duration_is_converted_into_ticks_and_rounded_up() {
+        // Ten megahertz: ten thousand ticks are a millisecond.
+        assert_eq!(
+            ticks_for_duration(10_000_000, &Timespec::new(0, 0).expect("a zero duration"))
+                .expect("a zero duration"),
+            0
+        );
+        assert_eq!(
+            ticks_for_duration(
+                10_000_000,
+                &Timespec::new(0, 1_000_000).expect("a millisecond")
+            )
+            .expect("a millisecond"),
+            10_000
+        );
+        assert_eq!(
+            ticks_for_duration(
+                10_000_000,
+                &Timespec::new(1, 500_000_000).expect("a second and a half")
+            )
+            .expect("a second and a half"),
+            15_000_000
+        );
+        // A single nanosecond is shorter than one tick, but the wait must not
+        // end before it is over, so it still takes one tick.
+        assert_eq!(
+            ticks_for_duration(10_000_000, &Timespec::new(0, 1).expect("a nanosecond"))
+                .expect("a nanosecond"),
+            1
+        );
+        // A frequency that does not divide the duration carries the rest
+        // into the next tick.
+        assert_eq!(
+            ticks_for_duration(3_000_000, &Timespec::new(0, 1).expect("a nanosecond"))
+                .expect("a nanosecond"),
+            1
+        );
+    }
+
+    #[test]
+    fn a_duration_that_does_not_fit_into_the_counter_is_refused() {
+        // The largest duration and the largest frequency do not fit into the
+        // wide integer of the conversion.
+        let duration = Timespec::new(i64::MAX, 999_999_999).expect("the largest duration");
+        assert_eq!(
+            ticks_for_duration(u64::MAX, &duration),
+            Err(SleepError::Overflow)
+        );
+        // A counter without a frequency cannot measure a duration.
+        assert_eq!(
+            ticks_for_duration(0, &Timespec::new(1, 0).expect("a second")),
+            Err(SleepError::NoTimebase)
+        );
+    }
+
+    #[test]
+    fn a_duration_that_was_not_built_through_the_constructor_is_refused() {
+        // The fields of the duration are private, so a caller outside this
+        // module cannot build such a duration. The check of the conversion is
+        // still proven here, because it does not trust its input.
+        let negative_seconds = Timespec {
+            seconds: -1,
+            nanoseconds: 0,
+        };
+        assert_eq!(
+            ticks_for_duration(10_000_000, &negative_seconds),
+            Err(SleepError::Invalid),
+            "a negative number of seconds must not become a very large duration"
+        );
+        let too_many_nanoseconds = Timespec {
+            seconds: 0,
+            nanoseconds: 1_000_000_000,
+        };
+        assert_eq!(
+            ticks_for_duration(10_000_000, &too_many_nanoseconds),
+            Err(SleepError::Invalid),
+            "a billion nanoseconds must not be read as a part of a second"
+        );
+    }
+}

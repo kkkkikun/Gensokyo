@@ -3,6 +3,22 @@
 .globl riscv64_trap_entry
 .type riscv64_trap_entry, @function
 riscv64_trap_entry:
+    # Contract: sscratch is zero while the CPU runs in supervisor mode, and
+    # holds the top of the private kernel trap stack while the CPU runs in
+    # user mode. The swap below either restores the supervisor stack pointer
+    # or moves to the trusted trap stack. No general purpose register is
+    # touched before the frame is saved, so the interrupted values survive.
+    csrrw sp, sscratch, sp
+    beqz sp, .Lsupervisor_stack
+    # User mode: the frame is built on the private trap stack, and sscratch
+    # now holds the interrupted user stack pointer.
+    j .Lbuild_frame
+.Lsupervisor_stack:
+    # Supervisor mode: undo the swap, so the frame is built below the current
+    # kernel stack pointer. A nested trap therefore never reuses the frame
+    # region of a trap that is still live.
+    csrrw sp, sscratch, sp
+.Lbuild_frame:
     addi sp, sp, -{frame_size}
     sd zero, 0*8(sp)
     sd ra, 1*8(sp)
@@ -35,9 +51,6 @@ riscv64_trap_entry:
     sd t4, 29*8(sp)
     sd t5, 30*8(sp)
     sd t6, 31*8(sp)
-    # t0 is already saved. Record the interrupted SP, not the frame address.
-    addi t0, sp, {frame_size}
-    sd t0, 2*8(sp)
     csrr t0, sstatus
     sd t0, {sstatus}(sp)
     csrr t0, sepc
@@ -46,8 +59,84 @@ riscv64_trap_entry:
     sd t0, {scause}(sp)
     csrr t0, stval
     sd t0, {stval}(sp)
+    # The origin of the trap is the privilege level in the saved status.
+    ld t0, {sstatus}(sp)
+    andi t0, t0, 0x100
+    bnez t0, .Lsupervisor_origin
+    # User mode: the interrupted stack pointer is the user stack, which
+    # sscratch kept for us.
+    csrr t0, sscratch
+    sd t0, 2*8(sp)
+    # The kernel needs its own gp and tp before it calls Rust; the
+    # interrupted values are in the frame and are restored on return.
+    la t1, RISCV64_USER_ENTRY_CONTEXT
+    ld t1, 0(t1)
+    ld t2, {kernel_gp}(t1)
+    ld t3, {kernel_tp}(t1)
+    mv gp, t2
+    mv tp, t3
+    j .Lorigin_done
+.Lsupervisor_origin:
+    # The interrupted stack pointer is the frame base plus the frame size.
+    addi t0, sp, {frame_size}
+    sd t0, 2*8(sp)
+.Lorigin_done:
+    # The CPU is in supervisor mode now, so the contract is restored: a
+    # nested trap allocates below the current stack pointer instead of
+    # reusing the user trap stack top.
+    csrw sscratch, zero
     mv a0, sp
-    tail riscv64_trap_handler
+    call riscv64_trap_handler
+    # a0 selects the outcome: 0 resumes the interrupted context, 1 ends the
+    # user program and returns to the kernel continuation point.
+    bnez a0, .Lterminate
+    # Resume: restore the interrupted context and return to user mode.
+    ld t1, {sepc}(sp)
+    csrw sepc, t1
+    ld t1, {sstatus}(sp)
+    csrw sstatus, t1
+    # Arm the user trap stack again before returning to user mode.
+    la t2, RISCV64_TRAP_STACK
+    li t3, {trap_stack_size}
+    add t2, t2, t3
+    csrw sscratch, t2
+    ld ra, 1*8(sp)
+    ld gp, 3*8(sp)
+    ld tp, 4*8(sp)
+    ld t0, 5*8(sp)
+    ld t1, 6*8(sp)
+    ld t2, 7*8(sp)
+    ld s0, 8*8(sp)
+    ld s1, 9*8(sp)
+    ld a0, 10*8(sp)
+    ld a1, 11*8(sp)
+    ld a2, 12*8(sp)
+    ld a3, 13*8(sp)
+    ld a4, 14*8(sp)
+    ld a5, 15*8(sp)
+    ld a6, 16*8(sp)
+    ld a7, 17*8(sp)
+    ld s2, 18*8(sp)
+    ld s3, 19*8(sp)
+    ld s4, 20*8(sp)
+    ld s5, 21*8(sp)
+    ld s6, 22*8(sp)
+    ld s7, 23*8(sp)
+    ld s8, 24*8(sp)
+    ld s9, 25*8(sp)
+    ld s10, 26*8(sp)
+    ld s11, 27*8(sp)
+    ld t3, 28*8(sp)
+    ld t4, 29*8(sp)
+    ld t5, 30*8(sp)
+    ld t6, 31*8(sp)
+    # The stack pointer is restored last, because it is the frame base itself.
+    ld sp, 2*8(sp)
+    sret
+.Lterminate:
+    # The user program ended: restore the kernel context and continue in the
+    # kernel, so the caller can reclaim the user mappings.
+    j riscv64_unwind_to_kernel
 
 .section .text.trap_probes, "ax"
 .balign 4

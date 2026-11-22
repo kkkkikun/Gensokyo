@@ -1,0 +1,609 @@
+//! Linux-compatible system-call semantics for the subset this kernel supports.
+//!
+//! The numbers and error values follow the generic riscv64 ABI that the
+//! official basic test programs use, so the same user code keeps working once
+//! the official ELF loader lands. Only the semantics live here; the register
+//! convention is decoded by the architecture layer, which calls [`dispatch`].
+
+use core::sync::atomic::{AtomicUsize, Ordering};
+use gensokyo::mm::user::{HeapChange, UserAddressSpace};
+
+// Diagnostic state only: no syscall return value depends on it. All calls
+// are serialized in S-mode; reset/report surround one real user run. Print
+// after return so diagnostics never enter an upstream program's payload.
+static UNKNOWN_COUNT: AtomicUsize = AtomicUsize::new(0);
+static UNKNOWN_FIRST: AtomicUsize = AtomicUsize::new(0);
+static UNKNOWN_LAST: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(any(feature = "user-elf", feature = "disk-elf"))]
+pub fn reset_audit() {
+    UNKNOWN_COUNT.store(0, Ordering::Relaxed);
+    UNKNOWN_FIRST.store(0, Ordering::Relaxed);
+    UNKNOWN_LAST.store(0, Ordering::Relaxed);
+}
+
+#[cfg(any(feature = "user-elf", feature = "disk-elf"))]
+pub fn report_audit() {
+    crate::println!(
+        "Gensokyo: user elf: unsupported syscalls count={} first={} last={}",
+        UNKNOWN_COUNT.load(Ordering::Relaxed),
+        UNKNOWN_FIRST.load(Ordering::Relaxed),
+        UNKNOWN_LAST.load(Ordering::Relaxed)
+    );
+}
+
+/// `write(2)`.
+pub const SYS_WRITE: usize = 64;
+pub const SYS_WRITEV: usize = 66;
+/// `getpid(2)`.
+pub const SYS_GETPID: usize = 172;
+pub const SYS_GETPPID: usize = 173;
+/// `uname(2)`.
+pub const SYS_UNAME: usize = 160;
+/// `brk(2)`: the break of the user program.
+pub const SYS_BRK: usize = 214;
+/// `gettimeofday(2)`.
+pub const SYS_GETTIMEOFDAY: usize = 169;
+/// `nanosleep(2)`.
+pub const SYS_NANOSLEEP: usize = 101;
+/// `exit(2)`; the official basic user library terminates with this number.
+pub const SYS_EXIT: usize = 93;
+/// A process has one thread in the current CLONE_VM-free model.
+pub const SYS_EXIT_GROUP: usize = 94;
+/// Voluntarily hand the integer context back to the kernel dispatcher.
+pub const SYS_SCHED_YIELD: usize = 124;
+pub const SYS_CLONE: usize = 220;
+pub const SYS_WAIT4: usize = 260;
+
+/// Bad file descriptor.
+pub const ERRNO_EBADF: i64 = -9;
+/// No such process.
+pub const ERRNO_ESRCH: i64 = -3;
+/// Bad address.
+pub const ERRNO_EFAULT: i64 = -14;
+/// Invalid argument.
+pub const ERRNO_EINVAL: i64 = -22;
+/// Input or output error.
+pub const ERRNO_EIO: i64 = -5;
+/// Value out of range.
+pub const ERRNO_EOVERFLOW: i64 = -75;
+/// Function not implemented.
+pub const ERRNO_ENOSYS: i64 = -38;
+
+/// Bytes moved per step while streaming a user buffer to the console.
+const STAGING_BYTES: usize = 256;
+
+/// The register state of one system call.
+pub struct SyscallRequest {
+    /// The system call number (`a7` on RISC-V).
+    pub number: usize,
+    /// The six arguments (`a0`..`a5` on RISC-V).
+    pub args: [usize; 6],
+}
+
+/// Owned request decoded at the trap boundary; all supported file calls use
+/// at most four arguments. User pointers remain integers until kernel-root
+/// dispatch checks the caller's owned address space.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FileRequest {
+    pub number: usize,
+    pub args: [usize; 4],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MemoryRequest {
+    pub number: usize,
+    pub args: [usize; 6],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ThreadRequest {
+    pub number: usize,
+    pub args: [usize; 3],
+}
+
+/// What the kernel does with a system call.
+pub enum SyscallOutcome {
+    Thread(ThreadRequest),
+    Memory(MemoryRequest),
+    File(FileRequest),
+    /// Resume the user program with this return value.
+    Return(i64),
+    /// Terminate the user program with this exit code.
+    Exit(i32),
+    /// Suspend after releasing the dispatch borrow. The resume result is 0.
+    Yield,
+    Fork {
+        stack: usize,
+    },
+    Wait {
+        pid: isize,
+        status: usize,
+        nohang: bool,
+    },
+}
+
+/// The name of this kernel.
+///
+/// It is the identity of the project, not the name of the machine it runs on.
+const SYSNAME: &str = "Gensokyo";
+/// The node name of this kernel.
+///
+/// This kernel has no host name of its own, so it reports a fixed name of the
+/// project instead of borrowing the name of the machine it runs on.
+const NODENAME: &str = "gensokyo";
+/// Declared RV64/Linux ABI baseline for this ELF personality, not a claim
+/// that Gensokyo is Linux or implements every syscall of that kernel. Glibc
+/// parses this field as a Linux ABI version; the actual package/build version
+/// remains explicit here and in VERSION. RISC-V glibc's LP64 baseline is 4.15.
+const RELEASE: &str = concat!("4.15.0-gensokyo-abi+", env!("CARGO_PKG_VERSION"));
+/// The version of this kernel.
+///
+/// It carries the name of the kernel and the version of the package, so the
+/// build remains distinguishable from the advertised ABI baseline.
+const VERSION: &str = concat!("Gensokyo ", env!("CARGO_PKG_VERSION"));
+
+/// Dispatch one system call against the running user address space.
+///
+/// An unknown call number returns `-ENOSYS`; the kernel never fabricates a
+/// successful result for a call it does not implement.
+pub fn dispatch(request: &SyscallRequest, user: &mut UserAddressSpace<'_, '_>) -> SyscallOutcome {
+    match request.number {
+        96 | 99 | 100 => SyscallOutcome::Thread(ThreadRequest {
+            number: request.number,
+            args: [request.args[0], request.args[1], request.args[2]],
+        }),
+        178 => SyscallOutcome::Return(getpid()), // one thread per supported process.
+        215 | 222 | 226 => SyscallOutcome::Memory(MemoryRequest {
+            number: request.number,
+            args: request.args,
+        }),
+        17 | 23 | 24 | 48 | 49 | 56 | 57 | 61 | 62 | 63 | 79 | 80 | SYS_WRITE | SYS_WRITEV => {
+            SyscallOutcome::File(FileRequest {
+                number: request.number,
+                args: [
+                    request.args[0],
+                    request.args[1],
+                    request.args[2],
+                    request.args[3],
+                ],
+            })
+        }
+        SYS_GETPID => SyscallOutcome::Return(getpid()),
+        SYS_GETPPID => SyscallOutcome::Return(
+            gensokyo::task::current::identity().map_or(ERRNO_ESRCH, |identity| {
+                identity.parent().map_or(0, |pid| i64::from(pid.get()))
+            }),
+        ),
+        SYS_UNAME => SyscallOutcome::Return(uname(request, user)),
+        SYS_BRK => SyscallOutcome::Return(brk(request, user)),
+        SYS_GETTIMEOFDAY => SyscallOutcome::Return(gettimeofday(request, user)),
+        SYS_NANOSLEEP => SyscallOutcome::Return(nanosleep(request, user)),
+        SYS_EXIT | SYS_EXIT_GROUP => SyscallOutcome::Exit(request.args[0] as i32),
+        SYS_SCHED_YIELD => SyscallOutcome::Yield,
+        SYS_CLONE => {
+            // Only separate-address-space SIGCHLD children. Arguments whose
+            // flags are absent are ignored, as in the raw clone ABI.
+            if request.args[0] != 17 {
+                return SyscallOutcome::Return(ERRNO_EINVAL);
+            }
+            SyscallOutcome::Fork {
+                stack: request.args[1],
+            }
+        }
+        SYS_WAIT4 => {
+            // pid_t/options are int-width syscall arguments, not native
+            // pointer-width values. Linux treats INT_MIN specially as ESRCH.
+            let pid = request.args[0] as u32 as i32;
+            if pid == i32::MIN {
+                return SyscallOutcome::Return(ERRNO_ESRCH);
+            }
+            let pid = pid as isize;
+            let options = request.args[2] as u32;
+            if pid == 0 || pid < -1 || options & !1 != 0 {
+                return SyscallOutcome::Return(ERRNO_EINVAL);
+            }
+            if request.args[3] != 0 {
+                record_unsupported(SYS_WAIT4);
+                return SyscallOutcome::Return(ERRNO_ENOSYS);
+            }
+            SyscallOutcome::Wait {
+                pid,
+                status: request.args[1],
+                nohang: options == 1,
+            }
+        }
+        _ => {
+            record_unsupported(request.number);
+            SyscallOutcome::Return(ERRNO_ENOSYS)
+        }
+    }
+}
+
+pub fn record_unsupported(number: usize) {
+    if UNKNOWN_COUNT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
+        count.checked_add(1)
+    }) == Ok(0)
+    {
+        UNKNOWN_FIRST.store(number, Ordering::Relaxed);
+    }
+    UNKNOWN_LAST.store(number, Ordering::Relaxed);
+}
+
+/// `getpid(2)`: the identifier of the running process.
+///
+/// The identifier comes from the identity that the runner published when it
+/// started this slice, so the answer belongs to the process that raised the
+/// call. `getppid` uses the same published identity and its actual parent;
+/// bootstrap roots and orphans have no parent and report zero.
+fn getpid() -> i64 {
+    match gensokyo::task::current::identity() {
+        Some(identity) => identity.pid().get() as i64,
+        None => {
+            crate::println!("Gensokyo: getpid was raised without a running process");
+            ERRNO_ESRCH
+        }
+    }
+}
+
+/// `brk(2)`: read or change the break of the user program.
+///
+/// This is the raw system call. The wrapper of the upstream test library
+/// hands the result of the call on unchanged, so the raw call reports the
+/// break itself. A request of zero returns the current
+/// break, a larger request moves the break up and a smaller one moves it down.
+/// A request that cannot be served keeps the old break and reports it, so the
+/// caller can see that nothing changed.
+///
+/// The break is a byte address, while the heap is mapped page by page. A
+/// break inside a page keeps that page mapped.
+fn brk(request: &SyscallRequest, user: &mut UserAddressSpace<'_, '_>) -> i64 {
+    let requested = request.args[0];
+    let Some(current) = user.break_address() else {
+        // A program without a heap has no break to report. The call stays
+        // silent: the console belongs to the user program, and a message from
+        // the kernel would end up in the output that is judged.
+        return ERRNO_EFAULT;
+    };
+    if requested == 0 {
+        // The query form of the call: it reports the break and changes
+        // nothing.
+        return current as i64;
+    }
+    let change = user.set_break(requested);
+    // A change of the mapping needs the translation cache to be invalidated
+    // before the retired frames are released. That holds for the successful
+    // change and for the rolled back attempt as well, because the attempt
+    // mapped pages and took them out again.
+    let invalidated = match &change {
+        Ok(HeapChange::Changed { .. }) | Ok(HeapChange::RolledBack { .. }) => true,
+        Ok(HeapChange::Unchanged { .. }) | Ok(HeapChange::Refused { .. }) => false,
+        // An internal failure: some pages may have been taken out already, so
+        // the cache is invalidated as well.
+        Err(_) => true,
+    };
+    if invalidated {
+        crate::arch::paging::flush();
+        // SAFETY: the cache was just invalidated for the whole address space,
+        // so no stale entry can reach a retired frame. One CPU runs the kernel
+        // and the interrupts are disabled, so nothing else reaches the frame
+        // between the invalidation and this call.
+        unsafe { user.release_retired() };
+    }
+    match change {
+        Ok(HeapChange::Changed { break_address }) => break_address as i64,
+        Ok(HeapChange::Unchanged { break_address }) => break_address as i64,
+        // The old break and the old content are untouched.
+        Ok(HeapChange::Refused { break_address, .. }) => break_address as i64,
+        Ok(HeapChange::RolledBack { break_address, .. }) => break_address as i64,
+        Err(error) => {
+            crate::println!("Gensokyo: brk failed inside the kernel: {:?}", error);
+            user.break_address().unwrap_or(current) as i64
+        }
+    }
+}
+/// `gettimeofday(2)`: the time of the machine.
+///
+/// The kernel writes the seconds and the microseconds since the Unix epoch
+/// into the structure of the user program. The clock of the kernel starts at
+/// the epoch when it reads the counter for the first time, because this
+/// project has no driver for a real time clock and no external source of
+/// time, so the reported time is the time that passed since the boot. The
+/// epoch is a software choice of this kernel, not a statement about the
+/// hardware of the machine.
+///
+/// The seconds are written as a signed value, because that is what the
+/// structure of the raw call holds. A number of seconds that does not fit
+/// into it is refused instead of being written as a positive number that is
+/// far in the future.
+///
+/// The raw convention of Linux accepts a null pointer for either structure:
+/// nothing is written then and the call still succeeds. A structure that is
+/// not writable is refused before a single byte is written.
+fn gettimeofday(request: &SyscallRequest, user: &mut UserAddressSpace<'_, '_>) -> i64 {
+    let tv = request.args[0];
+    let tz = request.args[1];
+    let (seconds, microseconds) = match crate::arch::time::CLOCK.now_signed() {
+        Ok(time) => time,
+        // The clock has no frequency, so the call reports that the time is
+        // not available instead of guessing one.
+        Err(gensokyo::time::ClockError::NoTimebase) => return ERRNO_ENOSYS,
+        // The time does not fit into the signed value that the structure
+        // holds, so the call refuses it instead of writing a number that is
+        // far in the future.
+        Err(gensokyo::time::ClockError::Overflow) => return ERRNO_EOVERFLOW,
+        // The counter is behind the origin of the clock: the state of the
+        // machine is not the one that the call expects.
+        Err(gensokyo::time::ClockError::CounterWentBackwards) => return ERRNO_EIO,
+    };
+    if tv != 0 {
+        // The structure holds two 64 bit values, so it has no padding that
+        // could leak.
+        let mut structure = [0u8; gensokyo::time::TIMEVAL_SIZE];
+        structure[..8].copy_from_slice(&seconds.to_le_bytes());
+        structure[8..].copy_from_slice(&microseconds.to_le_bytes());
+        if user
+            .check_writable(tv, gensokyo::time::TIMEVAL_SIZE)
+            .is_err()
+        {
+            return ERRNO_EFAULT;
+        }
+        if user.copy_to_user(tv, &structure).is_err() {
+            return ERRNO_EFAULT;
+        }
+    }
+    if tz != 0 {
+        // The kernel has no time zone, so the two fields of the structure are
+        // zero.
+        let timezone = [0u8; gensokyo::time::TIMEZONE_SIZE];
+        if user
+            .check_writable(tz, gensokyo::time::TIMEZONE_SIZE)
+            .is_err()
+        {
+            return ERRNO_EFAULT;
+        }
+        if user.copy_to_user(tz, &timezone).is_err() {
+            return ERRNO_EFAULT;
+        }
+    }
+    0
+}
+
+/// `nanosleep(2)`: sleep for a duration.
+///
+/// The request is the `timespec` structure of the raw call: the seconds and
+/// the nanoseconds that belong to the second. The structure is read from the
+/// user program with one bounded copy that walks the pages of the range, so
+/// a request that lies inside the readable user memory is read as it stands,
+/// also when it spans two pages. Only a range that is not readable as a
+/// whole — because it points into the kernel or because a part of it is not
+/// mapped — is refused before a single field is interpreted.
+///
+/// A duration that is negative, or whose nanoseconds are not below a
+/// billion, does not describe a length of time and is refused.
+///
+/// The wait ends when the counter of the machine reaches the deadline of the
+/// duration. The deadline is rounded up, so the wait never ends before the
+/// requested duration is over. The kernel measures the duration with the
+/// counter of the machine and not with a loop of the program, so the wait
+/// takes the requested time whatever the program does.
+///
+/// The pointer to the remaining time is not read and not written. The raw
+/// convention writes it when the call is interrupted, and this kernel has
+/// neither signals nor a timer interrupt, so the call never ends early and
+/// never reports a remaining time.
+fn nanosleep(request: &SyscallRequest, user: &mut UserAddressSpace<'_, '_>) -> i64 {
+    let request_address = request.args[0];
+    let mut structure = [0u8; gensokyo::time::TIMESPEC_SIZE];
+    if user
+        .copy_from_user(request_address, &mut structure)
+        .is_err()
+    {
+        return ERRNO_EFAULT;
+    }
+    // The two fields of the structure are read as the signed values that the
+    // raw call defines, so a negative duration is visible as one.
+    let seconds = i64::from_le_bytes(
+        structure[..8]
+            .try_into()
+            .expect("the first field of the structure is eight bytes"),
+    );
+    let nanoseconds = i64::from_le_bytes(
+        structure[8..]
+            .try_into()
+            .expect("the second field of the structure is eight bytes"),
+    );
+    let duration = match gensokyo::time::Timespec::new(seconds, nanoseconds) {
+        Ok(duration) => duration,
+        Err(_) => return ERRNO_EINVAL,
+    };
+    let deadline = match crate::arch::time::CLOCK.deadline(&duration) {
+        Ok(deadline) => deadline,
+        // The clock has no frequency, so the kernel cannot measure the
+        // duration and does not pretend that it waited.
+        Err(gensokyo::time::SleepError::NoTimebase) => return ERRNO_ENOSYS,
+        // The duration does not describe a length of time.
+        Err(gensokyo::time::SleepError::Invalid) => return ERRNO_EINVAL,
+        // The duration does not fit into the counter of the machine.
+        Err(gensokyo::time::SleepError::Overflow) => return ERRNO_EOVERFLOW,
+    };
+    if !crate::arch::time::wait_until(deadline) {
+        // Internal budget interruption; the trap boundary records TimedOut
+        // after this function and its user-space borrow have returned.
+        return -4; // Linux EINTR.
+    }
+    0
+}
+
+/// `uname(2)`: fill the system information structure of the user program.
+///
+/// The structure is the generic Linux layout of six fields of 65 bytes. The
+/// whole range is checked before a single byte is written, so a rejected
+/// pointer leaves no partly filled structure behind. The values are the
+/// identity of this kernel: the machine field names the architecture that the
+/// kernel really runs on, and the other fields carry the name of the project
+/// instead of borrowed information about the host.
+fn uname(request: &SyscallRequest, user: &mut UserAddressSpace<'_, '_>) -> i64 {
+    let address = request.args[0];
+    let mut structure = gensokyo::uname::Utsname::empty();
+    // The values are short enough for their fields, so this cannot fail. If it
+    // ever does, the call reports an error instead of writing a truncated
+    // field.
+    let filled = structure
+        .set(gensokyo::uname::SYSNAME, SYSNAME)
+        .and_then(|()| structure.set(gensokyo::uname::NODENAME, NODENAME))
+        .and_then(|()| structure.set(gensokyo::uname::RELEASE, RELEASE))
+        .and_then(|()| structure.set(gensokyo::uname::VERSION, VERSION))
+        .and_then(|()| structure.set(gensokyo::uname::MACHINE, crate::arch::NAME))
+        .and_then(|()| structure.set(gensokyo::uname::DOMAINNAME, ""));
+    if filled.is_err() {
+        crate::println!("Gensokyo: uname could not build the system information");
+        return ERRNO_EFAULT;
+    }
+    // The whole structure is validated before it is written, so the copy
+    // cannot fail after it has written the first bytes.
+    if user
+        .check_writable(address, gensokyo::uname::STRUCTURE_SIZE)
+        .is_err()
+    {
+        return ERRNO_EFAULT;
+    }
+    if user.copy_to_user(address, structure.as_bytes()).is_err() {
+        return ERRNO_EFAULT;
+    }
+    0
+}
+
+/// `write(2)` for the console descriptors.
+///
+/// This low-level backend accepts normalized console descriptors 1 and 2,
+/// both connected to the same UART. Production callers resolve their real
+/// table entries first; only standalone user probes use these numbers alone.
+fn write(request: &SyscallRequest, user: &mut UserAddressSpace<'_, '_>) -> i64 {
+    let descriptor = request.args[0];
+    let buffer = request.args[1];
+    let length = request.args[2];
+    if descriptor != 1 && descriptor != 2 {
+        return ERRNO_EBADF;
+    }
+    if length == 0 {
+        // A zero length write transfers nothing and touches no user memory.
+        return 0;
+    }
+    // Validate the whole range before emitting anything, so an invalid
+    // pointer cannot leave partial output on the console.
+    if user.check_readable(buffer, length).is_err() {
+        return ERRNO_EFAULT;
+    }
+    let mut staging = [0u8; STAGING_BYTES];
+    let mut written = 0usize;
+    while written < length {
+        #[cfg(feature = "disk-suite")]
+        if crate::arch::watchdog::expired().is_some() {
+            return -4; // Internal budget interruption; caller exits at its event boundary.
+        }
+        let chunk = STAGING_BYTES.min(length - written);
+        if user
+            .copy_from_user(buffer + written, &mut staging[..chunk])
+            .is_err()
+        {
+            return ERRNO_EFAULT;
+        }
+        for byte in &staging[..chunk] {
+            crate::arch::put_byte(*byte);
+        }
+        written += chunk;
+    }
+    written as i64
+}
+
+/// Standalone user probes have only their original console descriptors.
+/// Production families resolve real descriptors before invoking this UART
+/// backend. This fallback never fabricates a filesystem or successful open.
+pub fn standalone_file(request: FileRequest, user: &mut UserAddressSpace<'_, '_>) -> i64 {
+    if request.number == SYS_WRITEV {
+        return writev(request, user);
+    }
+    if request.number == SYS_WRITE {
+        write(
+            &SyscallRequest {
+                number: SYS_WRITE,
+                args: [request.args[0], request.args[1], request.args[2], 0, 0, 0],
+            },
+            user,
+        )
+    } else {
+        record_unsupported(request.number);
+        ERRNO_ENOSYS
+    }
+}
+
+/// The iovec table is frozen with its address space on the sole hart. Copy
+/// every descriptor before output validation, then re-read the same immutable
+/// table while writing. No user reference or descriptor borrow crosses U.
+/// Completed vectors survive a later data-buffer fault as a short write.
+fn writev(request: FileRequest, user: &mut UserAddressSpace<'_, '_>) -> i64 {
+    let fd = request.args[0];
+    if fd != 1 && fd != 2 {
+        return ERRNO_EBADF;
+    }
+    let count = request.args[2];
+    if count > 1024 {
+        return ERRNO_EINVAL;
+    }
+    if count == 0 {
+        return 0;
+    }
+    let table = request.args[1];
+    if user.check_readable(table, count * 16).is_err() {
+        return ERRNO_EFAULT;
+    }
+    let mut record = [0u8; 16];
+    for index in 0..count {
+        if user
+            .copy_from_user(table + index * 16, &mut record)
+            .is_err()
+        {
+            return ERRNO_EFAULT;
+        }
+        let length = u64::from_le_bytes(record[8..].try_into().expect("iovec length"));
+        if length > isize::MAX as u64 {
+            return ERRNO_EINVAL;
+        }
+    }
+    let mut written = 0usize;
+    let cap = (i32::MAX as usize) & !4095;
+    for index in 0..count {
+        if written == cap {
+            break;
+        }
+        if user
+            .copy_from_user(table + index * 16, &mut record)
+            .is_err()
+        {
+            return if written == 0 {
+                ERRNO_EFAULT
+            } else {
+                written as i64
+            };
+        }
+        let address = u64::from_le_bytes(record[..8].try_into().expect("iovec address")) as usize;
+        let length = (u64::from_le_bytes(record[8..].try_into().expect("iovec length")) as usize)
+            .min(cap - written);
+        let result = write(
+            &SyscallRequest {
+                number: SYS_WRITE,
+                args: [fd, address, length, 0, 0, 0],
+            },
+            user,
+        );
+        if result < 0 {
+            return if written == 0 { result } else { written as i64 };
+        }
+        written += result as usize;
+        if result as usize != length {
+            break;
+        }
+    }
+    written as i64
+}

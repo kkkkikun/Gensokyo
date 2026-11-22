@@ -2,11 +2,34 @@
 
 use crate::boot::{BootError, Regions, MAX_USABLE_REGIONS};
 
+pub mod heap;
+pub mod owned;
+pub mod paging;
+pub mod phys;
+pub mod user;
+// The bounded arena of the memory that a device may reach. The module exists
+// only together with the guest driver library that asks for that memory.
+#[cfg(feature = "virtio-blk")]
+pub mod dma;
+
 /// Allocation granule only; this does not fix a future architecture's MMU page size.
 pub const FRAME_SIZE: usize = 4096;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PhysAddr(pub usize);
+
+/// A physical descriptor, not an owning handle. Use OwnedFrames for ownership.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FrameRange {
+    pub start: PhysAddr,
+    pub count: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AllocError {
+    InvalidRequest,
+    NoFrames,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FreeError {
@@ -88,11 +111,70 @@ impl<'a> FrameAllocator<'a> {
         }
     }
 
+    /// Allocate one physically contiguous run without crossing a RAM hole.
+    /// Count is nonzero; alignment is a power-of-two number of frames.
+    /// Failure leaves all allocation bits and counts unchanged.
+    pub fn allocate_contiguous(
+        &mut self,
+        count: usize,
+        alignment: usize,
+    ) -> Result<FrameRange, AllocError> {
+        if count == 0 || !alignment.is_power_of_two() {
+            return Err(AllocError::InvalidRequest);
+        }
+        let bytes = count
+            .checked_mul(FRAME_SIZE)
+            .ok_or(AllocError::InvalidRequest)?;
+        let align = alignment
+            .checked_mul(FRAME_SIZE)
+            .ok_or(AllocError::InvalidRequest)?;
+        if count > self.free_frames() {
+            return Err(AllocError::NoFrames);
+        }
+        let mut base = 0;
+        for region in self.regions.as_slice() {
+            let mut candidate = region
+                .start
+                .checked_add(align - 1)
+                .map(|v| v & !(align - 1));
+            while let Some(start) = candidate {
+                if start.checked_add(bytes).is_none_or(|end| end > region.end) {
+                    break;
+                }
+                let first = base + (start - region.start) / FRAME_SIZE;
+                let occupied = (0..count).find(|&offset| {
+                    let index = first + offset;
+                    self.bitmap[index / 64] & (1 << (index % 64)) != 0
+                });
+                if let Some(offset) = occupied {
+                    candidate = start
+                        .checked_add((offset + 1) * FRAME_SIZE)
+                        .and_then(|v| v.checked_add(align - 1))
+                        .map(|v| v & !(align - 1));
+                    continue;
+                }
+                for index in first..first + count {
+                    self.bitmap[index / 64] |= 1 << (index % 64);
+                }
+                self.allocated += count;
+                self.cursor = (first + count) % self.total;
+                return Ok(FrameRange {
+                    start: PhysAddr(start),
+                    count,
+                });
+            }
+            base += (region.end - region.start) / FRAME_SIZE;
+        }
+        Err(AllocError::NoFrames)
+    }
+
     /// Release a frame, rejecting unaligned, unmanaged or currently free addresses.
     ///
     /// # Safety
     /// On a successful release the caller must exclusively own the current
-    /// allocation, with no live mappings/references/DMA users. The bitmap cannot
+    /// allocation, with no owning mappings/references/DMA users. A permanent
+    /// kernel RAM identity/direct map is a non-owning view, not an allocation.
+    /// The bitmap cannot
     /// detect a stale address after that frame has been reallocated. Invalid
     /// addresses rejected with Err do not alter allocation state.
     pub unsafe fn deallocate(&mut self, address: PhysAddr) -> Result<(), FreeError> {
@@ -214,5 +296,71 @@ mod tests {
         .unwrap();
         assert!(FrameAllocator::new(bad, &mut [0; 1]).is_err());
         assert!(FrameAllocator::new(Regions::default(), &mut [0; 1]).is_err());
+    }
+
+    #[test]
+    fn contiguous_allocations_respect_holes_alignment_and_fragmentation() {
+        let mut ranges = Regions::default();
+        ranges
+            .push(Region {
+                start: 0x1000,
+                end: 0x5000,
+            })
+            .unwrap();
+        ranges
+            .push(Region {
+                start: 0x8000,
+                end: 0xc000,
+            })
+            .unwrap();
+        let mut bitmap = [0; 1];
+        let mut allocator = FrameAllocator::new(ranges, &mut bitmap).unwrap();
+        assert_eq!(
+            allocator.allocate_contiguous(5, 1),
+            Err(AllocError::NoFrames)
+        );
+        assert_eq!(allocator.free_frames(), 8);
+        let run = allocator.allocate_contiguous(3, 4).unwrap();
+        assert_eq!(
+            run,
+            FrameRange {
+                start: PhysAddr(0x8000),
+                count: 3
+            }
+        );
+        let mut remaining = BTreeSet::new();
+        while let Some(address) = allocator.allocate() {
+            remaining.insert(address.0);
+        }
+        assert_eq!(
+            remaining,
+            BTreeSet::from([0x1000, 0x2000, 0x3000, 0x4000, 0xb000])
+        );
+        // SAFETY: bookkeeping-only test, every released frame is owned here.
+        unsafe {
+            for address in [0x1000, 0x3000, 0xb000] {
+                allocator.deallocate(PhysAddr(address)).unwrap();
+            }
+        }
+        let before = allocator.free_frames();
+        assert_eq!(
+            allocator.allocate_contiguous(2, 1),
+            Err(AllocError::NoFrames)
+        );
+        assert_eq!(allocator.free_frames(), before);
+    }
+
+    #[test]
+    fn invalid_contiguous_requests_preserve_bitmap_and_cursor() {
+        let mut storage = [0; 2];
+        let mut allocator = FrameAllocator::new(regions(), &mut storage).unwrap();
+        for (count, alignment) in [(0, 1), (1, 0), (1, 3), (usize::MAX, 1), (1, 1usize << 63)] {
+            assert_eq!(
+                allocator.allocate_contiguous(count, alignment),
+                Err(AllocError::InvalidRequest)
+            );
+        }
+        assert_eq!(allocator.free_frames(), 74);
+        assert_eq!(allocator.allocate(), Some(PhysAddr(0x1000)));
     }
 }

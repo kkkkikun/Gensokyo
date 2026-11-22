@@ -4,9 +4,25 @@ cd "$(dirname "$0")/.."
 arch=${1:-riscv64}
 gdb=${2:-0}
 memory=${MEMORY:-1G}
+network_args=(-nic none)
+case "${QEMU_CONTEST_DEVICES:-0}" in
+    0) ;;
+    1)
+        # Match the contest's network/RTC device presence, without host-port
+        # forwarding. The remote container remains network-isolated.
+        if [[ "$arch" == riscv64 ]]; then
+            network_args=(-netdev user,id=net -device virtio-net-device,netdev=net -rtc base=utc)
+        else
+            network_args=(-netdev user,id=net0 -device virtio-net-pci,netdev=net0 -rtc base=utc)
+        fi
+        ;;
+    *) echo 'QEMU_CONTEST_DEVICES must be 0 or 1' >&2; exit 2 ;;
+esac
 initrd_args=()
 if [[ -n "${INITRD:-}" ]]; then initrd_args=(-initrd "$INITRD"); fi
 debug_args=()
+trace_args=()
+if [[ -n "${QEMU_TRACE:-}" ]]; then trace_args=(-d int -D "$QEMU_TRACE"); fi
 case "$gdb" in
     0) ;;
     1) debug_args=(-s -S) ;;
@@ -17,6 +33,39 @@ case "$arch" in
     loongarch64) qemu=qemu-system-loongarch64; kernel=kernel-la; firmware=() ;;
     *) echo "Unsupported architecture: $arch" >&2; exit 2 ;;
 esac
-# Bring-up configuration only: not yet the complete competition device setup.
-exec "$qemu" -machine virt -kernel "$kernel" -m "$memory" -smp 1 \
-    -nographic -no-reboot -nic none "${firmware[@]}" "${debug_args[@]}" "${initrd_args[@]}"
+# An optional raw disk, read-only by default. The explicit writable-backend
+# probe is restricted to copies inside this project's logs; never offer a
+# personal/external image writable just to imitate platform flags.
+disk_args=()
+if [[ -n "${DISK:-}" ]]; then
+    if [[ "$arch" != "riscv64" ]]; then
+        # The device window of the disk belongs to the memory mapped bus of
+        # the RISC-V machine. The LoongArch machine of the platform uses the
+        # PCI bus, and this script does not attach a disk there.
+        echo "A disk is only supported on the RISC-V machine" >&2
+        exit 2
+    fi
+    [[ -f "$DISK" ]] || { echo "The disk does not exist: $DISK" >&2; exit 2; }
+    case "${QEMU_DISK_READONLY:-1}" in
+        1) disk_readonly=on ;;
+        0)
+            case "$(realpath "$DISK")" in
+                "$PWD"/logs/*) ;;
+                *) echo 'Writable-backend probes require a copy inside project logs' >&2; exit 2 ;;
+            esac
+            disk_readonly=off
+            ;;
+        *) echo 'QEMU_DISK_READONLY must be 0 or 1' >&2; exit 2 ;;
+    esac
+    disk_args=(-drive "file=$DISK,if=none,format=raw,id=virtio0,readonly=$disk_readonly"
+               -device virtio-blk-device,drive=virtio0,bus=virtio-mmio-bus.0)
+fi
+args=(-machine virt -kernel "$kernel" -m "$memory" -smp 1
+      -nographic -no-reboot
+      "${firmware[@]}" "${debug_args[@]}" "${initrd_args[@]}" "${trace_args[@]}"
+      "${disk_args[@]}" "${network_args[@]}")
+# The command is printed, so that a run can be repeated by hand.
+printf 'QEMU command: %s' "$qemu" >&2
+printf ' %q' "${args[@]}" >&2
+printf '\n' >&2
+exec "$qemu" "${args[@]}"

@@ -1,0 +1,366 @@
+//! Single-active-slice user-mode runner.
+//!
+//! The runner owns the switch between the kernel root and the user root. The
+//! kernel root is restored and the TLB invalidated before the caller may drop
+//! the user address space, so no user frame can stay reachable afterwards.
+
+use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+
+use gensokyo::mm::user::UserAddressSpace;
+use gensokyo::mm::PhysAddr;
+
+/// Terminal reason a user program stopped; no suspended context belongs here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UserEnd {
+    /// The program called `exit` with this code.
+    Exited(i32),
+    /// The program took a fault.
+    Faulted(UserFault),
+    /// The wall-clock run budget expired. This is not an exit or assertion.
+    #[cfg(feature = "disk-suite")]
+    TimedOut { deadline: u64, observed: u64 },
+}
+
+/// One entry-slice result. Keep the owned snapshot inline: no allocation in
+/// the trap handler and no global transfer-slot lifetime protocol. Terminal
+/// outcomes remain small even when this event carries a full integer state.
+#[allow(clippy::large_enum_variant)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UserEvent {
+    Thread {
+        context: crate::arch::user::UserContext,
+        request: crate::syscall::ThreadRequest,
+    },
+    Memory {
+        context: crate::arch::user::UserContext,
+        request: crate::syscall::MemoryRequest,
+    },
+    File {
+        context: crate::arch::user::UserContext,
+        request: crate::syscall::FileRequest,
+    },
+    Stopped(UserEnd),
+    Yielded(crate::arch::user::UserContext),
+    Fork {
+        context: crate::arch::user::UserContext,
+        stack: usize,
+    },
+    Wait {
+        context: crate::arch::user::UserContext,
+        pid: isize,
+        status: usize,
+        nohang: bool,
+    },
+}
+const _: () = assert!(core::mem::size_of::<UserEvent>() <= 352);
+
+/// Details of a fault taken in user mode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UserFault {
+    /// The exception cause without the interrupt bit.
+    pub cause: usize,
+    /// The faulting address.
+    pub fault_address: usize,
+    /// The faulting program counter.
+    pub program_counter: usize,
+}
+
+/// The user address space that is currently running.
+///
+/// The pointer is installed by the runner for the duration of one user slice
+/// and cleared before the space is dropped, so the trap handler can never
+/// observe a stale address space.
+static ACTIVE_USER_SPACE: AtomicPtr<()> = AtomicPtr::new(core::ptr::null_mut());
+
+/// Pending event of one completed user-entry slice, consumed before reentry.
+static mut USER_OUTCOME: Option<UserEvent> = None;
+
+/// Install the running user address space.
+///
+/// # Safety
+/// The pointer must stay valid until the matching clear, and nothing else may
+/// use the space while it is active.
+#[allow(dead_code)]
+pub unsafe fn set_active_user_space(space: *mut UserAddressSpace<'_, '_>) {
+    ACTIVE_USER_SPACE.store(space.cast(), Ordering::Relaxed);
+}
+
+/// Forget the running user address space.
+///
+/// # Safety
+/// No trap may use the space afterwards.
+#[allow(dead_code)]
+pub unsafe fn clear_active_user_space() {
+    ACTIVE_USER_SPACE.store(core::ptr::null_mut(), Ordering::Relaxed);
+}
+
+/// Guard that proves the running user address space is borrowed at most once.
+static USER_SPACE_BORROWED: AtomicBool = AtomicBool::new(false);
+
+/// Dispatch a system call against the running user address space.
+///
+/// # Safety
+/// The caller must guarantee that a single CPU runs the kernel, that
+/// interrupts stay disabled, that this call is not reentered while the borrow
+/// is live, and that the running user address space stays alive and unchanged
+/// for the whole call. The borrow guard only refuses a second, overlapping
+/// borrow; the space lifetime, its mapping and the reentrancy precondition
+/// stay the responsibility of this unsafe caller.
+///
+/// The exclusive borrow never leaves this function, so no reference to the
+/// space can outlive the call. The pool lifetime is erased inside the
+/// function; only the caller can uphold that erasure.
+pub(crate) unsafe fn dispatch_user_syscall(
+    request: &crate::syscall::SyscallRequest,
+) -> Option<crate::syscall::SyscallOutcome> {
+    if USER_SPACE_BORROWED.swap(true, Ordering::Acquire) {
+        // A borrow is already live, so the call would alias it.
+        return None;
+    }
+    let pointer = ACTIVE_USER_SPACE.load(Ordering::Relaxed);
+    if pointer.is_null() {
+        USER_SPACE_BORROWED.store(false, Ordering::Release);
+        return None;
+    }
+    // SAFETY: the pointer was installed by `set_active_user_space` for the
+    // running user program and is cleared before the space is dropped. The
+    // caller guarantees that the space outlives this call, that no other
+    // borrow exists and that the pool outlives the space.
+    let space = unsafe { &mut *(pointer as *mut UserAddressSpace<'static, 'static>) };
+    let outcome = crate::syscall::dispatch(request, space);
+    USER_SPACE_BORROWED.store(false, Ordering::Release);
+    Some(outcome)
+}
+
+/// Record how the user program stopped.
+pub fn record_outcome(outcome: UserEnd) {
+    record_event(UserEvent::Stopped(outcome));
+}
+
+pub fn record_yield(context: crate::arch::user::UserContext) {
+    record_event(UserEvent::Yielded(context));
+}
+
+pub fn record_process_event(event: UserEvent) {
+    record_event(event);
+}
+
+fn record_event(outcome: UserEvent) {
+    // SAFETY: one CPU and non-interruptible S-mode serialize the runner's
+    // reads with the user-trap handlers' writes, one user program at a time.
+    unsafe { *core::ptr::addr_of_mut!(USER_OUTCOME) = Some(outcome) };
+}
+
+/// Take the recorded outcome of the user program.
+#[allow(dead_code)]
+pub fn take_outcome() -> UserEvent {
+    // SAFETY: as above; each serialized slice writes once before this take.
+    let outcome = unsafe { *core::ptr::addr_of!(USER_OUTCOME) };
+    // SAFETY: as above.
+    unsafe { *core::ptr::addr_of_mut!(USER_OUTCOME) = None };
+    outcome.expect("user program ended without a recorded outcome")
+}
+
+/// The kernel's gp and tp, used to show that a user run leaves the kernel
+/// call environment unchanged.
+fn kernel_call_environment() -> (usize, usize) {
+    let mut gp: usize;
+    let mut tp: usize;
+    // SAFETY: reading the general purpose registers has no side effect. The
+    // assembly writes both outputs before they are read.
+    unsafe {
+        core::arch::asm!("mv {0}, gp", out(reg) gp, options(nomem, nostack));
+        core::arch::asm!("mv {0}, tp", out(reg) tp, options(nomem, nostack));
+    }
+    (gp, tp)
+}
+
+/// Run the user program at `entry` on the user stack `stack`.
+///
+/// `argument` is passed to the program in its first argument register. The
+/// kernel root is restored before this function returns, so the caller can drop
+/// the user address space safely.
+///
+/// # Safety
+/// `space` must point to a live user address space whose mappings are
+/// complete and its kernel half covers the code, continuation and trusted
+/// stacks. User PC/SP may be invalid for directed fault probes; neither is
+/// dereferenced in S-mode. No other space reference is used during a slice.
+#[allow(dead_code)]
+pub unsafe fn run_user(
+    space: *mut UserAddressSpace<'_, '_>,
+    kernel_roots: [PhysAddr; 2],
+    entry: usize,
+    stack: usize,
+    argument: usize,
+) -> UserEnd {
+    // A convenience for single-program probes. The ELF dispatcher uses the
+    // slice APIs directly so it can track handoffs and later select tasks.
+    let mut event = unsafe {
+        run_context(
+            space,
+            kernel_roots,
+            Entry::Fresh {
+                entry,
+                stack,
+                argument,
+            },
+            true,
+        )
+    };
+    loop {
+        match event {
+            UserEvent::File {
+                mut context,
+                request,
+            } => {
+                // SAFETY: run_context restored the kernel root and cleared
+                // its active pointer; this runner still owns the live space
+                // exclusively, and the borrow ends before the next U slice.
+                context.registers[10] =
+                    unsafe { crate::syscall::standalone_file(request, &mut *space) } as usize;
+                event = unsafe { run_context(space, kernel_roots, Entry::Saved(&context), true) };
+            }
+            UserEvent::Stopped(end) => return end,
+            UserEvent::Yielded(context) => {
+                event = unsafe { run_context(space, kernel_roots, Entry::Saved(&context), true) };
+            }
+            UserEvent::Fork { mut context, .. }
+            | UserEvent::Wait { mut context, .. }
+            | UserEvent::Memory { mut context, .. }
+            | UserEvent::Thread { mut context, .. } => {
+                // This convenience owns no process table/queue. Production
+                // ELF runs use the family dispatcher; standalone probes
+                // explicitly report an unsupported request, never a fake PID.
+                crate::syscall::record_unsupported(context.registers[17]);
+                context.registers[10] = crate::syscall::ERRNO_ENOSYS as usize;
+                event = unsafe { run_context(space, kernel_roots, Entry::Saved(&context), true) };
+            }
+        }
+    }
+}
+
+/// Enter one fresh slice. Returns only after restoring the kernel root and
+/// clearing the active-space pointer, including a nonterminal suspension.
+///
+/// # Safety
+/// Same mapping/lifetime and exclusive-access contract as run_user.
+#[allow(dead_code)]
+pub unsafe fn enter_user_slice(
+    space: *mut UserAddressSpace<'_, '_>,
+    kernel_roots: [PhysAddr; 2],
+    entry: usize,
+    stack: usize,
+    argument: usize,
+) -> UserEvent {
+    // SAFETY: inherited from this function's active-space contract.
+    unsafe {
+        run_context(
+            space,
+            kernel_roots,
+            Entry::Fresh {
+                entry,
+                stack,
+                argument,
+            },
+            false,
+        )
+    }
+}
+
+enum Entry<'a> {
+    Fresh {
+        entry: usize,
+        stack: usize,
+        argument: usize,
+    },
+    Saved(&'a crate::arch::user::UserContext),
+}
+
+/// Resume a saved integer context. No trap-frame reference survives the
+/// previous return; space is published only during this one resumed slice.
+///
+/// # Safety
+/// space remains live, its kernel half covers the continuation, and no other
+/// reference to the space is used while U or its trap handler runs.
+#[allow(dead_code)]
+pub unsafe fn resume_user(
+    space: *mut UserAddressSpace<'_, '_>,
+    kernel_roots: [PhysAddr; 2],
+    context: &crate::arch::user::UserContext,
+) -> UserEvent {
+    // SAFETY: the caller upholds the same mapping/lifetime contract.
+    unsafe { run_context(space, kernel_roots, Entry::Saved(context), false) }
+}
+
+unsafe fn run_context(
+    space: *mut UserAddressSpace<'_, '_>,
+    kernel_roots: [PhysAddr; 2],
+    entry: Entry<'_>,
+    diagnostics: bool,
+) -> UserEvent {
+    let environment_before = kernel_call_environment();
+    // SAFETY: the caller keeps the space alive for the whole call.
+    unsafe { set_active_user_space(space) };
+    // SAFETY: the space is published and its kernel half covers the code, the
+    // stack and every table the kernel touches while the program runs.
+    let (pc, stack) = match &entry {
+        Entry::Fresh { entry, stack, .. } => (*entry, *stack),
+        Entry::Saved(context) => (context.pc, context.registers[2]),
+    };
+    if diagnostics && matches!(&entry, Entry::Fresh { .. }) {
+        crate::println!(
+            "Gensokyo: user mode entry, roots={:#x} entry={:#x} stack={:#x}",
+            (*space).roots()[0].0,
+            pc,
+            stack
+        );
+    }
+    unsafe { crate::arch::paging::activate((*space).roots()) };
+    // SAFETY: the caller guarantees the user mappings; the assembly returns
+    // here when the program exits or faults.
+    let outcome = match entry {
+        Entry::Fresh {
+            entry,
+            stack,
+            argument,
+        } => unsafe { crate::arch::user::enter_user(entry, stack, argument) },
+        Entry::Saved(context) => unsafe { crate::arch::user::resume_user(context) },
+    };
+    // Restore the kernel root and invalidate the TLB before the user mappings
+    // are destroyed, so no user frame stays reachable.
+    let environment_after = kernel_call_environment();
+    assert_eq!(
+        environment_before, environment_after,
+        "user slice changed kernel gp/tp"
+    );
+    // A suspended slice is inside the user's output interval. Do not insert
+    // transition diagnostics into an upstream program's START/END payload.
+    if diagnostics && matches!(outcome, UserEvent::Stopped(_)) {
+        match outcome {
+            UserEvent::Stopped(UserEnd::Exited(code)) => {
+                crate::println!("Gensokyo: user program exited with code {}", code)
+            }
+            UserEvent::Stopped(UserEnd::Faulted(fault)) => crate::println!(
+                "Gensokyo: user fault cause={} fault-address={:#x} epc={:#x}",
+                fault.cause,
+                fault.fault_address,
+                fault.program_counter
+            ),
+            _ => {}
+        }
+        crate::println!(
+            "Gensokyo: user mode returned gp={:#x} tp={:#x} gp-before={:#x} tp-before={:#x}",
+            environment_after.0,
+            environment_after.1,
+            environment_before.0,
+            environment_before.1
+        );
+    }
+    // SAFETY: the kernel root is the active, complete address space.
+    unsafe { crate::arch::paging::activate(kernel_roots) };
+    // SAFETY: this user slice has stopped; no trap can use the space until
+    // the caller explicitly installs it again for a new slice.
+    unsafe { clear_active_user_space() };
+    outcome
+}

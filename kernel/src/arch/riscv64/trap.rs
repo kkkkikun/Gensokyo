@@ -3,6 +3,9 @@ use core::{
     mem::{offset_of, size_of},
 };
 
+use crate::syscall::{SyscallOutcome, SyscallRequest};
+use crate::user::{UserEnd, UserFault};
+
 #[repr(C, align(16))]
 struct TrapFrame {
     registers: [usize; 32],
@@ -14,6 +17,11 @@ struct TrapFrame {
 
 const _: () = assert!(offset_of!(TrapFrame, registers) == 0);
 
+/// Resume the interrupted context after a trap.
+const RESUME: usize = 0;
+/// End the user program and return to the kernel continuation point.
+const TERMINATE: usize = 1;
+
 global_asm!(
     include_str!("trap.S"),
     frame_size = const size_of::<TrapFrame>(),
@@ -21,11 +29,14 @@ global_asm!(
     sepc = const offset_of!(TrapFrame, sepc),
     scause = const offset_of!(TrapFrame, scause),
     stval = const offset_of!(TrapFrame, stval),
+    trap_stack_size = const super::user::TRAP_STACK_SIZE,
+    kernel_gp = const super::user::CONTEXT_GP_OFFSET,
+    kernel_tp = const super::user::CONTEXT_TP_OFFSET,
 );
 
 unsafe extern "C" {
     fn riscv64_trap_entry();
-    #[cfg(feature = "trap-illegal")]
+    #[cfg(any(feature = "trap-illegal", feature = "trap-nested"))]
     fn riscv64_probe_illegal() -> !;
     #[cfg(feature = "trap-breakpoint")]
     fn riscv64_probe_breakpoint() -> !;
@@ -37,9 +48,15 @@ pub fn initialize() {
     // SAFETY: the aligned assembly entry saves all integer registers before
     // calling Rust. Interrupts remain disabled and only kernel S-mode runs.
     unsafe { asm!("csrw stvec, {entry}", entry = in(reg) entry, options(nostack)) };
+    // Contract: sscratch is zero while the CPU runs in supervisor mode. Only
+    // the user-mode entry arms it with the private trap stack top, so a
+    // supervisor trap always builds its frame below the current stack pointer.
+    // SAFETY: sscratch is only used by the trap entry and the user-mode entry,
+    // and interrupts stay disabled.
+    unsafe { asm!("csrw sscratch, zero", options(nostack)) };
 }
 
-#[cfg(feature = "trap-illegal")]
+#[cfg(any(feature = "trap-illegal", feature = "trap-nested"))]
 pub fn trigger_illegal() -> ! {
     // SAFETY: a deliberate kernel exception after installing the fatal handler.
     unsafe { riscv64_probe_illegal() }
@@ -51,8 +68,270 @@ pub fn trigger_breakpoint() -> ! {
     unsafe { riscv64_probe_breakpoint() }
 }
 
+/// Armed once, so the probe faults again exactly one time.
+#[cfg(feature = "trap-nested")]
+static NESTED_PROBE_ARMED: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(true);
+
+/// Address of the outer trap frame, so the nested trap can read it.
+#[cfg(feature = "trap-nested")]
+static OUTER_TRAP_FRAME: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// Unmapped address the nested probe dereferences to force a second fault.
+#[cfg(feature = "trap-nested")]
+const NESTED_PROBE_TARGET: usize = 0xdead_0000;
+
+/// Report the frame of a supervisor-mode trap and, once, fault again while
+/// that frame is still live.
+///
+/// A nested trap must build its frame below the outer frame, never inside it.
+/// The log therefore shows two different frame addresses, with the nested one
+/// below the outer one.
+#[cfg(feature = "trap-nested")]
+fn nested_probe(frame: &TrapFrame) {
+    let address = frame as *const TrapFrame as usize;
+    let size = core::mem::size_of::<TrapFrame>();
+    let outer = OUTER_TRAP_FRAME.load(core::sync::atomic::Ordering::Relaxed);
+    // Read the saved t0 of the outer frame. If the nested trap had reused the
+    // outer frame region, this sentinel would be gone.
+    let outer_t0 = if outer == 0 {
+        0
+    } else {
+        // SAFETY: the outer frame was allocated by the trap entry and is not
+        // released while the outer handler is live.
+        unsafe { core::ptr::read_volatile((outer + 5 * size_of::<usize>()) as *const usize) }
+    };
+    crate::println!(
+        "Gensokyo: nested trap probe frame={:#x} frame-size={} interrupted-sp={:#x} outer-frame={:#x} outer-t0={:#x}",
+        address,
+        size,
+        frame.registers[2],
+        outer,
+        outer_t0
+    );
+    if NESTED_PROBE_ARMED.swap(false, core::sync::atomic::Ordering::Relaxed) {
+        OUTER_TRAP_FRAME.store(address, core::sync::atomic::Ordering::Relaxed);
+        crate::println!(
+            "Gensokyo: nested trap probe target={:#x}",
+            NESTED_PROBE_TARGET
+        );
+        // SAFETY: the address is unmapped, so the load must fault while the
+        // outer frame is still live.
+        unsafe { core::ptr::read_volatile(NESTED_PROBE_TARGET as *const u64) };
+    }
+}
+
+/// The frame of the most recent trap taken in user mode.
+///
+/// The directed probes use this to show that a broken user stack pointer does
+/// not move the trap frame off the trusted kernel stack.
+#[cfg(feature = "user-probe")]
+#[derive(Clone, Copy)]
+pub struct UserTrapRecord {
+    /// Address of the trap frame.
+    pub frame: usize,
+    /// Lowest address of the private kernel trap stack.
+    pub stack_low: usize,
+    /// Highest address of the private kernel trap stack.
+    pub stack_high: usize,
+    /// The stack pointer the user program had when it was interrupted.
+    pub interrupted_sp: usize,
+}
+
+#[cfg(feature = "user-probe")]
+static USER_TRAP_FRAME: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+#[cfg(feature = "user-probe")]
+static USER_TRAP_STACK_LOW: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(0);
+#[cfg(feature = "user-probe")]
+static USER_TRAP_STACK_HIGH: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(0);
+#[cfg(feature = "user-probe")]
+static USER_TRAP_SP: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(usize::MAX);
+
+/// The most recent user trap, or `None` if no user trap happened yet.
+#[cfg(feature = "user-probe")]
+pub fn last_user_trap() -> Option<UserTrapRecord> {
+    let frame = USER_TRAP_FRAME.load(core::sync::atomic::Ordering::Relaxed);
+    if frame == 0 {
+        return None;
+    }
+    Some(UserTrapRecord {
+        frame,
+        stack_low: USER_TRAP_STACK_LOW.load(core::sync::atomic::Ordering::Relaxed),
+        stack_high: USER_TRAP_STACK_HIGH.load(core::sync::atomic::Ordering::Relaxed),
+        interrupted_sp: USER_TRAP_SP.load(core::sync::atomic::Ordering::Relaxed),
+    })
+}
+
+/// Handle a trap that was taken in user mode.
+///
+/// A user program continues after a system call or an early owned timer
+/// delivery. Expired budgets and other exceptions end it and return to the
+/// kernel, which reclaims the user mappings after restoring the kernel root.
+fn handle_user_trap(frame: &mut TrapFrame) -> usize {
+    let interrupt = frame.scause >> (usize::BITS - 1) != 0;
+    let code = frame.scause & !(1usize << (usize::BITS - 1));
+    #[cfg(feature = "disk-suite")]
+    if interrupt && code == 5 {
+        let stack = core::ptr::addr_of!(super::user::RISCV64_TRAP_STACK) as *const u8 as usize;
+        let address = frame as *const TrapFrame as usize;
+        assert!(
+            address >= stack
+                && address + size_of::<TrapFrame>() <= stack + super::user::TRAP_STACK_SIZE
+        );
+        crate::println!(
+            "Gensokyo: watchdog trap stack: frame={:#x} size={} low={:#x} high={:#x} interrupted-sp={:#x}",
+            address,
+            size_of::<TrapFrame>(),
+            stack,
+            stack + super::user::TRAP_STACK_SIZE,
+            frame.registers[2]
+        );
+        return match super::watchdog::timer_interrupt() {
+            Some(outcome) => {
+                crate::user::record_outcome(outcome);
+                TERMINATE
+            }
+            None => RESUME,
+        };
+    }
+    #[cfg(feature = "user-probe")]
+    {
+        let stack = core::ptr::addr_of!(super::user::RISCV64_TRAP_STACK) as *const u8 as usize;
+        let frame_address = frame as *const TrapFrame as usize;
+        crate::println!(
+            "Gensokyo: user trap frame={:#x} trap-stack={:#x}..{:#x} interrupted-sp={:#x} cause={}",
+            frame_address,
+            stack,
+            stack + super::user::TRAP_STACK_SIZE,
+            frame.registers[2],
+            code
+        );
+        // Record the frame so a directed probe can check the invariant that
+        // the frame stays on the trusted trap stack.
+        USER_TRAP_FRAME.store(frame_address, core::sync::atomic::Ordering::Relaxed);
+        USER_TRAP_STACK_LOW.store(stack, core::sync::atomic::Ordering::Relaxed);
+        USER_TRAP_STACK_HIGH.store(
+            stack + super::user::TRAP_STACK_SIZE,
+            core::sync::atomic::Ordering::Relaxed,
+        );
+        USER_TRAP_SP.store(frame.registers[2], core::sync::atomic::Ordering::Relaxed);
+    }
+    if !interrupt && code == 8 {
+        #[cfg(feature = "disk-suite")]
+        if let Some(outcome) = super::watchdog::expired() {
+            crate::user::record_outcome(outcome);
+            return TERMINATE;
+        }
+        // Environment call from user mode: a0..a5 carry the arguments and a7
+        // carries the call number.
+        let request = SyscallRequest {
+            number: frame.registers[17],
+            args: [
+                frame.registers[10],
+                frame.registers[11],
+                frame.registers[12],
+                frame.registers[13],
+                frame.registers[14],
+                frame.registers[15],
+            ],
+        };
+        // SAFETY: one CPU runs the kernel, interrupts are disabled, the call
+        // is not reentered while the borrow is live, and the runner keeps the
+        // user address space alive until the program stops.
+        let Some(outcome) = (unsafe { crate::user::dispatch_user_syscall(&request) }) else {
+            crate::println!("Gensokyo: user system call without a user address space");
+            crate::arch::shutdown(true);
+        };
+        // A polling syscall may have reached the budget while SIE stayed
+        // disabled. Only unwind after dispatch released its exclusive borrow.
+        #[cfg(feature = "disk-suite")]
+        if let Some(outcome) = super::watchdog::expired() {
+            crate::println!("Gensokyo: watchdog syscall boundary: {:?}", outcome);
+            crate::user::record_outcome(outcome);
+            return TERMINATE;
+        }
+        return match outcome {
+            SyscallOutcome::Return(value) => {
+                frame.registers[10] = value as usize;
+                // Skip the `ecall` instruction so the program continues after it.
+                frame.sepc += 4;
+                RESUME
+            }
+            SyscallOutcome::Exit(code) => {
+                crate::user::record_outcome(UserEnd::Exited(code));
+                TERMINATE
+            }
+            SyscallOutcome::Yield => {
+                frame.registers[10] = 0;
+                frame.sepc += 4;
+                let context = super::user::UserContext {
+                    registers: frame.registers,
+                    pc: frame.sepc,
+                };
+                crate::user::record_yield(context);
+                TERMINATE
+            }
+            request @ (SyscallOutcome::Fork { .. }
+            | SyscallOutcome::Wait { .. }
+            | SyscallOutcome::File(_)
+            | SyscallOutcome::Memory(_)
+            | SyscallOutcome::Thread(_)) => {
+                frame.sepc += 4;
+                let context = super::user::UserContext {
+                    registers: frame.registers,
+                    pc: frame.sepc,
+                };
+                let event = match request {
+                    SyscallOutcome::Thread(request) => {
+                        crate::user::UserEvent::Thread { context, request }
+                    }
+                    SyscallOutcome::Memory(request) => {
+                        crate::user::UserEvent::Memory { context, request }
+                    }
+                    SyscallOutcome::File(request) => {
+                        crate::user::UserEvent::File { context, request }
+                    }
+                    SyscallOutcome::Fork { stack } => {
+                        crate::user::UserEvent::Fork { context, stack }
+                    }
+                    SyscallOutcome::Wait {
+                        pid,
+                        status,
+                        nohang,
+                    } => crate::user::UserEvent::Wait {
+                        context,
+                        pid,
+                        status,
+                        nohang,
+                    },
+                    _ => unreachable!(),
+                };
+                crate::user::record_process_event(event);
+                TERMINATE
+            }
+        };
+    }
+    // Any other exception ends the user program, not the kernel.
+    let fault = UserFault {
+        cause: code,
+        fault_address: frame.stval,
+        program_counter: frame.sepc,
+    };
+    crate::user::record_outcome(UserEnd::Faulted(fault));
+    TERMINATE
+}
+
 #[no_mangle]
-extern "C" fn riscv64_trap_handler(frame: &TrapFrame) -> ! {
+extern "C" fn riscv64_trap_handler(frame: &mut TrapFrame) -> usize {
+    // sstatus.SPP records the privilege level the trap came from.
+    if frame.sstatus & (1 << 8) == 0 {
+        return handle_user_trap(frame);
+    }
+    #[cfg(feature = "trap-nested")]
+    nested_probe(frame);
     let interrupt = frame.scause >> (usize::BITS - 1) != 0;
     let code = frame.scause & !(1usize << (usize::BITS - 1));
     let reason = if interrupt {

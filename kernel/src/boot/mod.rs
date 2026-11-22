@@ -9,6 +9,13 @@ pub const MAX_RESERVED_REGIONS: usize = 64;
 pub const MAX_USABLE_REGIONS: usize = 96;
 pub const MAX_DTB_SIZE: usize = 2 * 1024 * 1024;
 
+/// The number of memory mapped VirtIO slots that the device tree may describe.
+///
+/// The bound is small on purpose: the platform this kernel supports has eight
+/// slots, and a device tree that describes more is not a device tree of that
+/// platform.
+pub const MAX_VIRTIO_MMIO_SLOTS: usize = 8;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BootError {
     Malformed(&'static str),
@@ -38,6 +45,72 @@ impl Region {
 
     pub fn overlaps(self, other: Self) -> bool {
         self.start < other.end && other.start < self.end
+    }
+}
+
+/// A memory mapped VirtIO slot that the device tree describes.
+///
+/// The slot is only a candidate: the reader of the device tree does not know
+/// whether a device sits behind it, and it does not decide whether the
+/// platform of this kernel supports the address at all.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VirtioMmioSlot {
+    /// The physical address of the slot.
+    pub address: usize,
+    /// The size of the slot in bytes.
+    pub size: usize,
+}
+
+/// The memory mapped VirtIO slots that the device tree describes.
+///
+/// The list is bounded and keeps its order, so the caller can report which
+/// slot of the platform a candidate belongs to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VirtioMmioSlots {
+    entries: [VirtioMmioSlot; MAX_VIRTIO_MMIO_SLOTS],
+    len: usize,
+}
+
+impl Default for VirtioMmioSlots {
+    fn default() -> Self {
+        Self {
+            entries: [VirtioMmioSlot {
+                address: 0,
+                size: 0,
+            }; MAX_VIRTIO_MMIO_SLOTS],
+            len: 0,
+        }
+    }
+}
+
+impl VirtioMmioSlots {
+    /// Add a candidate to the list.
+    ///
+    /// A list that is already full is refused: the device tree of the
+    /// platform has eight slots, and more candidates mean that the tree is
+    /// not the tree of that platform.
+    pub fn push(&mut self, slot: VirtioMmioSlot) -> Result<(), BootError> {
+        if self.len == MAX_VIRTIO_MMIO_SLOTS {
+            return Err(BootError::Capacity);
+        }
+        self.entries[self.len] = slot;
+        self.len += 1;
+        Ok(())
+    }
+
+    /// The candidates in the order of the device tree.
+    pub fn as_slice(&self) -> &[VirtioMmioSlot] {
+        &self.entries[..self.len]
+    }
+
+    /// The number of candidates.
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Whether the device tree described no candidate at all.
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
     }
 }
 
@@ -108,12 +181,29 @@ impl<const N: usize> Regions<N> {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct BootInfo {
+    /// Opaque, non-cloneable boot seed. Debug output never prints its bytes.
+    pub entropy: Option<crate::random::Seed>,
     pub ram: Regions<MAX_RAM_REGIONS>,
     pub reserved: Regions<MAX_RESERVED_REGIONS>,
     pub dtb: Region,
     pub initrd: Option<Region>,
+    /// The frequency of the time base of the machine in ticks per second.
+    ///
+    /// The value comes from the `timebase-frequency` property of the `cpus`
+    /// node of the device tree. A machine without that property has no time
+    /// base that the kernel could use, so the field is empty and the rest of
+    /// the boot is not affected by it.
+    pub timebase: Option<u64>,
+    /// The memory mapped VirtIO slots that the device tree describes.
+    ///
+    /// The list holds candidates only. A candidate that the device tree
+    /// describes in a way that this kernel does not support is left out
+    /// instead of being guessed, and a candidate that overlaps the memory of
+    /// the machine is left out as well, so that a device is never read
+    /// through a mapping of the random access memory.
+    pub virtio_mmio: VirtioMmioSlots,
 }
 
 impl BootInfo {
@@ -220,10 +310,13 @@ mod tests {
     #[test]
     fn subtracts_unaligned_and_overlapping_reservations_without_bridging_holes() {
         let mut info = BootInfo {
+            entropy: None,
             ram: Regions::default(),
             reserved: Regions::default(),
             dtb: Region::default(),
             initrd: None,
+            timebase: None,
+            virtio_mmio: VirtioMmioSlots::default(),
         };
         info.ram
             .push(Region {
@@ -287,10 +380,13 @@ mod tests {
     #[test]
     fn usable_normalizes_public_maps_without_requiring_finish() {
         let mut info = BootInfo {
+            entropy: None,
             ram: Regions::default(),
             reserved: Regions::default(),
             dtb: Region::default(),
             initrd: None,
+            timebase: None,
+            virtio_mmio: VirtioMmioSlots::default(),
         };
         info.ram
             .push(Region {

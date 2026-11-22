@@ -1,0 +1,187 @@
+//! Value-only file metadata and the RV64 asm-generic stat/dirent64 wire ABI.
+//!
+//! Fields follow Linux v6.12 include/uapi/asm-generic/stat.h and dirent64 in
+//! fs/readdir.c. This encoder writes bytes explicitly: no host layout, unsafe
+//! casts, uninitialized padding or user pointer references. Backend metadata
+//! is separate from the synthetic device number assigned to its mount.
+
+pub const STAT_SIZE: usize = 128;
+pub const DIRENT_NAME: usize = 19;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Timestamp {
+    pub seconds: i64,
+    pub nanoseconds: u32,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Metadata {
+    pub inode: u64,
+    pub mode: u32,
+    pub links: u32,
+    pub uid: u32,
+    pub gid: u32,
+    pub size: u64,
+    pub block_size: u32,
+    /// Allocated sectors, not ceil(size/512); sparse files distinguish them.
+    pub blocks_512: u64,
+    pub atime: Timestamp,
+    pub mtime: Timestamp,
+    pub ctime: Timestamp,
+}
+
+/// Linux huge_encode_dev for the mount's anonymous major=0, 20-bit minor.
+/// The caller assigns a stable real mount identity; it is not a hardware ID.
+pub fn anonymous_device(minor: u64) -> Option<u64> {
+    (minor < (1 << 20)).then_some((minor & 0xff) | ((minor & !0xff) << 12))
+}
+
+pub fn stat_bytes(metadata: &Metadata, device: u64, rdev: u64) -> Option<[u8; STAT_SIZE]> {
+    if metadata.size > i64::MAX as u64
+        || metadata.blocks_512 > i64::MAX as u64
+        || metadata.block_size > i32::MAX as u32
+        || [metadata.atime, metadata.mtime, metadata.ctime]
+            .iter()
+            .any(|time| time.nanoseconds >= 1_000_000_000)
+    {
+        return None;
+    }
+    let mut out = [0u8; STAT_SIZE];
+    for (offset, value) in [
+        (0, device),
+        (8, metadata.inode),
+        (32, rdev),
+        (48, metadata.size),
+        (64, metadata.blocks_512),
+    ] {
+        out[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+    }
+    for (offset, value) in [
+        (16, metadata.mode),
+        (20, metadata.links),
+        (24, metadata.uid),
+        (28, metadata.gid),
+        (56, metadata.block_size),
+    ] {
+        out[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    for (offset, time) in [
+        (72, metadata.atime),
+        (88, metadata.mtime),
+        (104, metadata.ctime),
+    ] {
+        out[offset..offset + 8].copy_from_slice(&time.seconds.to_le_bytes());
+        out[offset + 8..offset + 16].copy_from_slice(&u64::from(time.nanoseconds).to_le_bytes());
+    }
+    Some(out)
+}
+
+/// One native dirent64, 8-byte aligned. Cookie is the next backend position,
+/// not a claimed byte offset. No output is changed when the record cannot fit.
+pub fn dirent_bytes(
+    out: &mut [u8],
+    inode: u64,
+    cookie: i64,
+    kind: u8,
+    name: &[u8],
+) -> Option<usize> {
+    if name.is_empty() || name.len() > 255 || name.iter().any(|&byte| byte == 0 || byte == b'/') {
+        return None;
+    }
+    let size = (DIRENT_NAME + name.len() + 1 + 7) & !7;
+    let record = out.get_mut(..size)?;
+    record.fill(0);
+    record[..8].copy_from_slice(&inode.to_le_bytes());
+    record[8..16].copy_from_slice(&cookie.to_le_bytes());
+    record[16..18].copy_from_slice(&(size as u16).to_le_bytes());
+    record[18] = kind;
+    record[DIRENT_NAME..DIRENT_NAME + name.len()].copy_from_slice(name);
+    Some(size)
+}
+
+/// ext4 directory file_type and Linux DT_* have different numeric values.
+pub fn dirent_type(ext4_kind: u8) -> Option<u8> {
+    [0, 8, 4, 2, 6, 1, 12, 10].get(ext4_kind as usize).copied()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stat_has_signed_times_64bit_sizes_ids_and_zero_padding() {
+        let data = Metadata {
+            inode: 0x123456789,
+            mode: 0o100640,
+            links: 7,
+            uid: 65537,
+            gid: 131074,
+            size: 1 << 40,
+            block_size: 4096,
+            blocks_512: 24,
+            atime: Timestamp {
+                seconds: -1,
+                nanoseconds: 123,
+            },
+            mtime: Timestamp {
+                seconds: 1 << 33,
+                nanoseconds: 999_999_999,
+            },
+            ctime: Timestamp {
+                seconds: i32::MIN as i64,
+                nanoseconds: 42,
+            },
+        };
+        let out = stat_bytes(&data, anonymous_device(0xabcde).unwrap(), 0x456).unwrap();
+        let word = |i| u64::from_le_bytes(out[i..i + 8].try_into().unwrap());
+        let int = |i| u32::from_le_bytes(out[i..i + 4].try_into().unwrap());
+        assert_eq!(
+            (word(0), word(8), word(32)),
+            (0xabc000de, 0x123456789, 0x456)
+        );
+        assert_eq!(
+            (int(16), int(20), int(24), int(28)),
+            (0o100640, 7, 65537, 131074)
+        );
+        assert_eq!((word(48), int(56), word(64)), (1 << 40, 4096, 24));
+        assert_eq!(
+            (word(72) as i64, word(80), word(88), word(96)),
+            (-1, 123, 1 << 33, 999_999_999)
+        );
+        assert_eq!((word(104) as i64, word(112)), (i32::MIN as i64, 42));
+        assert!(out[40..48]
+            .iter()
+            .chain(&out[60..64])
+            .chain(&out[120..128])
+            .all(|&b| b == 0));
+        assert!(stat_bytes(
+            &Metadata {
+                size: 1 << 63,
+                ..data
+            },
+            0,
+            0
+        )
+        .is_none());
+        assert!(anonymous_device(1 << 20).is_none());
+    }
+
+    #[test]
+    fn dirent_wire_alignment_cookie_and_refusals() {
+        let mut out = [0xaa; 300];
+        assert_eq!(dirent_bytes(&mut out[..23], 3, 4, 8, b"a"), None);
+        assert!(out.iter().all(|&b| b == 0xaa));
+        assert_eq!(dirent_bytes(&mut out, 0x123456789, 9, 8, b"file"), Some(24));
+        assert_eq!(&out[..8], &0x123456789u64.to_le_bytes());
+        assert_eq!(&out[8..16], &9i64.to_le_bytes());
+        assert_eq!(
+            &out[16..],
+            [&[24, 0, 8][..], &b"file\0"[..], &[0xaa; 276][..]].concat()
+        );
+        assert_eq!(dirent_type(1), Some(8));
+        assert_eq!(dirent_type(2), Some(4));
+        assert_eq!(dirent_type(7), Some(10));
+        assert_eq!(dirent_type(8), None);
+        assert!(dirent_bytes(&mut out, 1, 0, 0, b"bad/name").is_none());
+    }
+}

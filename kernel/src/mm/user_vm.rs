@@ -1,0 +1,404 @@
+//! Inactive-space VM transactions. Data frames remain uniquely owned; page
+//! tables are copied into a private candidate, mutated, then swapped only
+//! after every fallible step succeeded. This favors rollback clarity over
+//! fine-grained page-table journals at the current bounded scale.
+
+use super::*;
+
+pub const MMAP_BASE: usize = 0x3000_0000;
+pub const MAX_MAP_BYTES: usize = 16 * 1024 * 1024;
+const MAX_VM_PAGES: usize = 8192;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MemoryBacking {
+    Anonymous,
+    FilePrivate { beyond_eof: bool },
+}
+
+impl UserPage<'_, '_> {
+    pub(super) fn visible(&self) -> bool {
+        !self.beyond_eof
+            && (self.permissions.read || self.permissions.write || self.permissions.execute)
+    }
+}
+
+impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
+    fn data_pages(&self) -> usize {
+        self.pages.len() + self.heap.as_ref().map_or(0, |h| h.pages.len())
+    }
+    pub(super) fn owned_page(&self, address: usize) -> Option<&UserPage<'pool, 'storage>> {
+        self.pages
+            .iter()
+            .chain(self.heap.iter().flat_map(|h| h.pages.iter()))
+            .find(|p| p.address == address)
+    }
+    pub(super) fn verify_owned_page(&self, page: &UserPage<'_, '_>) -> Result<(), UserError> {
+        if !page.permissions.user || page.permissions.device {
+            return Err(UserError::HeapInvariant);
+        }
+        match self.tables.translate(&self.store, VirtAddr(page.address)) {
+            Ok(m)
+                if page.visible()
+                    && m.size == PAGE_SIZE
+                    && m.physical == page.frame.address()
+                    && m.permissions == page.permissions =>
+            {
+                Ok(())
+            }
+            Err(PageError::NotMapped) if !page.visible() => Ok(()),
+            _ => Err(UserError::HeapInvariant),
+        }
+    }
+    pub(super) fn publish_owned_page(
+        &mut self,
+        address: usize,
+        physical: PhysAddr,
+        permissions: Permissions,
+        beyond_eof: bool,
+    ) -> Result<(), UserError> {
+        if !beyond_eof && (permissions.read || permissions.write || permissions.execute) {
+            self.tables
+                .map(
+                    &mut self.store,
+                    VirtAddr(address),
+                    physical,
+                    PAGE_SIZE,
+                    permissions,
+                )
+                .map_err(UserError::Page)?;
+        }
+        Ok(())
+    }
+
+    fn shadow_tables(
+        &mut self,
+    ) -> Result<(PageTables, OwnedTableStore<'pool, 'storage>), UserError> {
+        if self.retired_frames() != 0 {
+            return Err(UserError::HeapInvariant);
+        }
+        let mut store = OwnedTableStore::new(self.store.pool, self.store.ram);
+        #[cfg(feature = "user-probe")]
+        {
+            store.allocation_budget = self.vm_table_budget.take();
+        }
+        let mut tables =
+            PageTables::new(self.tables.format(), &mut store).map_err(UserError::Page)?;
+        tables
+            .copy_leaves(&mut store, &self.tables, &self.store)
+            .map_err(UserError::Page)?;
+        Ok((tables, store))
+    }
+
+    fn vm_range(address: usize, length: usize) -> Result<usize, UserError> {
+        if address % PAGE_SIZE != 0 || length == 0 {
+            return Err(UserError::OutOfRange);
+        }
+        let rounded = length
+            .checked_add(PAGE_SIZE - 1)
+            .ok_or(UserError::Overflow)?
+            & !(PAGE_SIZE - 1);
+        if address >= USER_VA_END
+            || address
+                .checked_add(rounded)
+                .is_none_or(|end| end > USER_VA_END)
+        {
+            return Err(UserError::OutOfRange);
+        }
+        address.checked_add(rounded).ok_or(UserError::Overflow)
+    }
+    /// Check both ownership records (including PROT_NONE) and kernel leaves.
+    /// The entire future brk reservation is excluded from nonfixed placement.
+    fn region_free(&self, address: usize, length: usize) -> bool {
+        let Ok(end) = Self::vm_range(address, length) else {
+            return false;
+        };
+        if address < USER_VA_START {
+            return false;
+        }
+        if self
+            .heap
+            .as_ref()
+            .is_some_and(|h| address < h.limit && h.start < end)
+        {
+            return false;
+        }
+        (address..end)
+            .step_by(PAGE_SIZE)
+            .all(|a| self.owned_page(a).is_none() && self.mapping_at(a).is_none())
+    }
+    pub fn find_mapping(&self, hint: usize, length: usize) -> Result<usize, UserError> {
+        if length == 0 || length > MAX_MAP_BYTES {
+            return Err(UserError::OutOfRange);
+        }
+        let hint = hint & !(PAGE_SIZE - 1);
+        if hint != 0 && self.region_free(hint, length) {
+            return Ok(hint);
+        }
+        let rounded = length
+            .checked_add(PAGE_SIZE - 1)
+            .ok_or(UserError::Overflow)?
+            & !(PAGE_SIZE - 1);
+        for (low, high) in [(MMAP_BASE, USER_VA_END), (USER_VA_START, MMAP_BASE)] {
+            let mut address = low;
+            while address.checked_add(rounded).is_some_and(|e| e <= high) {
+                if self.region_free(address, rounded) {
+                    return Ok(address);
+                }
+                address = address.checked_add(PAGE_SIZE).ok_or(UserError::Overflow)?;
+            }
+        }
+        Err(UserError::NoFrames)
+    }
+
+    /// Commit an eager, uniquely owned mapping, optionally replacing user
+    /// pages. Initializer receives a zeroed kernel page and a mapping-relative
+    /// offset; it never receives user memory. A failed backing read/allocation
+    /// leaves old roots, mappings and bytes unchanged. Metadata capacity may
+    /// remain reserved until Space Drop; candidate data/table frames do not.
+    ///
+    /// # Safety
+    /// The sole hart must run the kernel root with SIE=0, all translations of
+    /// this inactive space already invalidated, and no active-space borrow or
+    /// other CPU/device reference to its user pages. Old roots/frames are
+    /// reclaimed immediately only because that contract excludes stale users.
+    pub unsafe fn map_region(
+        &mut self,
+        address: usize,
+        length: usize,
+        mut permissions: Permissions,
+        replace: bool,
+        mut initialize: impl FnMut(usize, &mut [u8; PAGE_SIZE]) -> Result<MemoryBacking, UserError>,
+    ) -> Result<(), UserError> {
+        let end = Self::vm_range(address, length)?;
+        validate_user_range(address, end - address)?; // Never publish a mapping at page zero.
+        if length > MAX_MAP_BYTES {
+            return Err(UserError::OutOfRange);
+        }
+        if permissions.device {
+            return Err(UserError::DeviceMapping);
+        }
+        permissions.user = true;
+        if permissions.write {
+            permissions.read = true;
+        } // Sv39 cannot encode write-only.
+        let mut old_count = 0;
+        for a in (address..end).step_by(PAGE_SIZE) {
+            if let Some(page) = self.owned_page(a) {
+                self.verify_owned_page(page)?;
+                if !replace {
+                    return Err(UserError::AlreadyMapped);
+                }
+                old_count += 1;
+            } else if let Some(mapping) = self.mapping_at(a) {
+                return Err(if !mapping.permissions.user {
+                    UserError::NotUser
+                } else {
+                    UserError::HeapInvariant
+                });
+            }
+        }
+        let count = (end - address) / PAGE_SIZE;
+        if self
+            .data_pages()
+            .checked_sub(old_count)
+            .and_then(|n| n.checked_add(count))
+            .is_none_or(|n| n > MAX_VM_PAGES)
+        {
+            return Err(UserError::OutOfMemory);
+        }
+        self.pages
+            .try_reserve(count)
+            .map_err(|_| UserError::OutOfMemory)?;
+        if let Some(heap) = self.heap.as_mut() {
+            let hi = page_ceil(heap.break_address).min(end);
+            let lo = heap.start.max(address);
+            if lo < hi {
+                heap.pages
+                    .try_reserve((hi - lo) / PAGE_SIZE)
+                    .map_err(|_| UserError::OutOfMemory)?;
+            }
+        }
+        let mut fresh = Vec::new();
+        fresh
+            .try_reserve_exact(count)
+            .map_err(|_| UserError::OutOfMemory)?;
+        for (index, a) in (address..end).step_by(PAGE_SIZE).enumerate() {
+            let frame = self.allocate_user_frame()?;
+            let mut buffer = [0u8; PAGE_SIZE];
+            let backing = initialize(index * PAGE_SIZE, &mut buffer)?;
+            // SAFETY: fresh uniquely owned, initialized RAM, marker covers a
+            // full aligned page; buffer is kernel memory and cannot alias it.
+            unsafe {
+                phys::copy_to_identity(self.store.ram, frame.address(), &buffer);
+            }
+            fresh.push(UserPage {
+                address: a,
+                frame,
+                permissions,
+                beyond_eof: matches!(backing, MemoryBacking::FilePrivate { beyond_eof: true }),
+            });
+        }
+        let (mut tables, mut store) = self.shadow_tables()?;
+        for a in (address..end).step_by(PAGE_SIZE) {
+            if self.owned_page(a).is_some_and(UserPage::visible) {
+                tables
+                    .unmap(&mut store, VirtAddr(a))
+                    .map_err(UserError::Page)?;
+            }
+        }
+        for page in &fresh {
+            if page.visible() {
+                tables
+                    .map(
+                        &mut store,
+                        VirtAddr(page.address),
+                        page.frame.address(),
+                        PAGE_SIZE,
+                        page.permissions,
+                    )
+                    .map_err(UserError::Page)?;
+            }
+        }
+        self.tables = tables;
+        let old_store = core::mem::replace(&mut self.store, store);
+        self.pages
+            .retain(|p| p.address < address || p.address >= end);
+        if let Some(h) = self.heap.as_mut() {
+            h.pages.retain(|p| p.address < address || p.address >= end);
+        }
+        for page in fresh {
+            if self.heap.as_ref().is_some_and(|h| {
+                page.address >= h.start && page.address < page_ceil(h.break_address)
+            }) {
+                self.heap.as_mut().expect("heap range").pages.push(page);
+            } else {
+                self.pages.push(page);
+            }
+        }
+        if let Some(h) = self.heap.as_mut() {
+            h.pages.sort_unstable_by_key(|p| p.address);
+        }
+        drop(old_store);
+        Ok(())
+    }
+
+    /// # Safety
+    /// Same inactive-root/TLB/sole-hart contract as map_region. Holes are
+    /// harmless; only owned user frames are removed, never kernel leaves.
+    pub unsafe fn unmap_region(&mut self, address: usize, length: usize) -> Result<(), UserError> {
+        let end = Self::vm_range(address, length)?;
+        for p in self
+            .pages
+            .iter()
+            .chain(self.heap.iter().flat_map(|h| h.pages.iter()))
+            .filter(|p| p.address >= address && p.address < end)
+        {
+            self.verify_owned_page(p)?;
+        }
+        if !self
+            .pages
+            .iter()
+            .chain(self.heap.iter().flat_map(|h| h.pages.iter()))
+            .any(|p| p.address >= address && p.address < end)
+        {
+            return Ok(());
+        }
+        let (mut tables, mut store) = self.shadow_tables()?;
+        for p in self
+            .pages
+            .iter()
+            .chain(self.heap.iter().flat_map(|h| h.pages.iter()))
+            .filter(|p| p.address >= address && p.address < end)
+        {
+            if p.visible() {
+                tables
+                    .unmap(&mut store, VirtAddr(p.address))
+                    .map_err(UserError::Page)?;
+            }
+        }
+        self.tables = tables;
+        let old_store = core::mem::replace(&mut self.store, store);
+        self.pages
+            .retain(|p| p.address < address || p.address >= end);
+        if let Some(h) = self.heap.as_mut() {
+            h.pages.retain(|p| p.address < address || p.address >= end);
+        }
+        drop(old_store);
+        Ok(())
+    }
+
+    /// # Safety
+    /// Same inactive-root/TLB contract as map_region. Requires every page of
+    /// the range to be owned, including no-access/file-EOF reservations. A
+    /// hole refuses the whole operation before any protection changes.
+    pub unsafe fn protect_region(
+        &mut self,
+        address: usize,
+        length: usize,
+        mut permissions: Permissions,
+    ) -> Result<(), UserError> {
+        if length == 0 {
+            if address % PAGE_SIZE != 0 {
+                return Err(UserError::OutOfRange);
+            }
+            return Ok(());
+        }
+        let end = Self::vm_range(address, length)?;
+        if (end - address) / PAGE_SIZE > self.data_pages() {
+            return Err(UserError::NotMapped);
+        }
+        if permissions.device {
+            return Err(UserError::DeviceMapping);
+        }
+        permissions.user = true;
+        if permissions.write {
+            permissions.read = true;
+        }
+        for a in (address..end).step_by(PAGE_SIZE) {
+            self.verify_owned_page(self.owned_page(a).ok_or(UserError::NotMapped)?)?;
+        }
+        let (mut tables, mut store) = self.shadow_tables()?;
+        for a in (address..end).step_by(PAGE_SIZE) {
+            let page = self.owned_page(a).expect("validated protection page");
+            if page.visible() {
+                tables
+                    .unmap(&mut store, VirtAddr(a))
+                    .map_err(UserError::Page)?;
+            }
+            if !page.beyond_eof && (permissions.read || permissions.write || permissions.execute) {
+                tables
+                    .map(
+                        &mut store,
+                        VirtAddr(a),
+                        page.frame.address(),
+                        PAGE_SIZE,
+                        permissions,
+                    )
+                    .map_err(UserError::Page)?;
+            }
+        }
+        self.tables = tables;
+        let old_store = core::mem::replace(&mut self.store, store);
+        for p in self
+            .pages
+            .iter_mut()
+            .chain(self.heap.iter_mut().flat_map(|h| h.pages.iter_mut()))
+            .filter(|p| p.address >= address && p.address < end)
+        {
+            p.permissions = permissions;
+        }
+        drop(old_store);
+        Ok(())
+    }
+
+    pub fn file_eof_fault(&self, address: usize) -> bool {
+        self.owned_page(address & !(PAGE_SIZE - 1))
+            .is_some_and(|p| {
+                p.beyond_eof && (p.permissions.read || p.permissions.write || p.permissions.execute)
+            })
+    }
+    #[cfg(feature = "user-probe")]
+    pub fn probe_vm_table_budget(&mut self, budget: usize) {
+        self.vm_table_budget = Some(budget);
+    }
+}

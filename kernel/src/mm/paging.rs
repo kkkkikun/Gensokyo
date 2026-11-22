@@ -1,0 +1,764 @@
+//! Page-table algorithms with native Sv39 and software-refilled LA48 formats.
+//! No physical dereferences, TLB operations, automatic splitting or table release.
+//! A failed map can retain newly allocated intermediate tables, but no leaf is
+//! published until its full path is ready. Stores retain ownership of those pages.
+use crate::mm::PhysAddr;
+
+pub const PAGE_SIZE: usize = 4096;
+pub const BLOCK_SIZE: usize = 2 * 1024 * 1024;
+
+/// The window of the memory mapped VirtIO slots of the platform.
+///
+/// The window is the one that was checked on the machine of the platform: it
+/// holds eight slots of four kilobytes. A device window of another address
+/// is not a device window of this platform, and the kernel does not map it.
+pub const VIRTIO_MMIO_WINDOW_START: usize = 0x1000_1000;
+/// The size of one slot of the window.
+pub const VIRTIO_MMIO_SLOT_SIZE: usize = 4096;
+/// The number of slots of the window.
+pub const VIRTIO_MMIO_SLOT_COUNT: usize = 8;
+/// The first address behind the window.
+pub const VIRTIO_MMIO_WINDOW_END: usize =
+    VIRTIO_MMIO_WINDOW_START + VIRTIO_MMIO_SLOT_COUNT * VIRTIO_MMIO_SLOT_SIZE;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VirtAddr(pub usize);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Format {
+    Sv39,
+    LoongArch48,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PageError {
+    NoFrames,
+    Capacity,
+    InvalidAddress,
+    InvalidPermissions,
+    AlreadyMapped,
+    NotMapped,
+    HugeConflict,
+    InvalidTable,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Permissions {
+    pub read: bool,
+    pub write: bool,
+    pub execute: bool,
+    pub user: bool,
+    pub device: bool,
+}
+impl Permissions {
+    pub const READ: Self = Self {
+        read: true,
+        write: false,
+        execute: false,
+        user: false,
+        device: false,
+    };
+    pub const RW: Self = Self {
+        write: true,
+        ..Self::READ
+    };
+    pub const RX: Self = Self {
+        execute: true,
+        ..Self::READ
+    };
+    pub const DEVICE: Self = Self {
+        device: true,
+        ..Self::RW
+    };
+    /// A user page that is readable, writable and executable.
+    ///
+    /// Linux style user programs may ask for such a page. The encoding is only
+    /// valid for user pages, and the user address space only accepts it under
+    /// an explicit loading policy.
+    pub const USER_RWX: Self = Self {
+        read: true,
+        write: true,
+        execute: true,
+        user: true,
+        device: false,
+    };
+    fn validate(self) -> Result<(), PageError> {
+        if !self.read && !self.execute {
+            return Err(PageError::InvalidPermissions);
+        }
+        if self.write && !self.read {
+            return Err(PageError::InvalidPermissions);
+        }
+        // A writable and executable page is only a valid encoding for a user
+        // page. Kernel pages keep that combination closed.
+        if self.write && self.execute && !self.user {
+            return Err(PageError::InvalidPermissions);
+        }
+        if self.device && (self.execute || self.user) {
+            return Err(PageError::InvalidPermissions);
+        }
+        Ok(())
+    }
+}
+
+/// Stores own their table pages and reject unknown addresses/out-of-range slots.
+/// Leaf physical addresses need not be table storage (RAM or MMIO is allowed).
+/// Allocation returns a fresh aligned 4 KiB page containing 512 zeroed u64 slots.
+/// Pages remain owned and stable for the entire lifetime of the associated tree.
+pub trait TableStore {
+    fn allocate_table(&mut self) -> Result<PhysAddr, PageError>;
+    fn read(&self, table: PhysAddr, index: usize) -> Result<u64, PageError>;
+    fn write(&mut self, table: PhysAddr, index: usize, value: u64) -> Result<(), PageError>;
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Mapping {
+    pub physical: PhysAddr,
+    pub size: usize,
+    pub permissions: Permissions,
+}
+pub struct PageTables {
+    format: Format,
+    roots: [PhysAddr; 2],
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::vec::Vec;
+
+    struct Store {
+        pages: Vec<[u64; 512]>,
+        limit: usize,
+    }
+    impl Store {
+        fn new() -> Self {
+            Self {
+                pages: Vec::new(),
+                limit: 32,
+            }
+        }
+        fn slot(&self, table: PhysAddr, index: usize) -> Result<usize, PageError> {
+            if table.0 == 0 || table.0 % PAGE_SIZE != 0 || index >= 512 {
+                return Err(PageError::InvalidTable);
+            }
+            let slot = table.0 / PAGE_SIZE - 1;
+            if slot >= self.pages.len() {
+                return Err(PageError::InvalidTable);
+            }
+            Ok(slot)
+        }
+    }
+    impl TableStore for Store {
+        fn allocate_table(&mut self) -> Result<PhysAddr, PageError> {
+            if self.pages.len() == self.limit {
+                return Err(PageError::NoFrames);
+            }
+            self.pages.push([0; 512]);
+            Ok(PhysAddr(self.pages.len() * PAGE_SIZE))
+        }
+        fn read(&self, table: PhysAddr, index: usize) -> Result<u64, PageError> {
+            Ok(self.pages[self.slot(table, index)?][index])
+        }
+        fn write(&mut self, table: PhysAddr, index: usize, value: u64) -> Result<(), PageError> {
+            let slot = self.slot(table, index)?;
+            self.pages[slot][index] = value;
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn canonical_addresses_match_each_architecture() {
+        for (format, bits) in [(Format::Sv39, 39), (Format::LoongArch48, 48)] {
+            assert!(format.canonical(VirtAddr((1 << (bits - 1)) - 1)));
+            assert!(format.canonical(VirtAddr(usize::MAX << (bits - 1))));
+            assert!(!format.canonical(VirtAddr(1 << (bits - 1))));
+            assert!(!format.canonical(VirtAddr((usize::MAX << (bits - 1)) - 1)));
+        }
+    }
+
+    #[test]
+    fn native_pte_bits_match_hardware_layouts() {
+        let pa = PhysAddr(0x12345000);
+        assert_eq!(
+            Format::Sv39.encode(pa, 0, Permissions::RX).unwrap(),
+            (pa.0 as u64 >> 2) | 0x4b
+        );
+        assert_eq!(
+            Format::LoongArch48.encode(pa, 0, Permissions::RW).unwrap(),
+            pa.0 as u64 | (1 << 62) | 0x13
+        );
+        assert_eq!(
+            Format::LoongArch48
+                .encode(pa, 0, Permissions::DEVICE)
+                .unwrap(),
+            pa.0 as u64 | (1 << 62) | 3
+        );
+        assert_eq!(
+            Format::LoongArch48
+                .encode(
+                    pa,
+                    0,
+                    Permissions {
+                        read: false,
+                        execute: true,
+                        ..Permissions::READ
+                    }
+                )
+                .unwrap(),
+            pa.0 as u64 | (1 << 61) | 0x11
+        );
+    }
+
+    #[test]
+    fn map_remap_unmap_preserve_offsets_permissions_and_other_leaves() {
+        for format in [Format::Sv39, Format::LoongArch48] {
+            let mut store = Store::new();
+            let mut tables = PageTables::new(format, &mut store).unwrap();
+            let va = VirtAddr(0x1000000000);
+            let high = VirtAddr(0xffff_ffff_ffff_f000);
+            tables
+                .map(
+                    &mut store,
+                    high,
+                    PhysAddr(0x9000),
+                    PAGE_SIZE,
+                    Permissions::RX,
+                )
+                .unwrap();
+            tables
+                .map(&mut store, va, PhysAddr(0x5000), PAGE_SIZE, Permissions::RW)
+                .unwrap();
+            assert_eq!(
+                tables.translate(&store, VirtAddr(va.0 + 0xfff)).unwrap(),
+                Mapping {
+                    physical: PhysAddr(0x5fff),
+                    size: PAGE_SIZE,
+                    permissions: Permissions::RW
+                }
+            );
+            assert_eq!(
+                tables.map(
+                    &mut store,
+                    va,
+                    PhysAddr(0x6000),
+                    PAGE_SIZE,
+                    Permissions::READ
+                ),
+                Err(PageError::AlreadyMapped)
+            );
+            assert_eq!(
+                tables
+                    .remap_page(&mut store, va, PhysAddr(0x6000), Permissions::READ)
+                    .unwrap()
+                    .physical,
+                PhysAddr(0x5000)
+            );
+            assert_eq!(
+                tables.translate(&store, va).unwrap().permissions,
+                Permissions::READ
+            );
+            assert_eq!(
+                tables.unmap(&mut store, va).unwrap().physical,
+                PhysAddr(0x6000)
+            );
+            assert_eq!(tables.translate(&store, va), Err(PageError::NotMapped));
+            assert_eq!(tables.unmap(&mut store, va), Err(PageError::NotMapped));
+            assert_eq!(
+                tables.translate(&store, high).unwrap().physical,
+                PhysAddr(0x9000)
+            );
+            assert_eq!(
+                tables.roots()[0] == tables.roots()[1],
+                format == Format::Sv39
+            );
+        }
+    }
+
+    #[test]
+    fn blocks_reject_partial_changes_and_conflicting_small_pages() {
+        for format in [Format::Sv39, Format::LoongArch48] {
+            let mut store = Store::new();
+            let mut tables = PageTables::new(format, &mut store).unwrap();
+            let va = VirtAddr(0x400000);
+            tables
+                .map(
+                    &mut store,
+                    va,
+                    PhysAddr(0x800000),
+                    BLOCK_SIZE,
+                    Permissions::RW,
+                )
+                .unwrap();
+            assert_eq!(
+                tables
+                    .translate(&store, VirtAddr(va.0 + BLOCK_SIZE - 1))
+                    .unwrap()
+                    .physical,
+                PhysAddr(0x9fffff)
+            );
+            assert_eq!(
+                tables.map(
+                    &mut store,
+                    VirtAddr(va.0 + PAGE_SIZE),
+                    PhysAddr(0x1000),
+                    PAGE_SIZE,
+                    Permissions::READ
+                ),
+                Err(PageError::HugeConflict)
+            );
+            assert_eq!(
+                tables.remap_page(&mut store, va, PhysAddr(0x1000), Permissions::READ),
+                Err(PageError::HugeConflict)
+            );
+            assert_eq!(
+                tables.unmap(&mut store, VirtAddr(va.0 + PAGE_SIZE)),
+                Err(PageError::InvalidAddress)
+            );
+            tables.unmap(&mut store, va).unwrap();
+            tables
+                .map(
+                    &mut store,
+                    va,
+                    PhysAddr(0x1000),
+                    PAGE_SIZE,
+                    Permissions::READ,
+                )
+                .unwrap();
+            assert_eq!(
+                tables.map(
+                    &mut store,
+                    va,
+                    PhysAddr(0x800000),
+                    BLOCK_SIZE,
+                    Permissions::READ
+                ),
+                Err(PageError::AlreadyMapped)
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_requests_and_exhaustion_do_not_publish_leaf_mappings() {
+        for format in [Format::Sv39, Format::LoongArch48] {
+            let mut store = Store::new();
+            let mut tables = PageTables::new(format, &mut store).unwrap();
+            let va = VirtAddr(0x400000);
+            for permissions in [
+                Permissions {
+                    write: true,
+                    ..Permissions::RX
+                },
+                Permissions {
+                    read: false,
+                    ..Permissions::RW
+                },
+                Permissions {
+                    user: true,
+                    ..Permissions::DEVICE
+                },
+            ] {
+                assert_eq!(
+                    tables.map(&mut store, va, PhysAddr(0x800000), PAGE_SIZE, permissions),
+                    Err(PageError::InvalidPermissions)
+                );
+            }
+            assert_eq!(
+                tables.map(
+                    &mut store,
+                    VirtAddr(1),
+                    PhysAddr(0x800000),
+                    PAGE_SIZE,
+                    Permissions::READ
+                ),
+                Err(PageError::InvalidAddress)
+            );
+            assert_eq!(
+                tables.map(&mut store, va, PhysAddr(1), PAGE_SIZE, Permissions::READ),
+                Err(PageError::InvalidAddress)
+            );
+            assert_eq!(
+                tables.map(
+                    &mut store,
+                    va,
+                    PhysAddr(1usize << 60),
+                    PAGE_SIZE,
+                    Permissions::READ
+                ),
+                Err(PageError::InvalidAddress)
+            );
+            let invalid = VirtAddr(1 << (if format == Format::Sv39 { 38 } else { 47 }));
+            assert_eq!(
+                tables.map(
+                    &mut store,
+                    invalid,
+                    PhysAddr(0),
+                    PAGE_SIZE,
+                    Permissions::READ
+                ),
+                Err(PageError::InvalidAddress)
+            );
+            store.limit = store.pages.len() + 1;
+            assert_eq!(
+                tables.map(
+                    &mut store,
+                    va,
+                    PhysAddr(0x800000),
+                    PAGE_SIZE,
+                    Permissions::READ
+                ),
+                Err(PageError::NoFrames)
+            );
+            assert_eq!(tables.translate(&store, va), Err(PageError::NotMapped));
+            // Empty intermediate tables remain owned, and can be reused later.
+            store.limit = 32;
+            tables
+                .map(
+                    &mut store,
+                    va,
+                    PhysAddr(0x800000),
+                    PAGE_SIZE,
+                    Permissions::READ,
+                )
+                .unwrap();
+        }
+    }
+}
+
+impl Format {
+    pub fn levels(self) -> usize {
+        if self == Self::Sv39 {
+            3
+        } else {
+            4
+        }
+    }
+    pub fn canonical(self, address: VirtAddr) -> bool {
+        let shift = if self == Self::Sv39 { 25 } else { 16 };
+        (((address.0 as i64) << shift) >> shift) as usize == address.0
+    }
+    fn address_mask(self) -> u64 {
+        if self == Self::Sv39 {
+            0x003f_ffff_ffff_fc00
+        } else {
+            0x0000_ffff_ffff_f000
+        }
+    }
+    /// Convert a virtual address into the canonical form of this format.
+    ///
+    /// The result has the same offset inside the format's virtual window, with
+    /// the sign bit of that window replicated into the upper bits.
+    pub fn canonicalize(self, address: usize) -> usize {
+        if self == Self::Sv39 {
+            let value = address & 0x0000_007f_ffff_f000;
+            if value & (1 << 38) != 0 {
+                value | 0xffff_ffc0_0000_0000
+            } else {
+                value
+            }
+        } else {
+            let value = address & 0x0000_ffff_ffff_f000;
+            if value & (1 << 47) != 0 {
+                value | 0xffff_0000_0000_0000
+            } else {
+                value
+            }
+        }
+    }
+    fn physical(self, entry: u64) -> PhysAddr {
+        let address = entry & self.address_mask();
+        PhysAddr(if self == Self::Sv39 {
+            (address << 2) as usize
+        } else {
+            address as usize
+        })
+    }
+    fn check_physical(self, address: PhysAddr, size: usize) -> Result<(), PageError> {
+        let bits = if self == Self::Sv39 { 56 } else { 48 };
+        if address.0 % size != 0
+            || address
+                .0
+                .checked_add(size - 1)
+                .is_none_or(|end| end >> bits != 0)
+        {
+            return Err(PageError::InvalidAddress);
+        }
+        Ok(())
+    }
+    fn pointer(self, address: PhysAddr) -> Result<u64, PageError> {
+        self.check_physical(address, PAGE_SIZE)?;
+        Ok(if self == Self::Sv39 {
+            ((address.0 as u64) >> 2) | 1
+        } else {
+            address.0 as u64 | 1
+        })
+    }
+    fn leaf(self, entry: u64, level: usize) -> bool {
+        if self == Self::Sv39 {
+            entry & 0xe != 0
+        } else {
+            level == 0 || entry & 0x80 != 0
+        }
+    }
+    fn encode(
+        self,
+        address: PhysAddr,
+        level: usize,
+        permissions: Permissions,
+    ) -> Result<u64, PageError> {
+        permissions.validate()?;
+        self.check_physical(address, 1 << (12 + 9 * level))?;
+        if self == Self::Sv39 {
+            // A/D are initialized; RSW bit 8 retains device policy metadata.
+            // Actual RV device memory attributes come from the platform PMA.
+            Ok(((address.0 as u64) >> 2)
+                | 1
+                | (u64::from(permissions.read) << 1)
+                | (u64::from(permissions.write) << 2)
+                | (u64::from(permissions.execute) << 3)
+                | (u64::from(permissions.user) << 4)
+                | (1 << 6)
+                | (u64::from(permissions.write) << 7)
+                | (u64::from(permissions.device) << 8))
+        } else {
+            // Hardware ELO layout. Directory bit 7 is our 2 MiB leaf marker;
+            // software refill strips it before publishing a hardware TLB entry.
+            Ok(address.0 as u64
+                | 1
+                | (u64::from(permissions.write) << 1)
+                | (if permissions.user { 3 << 2 } else { 0 })
+                | (if permissions.device { 0 } else { 1 << 4 })
+                | (if level == 1 { 0x80 } else { 0 })
+                | (u64::from(!permissions.read) << 61)
+                | (u64::from(!permissions.execute) << 62))
+        }
+    }
+    fn permissions(self, entry: u64) -> Permissions {
+        if self == Self::Sv39 {
+            Permissions {
+                read: entry & 2 != 0,
+                write: entry & 4 != 0,
+                execute: entry & 8 != 0,
+                user: entry & 16 != 0,
+                device: entry & 256 != 0,
+            }
+        } else {
+            Permissions {
+                read: entry & (1 << 61) == 0,
+                write: entry & 2 != 0,
+                execute: entry & (1 << 62) == 0,
+                user: entry & 12 == 12,
+                device: entry & 0x30 == 0,
+            }
+        }
+    }
+}
+
+impl PageTables {
+    pub fn new(format: Format, store: &mut impl TableStore) -> Result<Self, PageError> {
+        let low = store.allocate_table()?;
+        format.check_physical(low, PAGE_SIZE)?;
+        let high = if format == Format::LoongArch48 {
+            store.allocate_table()?
+        } else {
+            low
+        };
+        format.check_physical(high, PAGE_SIZE)?;
+        Ok(Self {
+            format,
+            roots: [low, high],
+        })
+    }
+    pub fn roots(&self) -> [PhysAddr; 2] {
+        self.roots
+    }
+
+    pub fn format(&self) -> Format {
+        self.format
+    }
+    fn root(&self, address: VirtAddr) -> Result<PhysAddr, PageError> {
+        if !self.format.canonical(address) {
+            return Err(PageError::InvalidAddress);
+        }
+        let high = self.format == Format::LoongArch48 && address.0 & (1 << 47) != 0;
+        Ok(self.roots[usize::from(high)])
+    }
+    pub fn map(
+        &mut self,
+        store: &mut impl TableStore,
+        address: VirtAddr,
+        physical: PhysAddr,
+        size: usize,
+        permissions: Permissions,
+    ) -> Result<(), PageError> {
+        let target = match size {
+            PAGE_SIZE => 0,
+            BLOCK_SIZE => 1,
+            _ => return Err(PageError::InvalidAddress),
+        };
+        if address.0 % size != 0
+            || address
+                .0
+                .checked_add(size - 1)
+                .is_none_or(|end| !self.format.canonical(VirtAddr(end)))
+        {
+            return Err(PageError::InvalidAddress);
+        }
+        let encoded = self.format.encode(physical, target, permissions)?;
+        let mut table = self.root(address)?;
+        for level in (target + 1..self.format.levels()).rev() {
+            let index = (address.0 >> (12 + 9 * level)) & 511;
+            let mut entry = store.read(table, index)?;
+            if entry & 1 == 0 {
+                entry = self.format.pointer(store.allocate_table()?)?;
+                store.write(table, index, entry)?;
+            } else if self.format.leaf(entry, level) {
+                return Err(PageError::HugeConflict);
+            }
+            table = self.format.physical(entry);
+        }
+        let index = (address.0 >> (12 + 9 * target)) & 511;
+        if store.read(table, index)? & 1 != 0 {
+            return Err(PageError::AlreadyMapped);
+        }
+        store.write(table, index, encoded)
+    }
+    fn find(
+        &self,
+        store: &impl TableStore,
+        address: VirtAddr,
+    ) -> Result<(PhysAddr, usize, usize, u64), PageError> {
+        let mut table = self.root(address)?;
+        for level in (0..self.format.levels()).rev() {
+            let index = (address.0 >> (12 + 9 * level)) & 511;
+            let entry = store.read(table, index)?;
+            if entry & 1 == 0 {
+                return Err(PageError::NotMapped);
+            }
+            if self.format.leaf(entry, level) {
+                if level > 1 {
+                    return Err(PageError::InvalidTable);
+                }
+                return Ok((table, index, level, entry));
+            }
+            table = self.format.physical(entry);
+        }
+        Err(PageError::InvalidTable)
+    }
+    pub fn translate(
+        &self,
+        store: &impl TableStore,
+        address: VirtAddr,
+    ) -> Result<Mapping, PageError> {
+        let (_, _, level, entry) = self.find(store, address)?;
+        let size = 1 << (12 + 9 * level);
+        Ok(Mapping {
+            physical: PhysAddr(self.format.physical(entry).0 + address.0 % size),
+            size,
+            permissions: self.format.permissions(entry),
+        })
+    }
+    /// Replace one existing 4 KiB leaf. Caller owns local/remote TLB invalidation.
+    pub fn remap_page(
+        &mut self,
+        store: &mut impl TableStore,
+        address: VirtAddr,
+        physical: PhysAddr,
+        permissions: Permissions,
+    ) -> Result<Mapping, PageError> {
+        if address.0 % PAGE_SIZE != 0 {
+            return Err(PageError::InvalidAddress);
+        }
+        let (table, index, level, _) = self.find(store, address)?;
+        if level != 0 {
+            return Err(PageError::HugeConflict);
+        }
+        let old = self.translate(store, address)?;
+        store.write(
+            table,
+            index,
+            self.format.encode(physical, level, permissions)?,
+        )?;
+        Ok(old)
+    }
+    /// Remove one leaf. Empty intermediate tables remain allocated and owned.
+    pub fn unmap(
+        &mut self,
+        store: &mut impl TableStore,
+        address: VirtAddr,
+    ) -> Result<Mapping, PageError> {
+        let (table, index, level, _) = self.find(store, address)?;
+        let size = 1 << (12 + 9 * level);
+        if address.0 % size != 0 {
+            return Err(PageError::InvalidAddress);
+        }
+        let old = self.translate(store, address)?;
+        store.write(table, index, 0)?;
+        Ok(old)
+    }
+    /// Copy every leaf mapping of `source` into this tree.
+    ///
+    /// The copy shares the source's physical data frames and their permission
+    /// bits, so a second address space gets an identical kernel half without
+    /// duplicating frame ownership. Only the table pages are newly allocated
+    /// from `store`, and this tree owns them.
+    pub fn copy_leaves(
+        &mut self,
+        store: &mut impl TableStore,
+        source: &PageTables,
+        source_store: &impl TableStore,
+    ) -> Result<(), PageError> {
+        if source.format != self.format {
+            return Err(PageError::InvalidAddress);
+        }
+        let slots = if self.format == Format::LoongArch48 {
+            2
+        } else {
+            1
+        };
+        for slot in 0..slots {
+            // The second LoongArch root covers the high half of the window.
+            let base = if slot == 1 { 1usize << 47 } else { 0 };
+            self.copy_level(
+                store,
+                source,
+                source_store,
+                source.roots[slot],
+                self.format.levels() - 1,
+                base,
+            )?;
+        }
+        Ok(())
+    }
+    fn copy_level(
+        &mut self,
+        store: &mut impl TableStore,
+        source: &PageTables,
+        source_store: &impl TableStore,
+        source_table: PhysAddr,
+        level: usize,
+        base: usize,
+    ) -> Result<(), PageError> {
+        let span = 1usize << (12 + 9 * level);
+        for index in 0..512 {
+            let entry = source_store.read(source_table, index)?;
+            if entry & 1 == 0 {
+                continue;
+            }
+            let address = base + index * span;
+            if source.format.leaf(entry, level) {
+                let size = 1usize << (12 + 9 * level);
+                let canonical = self.format.canonicalize(address);
+                self.map(
+                    &mut *store,
+                    VirtAddr(canonical),
+                    source.format.physical(entry),
+                    size,
+                    source.format.permissions(entry),
+                )?;
+            } else {
+                if level == 0 {
+                    return Err(PageError::InvalidTable);
+                }
+                let child = source.format.physical(entry);
+                self.copy_level(store, source, source_store, child, level - 1, address)?;
+            }
+        }
+        Ok(())
+    }
+}

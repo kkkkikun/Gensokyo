@@ -1,5 +1,77 @@
 # 验证与调试记录
 
+## 2026-11-22：独立交付产物验证
+
+为排除普通工作树构建掩盖交付缺件，新增candidate-check。run.2157cea8仅过滤构建通过，外部runtime绝对路径重复前缀PWD导致原盘打开失败，QEMU未运行。修复路径解析后run.852d55fd原盘复现两组各19/32真通过；独立ELF加载段与普通构建并不相同，不能借用旧LA启动证据，最终门追加同产物双启动。见候选阶段。
+
+## 2026-11-22：登记探针时序修正
+
+run.f133a717线程探针在other-task query退出99。实际unknown0、资源平衡；审查发现deferred系统调用也会切换任务，子进程尚未登记时父查询空head是合法结果。改为父子使用真实robust head查询与ack握手，不修改调度器。run.3de1dbff验证通过，原失败保留；234门、原盘两组19真实支持见线程阶段。另核对Linux独占mm不会无条件写clear_child_tid，避免为启动登记伪造共享线程支持。
+
+## 2026-11-20：私有VM所有权与影子页表事务
+
+针对原盘TLS所需mmap，Codex先检查原heap/页表/fork，选择私有候选页表而非原地多leaf提交：候选失败释放新表/frame，成功才交换root；PROT_NONE/EOF保留拥有记录。泛化保护/解除映射与heap/fork权限状态同步，kernel叶永不替换，Memory事件在kernel-root边界处理，六参数增长边界明确至352B。
+
+run.80854287/56e0cff2…的227宿主/Clippy、原user/nested及新增内核VM断言通过，覆盖data/table/read注入失败回滚与旧root/字节保留；不是整机真实OOM。run.01fe3129/937c2a7f…真实用户probe通过无访问/只读/解除映射fault、固定/NOREPLACE/洞/父子、文件私有/EOF SIGBUS、动态RX执行和整体回收。随后核对Linux语义，补上零页空范围munmap可noop/mprotect无映射报错，同时保持mmap零页禁止；最终相关回归见design/vm.md，不用原probe替代该边界新验收。
+
+## 2026-11-20：PIE/解释器后两层真实启动失败
+
+新增显式ELF角色/bias/phdr校验、真正PT_INTERP映射、64KiB栈/auxv和可配置只读目录绑定；227宿主与独立PIC解释器→main/缺失文件回滚通过。清点脚本run.0f7cd177因新run未建logs失败，修正后run.f0cf6225确认真实137216B普通解释器；未改ELF/原盘。
+
+原盘run.5fbf005d首次66均进入解释器但Exited127，unknown66/94遮住错误。实现真实writev和单线程exit_group，向量边界/前缀/原进程/元数据回归及源夹具19/32保持；run.4ca121cc真实显示FATAL:kernel too old且unknown0，不能把unknown0当通过。原资产libc明确为UbuntuGLIBC2.35；对应源码把uname.release当Linux版本，RV LP64基线4.15，旧0.1.0包版本语义不适合该字段。改为明确的RV/Linux目标4.15.0-gensokyo-abi+实际包版本，sysname/version仍自有身份，不宣称宿主Linux或完整支持。
+
+run.4d6ceec2版本检查后出现cannot allocate TLS data structures for initial thread，unknown48/222，仍66 Exited127、资源全部平衡。下一缺口是实际匿名mmap/VMA，不删interp/改程序或返回虚假地址绕过；详见design/elf-runtime.md。原日志与否定结论按快照保留，未暂存提交。
+
+## 2026-11-20：stat真实字段与夹具时间失败
+
+Codex接入真实metadata和dirent字节ABI：UID/GID高位、nlink、512B分配扇区、extra_isize/epoch/ns及stat padding分别核对Linux v6.12，目录按记录推进共享cookie，跨页错误保留成功前缀。共有sizehelper纠正普通目录不应无条件合并保留高字。run.c8e59f0a先220宿主/Clippy通过，但probe真实返回99，原串口显示timestamp断言失败；直接读debugfs命令发现mtime @-1被工具拒绝、返回码仍0。未改内核或放松期望，改合法正数位型再清epoch，并在QEMU前核验原始盘字段。原失败保留，实际后续验收见design/file-metadata.md。
+
+## 2026-11-20：孤儿预算证据复审与FD前置
+
+Codex在接入FD时发现旧process-loop的调度顺序与先前解释不符：fork后子先运行，立即spin使父没有机会执行exit。旧日志仍支持族超时/回收，却不能支持“父已退出后的孤儿超时”。探针改子先yield，父退出后检查实际getppid0并输出明确标记，再spin；完整run.b271479c process-check通过新标记/单arm/超时/资源与其后进程probe，纠正解释而非覆盖旧日志。文档不把先前错误证明保留为当前结论。
+
+同阶段write等改为kernel-root File事件，4次write也真正经过整数续点，所以resume探针次数从2改6；仍要求原64槽/PC/SP0及纯载荷逐项成立，不为省事删除这些断言。FD池/父子共享偏移的源码实现尚须真实磁盘探针与更新基线验收，不能从compile或unit结果宣称文件syscall已全部可用。
+
+## 2026-11-19：真实进程及 wait 错误顺序
+
+单 PID 分配不能支持 fork/clone/wait。Codex 将 Space/拥有型 Context/执行状态放进同一有界族，复制在非活动父空间上完成，Zombie 退出与身份释放分开。首轮 run.86e3ec63/5948a7da…的212宿主、六进程原checker和core六项、内存隔离/63 Zombie/孤儿/配额回滚及user/nested通过，完整命令和证据见design/process.md。
+
+设计过程中最初建议 EFAULT 时保留僵尸供重试；直接读 Linux v6.12 kernel/exit.c 发现 do_wait 先 release_task，kernel_wait4 后 put_user，故旧假设错误。实现改为消费后写回，探针要求第一次 -EFAULT、第二次 -ECHILD。没有复制 Linux 实现或引入依赖。
+
+加强轮 run.f8fe198d 在子 fault 探针失败：地址0x3ffff000实际上正是顶端栈页，不是未映射页；反汇编确实执行该地址的store，子随后exit99，父断言拒绝。族超时/同机下一ELF及资源回收在该轮已观察到，但整轮task1，不能声称强化验证通过。修为当前映射/heap/stack以外0x20000000后，最终run.c85d58a8/2026a93f…完整process-check通过，包括真实fault waitstatus11/父继续、族超时回收后下一ELF、64槽恢复及两组官方6+6；原串口及失败保留。此问题在探针地址选择，不把虚假故障预期变成内核修复。
+
+## 2026-11-19：恢复现场与临时运输
+
+暂停快照混入终止类型导致LoadOutcome大枚举Clippy101，拆终止UserEnd与拥有型UserEvent；GNU as对li符号差拒绝，改长度常量并assert。持续yield实际在syscall边界到期，初版checker错误要求IRQ而拒绝；改核对原deadline/单次arm/实际到期后通过，不把checker错误当内核失败。最终64槽/SP0、载荷透明、预算及回收、核心六例/用户/nested有实际日志；没有fork声明。WSL命令失败，native临时通道保护/清除私钥副本；原format6a快照因ProviderPath提取失败，通过同run只读取回，未重发。来源、SHA、命令及限制见design/user-context.md与native-transport.md。
+
+## 2026-11-19：稀疏文件与逻辑块回卷
+
+clone原ELF的合法洞不是坏盘，旧read_extents把所有逻辑间隙拒绝，连魔数也无法读。Codex仅对普通文件返回显式None洞并零读，目录仍密集覆盖；完整元数据先校验，I/O和unwritten/deep等不伪装零。首版u64末端边界容许2^32，核对Linux v6.12原实现后改u32 checked_add并测试MAX+1。最终run.d1FzXeBv与run.mn9sHEkL同c1fcea16…：211项、13568字节真实稀疏三方相等/盘不变、32项全部进入U；clone原checker仍失败，220/260真实ENOSYS。前后证据、未测范围、来源和提交草案见design/ext4-ro.md。
+
+## 2026-11-19：默认入口、部分基线与弱断言
+
+默认make all改contest，配置目录不再全盘执行ELF；原组协议、目录外spin跳过、无/空盘及带网络RTC/可写副本（摘要不变）通过，LA明确未实现用户/PCI。run.nVMEMi8V、过滤构建run.iszGwRoD和32项run.WbftVwk3同511dae58…，详见design/boot-plan.md。
+
+完整basic首次收集run.pwfYKUas因假定33个ELF全进入执行而assert：clone实际被FS拒绝。修正收集器保留not_run，再以同源码重新运行，32项均有状态。clone文件logical block2为合法洞（debugfs只读stat），不是缺构建；后续应实现零读取而非改测例盘掩盖。exit原checker2/2却缺clone/wait语义，诊断显示两次真实ENOSYS；独立unsupported状态保留，不增加实现通过数。mmap用户以-38为地址引发真实fault，内核继续并回收。其余失败和别名/END适配见basic-baseline.md；没有为方便把全部exit0当通过。
+
+## 2026-11-19：用户运行预算与S态轮询边界
+
+只让timer打断U无法终止在关SIE的nanosleep60秒；Codex保持S态借用/锁不可抢占，新增合作检测，先返回dispatch释放独占借用，再由trap边界终止。run.VabeWYr6/71fd8531…实际两个code5中断（含用户SP0可信帧）、一个syscall边界超时，随后六例全过，页/堆/live逐项恢复。旧入口及完整用户/nested定向回归另列，未跑全smoke/LTP。机制、SHA/命令/未测分支见design/watchdog.md；没有用跨Rust栈跳转或虚假exit0兜底。
+
+## 2026-11-19：隐藏过滤构建的真实否定结论
+
+run.eppELgFq仅恢复.cargo-checksum.json仍被Cargo拒绝：原清单登记的virtio-drivers/.github/workflows/main.yml缺失，make101。Codex没有删条目绕过；原哈希备份/恢复22项元数据及11清单，最终run.OgP6kmos/98070c2c…空target过滤源树生成feature/默认双ELF、16项Python契约通过，详见delivery-build.md。构建成功不当作默认测试盘执行或平台成绩。
+
+## 2026-11-19：同机串行程序与证据取回失败
+
+通用扫描/共享装载器经201项、同次QEMU拒绝坏ELF/真实cause2后继续六例、逐项页/堆/live及原checker验证；原/init/initrd保持，详见design/disk-suite.md。首轮run.CaIKuMKU的mktemp目录容器root持有0700，rsync报23，外层原脚本来不及写run.txt；保留服务器证据，不填造成功元数据。新建目录设0755，仅作用于本次证据目录；remote.sh无论取回是否失败都写单独Task/Evidence fetch和整体状态。run.rMBZALQE完整取回成功，run.mm7aUl65兼容成功。新验证没有重跑完整smoke或LTP。
+
+## 2026-11-19：追回磁盘局部证据与直接实现测试循环
+
+原AgentHub取结果任务uncertain后保持暂停。用户允许Codex不依赖MiniMax实现。Codex只读检查原run.m77lRchC，无对应运行容器；取回日志停在完整smoke中途，外层退出码未知。df30da0b…归档与当前62个内核/适配文件一致；重新调用六份磁盘串口的原checker均通过，身份/帧/关机证据与盘/dump摘要对应。接受局部执行，保留完整回归与默认产物恢复未完成，详见submission-readiness.md。
+
+新增运行器先经11项契约测试、core六例实跑，再用getppid/write证明失败后继续。getppid原checker失败，write通过，批次退出1；不是修复getppid。远端超时选项初版只接受带小数的默认输出而提前退出，改成规范浮点输出并严格限制字符；0.001秒显式超时已实际传到服务器并记timeout，未冒称通过。首次只读盘点命令用head配合pipefail造成提前退出，改为不提前截断上游的sed后完成证据取回；没有据该失败判断后台状态。日志/快照和边界见testing-cycle.md。
+
 各条目中的“当前”“未提交”等描述指记录时的状态；后续提交关联以末尾整理记录和 documentation.md 阶段索引为准。
 
 ## 2026-11-11：最小双架构启动
@@ -99,3 +171,156 @@
 - `d10898a`：启动内存与物理页；被测 tree 为 `c8cdd096a07573f263777460f029f640b34ff7f4`。独立导出执行，QEMU `run.q7fwZy9V` 二十八项与 ELF 检查通过，`run.OUvo2AD2` 十二项宿主测试、格式/双架构默认特性 Clippy 通过。
 
 两笔提交后的实际 Git tree 均与对应被测 tree 一致，确认第一笔不依赖内存代码、第二笔不依赖新的证据采集脚本。测试输出和产物保留在远端源码快照及本地 `.git/review-trees/<tree>/logs/remote/`。工作流提交另行记录采集脚本与规范；不把暂存树复核当成新内核功能。
+
+## 2026-11-12：内核分页与真实访存异常
+
+用户授权进入下一实现阶段；基线为 `7b6965e685ae82610d2d90b811eae867a2f3da74`，以下均为 dirty=true 的未提交工作区实验，不以基线冒充被测源码。实现原生 Sv39 / LA48 页表格式、内核恒等映射与分段权限、栈 guard、TLB 刷新、低/高别名及故障探针。设计与限制见 design/paging.md。
+
+早期 `run.nWOqr0vY` 编译失败：库的页表算法与二进制集成曾使用同名源文件，导致模块入口错误；拆为 `mm/paging.rs` 与二进制 `paging.rs`，保留 library 重导出后修正。`run.EjXkF9SA` 随后完成 RV 真实分页启动与低地址别名检查。
+
+`run.Qxdd2g83`：RV 启动通过，LA 编译器不接受内联汇编的固定寄存器别名 `out("t0")`。改为编译器分配的输出暂存寄存器，并在指令模板中引用操作数，避免硬编码未被编译器接受的别名；CSR 输入继续使用 inout 表达写入会破坏原寄存器。`run.vcpzmAKa` 原二十八项回归随后全部通过，LA CRMD=0x10、全部 DMW=0 且有实际重填。
+
+宿主与静态检查 `run.mfeAQlOv`：新增页表测试后十七项宿主测试通过，Clippy 拒绝权限校验中的冗余布尔表达式。将三项权限约束分成独立拒绝分支，保留 W+X/无 R 的 W/设备限制的可读性。`run.UwhPS4e9` 十七项宿主测试、格式与双架构默认特性 Clippy（`-D warnings`）通过；该快照已包含高地址别名自检，尚未加入后续 NX 已知故障脚本与文档。
+
+### LA NX 失败与诊断
+
+`run.ZJkkj790`：两架构真实缺页和写保护探针通过，RV NX 也通过；LA release NX 输出目标 `0x1000000000` 后停住，15 秒 SIGTERM 有提示但未退出。只读查看该任务与专属容器确认 QEMU 仍运行，经容器内 SIGKILL 停止该任务进程，没有终止其他服务器任务。
+
+在同一源码快照/固定镜像上补充有界时间的 `-d int` 诊断，观察连续重复：
+
+```text
+loongarch_cpu_do_interrupt enter: pc 0000001000000000 ERA 0000000000000000 ... exception: 6 (Page Not Executable exception)
+```
+
+异常已由模拟器识别，但没有进入内核 EENTRY，没有 ERA 更新或内核 TRAP 报告。核对 QEMU v10.0.2 cpu.c：PNX 仍保留 update_badinstr=true，在保存 ERA/切换 PC 前通过 cpu_ldl_code 读取故障指令；对 NX 地址再次触发 PNX。源码与反复相同 PC/ERA 的 trace 一致，根因判断指向模拟器递归取指。没有通过清掉 NX、软件构造异常码或更换比赛镜像绕过验证。
+
+首次额外诊断虽然有 2 秒超时与追加 SIGKILL，但未限制 trace 文件大小，产生约 512 MiB 的重复日志；该原始诊断保留在远端失败快照 `logs/la-nx-int.log`。之后所有 smoke 超时增加 kill-after，LA NX 单独限制 trace 为 256 KiB、关闭 core dump。后续以小体积 trace 与 `.paging.json` 留存证据，避免反复产生无限日志。普通 SIGTERM 不足以兜住该故障的假设已被否定。
+
+### 最终功能验证
+
+命令为 `bash scripts/remote.sh smoke`，快照 `run.wsWidoIL`，源码归档 SHA256：`b5ef897ee61dd7f9bcac6880b69432d71459102a26c151efb8af909ac476fe74`。固定镜像与 nightly-2025-05-20 不变，QEMU 单核；本地证据在 `logs/remote/run.wsWidoIL/`，远端仍保留源码归档。
+
+- 四十四项 QEMU 场景：四十二项通过，两项 LA NX（release/debug）明确为 XFAIL，不计通过；原二十八项回归均通过。
+- 新增十六项：两架构 × 两 profile × 缺页/代码写保护/只读数据写保护/NX。十四项实际进入内核并通过精确 PC、故障地址与异常码检查；LA NX 的两项仅证明取指被模拟器拒绝且重复 PNX，内核报告路径未验证。
+- RV 缺页/写保护/NX 的 scause 分别为 13/15/12；LA 缺页为 PIL=1，写保护为 PME=4。未以内核探针识别或伪造返回通过。
+- 正常启动读写真实低/高虚拟别名，覆盖 LA PGDL/PGDH 两个根；remap 后核对新物理帧值，unmap/失效后才回收数据帧。1 GiB release 示例 RV 9 个表页、LA 14 个表页；空中间表仍保留，数量不是固定要求。
+- 正常/压力 RAM 为 512 MiB、1 GiB、2 GiB；LA initrd 仍单独为 4 GiB。分页后 UART、关机、DTB/EFI 信息和帧位图访问未破坏原检查。
+- 两个正常 release ELF 的机器类型、整数 ABI、入口与 LOAD 段检查通过；结束时恢复正常 ELF。每个已知故障有有界 trace 和 XFAIL 摘要。
+
+静态检查快照 `run.UwhPS4e9` 的源码归档 SHA256 为 `d9ae1b9721541401a65479162a4a93ab15121629b76dd19b4ea7a7eec699dccd`。它与最终 smoke 的内核逻辑相同；后者新增已知故障诊断和强制超时脚本。上述实验之后补充设计/过程文档与说明性注释，不宣称两个源码归档相同。
+
+尚未验证：用户态、真机、SMP、LA 内核 PNX 报告、高地址内核运行、地址空间销毁/失败完整回收、普通异常返回和比赛测例。本阶段未暂存、未提交、未推送。
+
+## 2026-11-13：完成帧所有权与固定内核堆
+
+延续用户“继续下一步”的实现授权，完成前一日中断后保留的代码。仍基于 `7b6965e685ae82610d2d90b811eae867a2f3da74` 的 dirty=true 工作区，包含尚未提交的分页实现；没有拆造已提交历史。新增连续页分配、FramePool/OwnedFrames、可合并的 arena 空闲链表和 GlobalAlloc，设计/入口/unsafe 不变量见 design/heap.md。高地址内核迁移单列为后续阶段，没有在本次宣称完成。
+
+初步静态快照 `run.vIgDX5aZ`：中断前代码通过 21 项宿主测试、格式和两个默认特性裸机目标 Clippy。`run.iySeUKs7` 在原 44 场景中 42 项通过、2 项 LA NX 为原已知失败，实际已执行堆自检，但当时尚无独立堆日志检查和不可失败 OOM 场景，不能将它记作最终覆盖。
+
+补充连续页跨空洞/碎片/非法请求失败不改变状态，以及同时句柄、提前错误返回的 Drop 回收；增加两架构 release/debug 的真实 4 MiB Vec 请求。调整全局堆的状态/初始化错误检查，让可能的错误格式化在释放锁后发生，避免持锁递归分配风险。
+
+`run.cHTkWvFC`：新增 OOM 特性构建失败 E0308。原因是入口 `rust_main -> !` 通过 cfg 去掉了正常关机尾分支，但 OOM 辅助函数的签名为 `()`（内部 cfg! 分支会 panic），类型检查不会把它当成无返回函数。修复为保留该构建的正常尾分支，OOM 探针若意外完成仍主动 panic；没有把函数类型推断误记成内存分配器损坏。
+
+最终运行命令 `bash scripts/remote.sh smoke`，快照 `run.454Ja8SX`：
+
+- 48 个 QEMU 场景中 46 项通过、2 项原有 LA NX 已知失败 XFAIL；四项新增 OOM（两架构 × release/debug）实际通过。
+- 正常启动执行真实 Box/Vec、扩容、对齐、alloc_zeroed 与 try_reserve 错误检查，释放后 free=2097152、live=0、largest=2097152。每次物理 pool 仅为固定 arena 持续占用 512 帧，单次对象释放不会释放这 512 帧。
+- OOM 日志先通过正常堆自检，再输出 `heap probe kind=oom`，真实 handler 报告 `kernel allocation failed: size=4194304 align=1`；只有一次 panic，没有普通异常、启动成功或“探针意外返回”。
+- 独立脚本核对 arena 在同一个 USABLE 区间内、4 KiB 对齐、后备页数量和物理空闲差额，与分页后统计连续一致；生成 `.heap.json`。它不声称独立证明了每一步堆内部状态，内部数据与复用由实际自检和宿主测试覆盖。
+- 原 RAM 512 MiB/1 GiB/2 GiB、initrd（LA 单独 4 GiB）、压力、异常与正常 debug/release 路径保持回归；两个正常 ELF 的 ABI/入口/LOAD 段检查通过，最终恢复正常 release 产物。
+
+该 smoke 源码归档 SHA256：`1f6f5328be9cd7b05d6b6c692cd90e22f70128e18df402f68aa7d429508a10f3`。完整输出/日志/ELF/摘要在本地 `logs/remote/run.454Ja8SX/`；远端保留原源码快照与归档。镜像 digest、nightly-2025-05-20、QEMU 10.0.2、单核配置不变。
+
+静态命令 `bash scripts/remote.sh check`，快照 `run.lQbJjrqj`：24 项宿主测试、rustfmt、默认特性双架构 Clippy（`-D warnings`）通过。SHA256：`c3003a173b5c3cab32de9b6d5698d60503f31ce32eb755739a9758a28cf0a762`。该快照早于上述 OOM 入口 cfg 修复；正常默认构建逻辑和全部分配器算法相同，特性修复由最终双架构 release/debug QEMU 实际编译运行验证。没有声称执行全部特性 Clippy。镜像旧 Cargo 配置弃用提示仍存在，没有修改镜像。
+
+最终实验后补充本文、设计、索引、来源和 AI 记录，未用实验后的文档修改冒充已运行的源码归档。尚未实现堆扩容/页回收、共享页引用计数、IRQ-safe/SMP 同步、高地址内核运行、用户程序或普通异常返回；LA NX 内核报告仍未验证。本阶段未暂存、未提交、未推送。
+## 2026-11-13：委派基线报告的交叉审查与纠正
+
+MiniMax 在服务器复现 `run.8aywyNtX`（check）与 `run.AL5ryz9Y`（smoke），上传摘要均为 `7e22e3de5d91963e7b8e7f7df9d72646734daaf49d6b4fff3d587659442c6582`，基于 `7b6965e` 的未提交工作区。Codex 指挥方直接阅读取回的 `run.txt`、`task.log` 及相关源码/脚本：日志支持 24 项宿主测试、默认特性双架构 Clippy、46 项 QEMU 通过和 2 项 LA NX XFAIL；没有运行比赛测例，Codex 没有重新执行上述服务器任务。
+
+初稿有两个推断需要纠正，保留其来由而不据此制造代码修复：
+
+- 初稿由旧 `run.ZJkkj790` NX 超时失败与本次 XFAIL 推断“当前判定不稳定”。旧源码摘要为 `fc40c013…`，与本次不同，且本文件此前已记录超时后进程仍运行、随后增加有界 trace/处理的过程。跨版本的结果差异不是当前判定不稳定的证据；旧脚本逐字节差异没有在本次审查中核对。当前 NX 报告路径仍未验证，XFAIL 不计通过。
+- 初稿把相同摘要的 `run.lQbJjrqj` check 成功与 `run.cHTkWvFC` smoke 编译失败称为矛盾。实际 Makefile 的 check 不编译 OOM 特性；失败日志和本文件已有记录对应 OOM 条件编译的 E0308。归档摘要只标识上传字节，验证还必须记录任务、feature/profile 和环境，不能由默认特性成功推断所有特性成功。
+
+同步纠正了阶段文档中“容器没有主机目录挂载”的表述：remote.sh 实际挂载服务器独立快照 `/work` 与共享缓存 `/target`。本次只修正文档，没有修改内核/脚本，也没有为文档变更重复执行内核回归。完整审查范围与后续受限 RV 用户态方案见 `stages/2026-11-13-baseline-audit.md`。
+
+## 2026-11-13：用户态机制首轮超时与任务缩小
+
+任务 `b15283cc-20a4-5db4-a924-5487bbbde766` 达到 900.5 秒单轮上限，监督器确认进程停止（`timeout`、`verified_stopped=true`、退出码 -9）；不是实现通过。Codex 直接检查遗留源码，发现接口尚未接齐、static mut/独占引用边界、汇编立即数、S/U 栈交换、上下文初始化及探针参数等需要修正；没有取回的新服务器结果支持用户态通过。详细范围与源码入口见 [用户态进行中记录](stages/2026-11-13-user-mode.md)。
+
+为避免重复超时，保留已有修改，把下一任务缩小为编译和陷入入口收敛，服务器默认路径及代表性致命陷入验证；完整用户保护/回收探针留作随后独立验收。不回放原整阶段任务，不用旧基线绿色结果冒充新增实现已经验证。
+
+## 2026-11-14：编译收敛结果审查后仍拒绝用户态阶段验收
+
+Codex 直接阅读 `run.KYuqc7zI` 的运行元数据/任务日志与现行源码。快照摘要 `8fde5af06d4f2fa2c84775340a3f65e04c0d83544bf4e2bca53d1f084beb7493`，dirty，固定镜像；日志支持 check、默认启动/构建、RV 特性构建与 release 六个用户探针通过。完整 smoke 未执行，不是官方测例通过。
+
+复审发现恒定 sscratch 栈顶导致嵌套 S 陷入覆盖外层帧，以及活动地址空间闭包仍有伪造内部静态生命周期/可重入独占借用问题；这些未由现有六场景覆盖。任务 `90f440c1-2bf6-54a9-a4e6-535d5c9bb45a` 聚焦修正并补充定向验证。原阶段继续保持“未验收”，不把编译和常见路径成功扩大为架构安全已经证实。详见用户态阶段记录的接续审查部分。
+
+修正后报告正常返回，Codex 直接核对 S/U 栈分流、内核 gp/tp 续点恢复和局部 unsafe 派发。`run.yXoo561r` 完整 smoke 通过标准 46/2 与新 user/nested 项；但执行器随后修正 gp/tp 的上下文取址，最终 `run.k1ee1ARj` 只做 focused，不能把先前完整回归移记到最终快照。后续任务收口最终源码验证、嵌套帧区间和多轮回收证据；快照摘要与范围见阶段记录。首次 MCP 事件等待已实际接收到此修正报告，旧定时接续保持暂停。
+
+验证收口任务随后也超时（900.3 秒，监督器确认停止，退出 -9）。主指挥检查到新增探针/检查器已写入，但没有对应新服务器日志，继续按未验证处理。后续任务严格限制为立即验证已有代码，遇到首个失败交回证据，不再扩展测试框架。等待工具正常传回失败事件，与执行器任务超时是两件事；未恢复定时轮询。
+
+随后真实运行暴露并修正三个探针问题：`run.rkLTg4fb` 的 `li sp, zero` 内联汇编错误；`run.QifpO5lk` 的 GPR 检查被分发用 t0 污染（真实退出 117），以及检查器把 NX 故障 PC 错限在来源代码页。分发改为仅消耗有意入口参数 a0，SP 设零使用合法指令，NX PC 按真实取指目标校验；没有降低保护或伪造退出结果。
+
+最终 `run.pcMXh1Nk`（check/probe）和 `run.bjCd1kpv`（完整 smoke）同摘要 `8f4f4afa31a6a8827f94676e0c379259a629206138ed1cd692927386df8403a5`、dirty，状态均 0：24 项宿主/默认双架构 Clippy、标准 46/2、新 RV 三轮六场景/两定向项（debug/release）和 nested 检查通过。Codex 直接核对日志/JSON/源码后接受受限机制阶段。详细帧区间、回收计数和范围见阶段记录与 design/user-mode.md；仍没有官方测例结果。
+
+## 2026-11-14：官方 ELF 产物纠正源码推断
+
+`run.Yb8l4YSD`（dirty 源码归档 `ba8cac7f…`）在固定镜像按上游规则构建 write，真实产物为 ET_DYN/解释器/动态段，而非此前推断的静态 ET_EXEC。增加静态非 PIE 选项后成为 ET_EXEC，但 LOAD 仍从 VA 0 起且 RWE。验证器如实拒绝，两次构建成功不等于内核能运行；45 项宿主测试通过也只覆盖解析策略。
+
+Codex 直接核对真实日志、源码和上游脚本，拒绝“无重定位就可忽略解释器”的建议。下一步采用明确记录的静态非 PIE/关闭 build-id 构建适配，按实际产物确定窗口；内核 W^X 与用户 ELF 兼容策略分开，PT_LOAD 决定装载，不靠 section 或测例名称例外。完整快照、摘要和限制见 [ELF 接入阶段](stages/2026-11-14-elf.md)。尚未运行官方 ELF。
+
+装载实现轮 CLI 正常进程退出但状态失败（退出码 4，监督器确认停止，556.8 秒），没有成功业务结果。`run.u2ZAsfCK` 只证明 C 产物构建成功：摘要 `eb510ba1…`、ET_EXEC、无解释器，LOAD 已位于 0x1000；不证明装载或运行。Codex 检查遗留加载/判分代码后，指出 drop 前回收计数、段权限、initrd RAM 范围和检查器 API 等直接缺口，缩小为执行已有路径与首个结果回报。未宣称官方测例通过，失败/证据留存。
+
+`run.cExhXQTQ` 首次取得真实官方 write 的 initrd→U态→exit0→原 checker 2/2 通过，dirty 源码归档 `4ffab8fc…`；主指挥直接检查原串口/脚本/上游checker，确认输出非内核伪造、drop 后自由帧恢复。复审同时发现通用栈字符串越界/未对齐终止写和段页末取整问题，因此仅认可这次固定输入的执行证据，装载阶段继续修正后再验收。没有拿单例成功代替代码安全审查。
+
+`run.vIsdtObj` 修复后单快照通过官方/完整回归和 55 项宿主测试；但新 StartupLayout 返回绝对 VA，调用方误当偏移再加基址，导致 argv[0] 错误。Codex 直接审查发现，不能由不读取 argv 的 write 用例通过推断初始栈正确。下一最小任务修该一处语义并读回实际写入用户页的内容，再冻结快照回归；没有降低原测例断言。
+
+最终 `run.YAr1ptH0`（dirty归档 `230534ee86cafa99a742cc88a1868967e6664198b1f9b70f9a29ad6108d06043`）修正 argv 地址，并在进入 U 前经 copy_from_user 读回四 word 和名字/NUL。Codex 直接核对源码与该次日志后接受最小官方 write 里程碑：退出0，原checker两项断言通过，回收261045→261045；55项宿主与完整46通过/2XFAIL及新探针通过，默认ELF恢复。其余basic未运行，完整初始栈消费、动态加载和平台成绩未验证。最终命令、构建适配和源码/产物摘要见ELF阶段记录，不以已有commit冒充被测dirty代码。
+
+## 2026-11-14：纠正过早结束总目标
+
+Codex 曾把单个 write 里程碑当作整个 AgentHub 目标完成并写入 completed，用户追问后已明确纠正：原基础测例目标未完整完成。旧状态是实际发生的过程错误，不能靠缩小验收范围掩饰。用户要求继续后，经原聊天的标准预览/启动流程接续新 run e9299216-4361-45b5-8288-e13f03f0b924，不篡改旧控制记录。固定 run-all.sh 的31项清单、双架构完成条件与本次基线见 [基础测例接续记录](stages/2026-11-14-basic-continuation.md)。之后少量用例通过只报告阶段进展，不终结总目标。
+
+计数纠正：上段及早期记录的“31项/单write后其余30项”有误，固定run-all.sh实际32项（test_echo为辅助，不计入）；Codex重新读取计数确认。集合没有改变。接续第一阶段run.DtiW4Fe4实跑write/getpid（2/2、3/3），同SHA的run.LdiWlBAJ完整回归通过；当前RV2/32、LA0/32。源码审查另发现TaskTable孤儿接管可能成环，已要求按当前无reaper的真实边界修复，不能因getpid过测例就接受父关系逻辑。阶段证据与剩余项见接续记录。
+
+父关系/ uname任务随后监督超时（900.5秒、已停止）。实际留下的run.3ZW69kNs显示三项官方通过后probe检查器错误：新增uname成功场景使退出次数增加，原断言仍按两次/轮计数。run.Cf6vAC2Y修正后官方三项、七场景及nested通过；主指挥直接读取这些日志而非把missing result当成功。父退出源码改为无reaper时孤儿parent=None，不再任意接管。uname自有版本还需从Cargo实际值派生，下一小任务冻结后统一验证；不重复整个实现阶段。
+
+最终run.yJZ5GzQC/run.zbGRSf65同dirty归档ba780e31…：76项宿主、双架构Clippy、官方write/getpid/uname三例（2/2、3/3、2/2）、标准46/2和新user/nested通过。Codex直接复查父链无环测试和uname390字节ABI/用户拷贝，版本已派生0.1.0，接受有限阶段。RV3/32、LA0/32，总目标未完。报告中“需要另按NOBITS section实现BSS”的推论被纠正：装载应按PT_LOAD，当前清零新帧后复制file范围提供memsz尾部零；具体边界实验仍需区分，不能按section特判。
+
+brk的run.P1SNVCLM/run.ZsIMf7G0有真实四项通过及27次用户场景/完整回归，元数据实际SHA为07eb91c7479655f2643d5d15509d3365ccd21235569b27268aae5783525881c5，报告转录末尾不符已纠正。过程中brk(0)误当非法、syscall诊断插入官方输出、探针数组/汇编立即数及checker硬计数错误被实际构建/运行暴露并修复。
+
+Codex复审还发现失败回滚漏flush/retired释放、忽略unmap错误仍retire、重复set_heap与不可失败表页分配等缺口，未接受整个brk机制，另派小任务73d867e6…修正并定向注入部分分配失败。普通增长/越界拒绝不证明部分成功后的回滚安全。原brk库包装直接返回syscall，代码关于“上游失败转-1”的注释也与直接读取的源码不符，保留纠正。
+
+修订轮监督超时（900.8秒、已停止）但已有取回成功证据：run.F1khXSxA/run.PAXuK2en同a18db233…、Status0，四项官方与完整回归、新三轮十场景/控制分配失败/nested通过。Codex直接读源码/JSON，核对成功与回滚均flush后释放、错误unmap保留拥有帧、拒重复set_heap、初始化和表页try_reserve边界；据此接受有限阶段，不把监督器missing result伪记成成功报告。设计/限制/实验与源对应见design/brk.md及接续记录，后续任务核对运行后有无新代码差异。
+
+gettimeofday阶段run.JiE5Jdm8/run.FrCcUk1d同0d9162fa…、83项宿主与五项官方/完整回归通过。Codex直接核对DTB实际10MHz、rdtime来源与纯换算：测试延时循环12500000不能当时基。源码“没有RTC”措辞也需收紧为本项目未驱动/未校时，不能以代码缺驱动推断硬件不存在；时钟初始化注释与实际发布顺序相反，下一最小任务同时纠正。现实UTC/时间同步仍未验证，不随第五项成功扩大结论。
+
+2026-11-15接续审查nanosleep遗留结果：上轮监督报告901.3秒超时、已停止；run.Cu95lq4R官方sleep2/2通过，但随后自写probe的mul要求Zmmul导致构建失败（Status101）。相同d788de83…的run.UIDsLMue仅check/87项通过，不覆盖user-probe汇编。Codex源审另发现测量时复用timeval作为timespec却未清秒字段，会错误增加请求时长，已派聚焦修正并补最终回归。官方get_time返回毫秒，sleep checker的>=1弱条件不足以证明其一秒请求，应区分机制与断言覆盖。
+
+nanosleep收口：run.nCsKV6FU/run.OA1J1wbu同dirty归档8d758ea6…，88项宿主、六例原checker、标准46/2及三轮十二场景/定向/nested回归通过，详见接续阶段和design/time.md。Codex直接检查测量分支的跨秒比较、两字段重置与Timespec私有/验证，接受有限阶段。MiniMax报告称rv64imac没有M不正确；目标名称包含M，已观察的global_asm乘法拒绝不能解释成机器缺扩展，确切feature原因未调查，后续只修错误注释。原超时/构建失败不删除，不把checker弱条件宣称为外部时钟精度证明。
+
+块设备盘点的报告推论经Codex源审纠正：无DTB version不等于legacy；版本从寄存器读，sector0不是ext4主superblock，旧材料smp2不是本届已核实要求。IdentityRam排除设备并发写，与未来DMA共享须分开论证；库同步读无限等待，不能外层挂名超时后释放设备仍引用的请求。当前只有设计与发现任务，不捏造驱动失败/通过；详见design/block.md。
+
+发现探针首轮源码快照67794bd4…有真实v1/块ID及U0隔离日志，但Codex审查发现FDT缺失ranges误作恒等、祖先翻译未传播，和权限错/缺检查仅打印不失败。已委派1830cc12…收紧固定/soc前置、明确失败/严格checker与有界QEMU等待；未以Status0验收整个机制。modern的无效QOM class警告保留为失败诊断，不称现代传输通过。初版堆未初始化Vec分配panic及cells布局错误由MiniMax修复，见block设计/阶段记录。
+
+发现复审继续：1830cc12…修订在5e0374a1…聚焦和默认构建通过，102项check为另归档53bb7535…，未独立证实两包字节内容一致。Codex发现cells声明OR条件、checker去重字典/地址不校验和映射部分比较问题；派a4d56148…作最后范围内小修。已有slot/v1观察保留，未开始DMA，不把重复轮次当新功能里程碑。
+
+离线VirtIO引入实际暴露三项构建错误：config vendor路径解析到错误位置、resolver需要byteorder、build级static relocation污染host proc-macro链接。MiniMax分别改为有效directory=vendor、补真实闭包、裸机target专用rustflags，run.rPrgr9sh收口。HAL报告把引用数组的临时生命周期误当req本体失效，Codex据read_blocks_nb源码纠正；无需因此认定直接共享在所有情形都不可能。后续采用bounce的理由是限定设备地址域与本阶段生命周期，不保留错误根因解释。
+
+DMA首轮900.4秒监督超时后，Codex源审发现Stuck字段随整体Drop仍被释放；Hal::share误用dma_alloc的0约定且notify guard挡不住设备读已发布avail；预算只算3buffer漏间接描述符，时钟错误猜10MHz、未支持PCI返回dangling等。90fcfe04…聚焦修正。正常扇区读取在同5f27d972…快照确有原始字节证据，Codex独立比较四次均相同，但这不覆盖pending释放路径。旧编译/无盘checker错误和监督超时保持，不虚构超时故障测试已过。
+
+90fcfe04…修正DMA安全缺口，实际最终证据为run.o34Nc6zB/8722ec47…（报告run.$(ls -t)转录不准确，已据目录和run.txt纠正）。队列/driver/未知完成请求改显式保留到关机，share0禁止、预算4页4记录、截止前置及arena.bss保留区核对；正常读仍通过。a5fa6461…补失败门，暂无受控超时/预算验收，不因声称“all fixes verified”扩写测试范围。
+
+统一block收口前，外部测试源被错误整体排除导致run.Pb5U86v5失败；宿主ELF验证缺--config导致run.BrpTsjO8离线解析失败。修脚本并重新冻结后，run.iqYG0yze/run.ADz5YLxp同ab661d44…统一通过，旧失败保持。受控超时首次heap比较基线错误，正确基线为请求已分配、Drop前的状态；最终两侧3allocation/2095904free、6页5记录一致。证据支持保留路径，不支持“真实硬件没完成”。
+
+rsext4候选实验：clean盘mount仍因journal inode标脏、末尾flush.expect在readonly拒写时panic；overlay模式成功只证明内存吸收写后的宿主读正确。Codex核对当前Cargo panic=abort，否定catch_unwind可直接兜底的建议，未在内核引入该路径。实验完整摘要与失败范围见design/ext4-ro.md；新有界解析器尚待实现，不从候选成功移记结果。
+
+ext4初版曾按记忆写错feature位，MiniMax用实际工具建盘差分纠正后列出根目录。Codex另直接对照既有lwext4格式头，发现位号修正不等于语义支持，尤其dirdata不意味着零尾；all-zero提前成功会掩盖坏rec_len。公开SB/GD几何和错group接口、范围只对设备、inode号未查等也不由126测试证明正确，已派47414029…定向修正。只读盘原始枚举仍作真实观察保留，未认可完整格式安全或checksum校验。
+
+147项通过后复审仍发现对正常格式的过度拒绝：checksum尾被误限定最后目录块、inode0空闲项被误限定块尾，INDEX_FL误当非extent布局，filetype0被当非法。Codex明确checksum在每个线性目录数据块末尾，unused项在合法rec_len内跳过，HTree与extent索引不同，派7f37f792…用多块目录实证后再推进。单块根成功与完整目录语义分开，不以更多测试数替代这一具体缺口。
+
+多块目录已实跑后，Codex最后定位普通rec_len能跳过预读tail的问题；49149bb0…收紧普通记录扫描limit并加3反例，run.qwm74zKo/158项与真实505目录通过。这个修复针对合法记录链覆盖，不以尾字节看起来存在替代结构检查。最终收口由Codex独立读源码/日志确认，不重跑与本阶段无关的旧回归。
+
+路径/文件首轮曾把读内偏移当文件绝对偏移，导致跨块/extent字节错误；另有probe长度、feature门禁、checker MULTILINE失败，最终run.l1FaGL4Z正常字节对照通过。Codex仍从源码定位'.'先continue绕过类型与Node跨卷重解释两个未覆盖问题，派ca78169c…先修。重读inode是数据来源策略，不能代替节点所属卷约束。

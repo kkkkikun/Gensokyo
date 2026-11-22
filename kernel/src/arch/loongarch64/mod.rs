@@ -3,6 +3,7 @@ use core::arch::{asm, global_asm};
 global_asm!(include_str!("entry.S"));
 
 pub mod boot;
+pub mod paging;
 pub mod trap;
 
 pub const NAME: &str = "loongarch64";

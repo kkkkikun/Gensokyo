@@ -1,0 +1,568 @@
+//! Bounded cooperative process family, run by the bootstrap on one hart.
+//!
+//! All queue, address-space copying and wait writes happen after a slice has
+//! restored kernel roots and cleared the active-space borrow. Each task owns
+//! its integer context and distinct user memory. Zombie PIDs remain reserved
+//! until reaped; user pages are dropped at exit, never while active.
+
+use alloc::vec::Vec;
+
+use gensokyo::mm::user::UserAddressSpace;
+use gensokyo::task::{ProcessId, TaskTable, MAX_LIVE_PROCESSES};
+
+use crate::arch::user::UserContext;
+use crate::paging::KernelPaging;
+use crate::user::{self, UserEnd, UserEvent};
+
+#[derive(Clone, Copy)]
+struct Wait {
+    pid: isize,
+    status: usize,
+    nohang: bool,
+}
+
+#[derive(Clone, Copy)]
+enum State {
+    Ready,
+    Waiting(Wait),
+    Zombie(i32),
+}
+
+struct Task<'pool, 'storage, 'files> {
+    pid: ProcessId,
+    space: Option<UserAddressSpace<'pool, 'storage>>,
+    context: Option<UserContext>,
+    started: bool,
+    state: State,
+    files: Option<crate::file::Files<'files>>,
+    thread: gensokyo::task::thread::ThreadState,
+}
+
+impl Task<'_, '_, '_> {
+    fn finish_thread(&mut self) {
+        if let Some(space) = self.space.as_mut() {
+            // CLONE_VM and shared user mappings are rejected, so mm_users is
+            // exactly one and no futex waiter can exist in this private mm.
+            // Linux's exclusive-mm path revokes clear_tid without a store.
+            let _ = self.thread.cleanup(space, self.pid.get(), false);
+        }
+    }
+}
+
+pub struct FamilyResult {
+    pub end: UserEnd,
+    pub resumptions: usize,
+    pub refused_breaks: usize,
+    pub children: usize,
+    pub reaped: usize,
+}
+
+struct Family<'pool, 'storage, 'table, 'files> {
+    table: &'table mut TaskTable,
+    slots: Vec<Option<Task<'pool, 'storage, 'files>>>,
+    root: ProcessId,
+    root_end: Option<UserEnd>,
+    resumptions: usize,
+    refused_breaks: usize,
+    children: usize,
+    reaped: usize,
+}
+
+impl Drop for Family<'_, '_, '_, '_> {
+    fn drop(&mut self) {
+        user_identity_clear();
+        for mut task in self.slots.iter_mut().filter_map(Option::take) {
+            // Every caller reaches this scope with the kernel root restored.
+            // Dropping space first cannot invalidate active user translations.
+            task.finish_thread();
+            drop(task.space);
+            if self.table.is_live(task.pid) {
+                self.table.exit(task.pid).expect("owned process identity");
+            }
+        }
+        // Covers failure to allocate the initial vector before root insertion.
+        if self.table.is_live(self.root) {
+            self.table.exit(self.root).expect("owned root identity");
+        }
+    }
+}
+
+fn user_identity_clear() {
+    gensokyo::task::current::clear();
+}
+
+impl Family<'_, '_, '_, '_> {
+    fn result(&self, end: UserEnd) -> FamilyResult {
+        // Remaining tasks are synchronously reclaimed by Drop before this
+        // result reaches the loader, including budget-aborted descendants.
+        let pending = self.slots.iter().flatten().count();
+        let refused = self
+            .slots
+            .iter()
+            .flatten()
+            .filter_map(|task| task.space.as_ref())
+            .fold(self.refused_breaks, |total, space| {
+                total.saturating_add(space.refused_breaks())
+            });
+        FamilyResult {
+            end,
+            resumptions: self.resumptions,
+            refused_breaks: refused,
+            children: self.children,
+            reaped: self.reaped.saturating_add(pending),
+        }
+    }
+    fn reap(&mut self, index: usize) {
+        let task = self.slots[index].take().expect("zombie slot");
+        assert!(matches!(task.state, State::Zombie(_)) && task.space.is_none());
+        self.table.exit(task.pid).expect("reserved zombie identity");
+        self.reaped += 1;
+    }
+
+    fn reap_orphans(&mut self) {
+        for index in 0..self.slots.len() {
+            let orphan = self.slots[index].as_ref().is_some_and(|task| {
+                matches!(task.state, State::Zombie(_))
+                    && self
+                        .table
+                        .lookup(task.pid)
+                        .is_some_and(|id| id.parent().is_none())
+            });
+            if orphan {
+                self.reap(index);
+            }
+        }
+    }
+
+    fn complete_wait(&mut self, parent_index: usize, request: Wait) {
+        let parent_pid = self.slots[parent_index]
+            .as_ref()
+            .expect("waiting parent")
+            .pid;
+        let mut has_child = false;
+        let mut zombie = None;
+        for (index, task) in self.slots.iter().enumerate() {
+            let Some(task) = task else {
+                continue;
+            };
+            if !self.table.is_child_of(task.pid, parent_pid)
+                || (request.pid != -1 && request.pid != task.pid.get() as isize)
+            {
+                continue;
+            }
+            has_child = true;
+            if let State::Zombie(status) = task.state {
+                zombie = Some((index, task.pid, status));
+                break;
+            }
+        }
+        let result = if let Some((index, pid, status)) = zombie {
+            // Linux wait4 consumes the zombie in do_wait before put_user can
+            // fail. An EFAULT on status does not make the child waitable again.
+            self.reap(index);
+            let parent = self.slots[parent_index].as_ref().expect("waiting parent");
+            let copied = request.status == 0
+                || parent
+                    .space
+                    .as_ref()
+                    .expect("live parent space")
+                    .copy_to_user(request.status, &status.to_le_bytes())
+                    .is_ok();
+            if copied {
+                Some(pid.get() as i64)
+            } else {
+                Some(crate::syscall::ERRNO_EFAULT)
+            }
+        } else if !has_child {
+            Some(-10) // Linux ECHILD; never block without an eligible child.
+        } else if request.nohang {
+            Some(0)
+        } else {
+            None
+        };
+        if let Some(result) = result {
+            let parent = self.slots[parent_index].as_mut().expect("waiting parent");
+            parent
+                .context
+                .as_mut()
+                .expect("saved wait continuation")
+                .registers[10] = result as usize;
+            parent.state = State::Ready;
+        }
+    }
+
+    fn wake_waiters(&mut self) {
+        for index in 0..self.slots.len() {
+            let request = self.slots[index]
+                .as_ref()
+                .and_then(|task| match task.state {
+                    State::Waiting(request) => Some(request),
+                    _ => None,
+                });
+            if let Some(request) = request {
+                self.complete_wait(index, request);
+            }
+        }
+    }
+
+    fn fork(&mut self, parent_index: usize, stack: usize, kernel: &KernelPaging<'_, '_>) {
+        let free = self.slots.iter().position(Option::is_none);
+        let result = if let Some(index) = free {
+            let parent = self.slots[parent_index].as_ref().expect("forking parent");
+            let (tables, store) = kernel.kernel_half();
+            match parent.files.as_ref().expect("live files").fork_copy() {
+                Err(error) => error,
+                Ok(files) => match parent
+                    .space
+                    .as_ref()
+                    .expect("live parent space")
+                    .fork_copy(tables, store)
+                {
+                    Ok(space) => match self.table.spawn(Some(parent.pid)) {
+                        Ok(identity) => {
+                            let mut context = parent.context.expect("saved fork continuation");
+                            context.registers[10] = 0;
+                            if stack != 0 {
+                                context.registers[2] = stack;
+                            }
+                            crate::arch::paging::flush_instructions();
+                            self.slots[index] = Some(Task {
+                                pid: identity.pid(),
+                                space: Some(space),
+                                context: Some(context),
+                                started: true,
+                                state: State::Ready,
+                                files: Some(files),
+                                thread: gensokyo::task::thread::ThreadState::new(),
+                            });
+                            self.children += 1;
+                            identity.pid().get() as i64
+                        }
+                        Err(
+                            gensokyo::task::SpawnError::TableFull
+                            | gensokyo::task::SpawnError::NoFreeProcessId,
+                        ) => -11,
+                        Err(error) => panic!("fork lost its live parent: {:?}", error),
+                    },
+                    Err(
+                        gensokyo::mm::user::UserError::NoFrames
+                        | gensokyo::mm::user::UserError::OutOfMemory
+                        | gensokyo::mm::user::UserError::Page(
+                            gensokyo::mm::paging::PageError::NoFrames,
+                        ),
+                    ) => -12,
+                    Err(error) => panic!(
+                        "fork encountered an address-space invariant failure: {:?}",
+                        error
+                    ),
+                },
+            }
+        } else {
+            -11
+        };
+        let parent = self.slots[parent_index].as_mut().expect("forking parent");
+        parent
+            .context
+            .as_mut()
+            .expect("saved fork continuation")
+            .registers[10] = result as usize;
+        parent.state = State::Ready;
+    }
+
+    fn stop(&mut self, index: usize, end: UserEnd) {
+        let task = self.slots[index].as_mut().expect("stopping task");
+        if task.pid == self.root {
+            self.root_end = Some(end);
+        }
+        let status = match end {
+            UserEnd::Faulted(f)
+                if task
+                    .space
+                    .as_ref()
+                    .is_some_and(|s| s.file_eof_fault(f.fault_address)) =>
+            {
+                7
+            }
+            _ => wait_status(end),
+        };
+        task.finish_thread();
+        if let Some(space) = task.space.take() {
+            self.refused_breaks = self.refused_breaks.saturating_add(space.refused_breaks());
+            drop(space);
+        }
+        task.context = None;
+        drop(task.files.take());
+        task.state = State::Zombie(status);
+        // Parent exit and PID reaping are distinct transitions.
+        self.table.orphan_children(task.pid);
+    }
+}
+
+fn wait_status(end: UserEnd) -> i32 {
+    match end {
+        UserEnd::Exited(code) => ((code as u32 & 0xff) << 8) as i32,
+        UserEnd::Faulted(fault) => match fault.cause {
+            2 => 4,
+            3 => 5,
+            0 | 4 | 6 => 7,
+            _ => 11,
+        },
+        #[cfg(feature = "disk-suite")]
+        UserEnd::TimedOut { .. } => 9,
+    }
+}
+
+/// Fresh image entry and the bootstrap's already resolved initial directory.
+pub struct Entry<'a> {
+    pub pc: usize,
+    pub stack: usize,
+    pub cwd: &'a [u8],
+}
+
+/// Run a family under the existing absolute budget. The filesystem remains
+/// exclusively borrowed by the bootstrap across all inactive-root file events.
+pub fn run<'pool, 'storage>(
+    space: UserAddressSpace<'pool, 'storage>,
+    root: ProcessId,
+    table: &mut TaskTable,
+    kernel: &KernelPaging<'_, '_>,
+    entry: Entry<'_>,
+    mut filesystem: Option<&mut dyn crate::file::FileSystem>,
+) -> Result<FamilyResult, &'static str> {
+    let open_files = match gensokyo::fd::OpenFiles::new() {
+        Ok(pool) => pool,
+        Err(_) => {
+            table.exit(root).expect("owned root identity");
+            return Err("no open-file pool memory");
+        }
+    };
+    let files = match crate::file::Files::initial(&open_files, entry.cwd) {
+        Ok(files) => files,
+        Err(_) => {
+            table.exit(root).expect("owned root identity");
+            return Err("no initial file state memory");
+        }
+    };
+    let mut family = Family {
+        table,
+        slots: Vec::new(),
+        root,
+        root_end: None,
+        resumptions: 0,
+        refused_breaks: 0,
+        children: 0,
+        reaped: 0,
+    };
+    family
+        .slots
+        .try_reserve_exact(MAX_LIVE_PROCESSES)
+        .map_err(|_| "no process slots memory")?;
+    family.slots.resize_with(MAX_LIVE_PROCESSES, || None);
+    family.slots[0] = Some(Task {
+        pid: root,
+        space: Some(space),
+        context: None,
+        started: false,
+        state: State::Ready,
+        files: Some(files),
+        thread: gensokyo::task::thread::ThreadState::new(),
+    });
+    let mut cursor = 0usize;
+    loop {
+        #[cfg(feature = "disk-suite")]
+        if let Some(end) = crate::arch::watchdog::expired() {
+            // The external case budget bounds the whole family, including
+            // orphan work. Drop all owned spaces/IDs only on the kernel root.
+            return Ok(family.result(end));
+        }
+        family.wake_waiters();
+        family.reap_orphans();
+        if family.slots.iter().all(Option::is_none) {
+            break;
+        }
+        let index = (0..family.slots.len())
+            .map(|offset| (cursor + offset) % family.slots.len())
+            .find(|&index| {
+                family.slots[index]
+                    .as_ref()
+                    .is_some_and(|task| matches!(task.state, State::Ready))
+            })
+            .expect("acyclic child waits must have a runnable task or reapable zombie");
+        cursor = (index + 1) % family.slots.len();
+        let (space_pointer, context, pid) = {
+            let task = family.slots[index].as_mut().expect("ready task");
+            let context = task.context.take();
+            assert!(context.is_some() || (!task.started && task.pid == root));
+            task.started = true;
+            (
+                task.space.as_mut().expect("ready space") as *mut UserAddressSpace<'_, '_>,
+                context,
+                task.pid,
+            )
+        };
+        let identity = *family.table.lookup(pid).expect("reserved running identity");
+        gensokyo::task::current::publish(identity);
+        // SAFETY: slots do not mutate while U runs, space/context stay live,
+        // the single hart is in non-interruptible S mode, and the slice APIs
+        // clear all active borrows and restore kernel roots before return.
+        let event = if let Some(context) = context {
+            family.resumptions = family.resumptions.saturating_add(1);
+            unsafe { user::resume_user(space_pointer, kernel.kernel_half().0.roots(), &context) }
+        } else {
+            unsafe {
+                user::enter_user_slice(
+                    space_pointer,
+                    kernel.kernel_half().0.roots(),
+                    entry.pc,
+                    entry.stack,
+                    0,
+                )
+            }
+        };
+        user_identity_clear();
+        match event {
+            UserEvent::Thread {
+                mut context,
+                request,
+            } => {
+                let a = request.args;
+                let value = match request.number {
+                    96 => {
+                        let task = family.slots[index].as_mut().expect("thread caller");
+                        task.thread.set_tid_address(a[0]);
+                        task.pid.get() as i64
+                    }
+                    99 => {
+                        if family.slots[index]
+                            .as_mut()
+                            .expect("thread caller")
+                            .thread
+                            .set_robust_list(a[0], a[1])
+                        {
+                            0
+                        } else {
+                            -22
+                        }
+                    }
+                    100 => {
+                        let pid = a[0] as u32 as i32;
+                        let own = family.slots[index]
+                            .as_ref()
+                            .expect("thread caller")
+                            .pid
+                            .get();
+                        let target = if pid == 0 {
+                            Some(own)
+                        } else if pid > 0 {
+                            Some(pid as u32)
+                        } else {
+                            None
+                        };
+                        let head = target
+                            .and_then(|pid| {
+                                family.slots.iter().flatten().find(|t| t.pid.get() == pid)
+                            })
+                            .map(|t| t.thread.robust_head());
+                        match head {
+                            None => -3,
+                            Some(head) => {
+                                let space = family.slots[index]
+                                    .as_ref()
+                                    .expect("thread caller")
+                                    .space
+                                    .as_ref()
+                                    .expect("live space");
+                                // Linux writes len first; a later bad head_ptr
+                                // may fail after that successful user store.
+                                if space
+                                    .copy_to_user(
+                                        a[2],
+                                        &(gensokyo::task::thread::ROBUST_HEAD_BYTES as u64)
+                                            .to_le_bytes(),
+                                    )
+                                    .is_err()
+                                    || space
+                                        .copy_to_user(a[1], &(head as u64).to_le_bytes())
+                                        .is_err()
+                                {
+                                    -14
+                                } else {
+                                    0
+                                }
+                            }
+                        }
+                    }
+                    _ => unreachable!("decoded thread request"),
+                };
+                context.registers[10] = value as usize;
+                family.slots[index]
+                    .as_mut()
+                    .expect("thread continuation")
+                    .context = Some(context);
+            }
+            UserEvent::Memory {
+                mut context,
+                request,
+            } => {
+                let task = family.slots[index].as_mut().expect("memory caller");
+                let value = task.files.as_mut().expect("live file state").memory(
+                    &mut filesystem,
+                    task.space.as_mut().expect("live space"),
+                    request,
+                );
+                context.registers[10] = value as usize;
+                task.context = Some(context);
+            }
+            UserEvent::File {
+                mut context,
+                request,
+            } => {
+                let task = family.slots[index].as_mut().expect("file caller");
+                let value = task.files.as_mut().expect("live file state").dispatch(
+                    &open_files,
+                    &mut filesystem,
+                    task.space.as_mut().expect("live space"),
+                    request,
+                );
+                context.registers[10] = value as usize;
+                task.context = Some(context);
+            }
+            UserEvent::Stopped(end) => {
+                #[cfg(feature = "disk-suite")]
+                if matches!(end, UserEnd::TimedOut { .. }) {
+                    return Ok(family.result(end));
+                }
+                family.stop(index, end);
+            }
+            UserEvent::Yielded(context) => {
+                family.slots[index].as_mut().expect("yielding task").context = Some(context);
+            }
+            UserEvent::Fork { context, stack } => {
+                family.slots[index].as_mut().expect("forking task").context = Some(context);
+                family.fork(index, stack, kernel);
+            }
+            UserEvent::Wait {
+                context,
+                pid,
+                status,
+                nohang,
+            } => {
+                let task = family.slots[index].as_mut().expect("waiting task");
+                task.context = Some(context);
+                task.state = State::Waiting(Wait {
+                    pid,
+                    status,
+                    nohang,
+                });
+            }
+        }
+    }
+    let result = family.result(family.root_end.expect("family root ended"));
+    drop(family);
+    assert_eq!(
+        open_files.live_descriptions(),
+        0,
+        "family leaked open files"
+    );
+    Ok(result)
+}

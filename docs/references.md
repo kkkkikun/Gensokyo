@@ -1,5 +1,9 @@
 # 参考来源
 
+## 2026-11-22：线程登记 ABI
+
+核对Linux v6.12原始源码：[futex/core.c](https://github.com/torvalds/linux/blob/v6.12/kernel/futex/core.c)（robust/owner-death/pending/2048上限，SHA256 cf4b088c8b18e5d3cc9d33d52cd38326f5ff7ca1d23a979c6a0e3b5261b8e40e）；[futex/syscalls.c](https://github.com/torvalds/linux/blob/v6.12/kernel/futex/syscalls.c)（登记/查询/长度先写，e06a96ec7d945a2afbbc2d71af0c39ca27a84030f9d1377b4f33aec3af2c36b9）；[fork.c](https://github.com/torvalds/linux/blob/v6.12/kernel/fork.c)（set_tid_address和mm_release仅mm_users>1存零，90342b5b1d7708052564b95a8855a19b3925fe0d1c3f018b472dc66045328433）。下载原文在忽略logs目录；独立Rust实现核对行为，未复制C代码，未支持共享futex或PI同步。
+
 ## 当前启动实现
 
 本阶段由 AI 按模块边界生成最小实现，未引入或批量复制 Starry/Vegar、ArceOS 等内核源码，尚无第三方 crate 依赖。汇编指令、SBI 调用号和 MMIO 常量按平台接口使用；以下材料用于理解和核对。
@@ -26,3 +30,119 @@
 - [QEMU v10.0.2 virt-fdt-build.c](https://github.com/qemu/qemu/blob/v10.0.2/hw/loongarch/virt-fdt-build.c)：核对 DTB 生成与内存节点；和 EFI initrd 来源分别处理。
 
 区间、DTB 子集解析与位图代码由 AI 按本项目边界实现，并以合成数据及实际 QEMU 交叉验证；仍无第三方 crate 依赖。
+
+## 分页与 TLB
+
+- [RISC-V Privileged Architecture，Supervisor](https://docs.riscv.org/reference/isa/priv/supervisor.html)：Sv39、PTE、satp、规范地址和 SFENCE.VMA；本实现使用整数目标支持的 Sv39 基础机制，不引入可选 PBMT 扩展。
+- 上述 Linux v6.12 LoongArch CSR 头文件：核对 PGDL/PGDH/PGD、STLBPS、TLBRENTRY、TLBRBADV/ERA/ELO/EHI、DMW 和 ELO 的 NX/NR/MAT 位；仅按接口编码，没有复制 Linux 页表或重填实现。
+- [QEMU v10.0.2 LoongArch tlb_helper.c](https://github.com/qemu/qemu/blob/v10.0.2/target/loongarch/tcg/tlb_helper.c)：核对页对填充、PS、NX/NR、缺页/修改异常的实际模拟行为。
+- [QEMU v10.0.2 LoongArch cpu.c](https://github.com/qemu/qemu/blob/v10.0.2/target/loongarch/cpu.c)：核对 LA464 地址位宽、异常进入与 BADI 更新。实际 NX trace 与 `loongarch_cpu_do_interrupt` 中 `cpu_ldl_code(env, env->pc)` 在进入 EENTRY 前再次触发 NX 的路径对应，记录为固定环境的已知失败。
+- [Linux v6.12 LoongArch tlbex.S](https://github.com/torvalds/linux/blob/v6.12/arch/loongarch/mm/tlbex.S)：查阅其 refill 使用原生 CSR/指令的边界；本项目采用自有四级软件遍历与当前恒等栈保存，没有复制该汇编实现。
+
+页表算法、物理表存储、重填汇编与测试由 AI 按本项目边界编写。以上为规范与实现行为核对，不将第三方系统实现归为本项目贡献，未新增第三方源码依赖或修改比赛镜像。
+
+## 帧所有权与内核堆
+
+- [Rust GlobalAlloc](https://doc.rust-lang.org/core/alloc/trait.GlobalAlloc.html)：核对 Layout、null、配对释放、禁止 unwind 与分配器重入约束。实际采用固定 nightly，dev/release 保持 panic=abort。
+- [Rust alloc_error_handler](https://doc.rust-lang.org/unstable-book/language-features/alloc-error-handler.html)：no_std 全局分配失败处理入口；使用镜像已有目标的标准 alloc crate，没有引入第三方堆分配器。
+
+连续页算法、FramePool/OwnedFrames、arena 空闲链表、锁适配与测试由 AI 按本项目不变量实现，没有复制第三方 allocator 源码。引用标准库 API 不等于独立实现 Box/Vec，其存储由本项目 GlobalAlloc 提供。
+
+## 官方测例材料（外部快照，不入 Git）
+
+- [oscomp/testsuits-for-oskernel](https://github.com/oscomp/testsuits-for-oskernel)：全国大学生操作系统比赛官方测例仓库。本地已有检出，可用 ref `origin/pre-2025` = `8b58dd16d26d30f7c74d48d5832d870d3051b703`；后续固定对象提取的外部快照用于服务器构建。该 ref 的 `basic/` 是本次材料集合，`scripts/basic/basic_testcode.sh` 为整组入口，`basic/user/src/oscomp/test_runner.py` 与各 `*_test.py` 为官方判分脚本。当前只实际执行其中write，未运行整组入口。
+- 用途与范围：仅作为**外部测试材料**引用，不复制其实现代码到本项目内核。11月13日基线盘点时尚未提取/构建，后来从固定对象提取到忽略的tests-artifacts，并上传服务器快照构建和通过initrd运行；第三方源码、检查器、ELF不入本项目Git。实际过程见ELF阶段记录。
+- 授权状态：仓库根目录未见 LICENSE 文件，`basic/` 的授权未在本地材料中确认；引入前需补充记录来源、版本与用途。
+- 官方 basic 用户程序的 ABI 事实（`ecall` + `a7` 系统调用号、`a0..a5` 参数、入口 `0x1000`、LP64D 硬浮点、初始栈 `sp[0]=argc`）来自该 ref 的 `basic/user/lib/arch/riscv/{crt.S,user.ld,syscall_arch.h}` 与 `basic/user/lib/syscall.c`，以及基于 musl riscv64 通用系统调用号的 `basic/user/lib/arch/riscv/syscall_ids.h.in`（该文件自述基于 <https://git.musl-libc.org/cgit/musl/tree/arch/riscv64/bits/syscall.h.in>）。
+
+## 受限 RV 用户态机制
+
+RV 权限位、ecall、sscratch、sret 等接口沿用上文 RISC-V 特权架构来源；write/exit 号与负错误值对应已有官方测例 ABI 材料。用户地址空间、陷入栈契约、局部 syscall 派发和自写探针由 AI 按本项目现有内存机制编写，没有复制第三方内核或新增 crate。实际代码、审查修正及证据见 design/user-mode.md；该机制阶段尚未运行官方ELF，后续结果见下节。
+
+## 静态 ELF 与官方 write 实跑
+
+测试源固定对象为上文`8b58dd16d26d30f7c74d48d5832d870d3051b703`，提取树摘要`3f32a3eb585d26a571296d455f2b9cb45638b63e054e119141f79e3bcbdcc907`。上游CMake、CRT、链接脚本、write源码和write_test.py/test_base.py作为外部测试材料保留；执行的适配C仅通过LINK_FLAGS增加`-static -no-pie -Wl,--build-id=none`，未修改测试逻辑或检查器。产物摘要`eb510ba1fa2ec7429007d040ee20713953051de2d0adea57ee1124a0280f686b`，原A/B产物拒绝与对照也保留。授权信息仍按本地所见如实记录，未凭公开仓库推断可任意再分发。
+
+库内字节验证器、布局计算、装载器与检查器调用适配由AI按本项目边界编写，没有复制第三方内核实现；适配器直接import未修改的官方checker，不把其判定逻辑称为本项目原创。完整当前范围、构建/源码差异、服务器日志及限制见design/elf.md与ELF阶段记录。原始测试源码/产物/日志在忽略目录和远端快照，不入Git。
+
+## 时间与 nanosleep 的核对材料
+
+固定官方对象的basic/user/include/stddef.h、lib/syscall.c、src/oscomp/sleep.c和sleep_test.py用于核对字段、调用号与原checker；未修改或将它们复制为内核实现。get_time单位毫秒、sleep(1)仅要求差值>=1毫秒的限制来自直接读取该源。DTB时基与RV time CSR沿用上文规范/已有FDT解析，换算、轮询与定向探针由AI按项目约束实现。没有新增crate/第三方驱动，时间来源不是主机RTC。当前实际六例与完整快照/命令见接续阶段，原始源码/ELF/日志继续排除于Git。
+
+## 块设备候选（尚未引入）
+
+Codex直接读既有../ax-pci/vendor/virtio-drivers：Cargo版本0.7.5、repository rcore-os/virtio-drivers、MIT LICENSE、.cargo-checksum.json的package摘要d6a39747311dabb3d37807037ed1c3c38d39f99198d091b5b79ecd5c8d82f799；此package字段不是本地整树已独立校验的承诺。Hal/mmio/queue/blk只用于设计审查，当前没有复制进内核或新增依赖。选择、修改与离线闭包将在真正引入时另记，不能把参考系统vendor整体作为项目原创。旧ref/doc/oscomp.md仅作设备布局/构建问题索引，不作为本届参数确认。
+
+## 2026-11-15：实际引入的离线VirtIO闭包
+
+来源为用户既有../ax-pci/vendor副本，外部包元信息指向crates.io与各包repository；本项目只复制以下闭包到vendor，不引入axdriver/ArceOS骨架/ext4库。Codex独立核对695个登记文件均匹配各自.cargo-checksum.json，package摘要与Cargo.lock一致。没有修改库源码；未重新下载发布包验证远程真实性，锁定包摘要完整保留在Cargo.lock，不在此重复抄写11条长值。
+
+| 包 | 版本 | Cargo声明许可证 | 登记文件数 |
+| --- | --- | --- | --- |
+| virtio-drivers | 0.7.5 | MIT | 35 |
+| bitflags | 2.11.0 | MIT OR Apache-2.0 | 60 |
+| byteorder | 1.5.0 | Unlicense OR MIT | 13 |
+| enumn | 0.1.14 | MIT OR Apache-2.0 | 10 |
+| log | 0.4.29 | MIT OR Apache-2.0 | 22 |
+| proc-macro2 | 1.0.106 | MIT OR Apache-2.0 | 32 |
+| quote | 1.0.45 | MIT OR Apache-2.0 | 34 |
+| syn | 2.0.117 | MIT OR Apache-2.0 | 105 |
+| unicode-ident | 1.0.24 | (MIT OR Apache-2.0) AND Unicode-3.0 | 23 |
+| zerocopy | 0.7.35 | BSD-2-Clause OR Apache-2.0 OR MIT | 291 |
+| zerocopy-derive | 0.7.35 | BSD-2-Clause OR Apache-2.0 OR MIT | 70 |
+
+各包许可证/版权文本随源码保留，Unicode数据附加许可也保留；不把第三方协议/宏代码写成本项目原创。引入目的为复用MMIO/PCI传输与VirtQueue/VirtIOBlk，当前feature仅编译，HAL/设备操作尚待实现。服务器实际离线结果run.rPrgr9sh及范围见block设计。
+
+## 进程ABI核对
+
+### 私有VM与启动随机输入（2026-11-20）
+
+直接读取[Linux v6.12 mm/mmap.c](https://github.com/torvalds/linux/blob/v6.12/mm/mmap.c)（SHA `590721f62c718c191496173fa34cf1187c39f5043a272afd1065fb7358ab9f7d`）、[mm/mprotect.c](https://github.com/torvalds/linux/blob/v6.12/mm/mprotect.c)（SHA `f4de6380e20eda0d4f516fcc1d8ad6af2aaa52432e0131aabedc264384ada348`），核对私有fd/匿名、offset、FIXED_NOREPLACE、范围/洞/零长度等接口语义；本项目shadow页表/记录/回滚为独立Rust实现，没有复制Linux VM代码。共享/COW/懒分配等未实现不冒称。
+
+[QEMU v10.0.2 hw/riscv/virt.c](https://github.com/qemu/qemu/blob/v10.0.2/hw/riscv/virt.c)（SHA `dfb85521e8186e85d0f7995ed51779a1c9809eee7ef4b644d43d965db6842db1`）实际写32B chosen/rng-seed；[util/guest-random.c](https://github.com/qemu/qemu/blob/v10.0.2/util/guest-random.c)（SHA `4f0598bfe3d49932c7f2ec561f59831d404be7f6220b46055b0287d2ec0b9e50`）非确定性/非replay路径调用qcrypto_random_bytes，固定测试启动无-seed/replay。作为信任平台输入，不等于独立证明宿主熵质量。[RFC8439](https://www.rfc-editor.org/rfc/rfc8439)（原txt SHA `25bef70fbf7a07ff45c2fe4cb7c6ce954eac687413d8610603268b4e4415324c`）2.3block/已知向量用于自写ChaCha20流；没有第三方crate复制/新增依赖，未宣称密码学审计/完整熵池/周期reseed。
+
+匹配原盘checker为官方tag对应commit `4b40ee92e8b594fb20e3957ebc2f79ad43aca538`的basic/user稀疏检出，原源码未改，Windows工作树line ending按实际文件hash记录；与旧8b58dd16…快照分开。仅重判既有串口不改ELF/盘/内核，结果和adapter/source hashes在platform-probe.5eyX04fc/adjudication-302f77a9。每组19接受仍带96/99未知，不能当完整支持或平台成绩。
+
+### PIE/解释器与版本目标补充（2026-11-20）
+
+直接读取[Linux v6.12 fs/binfmt_elf.c](https://github.com/torvalds/linux/blob/v6.12/fs/binfmt_elf.c)，原件SHA `b2607af6ac1522fd28a34902ba8c8bd101a1ce59a2beb4c4aad3ee97753d5bad`，用于load bias、解释器初始entry与AT_ENTRY/BASE/PHDR/NULL语义；只核对接口/布局，未复制实现。内核未宣称提供完整Linux auxv、AT_RANDOM或HWCAP。
+
+原盘提取的真实libc字符串是Ubuntu GLIBC2.35。直接读取该版本[dl-sysdep.c](https://github.com/bminor/glibc/blob/glibc-2.35/sysdeps/unix/sysv/linux/dl-sysdep.c)（SHA `05a4fe62386b1cbe50505f803744c9bf539d2bd6897fa90cdaf292e8829e95e5`）及[dl-osinfo.h](https://github.com/bminor/glibc/blob/glibc-2.35/sysdeps/unix/sysv/linux/dl-osinfo.h)（SHA `49c16516b65b486f83a67286ed33eedf8b382b2e856083d009f99f4bbc307022`）：无VDSO版本note时读取uname.release并作最低Linux版本比较；[riscv/configure.ac](https://github.com/bminor/glibc/blob/glibc-2.35/sysdeps/unix/sysv/linux/riscv/configure.ac)（SHA `4e12806d474e4bb0f07604e4f259529127300299f828761944ff566c380c25ed`）声明LP64基线4.15。核对用于明确ABI目标元数据，不复制LGPL实现、不把Ubuntu补丁包视为完全未改上游。原件仅在忽略logs，实际kernel-too-old及TLS失败日志见elf-runtime.md。
+
+真实解释器来自同一已核验官方原盘的普通文件/glibc/lib/ld-linux-riscv64-lp64d.so.1，137216B；原件/readelf/hash清点run.f0cf6225。目录视图来自显式boot bind策略，源码/ELF/盘未改写；自写PIC链和iovec边界探针不是官方新用例或LTP得分。原失败版本/资源证据分列，未新增依赖或使用新版镜像。
+
+### 2026-11-20 metadata/dirent与原盘来源
+
+直接读取以下Linux v6.12原件，web工具连接失败后以Windows curl取得到忽略logs；仅核对字段/格式与语义，未复制文件系统实现或新增依赖：
+
+| 原件 | SHA256 | 用途 |
+| --- | --- | --- |
+| [asm-generic/stat.h](https://github.com/torvalds/linux/blob/v6.12/include/uapi/asm-generic/stat.h) | 8c8b66ab62a09ed42e8793c82edbf4a18ba4362891f1ed91026933e1a6c8cedf | RV64 128B stat字段/有符号值/padding；原UAPI许可证GPL-2.0 WITH Linux-syscall-note |
+| [ext4.h](https://github.com/torvalds/linux/blob/v6.12/fs/ext4/ext4.h) | 3a3cdc0439c0c828176bd9f6bc5f25b041f273de29ee0b53c3970716052f114e | inode UID/GID/extra size/epoch/ns与类型相关高size规则 |
+| [ext4/inode.c](https://github.com/torvalds/linux/blob/v6.12/fs/ext4/inode.c) | a85d3c8a372212fabef113e9805c0101ec33dc02f7717b2f06bd6bfc40ecc4fa | huge_file特性及inode标志决定i_blocks高位和512B单位 |
+| [kdev_t.h](https://github.com/torvalds/linux/blob/v6.12/include/linux/kdev_t.h) | 88c47d8d1979f2c0e11aca3ad52f07d8da574db821a5a2b17bf64c5495991015 | 匿名major0挂载minor的new/huge设备编码 |
+| [fs/readdir.c](https://github.com/torvalds/linux/blob/v6.12/fs/readdir.c) | 6985af5159f094beab3d8c9c8ca870fd67907596a415230eb9b09b062bb17b56 | dirent64/8B对齐、count宽度、cookie及复制前缀路径 |
+
+真实inode工具对照为固定镜像e2fsprogs debugfs1.47.0，时间fixture负输入拒绝与修正见设计/调试记录，不是新安装工具。自写metadata probe不冒称官方/LTP程序。
+
+官方预编译资产来自[pre-20250615发布](https://github.com/oscomp/testsuits-for-oskernel/releases/tag/pre-20250615)，API资产id264113517、284247048字节、官方发布SHA `2b59aee4d26681b2d78a8faa615ac216f723a8ea157544e7867bbc8c77aac087`；tag commit4b40ee92…与当前源夹具8b58dd16…分列，尚未应用checker或宣称源构建完全对应。原资产按其发行来源保留，不写入项目原创代码/许可证或Git；实际NotExecutable反证见platform-image-audit.md。
+
+2026-11-20文件ABI：使用固定ref官方basic的open/read/dup/dup2/getcwd及库的generic syscall编号与原flags，原text.txt SHA `e1b4f9cb4864be469706f8ceb7b4a5e46b579e691da532fa702d35655df11ce8`作为外部测试夹具，保留来源不入内核。内核fd池/RAII/文件事件与自写fd probe为Codex本项目实现，无新第三方依赖或外部FS源码复制；ext4来源沿已有记录。readonly/error及尚未核验完整Linux子语义如实列于design/files.md，未声称符合所有LTP约定。
+
+LTP早期来源盘点：同一固定官方套件ref `8b58dd16d26d30f7c74d48d5832d870d3051b703` 的ltp-full-20240524/VERSION、build-oscomp.sh、include/tst_res_flags.h、exit01/getpid01/getppid01及scripts/ltp/ltp_testcode.sh。只读Git对象，不修改参考检出、安装或引入内核依赖；逐文件GPL原声明归原作者。不是新建LTP上游版本声明，也不是运行结果；来源链接/需求和下一验收见ltp-plan.md。
+
+2026-11-19进程 ABI 核对：直接取得 [Linux v6.12 kernel/exit.c](https://github.com/torvalds/linux/blob/v6.12/kernel/exit.c)，SHA256 `7c28bfc644117470b9cbe6d46c84580de98225755bbb227e61d638ea7104025d`（忽略日志linux-exit-v6.12.c）。核对kernel_wait4的pid_t/options宽度、INT_MIN及do_wait/release_task先于status put_user的错误顺序，纠正先前保留Zombie重试的假设。仅作行为依据，未复制GPL源码或引入依赖。raw clone220/wait4260、SIGCHLD17/WNOHANG1同时对照固定官方basic库及实际进程程序；自写directed probe不冒称官方源，详见design/process.md。
+
+## ext4候选实验（未引入正式依赖）
+
+2026-11-19稀疏边界复审：直接取得[Linux v6.12 extents.c](https://github.com/torvalds/linux/blob/v6.12/fs/ext4/extents.c#L367)，核对ext4_valid_extent与排序验证的32位逻辑末端回卷约束，修正本项目初版u64放宽。原文件SHA ca997b4124cdfd81fe4124187ff00c8c0e325afa4f0b8926b40c17063dc6fd65保留于忽略日志；只核对字段规则，不复制FS实现或引入GPL依赖。合法洞的实际零读取另以e2fsprogs debugfs输出与原文/内核字节对照验证，详见design/ext4-ro.md。
+
+2026-11-19启动策略来源：直接读取固定8b58dd16…的Makefile.sub（basic目录）、scripts/basic/basic_testcode.sh及顶层Makefile（musl/glibc组后缀）；只用于外部boot-plan目录/标签，不复制测例实现进内核。mkdir_.c/test_mkdir/mkdir_test.py和execve.c/test_echo.c的原marker差异按原文件记录在宿主清单；原C与checker均未修改。详见design/boot-plan.md、basic-baseline.md。
+
+2026-11-19 timer接口核对：本地../ax-pci/vendor/sbi-rt 0.0.3/src/time.rs及riscv-0.14.0/src/register/sie.rs，用于TIME/FID/参数/清pending与STIE位号；不复制库实现，不引入依赖。在线规范工具连接失败，观测依据与未测分支见design/watchdog.md，不虚构在线核验。
+
+2026-11-19：config/vendor-hidden/保存这11个包原清单登记的22份隐藏输入的原始字节，按原SHA256命名，原路径可由每包cargo-checksum.json回溯。用途仅为提交过滤后的精确恢复，许可与版权仍随原包，不作为本项目原创；不改包/文件校验值。实际恢复与过滤构建证据见delivery-build.md。
+
+既有rsext4 0.1.0-pre.0/VCS4723849d…/包32c9e89b…仅放忽略的tests-artifacts/fs-candidate作宿主实验，原始包许可声明与缺文本记录见design/ext4-ro.md。Codex直接阅读mount/只读后端/错误输出后拒绝其未修订集成；它的overlay读取与缓存算法没有复制到本内核。后续自有只读格式解析须在代码注明实际格式资料来源，不能写作来源不明的自研完整ext4。
+
+ext4格式常量的可用本地定义：既有../ax-pci/vendor/lwext4_rust/c/lwext4/include/ext4_types.h（外层包0.2.0/VCS0422ace7c91ca6639beec21c67819db8a14a324b），例如EXT4_FINCOM_FILETYPE/EXTENTS/64BIT/FLEX_BG与DIRDATA。Codex实际读该头定义纠正特性语义；只参考格式接口，不复制C文件系统算法、不引入该GPL库。镜像没有完整e2fsprogs结构头时，工具差分只能证明实际变化的位，不能证明未测试位或全部布局。新解析代码具体引用随修正补齐。

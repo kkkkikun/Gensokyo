@@ -1,0 +1,758 @@
+//! Load a user program and run it.
+//!
+//! This is the one loader of the kernel. It takes the bytes of a program,
+//! checks them with the static ELF validator, maps them into a fresh user
+//! address space and enters the program with the startup block that the
+//! upstream static CRT expects.
+//!
+//! Two adapters bring the bytes to it. The adapter of the initrd reads the
+//! region that the firmware reserved and copies it out of the identity
+//! mapping; it exists only in the build that reads a program from the initrd.
+//! The adapter of the disk reads the bytes of a file through the reader of
+//! the format of the file system; it exists only in the build that reads a
+//! program from a disk. Both of them hand the bytes to the same loader, so
+//! there is one implementation of the validation, of the address space, of
+//! the arguments, of the process identity and of the release of the frames.
+//!
+//! Nothing about the program is assumed: the entry point, the segments and
+//! the permissions all come from the validated image. The name of the
+//! program is a boot parameter of the loader, not a property of the image.
+
+use alloc::vec::Vec;
+
+// The adapter of the initrd exists only in the build that reads a program
+// from the initrd. The loader itself is shared by every source of a program.
+#[cfg(feature = "user-elf")]
+use gensokyo::boot::{BootInfo, Region};
+use gensokyo::elf::{ImageRole, Limits, Program, USER_STACK_BYTES};
+use gensokyo::mm::owned::FramePool;
+use gensokyo::mm::paging::Permissions;
+use gensokyo::mm::phys::{self, IdentityRam};
+use gensokyo::mm::user::{UserAddressSpace, UserPagePolicy, USER_VA_END, USER_VA_START};
+use gensokyo::mm::PhysAddr;
+use gensokyo::user_image::{segment_page_range, startup_layout_aux_data, StartupLayout};
+
+use crate::user::UserEnd;
+
+/// The page size of the user mapping.
+const PAGE_SIZE: u64 = 4096;
+/// Largest program the loader reads, in bytes.
+///
+/// The bound belongs to the entry that takes the bytes: the adapter of the
+/// initrd and the adapter of the disk both go through it, so that no source
+/// of a program can hand more bytes to the loader than it accepts.
+pub const MAX_PROGRAM_BYTES: usize = 1024 * 1024;
+/// Largest number of user pages a program may map, including the stack.
+const MAX_USER_PAGES: usize = 64;
+// Deterministic placement inside the restricted user window, not ASLR.
+const MAIN_PIE_BIAS: u64 = 0x0100_0000;
+const INTERPRETER_BIAS: u64 = 0x2000_0000;
+/// The default name of the loaded program in the argument vector.
+///
+/// The name is a property of the boot, not of the image, so it stays generic.
+#[cfg(any(feature = "user-elf", not(feature = "disk-suite")))]
+pub const DEFAULT_PROGRAM_NAME: &[u8] = b"init";
+
+/// Caller-owned boot policy, separate from ELF validation and timer hardware.
+/// The name is copied to the user stack. A budget, if supplied by the suite,
+/// uses the platform clock; legacy single-program adapters remain unlimited.
+pub struct RunOptions<'a> {
+    pub program_name: &'a [u8],
+    pub directory: &'a [u8],
+    pub bindings: &'a [gensokyo::fs::namespace::Binding<'a>],
+    #[cfg(feature = "disk-suite")]
+    pub budget: Option<gensokyo::time::Timespec>,
+}
+
+impl<'a> RunOptions<'a> {
+    pub fn named(program_name: &'a [u8]) -> Self {
+        Self {
+            program_name,
+            directory: b"/",
+            bindings: &[],
+            #[cfg(feature = "disk-suite")]
+            budget: None,
+        }
+    }
+}
+
+/// The outcome of the loading attempt.
+pub enum LoadOutcome {
+    /// No initrd was handed to the kernel.
+    ///
+    /// The variant exists only in the build that reads a program from the
+    /// initrd: the entry that reads a program from a disk never looks for an
+    /// initrd at all.
+    #[cfg(feature = "user-elf")]
+    NoInitrd,
+    /// The image was rejected before or during the loading.
+    Rejected(&'static str),
+    /// The image was loaded and the program ran.
+    Ran(UserEnd),
+}
+
+fn read_interpreter(
+    filesystem: &mut Option<&mut dyn crate::file::FileSystem>,
+    path: &[u8],
+) -> Result<Vec<u8>, &'static str> {
+    let filesystem = filesystem
+        .as_deref_mut()
+        .ok_or("interpreter needs a filesystem")?;
+    let node = filesystem
+        .lookup(path)
+        .map_err(|_| "interpreter path lookup failed")?;
+    if !node.is_regular() {
+        return Err("interpreter is not a regular file");
+    }
+    let size = usize::try_from(node.size()).map_err(|_| "interpreter size overflow")?;
+    if size == 0 || size > MAX_PROGRAM_BYTES {
+        return Err("interpreter size outside bound");
+    }
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(size)
+        .map_err(|_| "no interpreter memory")?;
+    bytes.resize(size, 0);
+    let mut offset = 0;
+    while offset < size {
+        let end = size.min(offset + gensokyo::fs::ext4_file::MAX_READ);
+        let got = filesystem
+            .read_at(&node, offset as u64, &mut bytes[offset..end])
+            .map_err(|_| "interpreter read failed")?;
+        if got != end - offset {
+            return Err("short interpreter read");
+        }
+        offset = end;
+    }
+    Ok(bytes)
+}
+
+/// Load the initrd image and run it.
+///
+/// The initrd region is reserved during boot, so its content is stable for
+/// the whole run and it is not handed to the frame allocator. The loader
+/// checks that the region really lies inside the reserved RAM of the boot
+/// information before it reads a single byte, and it reads the bytes through
+/// the identity mapping of physical RAM.
+#[cfg(feature = "user-elf")]
+pub fn run(
+    pool: &FramePool<'_>,
+    ram: &IdentityRam,
+    kernel: &crate::paging::KernelPaging<'_, '_>,
+    boot: &BootInfo,
+    program_name: &[u8],
+    tasks: &mut gensokyo::task::TaskTable,
+) -> LoadOutcome {
+    let Some(region) = boot.initrd else {
+        crate::println!("Gensokyo: user elf: no initrd was handed to the kernel");
+        return LoadOutcome::NoInitrd;
+    };
+    if region.end <= region.start {
+        crate::println!("Gensokyo: user elf: the initrd region is empty");
+        return LoadOutcome::Rejected("empty initrd");
+    }
+    if !is_reserved_ram(boot, region) {
+        crate::println!(
+            "Gensokyo: user elf: the initrd {:#x}..{:#x} is not reserved RAM of this boot",
+            region.start,
+            region.end
+        );
+        return LoadOutcome::Rejected("the initrd is not reserved RAM");
+    }
+    let length = region.end - region.start;
+    if length > MAX_PROGRAM_BYTES {
+        crate::println!(
+            "Gensokyo: user elf: the initrd is too large: {} bytes",
+            length
+        );
+        return LoadOutcome::Rejected("initrd too large");
+    }
+    let mut bytes = alloc::vec![0u8; length];
+    // SAFETY: the region was just checked to be reserved RAM of this boot, so
+    // it is mapped, it is not handed to the frame allocator and the firmware
+    // does not change it after boot. The copy reads exactly the reserved range.
+    unsafe { phys::copy_from_identity(ram, PhysAddr(region.start), &mut bytes) };
+    crate::println!(
+        "Gensokyo: user elf: initrd at {:#x}..{:#x} ({} bytes)",
+        region.start,
+        region.end,
+        length
+    );
+
+    run_bytes(
+        pool,
+        ram,
+        kernel,
+        &bytes,
+        RunOptions::named(program_name),
+        tasks,
+        None,
+    )
+}
+
+/// Load a user program from bytes and run it.
+///
+/// This is the one loader of the kernel: the adapter of the initrd and the
+/// adapter of the disk both hand their bytes to this function, so that the
+/// validation of the image, the address space, the arguments, the process
+/// identity and the release of the frames are the same in both cases.
+///
+/// The bytes are borrowed for the call only. The function keeps no pointer to
+/// them and stores nothing of them outside of the frames of the program, so
+/// the caller may drop its buffer as soon as the call returns.
+pub fn run_bytes(
+    pool: &FramePool<'_>,
+    ram: &IdentityRam,
+    kernel: &crate::paging::KernelPaging<'_, '_>,
+    bytes: &[u8],
+    options: RunOptions<'_>,
+    tasks: &mut gensokyo::task::TaskTable,
+    mut filesystem: Option<&mut dyn crate::file::FileSystem>,
+) -> LoadOutcome {
+    if bytes.len() > MAX_PROGRAM_BYTES {
+        crate::println!(
+            "Gensokyo: user elf: the image is too large: {} bytes",
+            bytes.len()
+        );
+        return LoadOutcome::Rejected("image too large");
+    }
+    let limits = Limits::kernel_user_elf();
+    let program = match gensokyo::elf::parse_image(
+        bytes,
+        &limits,
+        ImageRole::Main {
+            pie_bias: MAIN_PIE_BIAS,
+        },
+    ) {
+        Ok(program) => program,
+        Err(error) => {
+            crate::println!("Gensokyo: user elf: the image was rejected: {:?}", error);
+            return LoadOutcome::Rejected("validator rejected the image");
+        }
+    };
+    let interpreter = if let Some(path) = program.interpreter.as_ref() {
+        let image = match read_interpreter(&mut filesystem, path) {
+            Ok(image) => image,
+            Err(reason) => {
+                crate::println!("Gensokyo: user elf: interpreter refused: {}", reason);
+                return LoadOutcome::Rejected(reason);
+            }
+        };
+        let parsed = match gensokyo::elf::parse_image(
+            &image,
+            &limits,
+            ImageRole::Interpreter {
+                pie_bias: INTERPRETER_BIAS,
+            },
+        ) {
+            Ok(parsed) => parsed,
+            Err(error) => {
+                crate::println!("Gensokyo: user elf: interpreter ELF refused: {:?}", error);
+                return LoadOutcome::Rejected("invalid interpreter ELF");
+            }
+        };
+        Some((image, parsed))
+    } else {
+        None
+    };
+    crate::println!(
+        "Gensokyo: user elf: the image is valid, entry={:#x}, {} loadable segments",
+        program.entry,
+        program.loads().count()
+    );
+
+    if let Err(reason) = reject_shared_pages(&program) {
+        crate::println!("Gensokyo: user elf: the image is not supported: {}", reason);
+        return LoadOutcome::Rejected("unsupported segment layout");
+    }
+    let mut pages = match count_pages(&program) {
+        Ok(pages) => pages,
+        Err(reason) => {
+            crate::println!("Gensokyo: user elf: the image is too large: {}", reason);
+            return LoadOutcome::Rejected("image too large");
+        }
+    };
+    if let Some((_, other)) = &interpreter {
+        if reject_shared_pages(other).is_err() {
+            return LoadOutcome::Rejected("interpreter shares segment pages");
+        }
+        let other_pages = match count_pages(other) {
+            Ok(count) => count,
+            Err(reason) => return LoadOutcome::Rejected(reason),
+        };
+        pages = match pages.checked_add(other_pages) {
+            Some(total) => total,
+            None => return LoadOutcome::Rejected("page count overflow"),
+        };
+        for a in program.loads() {
+            for b in other.loads() {
+                let (al, ah) = segment_page_range(a).expect("validated image range");
+                let (bl, bh) = segment_page_range(b).expect("validated interpreter range");
+                if al < bh && bl < ah {
+                    return LoadOutcome::Rejected("image and interpreter overlap");
+                }
+            }
+        }
+    }
+    if pages + (USER_STACK_BYTES / PAGE_SIZE) as usize > MAX_USER_PAGES {
+        crate::println!(
+            "Gensokyo: user elf: the image needs {} pages, the limit is {}",
+            pages,
+            MAX_USER_PAGES
+        );
+        return LoadOutcome::Rejected("too many pages");
+    }
+
+    let (tables, store) = kernel.kernel_half();
+    // The count is taken before the space exists, so the difference afterwards
+    // is exactly what the program cost.
+    let free_before = pool.free_frames();
+    let mut space = match UserAddressSpace::new(crate::arch::paging::FORMAT, pool, ram) {
+        Ok(space) => space,
+        Err(error) => {
+            crate::println!("Gensokyo: user elf: no user address space: {:?}", error);
+            return LoadOutcome::Rejected("no user address space");
+        }
+    };
+    if let Err(error) = space.share_kernel_half(tables, store) {
+        crate::println!("Gensokyo: user elf: no kernel half: {:?}", error);
+        return LoadOutcome::Rejected("no kernel half");
+    }
+
+    for segment in program.loads() {
+        if let Err(error) = map_segment(&mut space, ram, bytes, segment) {
+            crate::println!(
+                "Gensokyo: user elf: the segment at {:#x} was not mapped: {}",
+                segment.vaddr,
+                error
+            );
+            return LoadOutcome::Rejected("segment not mapped");
+        }
+    }
+    if let Some((image, parsed)) = &interpreter {
+        for segment in parsed.loads() {
+            if let Err(reason) = map_segment(&mut space, ram, image, segment) {
+                return LoadOutcome::Rejected(reason);
+            }
+        }
+    }
+    crate::arch::paging::flush_instructions();
+
+    // The heap of the program starts behind the image, so the heap and the
+    // program never overlap. Its limit keeps it below the page of the user
+    // stack and bounds it to a finite number of bytes.
+    let heap_start = match heap_start(&program) {
+        Some(start) => start,
+        None => {
+            crate::println!("Gensokyo: user elf: the image has no room for a heap");
+            return LoadOutcome::Rejected("no room for a heap");
+        }
+    };
+    let mut heap_limit = match gensokyo::mm::user::heap_limit(heap_start) {
+        Some(limit) => limit,
+        None => {
+            crate::println!("Gensokyo: user elf: the heap has no room");
+            return LoadOutcome::Rejected("no room for a heap");
+        }
+    };
+    heap_limit = heap_limit.min(USER_VA_END - USER_STACK_BYTES as usize);
+    if let Some((_, image)) = &interpreter {
+        if let Some(low) = image
+            .loads()
+            .filter_map(|s| segment_page_range(s).map(|r| r.0 as usize))
+            .filter(|&low| low >= heap_start)
+            .min()
+        {
+            heap_limit = heap_limit.min(low);
+        }
+    }
+    if heap_limit <= heap_start {
+        return LoadOutcome::Rejected("no disjoint heap range");
+    }
+    if let Err(error) = space.set_heap(heap_start, heap_limit) {
+        crate::println!("Gensokyo: user elf: no user heap: {:?}", error);
+        return LoadOutcome::Rejected("no user heap");
+    }
+    crate::println!(
+        "Gensokyo: user elf: the heap starts at {:#x} and ends before {:#x}",
+        heap_start,
+        heap_limit
+    );
+
+    let base = interpreter.as_ref().map_or(0, |(_, p)| p.load_bias);
+    let entry = interpreter.as_ref().map_or(program.entry, |(_, p)| p.entry);
+    crate::println!("Gensokyo: user elf: main-entry={:#x} main-bias={:#x} interpreter-base={:#x} initial-entry={:#x}", program.entry, program.load_bias, base, entry);
+    let stack = match build_stack(&mut space, options.program_name, &program, base) {
+        Ok(stack) => stack,
+        Err(reason) => {
+            crate::println!("Gensokyo: user elf: no user stack: {}", reason);
+            return LoadOutcome::Rejected("no user stack");
+        }
+    };
+
+    // The program gets a real process identity before it starts, so the system
+    // calls it makes answer with the identity of this run. The identity is
+    // created without a parent: no other user program created this one, so the
+    // kernel does not invent a parent for it.
+    // The guard is armed only after all fallible image/stack setup. It stays
+    // alive until run_user restores the kernel root, and also cancels on an
+    // identity-allocation refusal. No user-space borrow is held by the guard.
+    #[cfg(feature = "disk-suite")]
+    let budget = match options.budget.as_ref() {
+        Some(duration) => match crate::arch::watchdog::arm(duration) {
+            Ok(budget) => Some(budget),
+            Err(reason) => return LoadOutcome::Rejected(reason),
+        },
+        None => None,
+    };
+    let identity = match tasks.spawn(None) {
+        Ok(identity) => identity,
+        Err(error) => {
+            crate::println!("Gensokyo: user elf: no process identity: {}", error);
+            return LoadOutcome::Rejected("no process identity");
+        }
+    };
+    crate::println!(
+        "Gensokyo: user elf: the program runs as pid={} parent={}",
+        identity.pid().get(),
+        identity.parent().map_or(0, gensokyo::task::ProcessId::get)
+    );
+    crate::syscall::reset_audit();
+    let family = match crate::process::run(
+        space,
+        identity.pid(),
+        tasks,
+        kernel,
+        crate::process::Entry {
+            pc: entry as usize,
+            stack,
+            cwd: options.directory,
+        },
+        filesystem,
+    ) {
+        Ok(family) => family,
+        Err(reason) => return LoadOutcome::Rejected(reason),
+    };
+    let outcome = family.end;
+    #[cfg(feature = "disk-suite")]
+    drop(budget);
+    crate::println!(
+        "Gensokyo: user elf: context resumptions: {}",
+        family.resumptions
+    );
+    crate::println!(
+        "Gensokyo: user elf: process family children={} reaped={}",
+        family.children,
+        family.reaped
+    );
+    crate::println!(
+        "Gensokyo: user elf: live processes after the run: {}",
+        tasks.live_count()
+    );
+    crate::syscall::report_audit();
+    // The refusals of the heap are reported here, after the program stopped.
+    // A message during the run would stand inside the output of the program,
+    // and that output is what the upstream checker judges.
+    crate::println!(
+        "Gensokyo: user elf: refused heap requests: {}",
+        family.refused_breaks
+    );
+    // The family runner already dropped every owned space on the kernel root,
+    // including live descendants aborted by the absolute execution budget.
+    let free_after = pool.free_frames();
+    crate::println!(
+        "Gensokyo: user elf: the program ended with {:?}, free frames before={} after={}",
+        outcome,
+        free_before,
+        free_after
+    );
+    LoadOutcome::Ran(outcome)
+}
+
+/// Whether the region lies inside the RAM of this boot and is reserved.
+///
+/// The reservation is what keeps the content stable: the frame allocator
+/// never hands these frames to anybody else.
+#[cfg(feature = "user-elf")]
+fn is_reserved_ram(boot: &BootInfo, region: Region) -> bool {
+    let in_ram = boot
+        .ram
+        .as_slice()
+        .iter()
+        .any(|entry| region.start >= entry.start && region.end <= entry.end);
+    let reserved = boot
+        .reserved
+        .as_slice()
+        .iter()
+        .any(|entry| region.start >= entry.start && region.end <= entry.end);
+    in_ram && reserved
+}
+
+/// Reject images whose loadable segments share a page.
+///
+/// The validator allows a shared page when the permissions agree and at most
+/// one segment brings file content into it. This loader maps every page
+/// exactly once, so it does not implement that rule and refuses such an
+/// image instead of mapping it partially.
+fn reject_shared_pages(program: &Program) -> Result<(), &'static str> {
+    let mut ranges: Vec<(u64, u64)> = Vec::new();
+    for segment in program.loads() {
+        let (first, last) = segment_page_range(segment).ok_or("the segment range overflowed")?;
+        for (other_first, other_last) in ranges.iter() {
+            if first < *other_last && *other_first < last {
+                return Err("two loadable segments share a page");
+            }
+        }
+        ranges.push((first, last));
+    }
+    Ok(())
+}
+
+/// Count the user pages the loadable segments need.
+fn count_pages(program: &Program) -> Result<usize, &'static str> {
+    let mut total = 0usize;
+    for segment in program.loads() {
+        let (first, last) = segment_page_range(segment).ok_or("the segment range overflowed")?;
+        let count = ((last - first) / PAGE_SIZE) as usize;
+        total = total.checked_add(count).ok_or("page count overflowed")?;
+    }
+    Ok(total)
+}
+
+/// The first address behind the image, on a page boundary.
+///
+/// The heap of the program starts here, so the heap never overlaps the image.
+fn heap_start(program: &Program) -> Option<usize> {
+    let mut end = 0usize;
+    for segment in program.loads() {
+        let (_, last) = segment_page_range(segment)?;
+        end = end.max(last as usize);
+    }
+    if end == 0 {
+        return None;
+    }
+    Some(end)
+}
+
+/// Map the pages of one loadable segment and copy its file content.
+///
+/// The permissions come from the segment itself. The file bytes are written
+/// through the identity mapping of the freshly allocated frame, so a page that
+/// is executable and read only is filled before it is entered.
+fn map_segment(
+    space: &mut UserAddressSpace<'_, '_>,
+    ram: &IdentityRam,
+    image: &[u8],
+    segment: &gensokyo::elf::Segment,
+) -> Result<(), &'static str> {
+    let permissions = Permissions {
+        read: segment.readable(),
+        write: segment.writable(),
+        execute: segment.executable(),
+        user: true,
+        device: false,
+    };
+    let (first, last) = segment_page_range(segment).ok_or("the segment range overflowed")?;
+    let mut address = first;
+    while address < last {
+        let frame = space
+            .map_user_page_with_policy(
+                address as usize,
+                permissions,
+                UserPagePolicy::AllowWritableExecutable,
+            )
+            .map_err(|_| "the page could not be mapped")?;
+        // The part of the file that belongs to this page.
+        let file_low = segment.vaddr;
+        let file_high = segment.vaddr + segment.filesz;
+        let low = core::cmp::max(address, file_low);
+        let high = core::cmp::min(address + PAGE_SIZE, file_high);
+        if low < high {
+            let offset = (segment.offset + (low - segment.vaddr)) as usize;
+            let count = (high - low) as usize;
+            if offset + count > image.len() {
+                return Err("the segment reaches outside the image");
+            }
+            let destination = PhysAddr(frame.0 + (low - address) as usize);
+            // SAFETY: the frame was just allocated by the space and is owned
+            // by it, so it is exclusively ours to write. The copy touches only
+            // the part of the page that belongs to the segment.
+            unsafe { phys::copy_to_identity(ram, destination, &image[offset..offset + count]) };
+        }
+        address += PAGE_SIZE;
+    }
+    Ok(())
+}
+
+/// Build a 64KiB owned stack with argv[0], empty envp and bounded auxv.
+/// The initial SP is 16-byte aligned; PHDR/ENTRY refer to the main image while
+/// BASE names the interpreter relocation adjustment. All bytes are copied
+/// through validated owned user pages, including across physical page edges.
+fn build_stack(
+    space: &mut UserAddressSpace<'_, '_>,
+    program_name: &[u8],
+    program: &Program,
+    interpreter_base: u64,
+) -> Result<usize, &'static str> {
+    let stack_low = USER_VA_END - USER_STACK_BYTES as usize;
+    for address in (stack_low..USER_VA_END).step_by(PAGE_SIZE as usize) {
+        space
+            .map_user_page(address, Permissions::RW)
+            .map_err(|_| "stack page not mapped")?;
+    }
+    // Root credentials and USER_HZ=100 are bootstrap policy. HWCAP/vector
+    // properties are omitted rather than advertising unsaved hardware state.
+    // Random data comes only from the seeded private boot stream, never an
+    // address/time/fixed-value fallback or a copy of the firmware key itself.
+    let random = crate::entropy::startup_bytes();
+    if random.is_none() && program.interpreter.is_some() {
+        return Err("no startup entropy for interpreter");
+    }
+    let mut auxiliary: Vec<(u64, u64)> = Vec::new();
+    auxiliary
+        .try_reserve_exact(16)
+        .map_err(|_| "no auxiliary vector memory")?;
+    if let Some(phdr) = program.phdr {
+        auxiliary.extend_from_slice(&[
+            (3, phdr),
+            (4, u64::from(program.phent)),
+            (5, u64::from(program.phnum)),
+        ]);
+    }
+    auxiliary.extend_from_slice(&[
+        (6, PAGE_SIZE),
+        (7, interpreter_base),
+        (8, 0),
+        (9, program.entry),
+        (11, 0),
+        (12, 0),
+        (13, 0),
+        (14, 0),
+        (17, 100),
+        (23, 0),
+    ]);
+    // Reserve the AT_EXECFN pair before layout computation, then fill its
+    // actual copied string pointer. AT_NULL is always emitted last.
+    if random.is_some() {
+        auxiliary.push((25, 0));
+    }
+    auxiliary.push((31, 0));
+    let layout = startup_layout_aux_data(
+        stack_low,
+        USER_STACK_BYTES as usize,
+        program_name.len(),
+        auxiliary.len(),
+        if random.is_some() { 16 } else { 0 },
+    )
+    .ok_or("startup block does not fit")?;
+    auxiliary.last_mut().expect("execfn pair").1 = layout.name as u64;
+    if let Some(bytes) = random {
+        let address = layout
+            .name
+            .checked_sub(16)
+            .ok_or("random buffer underflow")?;
+        auxiliary
+            .iter_mut()
+            .find(|(key, _)| *key == 25)
+            .expect("random pair")
+            .1 = address as u64;
+        space
+            .copy_to_user(address, &bytes)
+            .map_err(|_| "random bytes copy failed")?;
+    }
+    space
+        .copy_to_user(layout.name, program_name)
+        .map_err(|_| "program name copy failed")?;
+    space
+        .copy_to_user(layout.terminator(), &[0])
+        .map_err(|_| "program name terminator failed")?;
+    let mut words = Vec::new();
+    words
+        .try_reserve_exact((4 + 2 * (auxiliary.len() + 1)) * 8)
+        .map_err(|_| "no startup vector memory")?;
+    for value in [1u64, layout.name as u64, 0, 0] {
+        words.extend_from_slice(&value.to_le_bytes());
+    }
+    for (key, value) in auxiliary {
+        words.extend_from_slice(&key.to_le_bytes());
+        words.extend_from_slice(&value.to_le_bytes());
+    }
+    words.extend_from_slice(&[0u8; 16]);
+    space
+        .copy_to_user(layout.block, &words)
+        .map_err(|_| "startup block copy failed")?;
+    // The block is read back through the user pages, so the check covers what
+    // the program will really see. A wrong block must stop the load.
+    verify_startup_block(space, program_name, &layout)?;
+    let mut readback = Vec::new();
+    readback
+        .try_reserve_exact(words.len())
+        .map_err(|_| "no startup readback memory")?;
+    readback.resize(words.len(), 0);
+    space
+        .copy_from_user(layout.block, &mut readback)
+        .map_err(|_| "auxiliary vector readback failed")?;
+    if readback != words {
+        return Err("startup vector verification failed");
+    }
+    Ok(layout.stack_pointer())
+}
+
+/// Check the startup block that was written into the user stack.
+///
+/// The block is read back from the user pages: the argument count, the
+/// program name pointer, the ends of the argument and the environment vector,
+/// and the program name with its terminator.
+fn verify_startup_block(
+    space: &UserAddressSpace<'_, '_>,
+    program_name: &[u8],
+    layout: &StartupLayout,
+) -> Result<(), &'static str> {
+    let mut words = [0u8; 4 * 8];
+    space
+        .copy_from_user(layout.block, &mut words)
+        .map_err(|_| "the argument block cannot be read back")?;
+    let word = |index: usize| {
+        let start = index * 8;
+        u64::from_le_bytes([
+            words[start],
+            words[start + 1],
+            words[start + 2],
+            words[start + 3],
+            words[start + 4],
+            words[start + 5],
+            words[start + 6],
+            words[start + 7],
+        ])
+    };
+    if word(0) != 1 {
+        return Err("the argument count is not one");
+    }
+    let pointer = word(1);
+    if pointer != layout.name as u64 {
+        return Err("the program name pointer does not name the program name");
+    }
+    if !(USER_VA_START..USER_VA_END).contains(&(pointer as usize)) {
+        return Err("the program name pointer is outside the user window");
+    }
+    if word(2) != 0 || word(3) != 0 {
+        return Err("the argument or the environment vector is not terminated");
+    }
+    let mut name = Vec::new();
+    name.try_reserve_exact(program_name.len() + 1)
+        .map_err(|_| "no name verification memory")?;
+    name.resize(program_name.len() + 1, 0);
+    space
+        .copy_from_user(layout.name, &mut name)
+        .map_err(|_| "the program name cannot be read back")?;
+    if &name[..program_name.len()] != program_name {
+        return Err("the program name does not match");
+    }
+    if name[program_name.len()] != 0 {
+        return Err("the program name is not terminated");
+    }
+    if layout.stack_pointer() % 16 != 0 {
+        return Err("the stack pointer is not aligned");
+    }
+    Ok(())
+}

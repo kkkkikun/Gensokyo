@@ -1,0 +1,43 @@
+# 默认构建与配置化启动组
+
+2026-11-19。此前make all只产启动内核，disk-suite全盘找ELF会误选交互程序。本阶段改为默认contest入口，以可审阅的config/boot-plan.conf选择目录、标签与预算；不含单个测例白名单、期望输出或成功判定。
+
+## 当前策略与不变量
+
+配置初始两项：basic-musl对应/musl/basic，basic-glibc对应/glibc/basic，各5秒程序预算。目录/标签依据固定ref 8b58dd16…的Makefile.sub、scripts/basic/basic_testcode.sh及顶层Makefile后缀规则，属于bootstrap配置，不是syscall特判。当前不支持shell/argv参数/cwd，其他测试组未配置，不宣称已运行。
+
+boot_plan纯模块借用输入、固定8项数组，无堆分配。最多4096字节，整份校验后才claim块设备：拒绝未知指令/额外字段、重复标签或目录、非规范绝对路径（点段/重复分隔符/尾斜杠）、不安全标签、非1..300秒预算和空计划。标签仅字母数字/下划线/连字符，最长64字节，不能借标签注入协议行。include_bytes把非隐藏配置纳入构建依赖与交付树。
+
+discover_directory只枚举选定目录的直接普通文件并按ELF魔数选择；子目录不递归，跳过数单列。文件系统/分配/损坏错误与限额仍保留，不把拒绝项改为通过。共享run_batch与原发现探针复用同一装载/预算/回收循环；TaskTable跨组存活但每项结束live必须0。组缺失、无法读或没有候选时只报告not run，不伪造空组运行；有尝试时输出原约定START/END。资源计数异常停止并失败关机，不继续依赖可能损坏的状态。退出计数和原checker断言保持分离。
+
+make all默认FEATURES=contest，明确FEATURES=可构建旧启动模式；已有探针仍显式传feature，不改变其受控语义。RV默认无需initrd或额外内核启动参数，从唯一块盘读计划目录。LA默认生成ELF、正常启动/关机并明确报告user/PCI路径未实现；没有LA成绩。没有自动Git提交或平台上传。
+
+## 证据与范围
+
+同一dirty源码归档 `511dae58bb176e1d6707cf21bdfb20f356a91dd5d12bc8304bd102398b5634f8`，基线HEAD7b6965e、原固定镜像/nightly/8CPU16GiB/smp1/非特权：
+
+- run.nVMEMi8V：205宿主、默认/contest双目标Clippy，未附加FEATURES的make all；自制/musl/basic及/glibc/basic目录在同次QEMU分别执行六例、原checker均通过，PID跨组不同、页/堆/live恢复，坏ELF拒绝后继续；未选定的根目录死循环文件没有执行。空盘无组标记，无盘双架构启动/关机正确。
+- 同轮还用新复制的盘提供readonly=off，附加VirtIO网络设备及UTC RTC，仍能在8候选中找到唯一block（另一个present设备非block）、两组原checker均通过；软件只读路径未改盘摘要。复制盘限定项目logs内，容器仍--network=none，无host端口转发。它验证设备组合，不是网络栈或磁盘写入能力。证据logs/remote/run.nVMEMi8V/logs/contest-boot.WoA3FerH/及platform/。
+- run.iszGwRoD：18项Python契约检查、过滤隐藏路径后的独立845文件源树/空target实际编译disk-suite和新的默认contest双ELF，33项原内容恢复及ELF头检查通过；无私有env/旧binary/旧缓存。它与上条同归档，实际runtime和过滤构建证据互补，不用构建代替执行。
+- run.WbftVwk3：同归档首次32项基础集合收集（含execve辅助test_echo）。31项进入U、clone因合法稀疏文件被格式层拒绝而not_run，另辅助程序独立运行。23失败、1用户fault、1not_run、6有机制证据通过、1unsupported；原checker单独全通过数为7。QEMU正常关闭，逐项资源恢复；任务退出1是存在真实未完成项，证据取回0。完整summary/每项串口/checker在logs/basic-baseline.zcs1PDGL/，详见../basic-baseline.md。
+
+两组夹具刻意复制相同的adapted官方源ELF（-static -no-pie --build-id=none），只证明目录/协议/生命周期，不证明不同musl/glibc运行库或平台预编译镜像。未取得真实完整预编译盘验证，没有平台成绩、LTP或LA用户态。默认入口已接通，首次提交验收仍有上述缺口，原双架构basic目标未完成。
+
+## AI与提交草案
+
+Codex直接实现、审查计划/目录边界和跨组生命周期、服务器验证并撰写文档；原装载器和用户态涉及MiniMax。未暂存/提交，不归开发者独立掌握。
+
+```text
+feat(boot): run configured disk groups from the default build
+
+Validate a bounded external boot plan and select direct directory ELF files.
+Emit real group boundaries around the common serial loader; preserve missing
+groups, refusal, timeout and resource-failure outcomes. Keep LA limitations
+explicit and preserve development feature overrides.
+
+Validation: 205 host tests, dual-target Clippy/builds, two six-case upstream
+groups, unrelated-ELF exclusion, empty/no disk, readonly/writable copies with
+network/RTC presence, filtered-source fresh-cache builds and partial basic
+baseline. No precompiled-platform image, LTP/LA user or score claim.
+Codex implemented/tested/documented; earlier work involved MiniMax.
+```

@@ -1,15 +1,23 @@
-//! Fatal kernel exception reporting. No exception return or userspace entry yet.
+//! Fatal kernel exception reporting. No normal trap return or userspace entry.
+//! LA's separate TLB-refill retry path does not enter this fatal reporter.
 
 use core::sync::atomic::{AtomicBool, Ordering};
 
 static REPORTING: AtomicBool = AtomicBool::new(false);
 
-#[cfg(any(
-    all(feature = "boot-panic", feature = "trap-illegal"),
-    all(feature = "boot-panic", feature = "trap-breakpoint"),
-    all(feature = "trap-illegal", feature = "trap-breakpoint")
-))]
-compile_error!("select only one of boot-panic, trap-illegal and trap-breakpoint");
+const _: () = assert!(
+    cfg!(feature = "boot-panic") as usize
+        + cfg!(feature = "heap-oom") as usize
+        + cfg!(feature = "trap-illegal") as usize
+        + cfg!(feature = "trap-breakpoint") as usize
+        + cfg!(feature = "paging-unmapped") as usize
+        + cfg!(feature = "paging-text-write") as usize
+        + cfg!(feature = "paging-ro-write") as usize
+        + cfg!(feature = "paging-noexec") as usize
+        + cfg!(feature = "trap-nested") as usize
+        <= 1,
+    "select at most one fatal exception/panic probe"
+);
 
 pub fn initialize() {
     crate::arch::trap::initialize();

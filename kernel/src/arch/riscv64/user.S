@@ -1,0 +1,185 @@
+.section .text.user, "ax"
+.macro save_kernel_context
+    # Save the kernel context so a user exit can return to this caller. The
+    # kernel status, gp and tp are saved as well: the continuation point must
+    # continue with the kernel's own values, not with the user values.
+    addi sp, sp, -128
+    sd ra, 0(sp)
+    sd s0, 8(sp)
+    sd s1, 16(sp)
+    sd s2, 24(sp)
+    sd s3, 32(sp)
+    sd s4, 40(sp)
+    sd s5, 48(sp)
+    sd s6, 56(sp)
+    sd s7, 64(sp)
+    sd s8, 72(sp)
+    sd s9, 80(sp)
+    sd s10, 88(sp)
+    sd s11, 96(sp)
+    csrr t1, sstatus
+    sd t1, {context_status}(sp)
+    sd gp, {context_gp}(sp)
+    sd tp, {context_tp}(sp)
+    la t0, RISCV64_USER_ENTRY_CONTEXT
+    sd sp, 0(t0)
+.endm
+
+.balign 4
+.globl riscv64_enter_user
+.type riscv64_enter_user, @function
+# a0 = user entry point, a1 = user stack pointer, a2 = first argument.
+riscv64_enter_user:
+    save_kernel_context
+    # Program counter of the first entry into user mode.
+    csrw sepc, a0
+    # SPP=0 selects user mode. SIE and SPIE stay cleared so S-mode Rust remains
+    # non-interruptible. An enabled supervisor source can still interrupt U;
+    # the optional watchdog owns STIE around a timed run. UXL=2 selects the
+    # 64-bit user ABI. FS stays off because this
+    # stage has no floating-point context. SUM stays cleared so the kernel
+    # cannot reach user pages through the supervisor window; user mode's
+    # inability to touch kernel pages comes from the U bit of the kernel
+    # mappings, not from SUM.
+    li t1, 0x200000000
+    csrw sstatus, t1
+    # Arm the user trap stack: while the CPU is in user mode, sscratch holds
+    # the top of the private kernel trap stack.
+    la t1, RISCV64_TRAP_STACK
+    li t2, {trap_stack_size}
+    add t1, t1, t2
+    csrw sscratch, t1
+    # Keep the user stack pointer and the first argument in registers that the
+    # clearing below does not touch.
+    mv t0, a1
+    mv t1, a2
+    # Clear every general-purpose register the user program can observe, so no
+    # kernel value leaks into user mode. Only the entry argument and the user
+    # stack pointer are visible to the program.
+    mv ra, zero
+    mv gp, zero
+    mv tp, zero
+    mv t2, zero
+    mv t3, zero
+    mv t4, zero
+    mv t5, zero
+    mv t6, zero
+    mv s0, zero
+    mv s1, zero
+    mv s2, zero
+    mv s3, zero
+    mv s4, zero
+    mv s5, zero
+    mv s6, zero
+    mv s7, zero
+    mv s8, zero
+    mv s9, zero
+    mv s10, zero
+    mv s11, zero
+    mv a0, zero
+    mv a1, zero
+    mv a2, zero
+    mv a3, zero
+    mv a4, zero
+    mv a5, zero
+    mv a6, zero
+    mv a7, zero
+    mv a0, t1
+    mv sp, t0
+    # t0 and t1 only carried the user stack pointer and the entry argument, so
+    # they are cleared as well: the program starts with no kernel value in any
+    # general-purpose register.
+    mv t0, zero
+    mv t1, zero
+    sret
+.size riscv64_enter_user, . - riscv64_enter_user
+
+.balign 4
+.globl riscv64_resume_user
+.type riscv64_resume_user, @function
+# a0 = aligned, live immutable UserContext in kernel memory. Save the
+# current caller's continuation first; no old kernel stack frame is reused.
+riscv64_resume_user:
+    save_kernel_context
+    mv t6, a0
+    ld t0, {user_pc}(t6)
+    csrw sepc, t0
+    # Fixed user policy, identical to fresh entry. STIE remains owned by the
+    # optional outer budget; S-mode Rust remains globally non-interruptible.
+    li t0, 0x200000000
+    csrw sstatus, t0
+    la t0, RISCV64_TRAP_STACK
+    li t1, {trap_stack_size}
+    add t0, t0, t1
+    csrw sscratch, t0
+    # t6 is the context base until the final load. SP is only a saved user
+    # integer; after restoring it, no S-mode instruction addresses via SP.
+    ld ra, {user_registers}+1*8(t6)
+    ld sp, {user_registers}+2*8(t6)
+    ld gp, {user_registers}+3*8(t6)
+    ld tp, {user_registers}+4*8(t6)
+    ld t0, {user_registers}+5*8(t6)
+    ld t1, {user_registers}+6*8(t6)
+    ld t2, {user_registers}+7*8(t6)
+    ld s0, {user_registers}+8*8(t6)
+    ld s1, {user_registers}+9*8(t6)
+    ld a0, {user_registers}+10*8(t6)
+    ld a1, {user_registers}+11*8(t6)
+    ld a2, {user_registers}+12*8(t6)
+    ld a3, {user_registers}+13*8(t6)
+    ld a4, {user_registers}+14*8(t6)
+    ld a5, {user_registers}+15*8(t6)
+    ld a6, {user_registers}+16*8(t6)
+    ld a7, {user_registers}+17*8(t6)
+    ld s2, {user_registers}+18*8(t6)
+    ld s3, {user_registers}+19*8(t6)
+    ld s4, {user_registers}+20*8(t6)
+    ld s5, {user_registers}+21*8(t6)
+    ld s6, {user_registers}+22*8(t6)
+    ld s7, {user_registers}+23*8(t6)
+    ld s8, {user_registers}+24*8(t6)
+    ld s9, {user_registers}+25*8(t6)
+    ld s10, {user_registers}+26*8(t6)
+    ld s11, {user_registers}+27*8(t6)
+    ld t3, {user_registers}+28*8(t6)
+    ld t4, {user_registers}+29*8(t6)
+    ld t5, {user_registers}+30*8(t6)
+    ld t6, {user_registers}+31*8(t6)
+    sret
+.size riscv64_resume_user, . - riscv64_resume_user
+
+.balign 4
+.globl riscv64_unwind_to_kernel
+.type riscv64_unwind_to_kernel, @function
+riscv64_unwind_to_kernel:
+    # Restore the kernel context saved by riscv64_enter_user and return to the
+    # kernel continuation point. The user root is still active here; the caller
+    # restores the kernel root before it drops the user mappings.
+    la t0, RISCV64_USER_ENTRY_CONTEXT
+    ld sp, 0(t0)
+    # Restore the kernel status, gp and tp, so the continuation point is not
+    # left with the privilege level or the register state of the user program.
+    ld t1, {context_status}(sp)
+    csrw sstatus, t1
+    ld t1, {context_gp}(sp)
+    mv gp, t1
+    ld t1, {context_tp}(sp)
+    mv tp, t1
+    # The CPU is in supervisor mode, so the trap stack contract holds again.
+    csrw sscratch, zero
+    ld ra, 0(sp)
+    ld s0, 8(sp)
+    ld s1, 16(sp)
+    ld s2, 24(sp)
+    ld s3, 32(sp)
+    ld s4, 40(sp)
+    ld s5, 48(sp)
+    ld s6, 56(sp)
+    ld s7, 64(sp)
+    ld s8, 72(sp)
+    ld s9, 80(sp)
+    ld s10, 88(sp)
+    ld s11, 96(sp)
+    addi sp, sp, 128
+    ret
+.size riscv64_unwind_to_kernel, . - riscv64_unwind_to_kernel

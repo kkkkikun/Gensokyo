@@ -1,6 +1,9 @@
 //! A deliberately bounded DTB v17 memory-map reader, not a general device API.
 
-use super::{BootError, BootInfo, Region, Regions, MAX_DTB_SIZE};
+use super::{
+    BootError, BootInfo, Region, Regions, VirtioMmioSlot, VirtioMmioSlots, MAX_DTB_SIZE,
+    MAX_VIRTIO_MMIO_SLOTS,
+};
 
 const MAX_DEPTH: usize = 32;
 
@@ -16,11 +19,35 @@ struct Node<'a> {
     reserved_root: bool,
     in_reserved: bool,
     chosen: bool,
+    cpus: bool,
     seen_child: bool,
     dynamic_reservation: bool,
     reg: Option<&'a [u8]>,
     initrd_start: Option<usize>,
     initrd_end: Option<usize>,
+    /// The compatible strings of the node.
+    compatible: Option<&'a [u8]>,
+    /// The ranges property of the node: absent when the node does not have
+    /// one, empty when the node states that its children keep their address.
+    ranges: Option<bool>,
+    /// Whether a property of the node appeared twice, which leaves the node
+    /// ambiguous.
+    ambiguous: bool,
+    /// Whether the node already declared the number of cells of its
+    /// addresses.
+    address_cells_seen: bool,
+    /// Whether the node already declared the number of cells of its sizes.
+    size_cells_seen: bool,
+    /// Whether the node is the bus of the platform, the direct child of the
+    /// root that is named "soc".
+    soc_bus: bool,
+    /// Whether the parent of the node is the bus of the platform.
+    soc_child: bool,
+    /// Whether the node translates the addresses of its children.
+    translated: bool,
+    /// Whether a bus above the node translates the addresses of its
+    /// children.
+    ancestor_translated: bool,
 }
 
 impl Node<'_> {
@@ -35,11 +62,21 @@ impl Node<'_> {
         reserved_root: false,
         in_reserved: false,
         chosen: false,
+        cpus: false,
         seen_child: false,
         dynamic_reservation: false,
         reg: None,
         initrd_start: None,
         initrd_end: None,
+        compatible: None,
+        ranges: None,
+        ambiguous: false,
+        address_cells_seen: false,
+        size_cells_seen: false,
+        soc_bus: false,
+        soc_child: false,
+        translated: false,
+        ancestor_translated: false,
     };
 }
 
@@ -72,10 +109,13 @@ pub fn parse(bytes: &[u8], address: usize) -> Result<BootInfo, BootError> {
         return Err(BootError::Malformed("DTB block layout"));
     }
     let mut info = BootInfo {
+        entropy: None,
         ram: Regions::default(),
         reserved: Regions::default(),
         dtb: Region::from_size(address, total)?,
         initrd: None,
+        timebase: None,
+        virtio_mmio: VirtioMmioSlots::default(),
     };
     loop {
         let start = double_word(bytes, reserve_offset)?;
@@ -99,6 +139,10 @@ pub fn parse(bytes: &[u8], address: usize) -> Result<BootInfo, BootError> {
     let mut cursor = 0;
     let mut root_seen = false;
     let mut initrd = None;
+    let mut timebase = None;
+    // The boot has no heap yet, so the candidates live in a fixed array.
+    let mut candidates = [None; MAX_VIRTIO_MMIO_SLOTS];
+    let mut candidate_count = 0usize;
     loop {
         let token = word(structure, cursor)?;
         cursor = cursor.checked_add(4).ok_or(BootError::Overflow)?;
@@ -124,12 +168,22 @@ pub fn parse(bytes: &[u8], address: usize) -> Result<BootInfo, BootError> {
                     parent.seen_child = true;
                     node.reg_address_cells = parent.child_address_cells;
                     node.reg_size_cells = parent.child_size_cells;
+                    // The addresses of the children of a bus are translated
+                    // when the bus has ranges. This kernel does not implement
+                    // that translation, so it has to know that it is there.
+                    node.ancestor_translated = parent.translated || parent.ancestor_translated;
+                    // The bus of the platform is the direct child of the root
+                    // that is named "soc", and only the devices below it are
+                    // looked at.
+                    node.soc_bus = depth == 1 && name == b"soc";
+                    node.soc_child = parent.soc_bus;
                     node.enabled = parent.enabled;
                     node.in_reserved = parent.reserved_root || parent.in_reserved;
                 }
                 node.memory = depth == 1 && (name == b"memory" || name.starts_with(b"memory@"));
                 node.reserved_root = depth == 1 && name == b"reserved-memory";
                 node.chosen = depth == 1 && name == b"chosen";
+                node.cpus = depth == 1 && name == b"cpus";
                 stack[depth] = node;
                 depth += 1;
                 root_seen = true;
@@ -165,6 +219,84 @@ pub fn parse(bytes: &[u8], address: usize) -> Result<BootInfo, BootError> {
                         return Err(BootError::Malformed("memory node without reg"));
                     }
                 }
+                if let Some(compatible) = node.compatible {
+                    if compatible_contains(compatible, b"virtio,mmio") {
+                        // A slot is a candidate only when it sits directly
+                        // below the bus of the platform, when that bus
+                        // states with an empty ranges property that the
+                        // addresses of its children are the addresses of the
+                        // machine, and when the bus declares both the number
+                        // of cells of its addresses and the number of cells
+                        // of its sizes. A bus that declares only one of the
+                        // two leaves the shape of the other one at the
+                        // mercy of the default of the reader, so the reader
+                        // does not use it. A slot below another bus, a slot
+                        // below a bus that translates its children and a slot
+                        // below a bus that says nothing about the
+                        // translation are all left out: the kernel does not
+                        // compute an address that it cannot read from the
+                        // tree, and it does not treat a device as memory.
+                        let bus = if depth > 0 {
+                            Some(&stack[depth - 1])
+                        } else {
+                            None
+                        };
+                        let bus_usable = match bus {
+                            Some(bus) => {
+                                bus.soc_bus
+                                    && !bus.ambiguous
+                                    && bus.ranges == Some(false)
+                                    && bus.address_cells_seen
+                                    && bus.size_cells_seen
+                                    && (1..=2).contains(&bus.child_address_cells)
+                                    && (1..=2).contains(&bus.child_size_cells)
+                                    && !bus.translated
+                                    && !bus.ancestor_translated
+                            }
+                            None => false,
+                        };
+                        if node.soc_child
+                            && bus_usable
+                            && !node.ambiguous
+                            && !node.ancestor_translated
+                            && (1..=2).contains(&node.reg_address_cells)
+                            && (1..=2).contains(&node.reg_size_cells)
+                        {
+                            if let Some(reg) = node.reg {
+                                // The property has to describe exactly one
+                                // region. A property with more regions is
+                                // left out, because the kernel does not know
+                                // which region of it is the device.
+                                let width = (node.reg_address_cells + node.reg_size_cells) * 4;
+                                if reg.len() == width {
+                                    let address = match read_cells(reg, 0, node.reg_address_cells) {
+                                        Some(address) => address,
+                                        None => continue,
+                                    };
+                                    let size = match read_cells(
+                                        reg,
+                                        node.reg_address_cells * 4,
+                                        node.reg_size_cells,
+                                    ) {
+                                        Some(size) => size,
+                                        None => continue,
+                                    };
+                                    if size != 0 && address.checked_add(size).is_some() {
+                                        if candidate_count == MAX_VIRTIO_MMIO_SLOTS {
+                                            // The platform has eight slots. A
+                                            // device tree with more is not a
+                                            // device tree of that platform.
+                                            return Err(BootError::Capacity);
+                                        }
+                                        candidates[candidate_count] =
+                                            Some(VirtioMmioSlot { address, size });
+                                        candidate_count += 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 if node.chosen {
                     match (node.initrd_start, node.initrd_end) {
                         (Some(start), Some(end)) if start < end && initrd.is_none() => {
@@ -191,19 +323,88 @@ pub fn parse(bytes: &[u8], address: usize) -> Result<BootInfo, BootError> {
                     return Err(BootError::Malformed("property after child"));
                 }
                 match name {
-                    b"#address-cells" => node.child_address_cells = one_word(value)? as usize,
-                    b"#size-cells" => node.child_size_cells = one_word(value)? as usize,
+                    b"#address-cells" => {
+                        node.child_address_cells = one_word(value)? as usize;
+                        if node.address_cells_seen {
+                            node.ambiguous = true;
+                        }
+                        node.address_cells_seen = true;
+                    }
+                    b"#size-cells" => {
+                        node.child_size_cells = one_word(value)? as usize;
+                        if node.size_cells_seen {
+                            node.ambiguous = true;
+                        }
+                        node.size_cells_seen = true;
+                    }
                     b"device_type" if c_string(value) == b"memory" => node.memory = true,
                     b"status" => node.enabled &= matches!(c_string(value), b"ok" | b"okay"),
-                    b"reg" => node.reg = Some(value),
+                    b"reg" => {
+                        if node.reg.is_some() {
+                            // A second region property leaves the node
+                            // ambiguous, and the reader does not guess which
+                            // of the two regions is the device.
+                            node.ambiguous = true;
+                        } else {
+                            node.reg = Some(value);
+                        }
+                    }
+                    b"compatible" => {
+                        if node.compatible.is_some() {
+                            node.ambiguous = true;
+                        } else {
+                            node.compatible = Some(value);
+                        }
+                    }
                     b"ranges" if (node.reserved_root || node.in_reserved) && !value.is_empty() => {
                         return Err(BootError::Unsupported("translated reserved memory"));
                     }
+                    b"ranges" => {
+                        // A bus that translates the addresses of its children
+                        // describes the translation in this property. The
+                        // kernel does not implement it and has to know that
+                        // it is there. A bus without the property and a bus
+                        // with an empty property are two different things,
+                        // and the reader keeps them apart.
+                        if node.ranges.is_some() {
+                            node.ambiguous = true;
+                        } else {
+                            node.ranges = Some(!value.is_empty());
+                            node.translated = !value.is_empty();
+                        }
+                    }
                     b"size" if node.in_reserved => node.dynamic_reservation = true,
+                    b"rng-seed" if node.chosen => {
+                        if info.entropy.is_some() || value.len() < 32 || value.len() > 256 {
+                            return Err(BootError::Malformed("rng-seed"));
+                        }
+                        let mut seed = [0u8; 32];
+                        seed.copy_from_slice(&value[..32]);
+                        info.entropy = Some(crate::random::Seed::from_bytes(seed));
+                    }
                     b"linux,initrd-start" if node.chosen => node.initrd_start = Some(cells(value)?),
                     b"linux,initrd-end" if node.chosen => node.initrd_end = Some(cells(value)?),
                     b"linux,usable-memory-range" if node.chosen => {
                         return Err(BootError::Unsupported("restricted usable memory"));
+                    }
+                    b"timebase-frequency" if node.cpus => {
+                        // The frequency of the time base of the machine. The
+                        // device tree specification gives it as a cell, so it
+                        // is four or eight bytes in big endian order. A
+                        // second property of the same name would leave the
+                        // frequency ambiguous, so it is refused.
+                        if timebase.is_some() {
+                            return Err(BootError::Malformed("repeated timebase-frequency"));
+                        }
+                        let frequency = match value.len() {
+                            4 => u64::from(word(value, 0)?),
+                            8 => u64::from_be_bytes(value.try_into().unwrap()),
+                            _ => return Err(BootError::Malformed("timebase-frequency")),
+                        };
+                        if frequency == 0 {
+                            return Err(BootError::Malformed("timebase-frequency"));
+                        }
+                        timebase = Some(frequency);
                     }
                     _ => (),
                 }
@@ -217,9 +418,60 @@ pub fn parse(bytes: &[u8], address: usize) -> Result<BootInfo, BootError> {
         info.reserved.push(region)?;
     }
     info.initrd = initrd;
+    info.timebase = timebase;
     info.reserved.push(info.dtb)?;
     info.finish()?;
+    // A slot that overlaps the memory of the machine is not a device: it is
+    // left out, so that a device is never read through a mapping of the
+    // random access memory. The candidates that survive are the ones that
+    // the platform may support; the platform decides that, not the tree.
+    let mut slots = VirtioMmioSlots::default();
+    for candidate in candidates.iter().take(candidate_count).flatten() {
+        // Two slots at the same address would describe one device twice, and
+        // the reader does not count one device twice.
+        if slots
+            .as_slice()
+            .iter()
+            .any(|known| known.address == candidate.address)
+        {
+            return Err(BootError::Malformed("repeated virtio slot"));
+        }
+        let region = Region::from_size(candidate.address, candidate.size)?;
+        let overlaps_memory = info.ram.as_slice().iter().any(|ram| ram.overlaps(region));
+        let overlaps_reserved = info
+            .reserved
+            .as_slice()
+            .iter()
+            .any(|reserved| reserved.overlaps(region));
+        if overlaps_memory || overlaps_reserved {
+            continue;
+        }
+        slots.push(*candidate)?;
+    }
+    info.virtio_mmio = slots;
     Ok(info)
+}
+
+/// Read one address or one size of a region, with one or two cells.
+///
+/// The cells are big endian, and two cells hold a 64 bit value with the high
+/// cell first. A value that does not fit into an address of this machine is
+/// refused instead of being cut down.
+fn read_cells(value: &[u8], offset: usize, cells: usize) -> Option<usize> {
+    match cells {
+        1 => Some(word(value, offset).ok()? as usize),
+        2 => {
+            let high = word(value, offset).ok()? as u64;
+            let low = word(value, offset + 4).ok()? as u64;
+            usize::try_from((high << 32) | low).ok()
+        }
+        _ => None,
+    }
+}
+
+/// Whether the list of compatible strings contains the wanted one.
+fn compatible_contains(value: &[u8], wanted: &[u8]) -> bool {
+    value.split(|byte| *byte == 0).any(|entry| entry == wanted)
 }
 
 fn for_each_reg(
@@ -359,6 +611,53 @@ mod tests {
             }
             self.end();
         }
+        /// A bus with one VirtIO slot behind it.
+        fn virtio_bus(&mut self, address_cells: u32, size_cells: u32, ranges: &[u8]) {
+            self.begin(b"soc");
+            self.property(b"#address-cells", &address_cells.to_be_bytes());
+            self.property(b"#size-cells", &size_cells.to_be_bytes());
+            self.property(b"ranges", ranges);
+        }
+        /// A bus of the platform without a ranges property.
+        fn soc_bus_without_ranges(&mut self, address_cells: u32, size_cells: u32) {
+            self.begin(b"soc");
+            self.property(b"#address-cells", &address_cells.to_be_bytes());
+            self.property(b"#size-cells", &size_cells.to_be_bytes());
+        }
+        /// A bus of the platform that declares only one of the two numbers of
+        /// cells.
+        ///
+        /// The shape of the missing one is left to the default of the reader,
+        /// so the bus does not describe the regions of its children in a way
+        /// that the reader can rely on.
+        fn soc_bus_with_one_cells(&mut self, address_cells: Option<u32>, size_cells: Option<u32>) {
+            self.begin(b"soc");
+            if let Some(cells) = address_cells {
+                self.property(b"#address-cells", &cells.to_be_bytes());
+            }
+            if let Some(cells) = size_cells {
+                self.property(b"#size-cells", &cells.to_be_bytes());
+            }
+            self.property(b"ranges", &[]);
+        }
+        /// A bus below the bus of the platform, with an empty ranges property.
+        fn nested_bus(&mut self) {
+            self.begin(b"nested");
+            self.property(b"#address-cells", &1u32.to_be_bytes());
+            self.property(b"#size-cells", &1u32.to_be_bytes());
+            self.property(b"ranges", &[]);
+        }
+        fn virtio_slot(&mut self, address: u32, size: u32, enabled: bool) {
+            self.begin(b"virtio_mmio@10001000");
+            self.property(b"compatible", b"virtio,mmio\0");
+            let mut reg = address.to_be_bytes().to_vec();
+            reg.extend_from_slice(&size.to_be_bytes());
+            self.property(b"reg", &reg);
+            if !enabled {
+                self.property(b"status", b"disabled\0");
+            }
+            self.end();
+        }
         fn finish(mut self, reservations: &[(u64, u64)]) -> Vec<u8> {
             self.end();
             self.token(9);
@@ -388,6 +687,293 @@ mod tests {
             blob.extend_from_slice(&self.strings);
             blob
         }
+    }
+
+    /// A device tree with one memory node and one VirtIO slot.
+    fn virtio_dtb(
+        address_cells: u32,
+        size_cells: u32,
+        ranges: &[u8],
+        address: u32,
+        size: u32,
+        enabled: bool,
+    ) -> Vec<u8> {
+        let mut tree = Dtb::new(2, 2);
+        tree.memory(0x80000000, 0x10000000, true);
+        tree.virtio_bus(address_cells, size_cells, ranges);
+        tree.virtio_slot(address, size, enabled);
+        tree.end();
+        tree.finish(&[])
+    }
+
+    #[test]
+    fn a_virtio_slot_of_the_platform_is_discovered() {
+        let blob = virtio_dtb(1, 1, &[], 0x10001000, 0x1000, true);
+        let info = parse(&blob, 0x100000).expect("a device tree");
+        assert_eq!(info.virtio_mmio.len(), 1);
+        let slot = info.virtio_mmio.as_slice()[0];
+        assert_eq!(slot.address, 0x10001000);
+        assert_eq!(slot.size, 0x1000);
+    }
+
+    #[test]
+    fn a_virtio_slot_with_two_cells_for_the_address_is_discovered() {
+        // The device tree of the machine uses two cells for the address and
+        // two cells for the size of every region.
+        let mut tree = Dtb::new(2, 2);
+        tree.memory(0x80000000, 0x10000000, true);
+        tree.virtio_bus(2, 2, &[]);
+        tree.begin(b"virtio_mmio@10001000");
+        tree.property(b"compatible", b"virtio,mmio\0");
+        // Two cells for the address and two cells for the size: the high
+        // cell comes first.
+        let mut reg = 0u32.to_be_bytes().to_vec();
+        reg.extend_from_slice(&0x10001000u32.to_be_bytes());
+        reg.extend_from_slice(&0u32.to_be_bytes());
+        reg.extend_from_slice(&0x1000u32.to_be_bytes());
+        tree.property(b"reg", &reg);
+        tree.end();
+        tree.end();
+        let blob = tree.finish(&[]);
+        let info = parse(&blob, 0x100000).expect("a device tree");
+        assert_eq!(info.virtio_mmio.len(), 1);
+        assert_eq!(info.virtio_mmio.as_slice()[0].address, 0x10001000);
+        assert_eq!(info.virtio_mmio.as_slice()[0].size, 0x1000);
+    }
+
+    #[test]
+    fn a_disabled_virtio_slot_is_ignored() {
+        let blob = virtio_dtb(1, 1, &[], 0x10001000, 0x1000, false);
+        let info = parse(&blob, 0x100000).expect("a device tree");
+        assert!(info.virtio_mmio.is_empty());
+    }
+
+    #[test]
+    fn a_virtio_slot_on_a_translated_bus_is_ignored() {
+        // The bus translates the addresses of its children. This kernel does
+        // not implement that translation, so the slot is left out instead of
+        // being read at an address that was never computed.
+        let blob = virtio_dtb(1, 1, &[0, 0, 0, 0], 0x10001000, 0x1000, true);
+        let info = parse(&blob, 0x100000).expect("a device tree");
+        assert!(info.virtio_mmio.is_empty());
+    }
+
+    #[test]
+    fn a_virtio_slot_with_the_wrong_cells_is_ignored() {
+        let blob = virtio_dtb(2, 1, &[], 0x10001000, 0x1000, true);
+        let info = parse(&blob, 0x100000).expect("a device tree");
+        assert!(info.virtio_mmio.is_empty());
+    }
+
+    #[test]
+    fn a_virtio_slot_with_a_short_reg_is_ignored() {
+        let mut tree = Dtb::new(2, 2);
+        tree.memory(0x80000000, 0x10000000, true);
+        tree.virtio_bus(1, 1, &[]);
+        tree.begin(b"virtio_mmio@10001000");
+        tree.property(b"compatible", b"virtio,mmio\0");
+        tree.property(b"reg", &0x10001000u32.to_be_bytes());
+        tree.end();
+        tree.end();
+        let blob = tree.finish(&[]);
+        let info = parse(&blob, 0x100000).expect("a device tree");
+        assert!(info.virtio_mmio.is_empty());
+    }
+
+    #[test]
+    fn a_virtio_slot_below_a_bus_without_a_ranges_property_is_ignored() {
+        // The bus does not say anything about the translation of the
+        // addresses of its children, so the reader does not assume one.
+        let mut tree = Dtb::new(2, 2);
+        tree.memory(0x80000000, 0x10000000, true);
+        tree.soc_bus_without_ranges(1, 1);
+        tree.virtio_slot(0x10001000, 0x1000, true);
+        tree.end();
+        let blob = tree.finish(&[]);
+        let info = parse(&blob, 0x100000).expect("a device tree");
+        assert!(info.virtio_mmio.is_empty());
+    }
+
+    #[test]
+    fn a_virtio_slot_below_a_nested_bus_is_ignored() {
+        // The nested bus has an empty ranges property, but the bus above it
+        // translates the addresses of its children, so the address of the
+        // slot is not the address of the machine.
+        let mut tree = Dtb::new(2, 2);
+        tree.memory(0x80000000, 0x10000000, true);
+        tree.virtio_bus(1, 1, &[]);
+        tree.nested_bus();
+        tree.virtio_slot(0x10001000, 0x1000, true);
+        tree.end();
+        tree.end();
+        let blob = tree.finish(&[]);
+        let info = parse(&blob, 0x100000).expect("a device tree");
+        assert!(info.virtio_mmio.is_empty());
+    }
+
+    #[test]
+    fn a_virtio_slot_below_a_bus_with_only_the_address_cells_is_ignored() {
+        // The bus declares the number of cells of the addresses but not the
+        // number of cells of the sizes, so the shape of the regions of its
+        // children is not the one that the reader may assume. The region of
+        // the slot below it is written for one cell of address and one cell
+        // of size, so it would be readable without the rule; the reader does
+        // not use a bus that says only half of the shape.
+        let mut tree = Dtb::new(2, 2);
+        tree.memory(0x80000000, 0x10000000, true);
+        tree.soc_bus_with_one_cells(Some(1), None);
+        tree.begin(b"virtio_mmio@10001000");
+        tree.property(b"compatible", b"virtio,mmio\0");
+        let mut reg = 0x10001000u32.to_be_bytes().to_vec();
+        reg.extend_from_slice(&0x1000u32.to_be_bytes());
+        tree.property(b"reg", &reg);
+        tree.end();
+        tree.end();
+        let blob = tree.finish(&[]);
+        let info = parse(&blob, 0x100000).expect("a device tree");
+        assert!(info.virtio_mmio.is_empty());
+    }
+
+    #[test]
+    fn a_virtio_slot_below_a_bus_with_only_the_size_cells_is_ignored() {
+        // The bus declares the number of cells of the sizes but not the
+        // number of cells of the addresses. The region of the slot below it
+        // is written for two cells of address and one cell of size, so it
+        // would be readable without the rule; the reader does not use a bus
+        // that says only half of the shape.
+        let mut tree = Dtb::new(2, 2);
+        tree.memory(0x80000000, 0x10000000, true);
+        tree.soc_bus_with_one_cells(None, Some(1));
+        tree.begin(b"virtio_mmio@10001000");
+        tree.property(b"compatible", b"virtio,mmio\0");
+        let mut reg = 0u32.to_be_bytes().to_vec();
+        reg.extend_from_slice(&0x10001000u32.to_be_bytes());
+        reg.extend_from_slice(&0x1000u32.to_be_bytes());
+        tree.property(b"reg", &reg);
+        tree.end();
+        tree.end();
+        let blob = tree.finish(&[]);
+        let info = parse(&blob, 0x100000).expect("a device tree");
+        assert!(info.virtio_mmio.is_empty());
+    }
+
+    #[test]
+    fn a_virtio_slot_outside_of_the_bus_of_the_platform_is_ignored() {
+        // The slot is a direct child of the root and not of the bus of the
+        // platform, so the reader does not look at it.
+        let mut tree = Dtb::new(2, 2);
+        tree.memory(0x80000000, 0x10000000, true);
+        tree.virtio_slot(0x10001000, 0x1000, true);
+        let blob = tree.finish(&[]);
+        let info = parse(&blob, 0x100000).expect("a device tree");
+        assert!(info.virtio_mmio.is_empty());
+    }
+
+    #[test]
+    fn two_slots_at_the_same_address_are_refused() {
+        let mut tree = Dtb::new(2, 2);
+        tree.memory(0x80000000, 0x10000000, true);
+        tree.virtio_bus(1, 1, &[]);
+        tree.virtio_slot(0x10001000, 0x1000, true);
+        tree.virtio_slot(0x10001000, 0x1000, true);
+        tree.end();
+        let blob = tree.finish(&[]);
+        assert_eq!(
+            parse(&blob, 0x100000).unwrap_err(),
+            BootError::Malformed("repeated virtio slot"),
+            "one device must not be counted twice"
+        );
+    }
+
+    #[test]
+    fn a_virtio_slot_with_two_region_properties_is_ignored() {
+        let mut tree = Dtb::new(2, 2);
+        tree.memory(0x80000000, 0x10000000, true);
+        tree.virtio_bus(1, 1, &[]);
+        tree.begin(b"virtio_mmio@10001000");
+        tree.property(b"compatible", b"virtio,mmio\0");
+        let mut reg = 0x10001000u32.to_be_bytes().to_vec();
+        reg.extend_from_slice(&0x1000u32.to_be_bytes());
+        tree.property(b"reg", &reg);
+        tree.property(b"reg", &reg);
+        tree.end();
+        tree.end();
+        let blob = tree.finish(&[]);
+        let info = parse(&blob, 0x100000).expect("a device tree");
+        assert!(info.virtio_mmio.is_empty());
+    }
+
+    #[test]
+    fn a_virtio_slot_that_overlaps_a_reservation_is_ignored() {
+        let mut tree = Dtb::new(2, 2);
+        tree.memory(0x80000000, 0x10000000, true);
+        tree.virtio_bus(1, 1, &[]);
+        tree.virtio_slot(0x10001000, 0x1000, true);
+        tree.end();
+        // The slot lies inside a reservation of the machine.
+        let blob = tree.finish(&[(0x10000000, 0x2000)]);
+        let info = parse(&blob, 0x100000).expect("a device tree");
+        assert!(info.virtio_mmio.is_empty());
+    }
+
+    #[test]
+    fn a_virtio_slot_that_overlaps_the_memory_is_ignored() {
+        // A slot inside the memory of the machine is not a device.
+        let blob = virtio_dtb(1, 1, &[], 0x80000000, 0x1000, true);
+        let info = parse(&blob, 0x100000).expect("a device tree");
+        assert!(info.virtio_mmio.is_empty());
+    }
+
+    #[test]
+    fn more_virtio_slots_than_the_platform_has_are_refused() {
+        let mut tree = Dtb::new(2, 2);
+        tree.memory(0x80000000, 0x10000000, true);
+        tree.virtio_bus(1, 1, &[]);
+        for index in 0..9u32 {
+            tree.virtio_slot(0x10001000 + index * 0x1000, 0x1000, true);
+        }
+        tree.end();
+        let blob = tree.finish(&[]);
+        assert_eq!(
+            parse(&blob, 0x100000).unwrap_err(),
+            BootError::Capacity,
+            "a device tree with more slots than the platform has must be refused"
+        );
+    }
+
+    #[test]
+    fn chosen_entropy_is_bounded_unique_and_debug_redacted() {
+        let mut tree = Dtb::new(2, 2);
+        tree.memory(0x80000000, 0x10000000, true);
+        tree.begin(b"chosen");
+        tree.property(b"rng-seed", &[0x57; 32]);
+        tree.end();
+        let info = parse(&tree.finish(&[]), 0x81000000).unwrap();
+        assert!(info.entropy.is_some());
+        let display = alloc::format!("{:?}", info);
+        assert!(display.contains("Seed(<redacted>)"));
+        assert!(!display.contains("87, 87"));
+        for length in [0, 31, 257] {
+            let mut tree = Dtb::new(2, 2);
+            tree.memory(0x80000000, 0x10000000, true);
+            tree.begin(b"chosen");
+            tree.property(b"rng-seed", &alloc::vec![1u8;length]);
+            tree.end();
+            assert!(matches!(
+                parse(&tree.finish(&[]), 0x81000000),
+                Err(BootError::Malformed("rng-seed"))
+            ));
+        }
+        let mut tree = Dtb::new(2, 2);
+        tree.memory(0x80000000, 0x10000000, true);
+        tree.begin(b"chosen");
+        tree.property(b"rng-seed", &[1; 32]);
+        tree.property(b"rng-seed", &[2; 32]);
+        tree.end();
+        assert!(matches!(
+            parse(&tree.finish(&[]), 0x81000000),
+            Err(BootError::Malformed("rng-seed"))
+        ));
     }
 
     #[test]

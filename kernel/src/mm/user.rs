@@ -1,0 +1,1010 @@
+//! Restricted, independently owned user address space.
+//!
+//! Each process owns its pages; eager fork copies initialized user memory
+//! while the parent is inactive. Scheduling and files belong elsewhere.
+//! The user window is a fixed hole in the low half
+//! of the virtual address space, so the kernel half can stay at its current
+//! identity-mapped addresses until the high-address migration lands.
+//!
+//! Invariants:
+//!
+//! - Every user mapping carries the user bit. Kernel mappings keep `U=0`, so
+//!   user mode can never reach kernel code, data, stacks or page tables.
+//! - The space owns its table pages and its user data frames. The kernel half
+//!   is a copy that shares the kernel's data frames without owning them, so
+//!   dropping the space never releases a kernel frame.
+//! - User memory is reachable only through [`UserAddressSpace::copy_from_user`]
+//!   and [`UserAddressSpace::copy_to_user`]. Both translate every page and
+//!   check the permission bits before touching physical memory, so a user
+//!   pointer never becomes a Rust slice.
+//! - Physical addresses are only dereferenced through [`super::phys`], and only
+//!   for frames the pool owns and the [`super::phys::IdentityRam`] marker
+//!   vouches for.
+
+use super::owned::{FramePool, OwnedFrames};
+use super::paging::{
+    Format, Mapping, PageError, PageTables, Permissions, TableStore, VirtAddr, PAGE_SIZE,
+};
+use super::phys::{self, IdentityRam};
+use super::PhysAddr;
+use alloc::vec::Vec;
+
+#[path = "user_vm.rs"]
+mod vm;
+pub use vm::{MemoryBacking, MAX_MAP_BYTES, MMAP_BASE};
+
+/// Lowest user virtual address.
+///
+/// Page zero stays unmapped on purpose: a null dereference must fault instead
+/// of silently reading the program image.
+pub const USER_VA_START: usize = 0x1000;
+
+/// Exclusive upper bound of the user window.
+///
+/// The window ends far below the kernel's identity-mapped RAM, so user and
+/// kernel mappings cannot overlap in the current transitional layout.
+pub const USER_VA_END: usize = 0x4000_0000;
+
+/// The largest number of bytes that the heap of a user program may hold.
+///
+/// The heap is a finite resource of this stage: a program may grow it by at
+/// most this many bytes. The bound keeps a user program from asking for more
+/// memory than the kernel is willing to map, and it keeps the heap away from
+/// the user stack.
+pub const MAX_HEAP_BYTES: usize = 1024 * 1024;
+
+/// The number of pages that the heap of a user program may hold.
+pub const MAX_HEAP_PAGES: usize = MAX_HEAP_BYTES / PAGE_SIZE;
+
+/// The exclusive upper bound of the heap that starts at `start`.
+///
+/// The heap ends below the page of the user stack, so the heap and the stack
+/// can never overlap, and it ends at most [`MAX_HEAP_BYTES`] above its start.
+pub fn heap_limit(start: usize) -> Option<usize> {
+    let stack_page = USER_VA_END.checked_sub(PAGE_SIZE)?;
+    let wanted = start.checked_add(MAX_HEAP_BYTES)?;
+    Some(wanted.min(stack_page))
+}
+
+/// Reasons a user address or range can be rejected.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UserError {
+    BackingIo,
+    /// The address or the range lies outside the user window.
+    OutOfRange,
+    /// The range length overflowed the address space.
+    Overflow,
+    /// No mapping covers the address.
+    NotMapped,
+    /// The mapping is not readable.
+    NotReadable,
+    /// The mapping is not writable.
+    NotWritable,
+    /// The mapping is not reachable from user mode.
+    NotUser,
+    /// A device mapping was requested for user memory.
+    DeviceMapping,
+    /// The address is already mapped.
+    AlreadyMapped,
+    /// The frame pool could not provide a frame.
+    NoFrames,
+    /// The kernel allocator could not reserve memory for the heap.
+    OutOfMemory,
+    /// The heap and the page tables disagree about a page.
+    ///
+    /// This is a fault of the kernel and not of the user program: the heap
+    /// owns a frame that the page tables do not point at. The frame stays
+    /// with its page, because the page may still be mapped.
+    HeapInvariant,
+    /// A page-table operation failed.
+    Page(PageError),
+}
+
+/// The first page boundary at or above `address`.
+fn page_ceil(address: usize) -> usize {
+    address.next_multiple_of(PAGE_SIZE)
+}
+
+/// Check that `[address, address + length)` lies inside the user window.
+///
+/// A zero length is accepted as long as the address itself is inside the
+/// window; the caller decides separately whether a zero length touches memory.
+pub fn validate_user_range(address: usize, length: usize) -> Result<(), UserError> {
+    if !(USER_VA_START..USER_VA_END).contains(&address) {
+        return Err(UserError::OutOfRange);
+    }
+    let end = address.checked_add(length).ok_or(UserError::Overflow)?;
+    if end > USER_VA_END {
+        return Err(UserError::OutOfRange);
+    }
+    Ok(())
+}
+
+/// Table storage that owns every table page it hands out.
+///
+/// The kernel root keeps its tables for the whole boot. A finite user address
+/// space must not: its tables are released together with the space, and only
+/// the tables it allocated itself are ever released.
+struct OwnedTableStore<'pool, 'storage> {
+    pool: &'pool FramePool<'storage>,
+    ram: &'pool IdentityRam,
+    pages: Vec<OwnedFrames<'pool, 'storage>>,
+    #[cfg(feature = "user-probe")]
+    allocation_budget: Option<usize>,
+}
+
+impl<'pool, 'storage> OwnedTableStore<'pool, 'storage> {
+    fn new(pool: &'pool FramePool<'storage>, ram: &'pool IdentityRam) -> Self {
+        Self {
+            pool,
+            ram,
+            pages: Vec::new(),
+            #[cfg(feature = "user-probe")]
+            allocation_budget: None,
+        }
+    }
+
+    fn owns(&self, table: PhysAddr) -> bool {
+        self.pages.iter().any(|page| page.address() == table)
+    }
+}
+
+impl TableStore for OwnedTableStore<'_, '_> {
+    fn allocate_table(&mut self) -> Result<PhysAddr, PageError> {
+        #[cfg(feature = "user-probe")]
+        if let Some(budget) = self.allocation_budget.as_mut() {
+            if *budget == 0 {
+                return Err(PageError::NoFrames);
+            }
+            *budget -= 1;
+        }
+        // The room for the entry is reserved before the frame is taken, so a
+        // user program cannot make the kernel allocator run out of memory.
+        // The list only grows with the page tables of the space, so the
+        // reservation is bounded by the address space.
+        self.pages.try_reserve(1).map_err(|_| PageError::NoFrames)?;
+        let pool = self.pool;
+        let owned = pool.allocate().ok_or(PageError::NoFrames)?;
+        let address = owned.address();
+        // SAFETY: the frame was just allocated from the pool, so it is RAM
+        // owned by this handle, and the marker vouches for the identity
+        // mapping of that RAM.
+        unsafe { phys::zero_identity(self.ram, address, PAGE_SIZE) };
+        self.pages.push(owned);
+        Ok(address)
+    }
+
+    fn read(&self, table: PhysAddr, index: usize) -> Result<u64, PageError> {
+        if index >= 512 || !self.owns(table) {
+            return Err(PageError::InvalidTable);
+        }
+        // SAFETY: the table page is owned by this store, so it stays mapped and
+        // no other agent changes it; the slot index stays inside the page, and
+        // the marker vouches for the identity mapping of that RAM.
+        Ok(unsafe { phys::read_u64(self.ram, PhysAddr(table.0 + index * 8)) })
+    }
+
+    fn write(&mut self, table: PhysAddr, index: usize, value: u64) -> Result<(), PageError> {
+        if index >= 512 || !self.owns(table) {
+            return Err(PageError::InvalidTable);
+        }
+        // SAFETY: as above; one CPU owns the change and interrupts stay
+        // disabled.
+        unsafe { phys::write_u64(self.ram, PhysAddr(table.0 + index * 8), value) };
+        Ok(())
+    }
+}
+
+/// The policy that decides which user page encodings are accepted.
+///
+/// The strict policy is the default of this kernel: a user page is readable,
+/// writable or executable, but never writable and executable at the same
+/// time. The permissive policy exists only for an explicit user program
+/// loading policy, because Linux style user programs may request such a page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UserPagePolicy {
+    /// The default policy: a writable and executable page is rejected.
+    Strict,
+    /// An explicit loading policy: a writable and executable user page is
+    /// accepted.
+    AllowWritableExecutable,
+}
+
+/// What a change of the break did.
+///
+/// The caller needs the difference: only a change of the mapping needs the
+/// translation cache to be invalidated before the retired frames are
+/// released.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HeapChange {
+    /// The break was moved to a new address.
+    Changed {
+        /// The new break.
+        break_address: usize,
+    },
+    /// The request asked for the break that is already in place.
+    Unchanged {
+        /// The break, which did not move.
+        break_address: usize,
+    },
+    /// The request was refused before anything changed.
+    Refused {
+        /// The unchanged break.
+        break_address: usize,
+        /// Why the request was refused.
+        error: UserError,
+    },
+    /// The request was rolled back.
+    ///
+    /// The mapping changed during the attempt and was restored, so the
+    /// translation cache still has to be invalidated. The break and the
+    /// content are the old ones.
+    RolledBack {
+        /// The unchanged break.
+        break_address: usize,
+        /// Why the attempt failed.
+        error: UserError,
+    },
+}
+
+/// One mapped page of the user heap.
+struct UserPage<'pool, 'storage> {
+    /// The virtual address of the page.
+    address: usize,
+    /// The frame that backs the page.
+    frame: OwnedFrames<'pool, 'storage>,
+    /// Desired access, retained even when PROT_NONE has no hardware leaf.
+    permissions: Permissions,
+    /// File-private pages wholly beyond EOF fault instead of becoming zeros.
+    beyond_eof: bool,
+}
+
+/// The heap of a user program.
+///
+/// The heap grows upwards from the end of the program image. The break is a
+/// byte address, exactly like the raw system call reports it, while the pages
+/// that back the heap are whole pages: a break inside a page keeps that page
+/// mapped.
+///
+/// The heap owns its frames. A page that leaves the heap is not released
+/// right away: its frame is moved into the retired list, and the caller
+/// releases the retired frames only after the architecture has invalidated the
+/// translation cache. A stale entry could otherwise still reach a frame that
+/// the pool has handed out again.
+pub struct UserHeap<'pool, 'storage> {
+    /// The first byte of the heap, page aligned.
+    start: usize,
+    /// The break: the first byte above the heap that the program may use.
+    break_address: usize,
+    /// The exclusive upper bound of the heap.
+    limit: usize,
+    /// The mapped pages of the heap, in address order.
+    pages: Vec<UserPage<'pool, 'storage>>,
+    /// The frames of the pages that left the heap.
+    ///
+    /// They wait here until the caller releases them after the translation
+    /// cache has been invalidated.
+    retired: Vec<OwnedFrames<'pool, 'storage>>,
+}
+
+impl<'pool, 'storage> UserHeap<'pool, 'storage> {
+    /// Create a heap that starts at `start` and ends before `limit`.
+    ///
+    /// The room for the pages is reserved here, so that the growth path of the
+    /// heap never has to grow a vector on behalf of a user program.
+    fn new(start: usize, limit: usize) -> Result<Self, UserError> {
+        if start % PAGE_SIZE != 0 {
+            return Err(UserError::OutOfRange);
+        }
+        if limit <= start {
+            return Err(UserError::OutOfRange);
+        }
+        if validate_user_range(start, limit - start).is_err() {
+            return Err(UserError::OutOfRange);
+        }
+        // The heap must stay below the page of the user stack, so the two can
+        // never overlap, and it must stay inside the bound of this stage.
+        let stack_page = USER_VA_END
+            .checked_sub(PAGE_SIZE)
+            .ok_or(UserError::OutOfRange)?;
+        if limit > stack_page {
+            return Err(UserError::OutOfRange);
+        }
+        let length = limit - start;
+        if length > MAX_HEAP_BYTES {
+            return Err(UserError::OutOfRange);
+        }
+        // The number of pages is rounded up, and it must stay inside the
+        // bound as well.
+        let pages = length.div_ceil(PAGE_SIZE);
+        if pages > MAX_HEAP_PAGES {
+            return Err(UserError::OutOfRange);
+        }
+        let mut pages = Vec::new();
+        pages
+            .try_reserve(MAX_HEAP_PAGES)
+            .map_err(|_| UserError::OutOfMemory)?;
+        let mut retired = Vec::new();
+        retired
+            .try_reserve(MAX_HEAP_PAGES)
+            .map_err(|_| UserError::OutOfMemory)?;
+        Ok(Self {
+            start,
+            break_address: start,
+            limit,
+            pages,
+            retired,
+        })
+    }
+
+    /// The current break.
+    pub fn break_address(&self) -> usize {
+        self.break_address
+    }
+
+    /// The first byte of the heap.
+    pub fn start(&self) -> usize {
+        self.start
+    }
+
+    /// The exclusive upper bound of the heap.
+    pub fn limit(&self) -> usize {
+        self.limit
+    }
+}
+
+/// A user address space with its own root and its own table pages.
+pub struct UserAddressSpace<'pool, 'storage> {
+    tables: PageTables,
+    store: OwnedTableStore<'pool, 'storage>,
+    pages: Vec<UserPage<'pool, 'storage>>,
+    /// The heap of the program, if it has one.
+    heap: Option<UserHeap<'pool, 'storage>>,
+    /// How many heap requests were refused.
+    refused_breaks: usize,
+    /// The number of frames that the space may still take.
+    ///
+    /// The budget exists for the directed probe: it makes the failure of an
+    /// allocation reachable without taking the memory of the machine. It is
+    /// a controlled injection and not a real exhaustion.
+    #[cfg(feature = "user-probe")]
+    frame_budget: Option<usize>,
+    /// Whether the next removal of a heap page fails on purpose.
+    ///
+    /// The probe injects this failure, so that the error path of the removal
+    /// is reachable without breaking an invariant.
+    #[cfg(feature = "user-probe")]
+    fail_next_unmap: bool,
+    #[cfg(feature = "user-probe")]
+    vm_table_budget: Option<usize>,
+}
+
+impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
+    /// Create an empty user address space.
+    ///
+    /// The space starts without any mapping; the caller must publish the
+    /// kernel half before switching to it. `ram` vouches for the identity
+    /// mapping of the frames the pool hands out.
+    pub fn new(
+        format: Format,
+        pool: &'pool FramePool<'storage>,
+        ram: &'pool IdentityRam,
+    ) -> Result<Self, UserError> {
+        let mut store = OwnedTableStore::new(pool, ram);
+        let tables = PageTables::new(format, &mut store).map_err(UserError::Page)?;
+        Ok(Self {
+            tables,
+            store,
+            pages: Vec::new(),
+            heap: None,
+            refused_breaks: 0,
+            #[cfg(feature = "user-probe")]
+            frame_budget: None,
+            #[cfg(feature = "user-probe")]
+            fail_next_unmap: false,
+            #[cfg(feature = "user-probe")]
+            vm_table_budget: None,
+        })
+    }
+
+    /// Publish the kernel half of `kernel_tables` into this space.
+    ///
+    /// The copy shares the kernel's data frames and keeps their `U=0` bits, so
+    /// user mode still cannot reach them. Only the table pages are new and they
+    /// belong to this space.
+    pub fn share_kernel_half(
+        &mut self,
+        kernel_tables: &PageTables,
+        kernel_store: &impl TableStore,
+    ) -> Result<(), UserError> {
+        self.tables
+            .copy_leaves(&mut self.store, kernel_tables, kernel_store)
+            .map_err(UserError::Page)
+    }
+
+    /// Map one fresh user page at `address` and return its physical frame.
+    ///
+    /// The page is zeroed before it is published, so a user program never sees
+    /// stale kernel data. The mapping always carries the user bit; device
+    /// mappings are rejected.
+    ///
+    /// The default policy refuses a page that is writable and executable at the
+    /// same time.
+    pub fn map_user_page(
+        &mut self,
+        address: usize,
+        permissions: Permissions,
+    ) -> Result<PhysAddr, UserError> {
+        self.map_user_page_with_policy(address, permissions, UserPagePolicy::Strict)
+    }
+
+    /// Map one fresh user page under an explicit policy.
+    ///
+    /// The explicit policy exists for Linux style user programs, which may ask
+    /// for a page that is readable, writable and executable. It changes
+    /// nothing else: the page is still zeroed, still carries the user bit and
+    /// still rejects device mappings.
+    pub fn map_user_page_with_policy(
+        &mut self,
+        address: usize,
+        permissions: Permissions,
+        policy: UserPagePolicy,
+    ) -> Result<PhysAddr, UserError> {
+        self.pages
+            .try_reserve(1)
+            .map_err(|_| UserError::OutOfMemory)?;
+        let owned = self.map_fresh_user_page(address, permissions, policy)?;
+        let frame = owned.address();
+        self.pages.push(UserPage {
+            address,
+            frame: owned,
+            permissions: Permissions {
+                user: true,
+                ..permissions
+            },
+            beyond_eof: false,
+        });
+        Ok(frame)
+    }
+
+    /// Eagerly copy user memory into a new, inactive space. Kernel data stays
+    /// shared U=0 via the supplied kernel tables; every user page/table frame
+    /// is newly owned. Parent mappings/bytes never change, including failure.
+    ///
+    /// Call only while the parent is frozen on the sole hart with interrupts
+    /// disabled and the physical-view contract held. No active user-space
+    /// borrow may cross a scheduler handoff. The caller flushes instructions
+    /// before executing the new copy. Partial copies drop through ownership.
+    pub fn fork_copy(
+        &self,
+        kernel_tables: &PageTables,
+        kernel_store: &impl TableStore,
+    ) -> Result<Self, UserError> {
+        self.fork_copy_inner(kernel_tables, kernel_store, None)
+    }
+
+    /// Controlled data-frame allocation failure for the kernel probe, not
+    /// real RAM exhaustion. The parent and its budget are never modified.
+    #[cfg(feature = "user-probe")]
+    pub fn probe_fork_copy(
+        &self,
+        kernel_tables: &PageTables,
+        kernel_store: &impl TableStore,
+        data_frames: usize,
+    ) -> Result<Self, UserError> {
+        self.fork_copy_inner(kernel_tables, kernel_store, Some(data_frames))
+    }
+
+    fn fork_copy_inner(
+        &self,
+        kernel_tables: &PageTables,
+        kernel_store: &impl TableStore,
+        data_budget: Option<usize>,
+    ) -> Result<Self, UserError> {
+        if self.retired_frames() != 0 {
+            return Err(UserError::HeapInvariant);
+        }
+        let mut child = Self::new(self.tables.format(), self.store.pool, self.store.ram)?;
+        child.share_kernel_half(kernel_tables, kernel_store)?;
+        #[cfg(feature = "user-probe")]
+        if let Some(budget) = data_budget {
+            child.set_frame_budget(budget);
+        }
+        #[cfg(not(feature = "user-probe"))]
+        let _ = data_budget;
+        child
+            .pages
+            .try_reserve_exact(self.pages.len())
+            .map_err(|_| UserError::OutOfMemory)?;
+        for page in &self.pages {
+            self.verify_owned_page(page)?;
+            let owned = child.allocate_user_frame()?;
+            let destination = owned.address();
+            // SAFETY: the parent owns initialized source RAM and is frozen;
+            // the fresh child frame is distinct, zeroed, owned and mapped in
+            // the kernel's physical view. Both spans are exactly one page.
+            unsafe {
+                phys::copy_identity(self.store.ram, page.frame.address(), destination, PAGE_SIZE)
+            };
+            child.publish_owned_page(
+                page.address,
+                destination,
+                page.permissions,
+                page.beyond_eof,
+            )?;
+            child.pages.push(UserPage {
+                address: page.address,
+                frame: owned,
+                permissions: page.permissions,
+                beyond_eof: page.beyond_eof,
+            });
+        }
+        if let Some(heap) = &self.heap {
+            child.set_heap(heap.start, heap.limit)?;
+            for page in &heap.pages {
+                self.verify_owned_page(page)?;
+                let owned = child.allocate_user_frame()?;
+                let destination = owned.address();
+                // SAFETY: same disjoint/frozen owned-frame argument as above.
+                unsafe {
+                    phys::copy_identity(
+                        self.store.ram,
+                        page.frame.address(),
+                        destination,
+                        PAGE_SIZE,
+                    )
+                };
+                child.publish_owned_page(
+                    page.address,
+                    destination,
+                    page.permissions,
+                    page.beyond_eof,
+                )?;
+                child
+                    .heap
+                    .as_mut()
+                    .expect("child heap")
+                    .pages
+                    .push(UserPage {
+                        address: page.address,
+                        frame: owned,
+                        permissions: page.permissions,
+                        beyond_eof: page.beyond_eof,
+                    });
+            }
+            child
+                .heap
+                .as_mut()
+                .ok_or(UserError::HeapInvariant)?
+                .break_address = heap.break_address;
+        }
+        Ok(child)
+    }
+
+    /// Map one fresh user page and hand the frame to the caller.
+    ///
+    /// The caller owns the frame and must keep it as long as the mapping
+    /// exists. The page is zeroed before it is published, so a user program
+    /// never sees stale kernel data.
+    fn map_fresh_user_page(
+        &mut self,
+        address: usize,
+        permissions: Permissions,
+        policy: UserPagePolicy,
+    ) -> Result<OwnedFrames<'pool, 'storage>, UserError> {
+        if address % PAGE_SIZE != 0 {
+            return Err(UserError::OutOfRange);
+        }
+        validate_user_range(address, PAGE_SIZE)?;
+        if permissions.device {
+            return Err(UserError::DeviceMapping);
+        }
+        if self.owned_page(address).is_some()
+            || self
+                .tables
+                .translate(&self.store, VirtAddr(address))
+                .is_ok()
+        {
+            // The address is already mapped in this space. The kernel half
+            // published the device windows of the platform, and a user page
+            // must never replace one of them.
+            return Err(UserError::AlreadyMapped);
+        }
+        if permissions.write && permissions.execute && policy == UserPagePolicy::Strict {
+            return Err(UserError::Page(PageError::InvalidPermissions));
+        }
+        let mut user_permissions = permissions;
+        user_permissions.user = true;
+        let owned = self.allocate_user_frame()?;
+        let frame = owned.address();
+        self.publish_owned_page(address, frame, user_permissions, false)?;
+        Ok(owned)
+    }
+
+    fn allocate_user_frame(&mut self) -> Result<OwnedFrames<'pool, 'storage>, UserError> {
+        #[cfg(feature = "user-probe")]
+        if let Some(budget) = self.frame_budget.as_mut() {
+            // The budget of the probe: the allocation fails on purpose, and
+            // the failure is a real error that the caller has to handle.
+            if *budget == 0 {
+                return Err(UserError::NoFrames);
+            }
+            *budget -= 1;
+        }
+        let pool = self.store.pool;
+        let owned = pool.allocate().ok_or(UserError::NoFrames)?;
+        let frame = owned.address();
+        // SAFETY: the frame was just allocated, so it is RAM owned by this
+        // handle, and the marker vouches for its identity mapping.
+        unsafe { phys::zero_identity(self.store.ram, frame, PAGE_SIZE) };
+        Ok(owned)
+    }
+
+    /// Give the program a heap that starts at `start` and ends before `limit`.
+    ///
+    /// The heap is set up after the image was loaded, so it starts behind the
+    /// program and never overlaps it. The break starts at the first byte of
+    /// the heap and no page of the heap is mapped yet.
+    pub fn set_heap(&mut self, start: usize, limit: usize) -> Result<(), UserError> {
+        if self.heap.is_some() {
+            // A second heap would drop the frames of the first one while its
+            // page tables are still active, so it is refused and the old heap
+            // stays as it is.
+            return Err(UserError::AlreadyMapped);
+        }
+        let heap = UserHeap::new(start, limit)?;
+        self.heap = Some(heap);
+        Ok(())
+    }
+
+    /// The current break of the heap.
+    ///
+    /// A program without a heap has no break, so the caller must handle the
+    /// absence of a heap itself.
+    pub fn break_address(&self) -> Option<usize> {
+        self.heap.as_ref().map(|heap| heap.break_address())
+    }
+
+    /// Change the break of the heap.
+    ///
+    /// A larger break maps the missing pages, a smaller one takes the surplus
+    /// pages out of the address space. The new break is only accepted after
+    /// every page of the change is in place, so a failure leaves the old break
+    /// and the old content untouched.
+    ///
+    /// The frames of the pages that left the heap are not released here. The
+    /// caller must invalidate the translation cache and then call
+    /// [`Self::release_retired`].
+    pub fn set_break(&mut self, address: usize) -> Result<HeapChange, UserError> {
+        let (start, limit, current) = match self.heap.as_ref() {
+            Some(heap) => (heap.start, heap.limit, heap.break_address),
+            None => return Err(UserError::OutOfRange),
+        };
+        // Every check runs before anything changes, so a refused request leaves
+        // the heap exactly as it was.
+        if address < start || address > limit {
+            self.refused_breaks += 1;
+            return Ok(HeapChange::Refused {
+                break_address: current,
+                error: UserError::OutOfRange,
+            });
+        }
+        if address == current {
+            return Ok(HeapChange::Unchanged {
+                break_address: current,
+            });
+        }
+        if address > current {
+            let first = page_ceil(current);
+            let last = page_ceil(address);
+            let mut cursor = first;
+            while cursor < last {
+                if let Err(error) = self.map_heap_page(cursor) {
+                    // The attempt is rolled back: the pages of this attempt
+                    // leave the address space again and the old break stands.
+                    // The rollback itself can fail, and then the error of the
+                    // rollback is the one that is reported.
+                    self.unmap_heap_pages(first, cursor)?;
+                    return Ok(HeapChange::RolledBack {
+                        break_address: current,
+                        error,
+                    });
+                }
+                cursor += PAGE_SIZE;
+            }
+        } else {
+            let first = page_ceil(address);
+            let last = page_ceil(current);
+            self.unmap_heap_pages(first, last)?;
+        }
+        if let Some(heap) = self.heap.as_mut() {
+            heap.break_address = address;
+        }
+        Ok(HeapChange::Changed {
+            break_address: address,
+        })
+    }
+
+    /// Release the frames of the pages that left the heap.
+    ///
+    /// # Safety
+    /// The caller must have invalidated the translation cache after the last
+    /// change of the heap, because a stale entry could still reach a frame
+    /// that the pool has handed out again. One CPU runs the kernel and the
+    /// interrupts are disabled, so no other reader can reach the frame
+    /// between the invalidation and this call.
+    pub unsafe fn release_retired(&mut self) {
+        if let Some(heap) = self.heap.as_mut() {
+            // Dropping the elements keeps the room of the list, so the next
+            // change does not have to ask the allocator for memory.
+            heap.retired.clear();
+        }
+    }
+
+    /// Limit the number of frames that the space may still take.
+    ///
+    /// This is a controlled injection for the directed probe: it makes the
+    /// failure of an allocation reachable without taking the memory of the
+    /// machine. The frames that the space took before the call are not
+    /// counted.
+    #[cfg(feature = "user-probe")]
+    pub fn set_frame_budget(&mut self, frames: usize) {
+        self.frame_budget = Some(frames);
+    }
+
+    /// Remove one page of the heap, for the directed probe.
+    ///
+    /// The probe uses it to reach the error path of the removal.
+    #[cfg(feature = "user-probe")]
+    pub fn probe_remove_heap_page(&mut self, address: usize) -> Result<(), UserError> {
+        let index = self
+            .heap
+            .as_ref()
+            .and_then(|heap| heap.pages.iter().position(|page| page.address == address))
+            .ok_or(UserError::NotMapped)?;
+        self.remove_heap_page(index)
+    }
+
+    /// Make the next removal of a heap page fail.
+    ///
+    /// This is a controlled injection for the directed probe: the removal must
+    /// fail, the page must stay mapped and its frame must stay with it.
+    #[cfg(feature = "user-probe")]
+    pub fn inject_unmap_failure(&mut self) {
+        self.fail_next_unmap = true;
+    }
+
+    /// How many frames of the heap wait for their release.
+    ///
+    /// The count must be zero after every change that the kernel reported,
+    /// because the kernel releases the retired frames right after it has
+    /// invalidated the translation cache.
+    pub fn retired_frames(&self) -> usize {
+        self.heap.as_ref().map_or(0, |heap| heap.retired.len())
+    }
+
+    /// How many pages the heap has mapped.
+    pub fn heap_pages(&self) -> usize {
+        self.heap.as_ref().map_or(0, |heap| heap.pages.len())
+    }
+
+    /// Whether a user page is mapped.
+    pub fn user_page_is_mapped(&self, address: usize) -> bool {
+        self.tables
+            .translate(&self.store, VirtAddr(address))
+            .is_ok()
+    }
+
+    /// The whole mapping that covers the address, if there is one.
+    ///
+    /// The result names the physical address of the mapping, the size of the
+    /// mapping and all of its permissions, so that a caller can state that a
+    /// mapping did not change and not only that its permissions did not
+    /// change.
+    ///
+    /// The result is a copy: the space hands out no reference to its page
+    /// tables and no way to change them, so a caller cannot use the query to
+    /// reach the tables of the space.
+    pub fn mapping_at(&self, address: usize) -> Option<Mapping> {
+        self.tables.translate(&self.store, VirtAddr(address)).ok()
+    }
+
+    /// How many heap requests were refused.
+    ///
+    /// The count lets the kernel report the refusals after the program
+    /// stopped, without writing into the output of the program itself.
+    pub fn refused_breaks(&self) -> usize {
+        self.refused_breaks
+    }
+
+    /// Map one page of the heap.
+    ///
+    /// A heap page is readable and writable, but never executable, so the
+    /// user bit and the strict policy of the kernel both hold.
+    fn map_heap_page(&mut self, address: usize) -> Result<(), UserError> {
+        // A heap page is readable and writable, but never executable, so the
+        // user bit and the strict policy of the kernel both hold.
+        let owned = self.map_fresh_user_page(address, Permissions::RW, UserPagePolicy::Strict)?;
+        let heap = self.heap.as_mut().ok_or(UserError::OutOfRange)?;
+        heap.pages.push(UserPage {
+            address,
+            frame: owned,
+            permissions: Permissions {
+                user: true,
+                ..Permissions::RW
+            },
+            beyond_eof: false,
+        });
+        Ok(())
+    }
+
+    /// Take the pages in `[first, last)` out of the address space.
+    ///
+    /// Their frames move into the retired list, so they are released only
+    /// after the translation cache has been invalidated. Empty intermediate
+    /// page tables stay with the space until it is destroyed; they are
+    /// released then, and not earlier.
+    fn unmap_heap_pages(&mut self, first: usize, last: usize) -> Result<(), UserError> {
+        loop {
+            // The pages are in address order, so the range is a contiguous
+            // part of the list.
+            let index = match self.heap.as_ref().and_then(|heap| {
+                heap.pages
+                    .iter()
+                    .position(|page| page.address >= first && page.address < last)
+            }) {
+                Some(index) => index,
+                None => return Ok(()),
+            };
+            self.remove_heap_page(index)?;
+        }
+    }
+
+    /// Remove one page of the heap.
+    ///
+    /// The mapping must still be the one that the page owns, and the removal
+    /// of the leaf must succeed. If either of them fails, the page keeps its
+    /// frame, because the page may still be mapped. The frame of a removed
+    /// page is retired, and it is released only after the translation cache
+    /// has been invalidated.
+    fn remove_heap_page(&mut self, index: usize) -> Result<(), UserError> {
+        let address = {
+            let heap = self.heap.as_ref().ok_or(UserError::HeapInvariant)?;
+            let page = heap.pages.get(index).ok_or(UserError::HeapInvariant)?;
+            page.address
+        };
+        #[cfg(feature = "user-probe")]
+        if self.fail_next_unmap {
+            // The probe injects this failure, so that the error path of the
+            // removal is reachable without breaking an invariant.
+            self.fail_next_unmap = false;
+            return Err(UserError::Page(PageError::NotMapped));
+        }
+        let page = &self.heap.as_ref().ok_or(UserError::HeapInvariant)?.pages[index];
+        self.verify_owned_page(page)?;
+        if page.visible() {
+            self.tables
+                .unmap(&mut self.store, VirtAddr(address))
+                .map_err(UserError::Page)?;
+        }
+        // The leaf is gone; the frame is retired and waits for the
+        // invalidation of the translation cache.
+        let heap = self.heap.as_mut().ok_or(UserError::HeapInvariant)?;
+        let page = heap.pages.remove(index);
+        heap.retired.push(page.frame);
+        Ok(())
+    }
+
+    /// Translate one user address and return its mapping.
+    fn translate_user(&self, address: usize) -> Result<super::paging::Mapping, UserError> {
+        self.tables
+            .translate(&self.store, VirtAddr(address))
+            .map_err(|error| match error {
+                PageError::NotMapped => UserError::NotMapped,
+                other => UserError::Page(other),
+            })
+    }
+
+    /// Check that the whole range is mapped, user readable and not a device.
+    pub fn check_readable(&self, address: usize, length: usize) -> Result<(), UserError> {
+        self.check_access(address, length, false)
+    }
+
+    /// Check that the whole range is mapped, user writable and not a device.
+    pub fn check_writable(&self, address: usize, length: usize) -> Result<(), UserError> {
+        self.check_access(address, length, true)
+    }
+
+    fn check_access(&self, address: usize, length: usize, write: bool) -> Result<(), UserError> {
+        validate_user_range(address, length)?;
+        let end = address + length;
+        let mut cursor = address;
+        while cursor < end {
+            let mapping = self.translate_user(cursor)?;
+            if !mapping.permissions.user {
+                return Err(UserError::NotUser);
+            }
+            if mapping.permissions.device {
+                return Err(UserError::DeviceMapping);
+            }
+            if write {
+                if !mapping.permissions.write {
+                    return Err(UserError::NotWritable);
+                }
+            } else if !mapping.permissions.read {
+                return Err(UserError::NotReadable);
+            }
+            // Advance to the next mapping boundary strictly above the cursor.
+            let next = (cursor / mapping.size + 1) * mapping.size;
+            cursor = next.min(end);
+        }
+        Ok(())
+    }
+
+    /// Copy `destination.len()` bytes out of the user space.
+    ///
+    /// The range is validated first and then copied page by page through the
+    /// controlled physical view, so the caller never holds a slice that the
+    /// user program could move or unmap.
+    pub fn copy_from_user(&self, address: usize, destination: &mut [u8]) -> Result<(), UserError> {
+        self.check_readable(address, destination.len())?;
+        let mut copied = 0usize;
+        while copied < destination.len() {
+            let cursor = address + copied;
+            let mapping = self.translate_user(cursor)?;
+            let available = mapping.size - cursor % mapping.size;
+            let chunk = available.min(destination.len() - copied);
+            // SAFETY: the mapping was validated as user readable RAM owned by
+            // this space, the marker vouches for the identity mapping, and the
+            // chunk stays inside that mapping.
+            unsafe {
+                phys::copy_from_identity(
+                    self.store.ram,
+                    mapping.physical,
+                    &mut destination[copied..copied + chunk],
+                )
+            };
+            copied += chunk;
+        }
+        Ok(())
+    }
+
+    /// Copy `source` into the user space.
+    pub fn copy_to_user(&self, address: usize, source: &[u8]) -> Result<(), UserError> {
+        self.check_writable(address, source.len())?;
+        let mut copied = 0usize;
+        while copied < source.len() {
+            let cursor = address + copied;
+            let mapping = self.translate_user(cursor)?;
+            let available = mapping.size - cursor % mapping.size;
+            let chunk = available.min(source.len() - copied);
+            // SAFETY: the mapping was validated as user writable RAM owned by
+            // this space, the marker vouches for the identity mapping, and the
+            // chunk stays inside that mapping.
+            unsafe {
+                phys::copy_to_identity(
+                    self.store.ram,
+                    mapping.physical,
+                    &source[copied..copied + chunk],
+                )
+            };
+            copied += chunk;
+        }
+        Ok(())
+    }
+
+    /// Roots of this address space, for programming `satp`.
+    pub fn roots(&self) -> [PhysAddr; 2] {
+        self.tables.roots()
+    }
+
+    /// Number of page-table pages owned by this space.
+    pub fn table_pages(&self) -> usize {
+        self.store.pages.len()
+    }
+
+    /// Number of user data pages owned by this space.
+    pub fn user_pages(&self) -> usize {
+        self.pages.len()
+    }
+}

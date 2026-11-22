@@ -3,7 +3,26 @@ use core::arch::{asm, global_asm};
 global_asm!(include_str!("entry.S"));
 
 pub mod boot;
+pub mod paging;
+pub mod time;
 pub mod trap;
+pub mod user;
+#[cfg(feature = "disk-suite")]
+pub mod watchdog;
+// The memory mapped VirtIO slots of the platform. The module exists only
+// together with the probe that observes them, so that a default build does
+// not carry code that nothing uses.
+#[cfg(feature = "virtio-probe")]
+pub mod virtio;
+// The VirtIO block device of the platform. The module exists only together
+// with a probe that reads a sector of it.
+#[cfg(any(
+    feature = "block-probe",
+    feature = "ext4-probe",
+    feature = "ext4-file-probe",
+    feature = "disk-elf"
+))]
+pub mod block;
 
 pub const NAME: &str = "riscv64";
 
