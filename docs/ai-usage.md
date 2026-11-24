@@ -1,6 +1,12 @@
 # AI 使用记录
 
-2026-11-24 提交整理 7/13（用户已明确授权commit，未授权push）：功能代码取自历史dirty归档 run.eb8bdf32 / SHA256 c1189121b7d5a1b0a434cc4da959753e7586d54666557fb73a8ea9984982d900；提交不倒填历史日期。本次实际验证：make check (261 host tests, default RV/LA Clippy), contest RV/LA Clippy and make all；日志 logs/commit-split/validation/07.log。 AI范围：原功能实际贡献按原AI/来源/阶段文档保留；本次提取、审查、验证与提交说明由Codex完成。下文dirty/未授权/旧HEAD均是功能开发当时的历史记录，不描述本次发布状态。
+2026-11-24 提交整理 8/13（用户已明确授权commit，未授权push）：功能代码取自历史dirty归档 run.3bbb216e / SHA256 4cd0c3a3125bb742a5a5da724807904ca1e3add7611d0102a9ece94725614688；提交不倒填历史日期。本次实际验证：make check (266 host tests, default RV/LA Clippy), contest RV/LA Clippy and make all；日志 logs/commit-split/validation/08.log。 AI范围：原功能实际贡献按原AI/来源/阶段文档保留；本次提取、审查、验证与提交说明由Codex完成。下文dirty/未授权/旧HEAD均是功能开发当时的历史记录，不描述本次发布状态。
+
+2026-11-23 Codex自主实现与审查进程组、会话、kernel supervisor、PID保留/收养、组wait快照和真实sig0/SIGKILL；补齐真实allocator上界的只读proc pid_max。编写自有用户/宿主反例及运行器门、直接检查服务器原日志；没有MiniMax委派，不把AI工作写成开发者独立掌握。前阶段共享页/FP/信号成果保留，见[本轮阶段](stages/2026-11-23-job-control.md)。无Git发布授权与提交。
+
+
+2026-11-23 Codex 自主审查并实现 canonical 堆页、RAM 文件共享 lease、fork/private 分流、权限上限及测试。探针最初误用未实现的 pread64，已据真实日志修正为 seek/read/write，保留失败。没有委派 MiniMax，没有 Git/平台发布，不把 AI 实现/验证描述成开发者独立掌握。详见 [共享映射阶段](stages/2026-11-23-shared-vm.md)。
+
 
 ## 2026-11-23：Codex接手Antigravity并复审推进
 

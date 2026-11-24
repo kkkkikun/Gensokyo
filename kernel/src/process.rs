@@ -15,8 +15,14 @@ use crate::paging::KernelPaging;
 use crate::user::{self, UserEnd, UserEvent};
 
 #[derive(Clone, Copy)]
+enum WaitTarget {
+    Any,
+    Pid(u32),
+    Group(u32),
+}
+#[derive(Clone, Copy)]
 struct Wait {
-    pid: isize,
+    target: WaitTarget,
     status: usize,
     nohang: bool,
 }
@@ -43,7 +49,7 @@ struct Task<'pool, 'storage, 'files> {
 impl Task<'_, '_, '_> {
     fn finish_thread(&mut self) {
         if let Some(space) = self.space.as_mut() {
-            // CLONE_VM and shared user mappings are rejected, so mm_users is
+            // CLONE_VM is rejected. MAP_SHARED pages do not share an mm, so mm_users is
             // exactly one and no futex waiter can exist in this private mm.
             // Linux's exclusive-mm path revokes clear_tid without a store.
             let _ = self.thread.cleanup(space, self.pid.get(), false);
@@ -181,14 +187,65 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
         }
     }
 
+    /// Existence probes and unmaskable SIGKILL only. Normal handlers, stopped
+    /// tasks and async signal frames remain unsupported; never fake delivery.
+    /// Every selected user is stopped on the inactive kernel root, including
+    /// blocked calls; no continuation is republished for a killed caller.
+    fn kill(&mut self, caller: ProcessId, selector: i32, signal: i32) -> i64 {
+        if !(0..=64).contains(&signal) {
+            return -22;
+        }
+        let group = self.table.lookup(caller).expect("kill caller").group();
+        let selects = |id: &gensokyo::task::ProcessIdentity| match selector {
+            0 => id.group() == group,
+            -1 => id.pid() != caller && Some(id.pid()) != self.table.supervisor(),
+            n if n < -1 => i64::from(id.group().get()) == -i64::from(n),
+            n => i64::from(id.pid().get()) == i64::from(n),
+        };
+        let mut targets = [false; MAX_LIVE_PROCESSES];
+        for (index, task) in self.slots.iter().enumerate() {
+            targets[index] = task
+                .as_ref()
+                .and_then(|t| self.table.lookup(t.pid))
+                .is_some_and(selects);
+        }
+        let user_found = targets.iter().any(|&yes| yes);
+        let supervisor_found = self
+            .table
+            .supervisor()
+            .and_then(|p| self.table.lookup(p))
+            .is_some_and(selects);
+        if !user_found && !supervisor_found {
+            return -3;
+        }
+        if signal == 0 {
+            return 0;
+        }
+        if !user_found {
+            return -1;
+        } // A user cannot stop the kernel supervisor.
+        if signal != 9 {
+            return -95;
+        }
+        for (index, selected) in targets.into_iter().enumerate() {
+            if selected
+                && self.slots[index]
+                    .as_ref()
+                    .is_some_and(|t| !matches!(t.state, State::Zombie(_)))
+            {
+                self.stop(index, UserEnd::Signaled(9));
+            }
+        }
+        0
+    }
+
     fn reap_orphans(&mut self) {
         for index in 0..self.slots.len() {
             let orphan = self.slots[index].as_ref().is_some_and(|task| {
                 matches!(task.state, State::Zombie(_))
-                    && self
-                        .table
-                        .lookup(task.pid)
-                        .is_some_and(|id| id.parent().is_none())
+                    && self.table.lookup(task.pid).is_some_and(|id| {
+                        id.parent().is_none() || id.parent() == self.table.supervisor()
+                    })
             });
             if orphan {
                 self.reap(index);
@@ -208,7 +265,14 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
                 continue;
             };
             if !self.table.is_child_of(task.pid, parent_pid)
-                || (request.pid != -1 && request.pid != task.pid.get() as isize)
+                || !match request.target {
+                    WaitTarget::Any => true,
+                    WaitTarget::Pid(pid) => task.pid.get() == pid,
+                    WaitTarget::Group(group) => self
+                        .table
+                        .lookup(task.pid)
+                        .is_some_and(|id| id.group().get() == group),
+                }
             {
                 continue;
             }
@@ -579,6 +643,49 @@ pub fn run<'pool, 'storage>(
         };
         user_identity_clear();
         match event {
+            UserEvent::Process {
+                mut context,
+                request,
+            } => {
+                let pid = family.slots[index].as_ref().expect("process caller").pid;
+                let [target, group] = request.args;
+                let value = match request.number {
+                    129 => family.kill(pid, target, group),
+                    154 => family
+                        .table
+                        .setpgid(pid, target, group)
+                        .map_or_else(|e| e, |_| 0),
+                    155 | 156 => {
+                        let target = if target == 0 {
+                            Some(pid)
+                        } else {
+                            ProcessId::try_from(target as u32).ok()
+                        };
+                        target
+                            .and_then(|p| family.table.lookup(p))
+                            .map_or(-3, |id| {
+                                i64::from(
+                                    if request.number == 155 {
+                                        id.group()
+                                    } else {
+                                        id.session()
+                                    }
+                                    .get(),
+                                )
+                            })
+                    }
+                    157 => family
+                        .table
+                        .setsid(pid)
+                        .map_or_else(|e| e, |p| i64::from(p.get())),
+                    _ => unreachable!("decoded process request"),
+                };
+                context.registers[10] = value as usize;
+                let caller = family.slots[index].as_mut().expect("process caller");
+                if !matches!(caller.state, State::Zombie(_)) {
+                    caller.context = Some(context);
+                }
+            }
             UserEvent::Thread {
                 mut context,
                 request,
@@ -839,8 +946,26 @@ pub fn run<'pool, 'storage>(
             } => {
                 let task = family.slots[index].as_mut().expect("waiting task");
                 task.context = Some(context);
+                let target = if pid == -1 {
+                    WaitTarget::Any
+                } else if pid == 0 {
+                    // Capture pgrp at syscall entry, not each later retry: a
+                    // parent can change a blocked child's group meanwhile.
+                    WaitTarget::Group(
+                        family
+                            .table
+                            .lookup(task.pid)
+                            .expect("wait identity")
+                            .group()
+                            .get(),
+                    )
+                } else if pid < -1 {
+                    WaitTarget::Group((-pid) as u32)
+                } else {
+                    WaitTarget::Pid(pid as u32)
+                };
                 task.state = State::Waiting(Wait {
-                    pid,
+                    target,
                     status,
                     nohang,
                 });
@@ -849,6 +974,7 @@ pub fn run<'pool, 'storage>(
         if matches!(
             event,
             UserEvent::File { .. }
+                | UserEvent::Process { .. }
                 | UserEvent::Thread { .. }
                 | UserEvent::Signal { .. }
                 | UserEvent::Memory { .. }

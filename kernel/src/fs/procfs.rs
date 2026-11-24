@@ -1,6 +1,7 @@
 //! Read-only synthetic `/proc` overlay exposing real memory accounting.
 //!
-//! Only `/proc` and `/proc/meminfo` exist here, backed by fixed inline formatting
+//! `/proc/meminfo` and `/proc/sys/kernel/pid_max` use bounded inline text.
+//! Meminfo is fixed inline formatting
 //! from a program family's physical frame-pool snapshot. Text/node storage is
 //! inline; path resolution still uses fallible temporary Vec allocations.
 //! No lower ext4 or RAMFS nodes are modified, and mutations inside
@@ -17,13 +18,46 @@ use super::{
 };
 
 const PROC_ROOT_INODE: u64 = 1;
-const PROC_MEMINFO_INODE: u64 = 2;
 const MEMINFO_BUF_LEN: usize = 256;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProcKind {
     Root,
     Meminfo,
+    Sys,
+    Kernel,
+    PidMax,
+}
+
+impl ProcKind {
+    pub fn is_directory(self) -> bool {
+        matches!(self, Self::Root | Self::Sys | Self::Kernel)
+    }
+    fn inode(self) -> u64 {
+        match self {
+            Self::Root => 1,
+            Self::Meminfo => 2,
+            Self::Sys => 3,
+            Self::Kernel => 4,
+            Self::PidMax => 5,
+        }
+    }
+    fn parent(self) -> Option<Self> {
+        match self {
+            Self::Root => None,
+            Self::Meminfo | Self::Sys => Some(Self::Root),
+            Self::Kernel => Some(Self::Sys),
+            Self::PidMax => Some(Self::Kernel),
+        }
+    }
+    fn children(self) -> &'static [(&'static [u8], Self)] {
+        match self {
+            Self::Root => &[(b"meminfo", Self::Meminfo), (b"sys", Self::Sys)],
+            Self::Sys => &[(b"kernel", Self::Kernel)],
+            Self::Kernel => &[(b"pid_max", Self::PidMax)],
+            _ => &[],
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -95,6 +129,8 @@ pub struct ReadOnlyProc<'a> {
     lower_root_inode: u64,
     meminfo: [u8; MEMINFO_BUF_LEN],
     meminfo_len: usize,
+    pid_max: [u8; 16],
+    pid_max_len: usize,
 }
 
 impl<'a> ReadOnlyProc<'a> {
@@ -103,6 +139,15 @@ impl<'a> ReadOnlyProc<'a> {
         let (lower_root_dev, root_meta) = lower.metadata(&root)?;
         let device = anonymous_device(PROC_DEVICE_MINOR).ok_or(FsError::Overflow)?;
         let (meminfo, meminfo_len) = format_meminfo(info);
+        let mut pid_max = [0u8; 16];
+        let mut writer = FixedWriter {
+            buf: &mut pid_max,
+            len: 0,
+        };
+        // Linux pid_max is an exclusive wrap boundary. This allocator's
+        // MAX_PROCESS_ID is inclusive; report its real boundary, not a case constant.
+        writeln!(writer, "{}", crate::task::MAX_PROCESS_ID + 1).map_err(|_| FsError::Overflow)?;
+        let pid_max_len = writer.len;
         Ok(Self {
             lower,
             device,
@@ -110,6 +155,8 @@ impl<'a> ReadOnlyProc<'a> {
             lower_root_inode: root_meta.inode,
             meminfo,
             meminfo_len,
+            pid_max,
+            pid_max_len,
         })
     }
 
@@ -141,7 +188,16 @@ impl<'a> ReadOnlyProc<'a> {
                         logical.truncate(1);
                         current = self.lower.lookup(b"/")?;
                     }
-                    Some(ProcKind::Meminfo) => return Err(FsError::NotDirectory),
+                    Some(kind) => {
+                        let parent = kind.parent().ok_or(FsError::NotDirectory)?;
+                        let cut = logical
+                            .iter()
+                            .rposition(|&b| b == b'/')
+                            .expect("proc parent");
+                        logical.truncate(cut);
+                        proc_kind = Some(parent);
+                        current = Node::Proc(parent);
+                    }
                     None => {
                         let cut = logical.iter().rposition(|&b| b == b'/').unwrap_or(0).max(1);
                         logical.truncate(cut);
@@ -154,16 +210,18 @@ impl<'a> ReadOnlyProc<'a> {
                 return Err(FsError::InvalidPath("component length"));
             }
             match proc_kind {
-                Some(ProcKind::Root) => {
-                    if part == b"meminfo" {
-                        proc_kind = Some(ProcKind::Meminfo);
-                        current = Node::Proc(ProcKind::Meminfo);
-                        logical.extend_from_slice(b"/meminfo");
-                    } else {
-                        return Err(FsError::NotFound);
-                    }
+                Some(kind) => {
+                    let child = kind
+                        .children()
+                        .iter()
+                        .find(|(name, _)| *name == part)
+                        .map(|(_, k)| *k)
+                        .ok_or(FsError::NotFound)?;
+                    proc_kind = Some(child);
+                    current = Node::Proc(child);
+                    logical.push(b'/');
+                    logical.extend_from_slice(part);
                 }
-                Some(ProcKind::Meminfo) => return Err(FsError::NotDirectory),
                 None => {
                     if logical == b"/" && part == b"proc" {
                         proc_kind = Some(ProcKind::Root);
@@ -183,6 +241,14 @@ impl<'a> ReadOnlyProc<'a> {
             return Err(FsError::NotDirectory);
         }
         Ok((current, logical))
+    }
+
+    fn content(&self, kind: ProcKind) -> Option<&[u8]> {
+        match kind {
+            ProcKind::Meminfo => Some(&self.meminfo[..self.meminfo_len]),
+            ProcKind::PidMax => Some(&self.pid_max[..self.pid_max_len]),
+            _ => None,
+        }
     }
 
     fn is_proc_mutation_path(&mut self, path: &[u8]) -> Result<Option<Vec<u8>>, FsError> {
@@ -231,60 +297,58 @@ impl FileSystem for ReadOnlyProc<'_> {
 
     fn read_at(&mut self, node: &Node, offset: u64, out: &mut [u8]) -> Result<usize, FsError> {
         match node {
-            Node::Proc(ProcKind::Meminfo) => {
-                if offset >= self.meminfo_len as u64 {
+            Node::Proc(kind) => {
+                let content = self.content(*kind).ok_or(FsError::IsDirectory)?;
+                if offset >= content.len() as u64 {
                     return Ok(0);
                 }
                 let start = offset as usize;
-                let count = (self.meminfo_len - start).min(out.len());
-                out[..count].copy_from_slice(&self.meminfo[start..start + count]);
+                let count = (content.len() - start).min(out.len());
+                out[..count].copy_from_slice(&content[start..start + count]);
                 Ok(count)
             }
-            Node::Proc(ProcKind::Root) => Err(FsError::IsDirectory),
             _ => self.lower.read_at(node, offset, out),
         }
     }
 
     fn metadata(&mut self, node: &Node) -> Result<(u64, Metadata), FsError> {
         match node {
-            Node::Proc(ProcKind::Root) => Ok((
-                self.device,
-                Metadata {
-                    inode: PROC_ROOT_INODE,
-                    mode: u32::from(node.mode()),
-                    links: 2,
-                    block_size: 4096,
-                    ..Metadata::default()
-                },
-            )),
-            Node::Proc(ProcKind::Meminfo) => Ok((
-                self.device,
-                Metadata {
-                    inode: PROC_MEMINFO_INODE,
-                    mode: u32::from(node.mode()),
-                    links: 1,
-                    size: self.meminfo_len as u64,
-                    block_size: 4096,
-                    blocks_512: (self.meminfo_len as u64).div_ceil(512),
-                    ..Metadata::default()
-                },
-            )),
+            Node::Proc(kind) => {
+                let size = self.content(*kind).map_or(0, |b| b.len()) as u64;
+                let dirs = kind
+                    .children()
+                    .iter()
+                    .filter(|(_, k)| k.is_directory())
+                    .count() as u32;
+                Ok((
+                    self.device,
+                    Metadata {
+                        inode: kind.inode(),
+                        mode: u32::from(node.mode()),
+                        links: if kind.is_directory() { 2 + dirs } else { 1 },
+                        size,
+                        block_size: 4096,
+                        blocks_512: size.div_ceil(512),
+                        ..Metadata::default()
+                    },
+                ))
+            }
             _ => self.lower.metadata(node),
         }
     }
 
     fn read_dir(&mut self, node: &Node, path: &[u8]) -> Result<Vec<Entry>, FsError> {
         match node {
-            Node::Proc(ProcKind::Root) => {
+            Node::Proc(kind) => {
+                if !kind.is_directory() {
+                    return Err(FsError::NotDirectory);
+                }
                 let mut entries = Vec::new();
                 entries
-                    .try_reserve_exact(3)
+                    .try_reserve_exact(2 + kind.children().len())
                     .map_err(|_| FsError::NoMemory)?;
-                for (inode, file_type, name) in [
-                    (PROC_ROOT_INODE, 2u8, b".".as_slice()),
-                    (self.lower_root_inode, 2u8, b"..".as_slice()),
-                    (PROC_MEMINFO_INODE, 1u8, b"meminfo".as_slice()),
-                ] {
+                let parent_inode = kind.parent().map_or(self.lower_root_inode, ProcKind::inode);
+                let mut push = |inode, file_type, name: &[u8]| -> Result<(), FsError> {
                     let mut owned = Vec::new();
                     owned
                         .try_reserve_exact(name.len())
@@ -295,10 +359,19 @@ impl FileSystem for ReadOnlyProc<'_> {
                         file_type,
                         name: owned,
                     });
+                    Ok(())
+                };
+                push(kind.inode(), 2, b".")?;
+                push(parent_inode, 2, b"..")?;
+                for (name, child) in kind.children() {
+                    push(
+                        child.inode(),
+                        if child.is_directory() { 2 } else { 1 },
+                        name,
+                    )?;
                 }
                 Ok(entries)
             }
-            Node::Proc(ProcKind::Meminfo) => Err(FsError::NotDirectory),
             _ => {
                 let mut entries = self.lower.read_dir(node, path)?;
                 let (dev, meta) = self.lower.metadata(node)?;
@@ -363,6 +436,48 @@ mod tests {
     use super::*;
     use crate::fs::{metadata::Timestamp, ramfs::Limits, vfs::MemoryVolume};
     use alloc::string::String;
+
+    #[test]
+    fn pid_max_reports_allocator_wrap_and_nested_inode_parents_readonly() {
+        let mut lower = MemoryVolume::new(Limits::default(), Timestamp::default()).unwrap();
+        let mut fs = ReadOnlyProc::new(
+            &mut lower,
+            MemInfo {
+                total_kib: 100,
+                available_kib: 80,
+            },
+        )
+        .unwrap();
+        let n = fs.lookup(b"/proc/sys/kernel/pid_max").unwrap();
+        let (dev, m) = fs.metadata(&n).unwrap();
+        let expected = alloc::format!("{}\n", crate::task::MAX_PROCESS_ID + 1);
+        assert_eq!(m.size, expected.len() as u64);
+        let mut bytes = [0u8; 16];
+        let nread = fs.read_at(&n, 0, &mut bytes).unwrap();
+        assert_eq!(&bytes[..nread], expected.as_bytes());
+        assert_eq!(fs.read_at(&n, u64::MAX, &mut bytes), Ok(0));
+        assert_eq!(fs.read_at(&n, 1, &mut bytes[..2]), Ok(2));
+        assert_eq!(&bytes[..2], &expected.as_bytes()[1..3]);
+        assert_eq!(
+            fs.lookup(b"/proc/sys/kernel/pid_max/..").err(),
+            Some(FsError::NotDirectory)
+        );
+        let kernel = fs.lookup(b"/proc/sys/kernel").unwrap();
+        assert_eq!(fs.metadata(&kernel).unwrap().0, dev);
+        let parent = fs.lookup(b"/proc/sys/kernel/..").unwrap();
+        let parent_inode = fs.metadata(&parent).unwrap().1.inode;
+        let entries = fs.read_dir(&kernel, b"/proc/sys/kernel").unwrap();
+        assert_eq!(entries[1].inode(), parent_inode);
+        assert_eq!(entries[2].name(), b"pid_max");
+        let proc = fs.lookup(b"/proc/sys/kernel/../..").unwrap();
+        assert_eq!(fs.metadata(&proc).unwrap().1.inode, PROC_ROOT_INODE);
+        assert_eq!(fs.write_at(&n, 0, b"1"), Err(FsError::ReadOnly));
+        assert_eq!(fs.truncate(&n, 0), Err(FsError::ReadOnly));
+        assert_eq!(
+            fs.create(b"/proc/sys/kernel/x", Kind::File, 0o600).err(),
+            Some(FsError::ReadOnly)
+        );
+    }
 
     #[test]
     fn meminfo_formats_real_totals_and_enforces_proc_traversal_and_readonly() {

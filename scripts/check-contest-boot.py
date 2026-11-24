@@ -38,5 +38,9 @@ for flavor in ('musl', 'glibc'):
         assert segment.count('========== START test_%s ==========' % name) == 1
         assert segment.count('========== END test_%s ==========' % name) == 1
         subprocess.run([sys.executable, 'scripts/official-check.py', str(segment_path), checkers, name], check=True)
-assert len(set(re.findall(r'the program runs as pid=(\d+) parent=0', text))) == 12
+identities = re.findall(r'the program runs as pid=(\d+) parent=(\d+)', text)
+assert len(identities) == 12 and len({p for p, _ in identities}) == 12
+parents = {parent for _, parent in identities}
+assert len(parents) == 1 and '0' not in parents
+assert not parents.intersection({p for p, _ in identities})
 print('PASS: two ordered groups, independent upstream checkers, persistent PID ownership, accounting and selection')

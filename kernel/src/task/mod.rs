@@ -13,10 +13,10 @@
 //!   table is full, and it never hands out an identifier that a live process
 //!   still owns.
 //! * The parent relation is owned by the table. When a process ends, its direct
-//!   children lose their parent, so a live process never keeps a parent that
-//!   does not exist. This stage has no init and no subreaper, so no other
-//!   process takes the children over; that rule belongs to the mechanism that
-//!   later implements a real init, and guessing it here would create cycles.
+//!   children are adopted by the kernel supervisor if installed (otherwise
+//!   lose their parent), so a live process never keeps a parent that
+//!   does not exist. The supervisor is an owned kernel continuation identity,
+//!   not a fabricated user parent or a user-mode init/subreaper.
 //!
 //! The table is a fixed size array, so creating and ending a process never
 //! allocates. That matters for the exception path: a faulting user program must
@@ -90,12 +90,14 @@ impl TryFrom<u32> for ProcessId {
 
 /// The identity of a live process.
 ///
-/// The identity is immutable: a process keeps the same identifier for its
-/// whole life, and its parent only changes when the parent ends.
+/// PID is immutable. Parent changes at adoption; group/session changes only
+/// through the checked table operations. Readers receive a value snapshot.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct ProcessIdentity {
     pid: ProcessId,
     parent: Option<ProcessId>,
+    group: ProcessId,
+    session: ProcessId,
 }
 
 impl ProcessIdentity {
@@ -104,7 +106,19 @@ impl ProcessIdentity {
     /// A parent of `None` means that the process was not created by another
     /// user program.
     pub const fn new(pid: ProcessId, parent: Option<ProcessId>) -> Self {
-        Self { pid, parent }
+        Self {
+            pid,
+            parent,
+            group: pid,
+            session: pid,
+        }
+    }
+
+    pub const fn group(&self) -> ProcessId {
+        self.group
+    }
+    pub const fn session(&self) -> ProcessId {
+        self.session
     }
 
     /// The identifier of the process.
@@ -179,6 +193,9 @@ pub struct TaskTable {
     live: [Option<ProcessIdentity>; MAX_LIVE_PROCESSES],
     /// How many slots are in use.
     live_count: usize,
+    /// Kernel continuation owns the initial session and adopts/reaps user
+    /// orphans. No user VM/FD/context, and not one of the 64 user slots.
+    supervisor: Option<ProcessIdentity>,
 }
 
 impl TaskTable {
@@ -188,6 +205,7 @@ impl TaskTable {
             next_candidate: 1,
             live: [None; MAX_LIVE_PROCESSES],
             live_count: 0,
+            supervisor: None,
         }
     }
 
@@ -206,7 +224,11 @@ impl TaskTable {
             }
         }
         let pid = self.next_free_id().ok_or(SpawnError::NoFreeProcessId)?;
-        let identity = ProcessIdentity::new(pid, parent);
+        let mut identity = ProcessIdentity::new(pid, parent);
+        if let Some(parent) = parent.and_then(|p| self.lookup(p)) {
+            identity.group = parent.group;
+            identity.session = parent.session;
+        }
         let slot = self
             .live
             .iter_mut()
@@ -217,16 +239,88 @@ impl TaskTable {
         Ok(identity)
     }
 
-    /// End a process and release its identifier.
-    ///
-    /// The direct children of the process lose their parent: this stage has
-    /// no init and no subreaper, so there is no process that is entitled to
-    /// take them over. Picking another live process instead would be
-    /// arbitrary, and on a chain of three processes it would even close a
-    /// cycle, so the children are left without a parent.
-    ///
-    /// The rule for adopting orphans belongs to the mechanism that later
-    /// implements a real init. It is not guessed here.
+    /// Reserve a real identity for the kernel's existing run/reap loop, then
+    /// create a user root as its child. The supervisor lives with this table,
+    /// cannot be removed by user exit, and never consumes a user execution slot.
+    pub fn spawn_supervised(&mut self) -> Result<ProcessIdentity, SpawnError> {
+        if self.live_count >= MAX_LIVE_PROCESSES {
+            return Err(SpawnError::TableFull);
+        }
+        if self.supervisor.is_none() {
+            let pid = self.next_free_id().ok_or(SpawnError::NoFreeProcessId)?;
+            self.supervisor = Some(ProcessIdentity::new(pid, None));
+        }
+        self.spawn(self.supervisor.map(|s| s.pid))
+    }
+    pub fn supervisor(&self) -> Option<ProcessId> {
+        self.supervisor.map(|s| s.pid)
+    }
+    fn identities(&self) -> impl Iterator<Item = &ProcessIdentity> {
+        self.live.iter().flatten().chain(self.supervisor.iter())
+    }
+    /// Linux pid_t inputs have already been narrowed to i32 by the caller.
+    /// No exec transition exists yet, so child-after-exec EACCES is unreachable.
+    /// All checks precede mutation; root credentials do not bypass session rules.
+    pub fn setpgid(&mut self, caller: ProcessId, pid: i32, pgid: i32) -> Result<(), i64> {
+        if pgid < 0 {
+            return Err(-22);
+        }
+        let caller_id = *self.lookup(caller).ok_or(-3i64)?;
+        let target = if pid == 0 { caller.get() } else { pid as u32 };
+        let group = if pgid == 0 { target } else { pgid as u32 };
+        let target_id = ProcessId::try_from(target)
+            .ok()
+            .and_then(|p| self.lookup(p))
+            .copied()
+            .ok_or(-3i64)?;
+        if target_id.parent == Some(caller) {
+            if target_id.session != caller_id.session {
+                return Err(-1);
+            }
+        } else if target_id.pid != caller {
+            return Err(-3);
+        }
+        if target_id.session == target_id.pid {
+            return Err(-1);
+        }
+        if group != target
+            && !self
+                .identities()
+                .any(|p| p.group.get() == group && p.session == caller_id.session)
+        {
+            return Err(-1);
+        }
+        let group = ProcessId::try_from(group).map_err(|_| -1i64)?;
+        self.live
+            .iter_mut()
+            .flatten()
+            .find(|p| p.pid == target_id.pid)
+            .ok_or(-3i64)?
+            .group = group;
+        Ok(())
+    }
+    /// A process-group leader cannot create a new session, including a group
+    /// still held by other members after its original leader exited.
+    pub fn setsid(&mut self, caller: ProcessId) -> Result<ProcessId, i64> {
+        let id = *self.lookup(caller).ok_or(-3i64)?;
+        if id.session == caller || self.identities().any(|p| p.group == caller) {
+            return Err(-1);
+        }
+        let id = self
+            .live
+            .iter_mut()
+            .flatten()
+            .find(|p| p.pid == caller)
+            .ok_or(-3i64)?;
+        id.group = caller;
+        id.session = caller;
+        Ok(caller)
+    }
+
+    /// Release a user reservation after reap/rollback. Orphan adoption preserves
+    /// group/session and cannot form a parent cycle: the supervisor has no
+    /// user parent. With no supervisor installed, parent becomes None.
+    /// The kernel supervisor is table-owned, not a removable user slot.
     pub fn exit(&mut self, pid: ProcessId) -> Result<(), ExitError> {
         let index = self
             .live
@@ -239,12 +333,12 @@ impl TaskTable {
         Ok(())
     }
 
-    /// Remove parent links at process exit while retaining the zombie's PID
-    /// until its parent reaps it. No init/subreaper exists yet.
+    /// Adopt children into the kernel supervisor, or clear their parent when
+    /// no supervisor is installed. Preserve their group/session through exit.
     pub fn orphan_children(&mut self, pid: ProcessId) {
         for entry in self.live.iter_mut().flatten() {
             if entry.parent() == Some(pid) {
-                *entry = ProcessIdentity::new(entry.pid(), None);
+                entry.parent = self.supervisor.map(|s| s.pid);
             }
         }
     }
@@ -262,10 +356,7 @@ impl TaskTable {
 
     /// The identity of a live process.
     pub fn lookup(&self, pid: ProcessId) -> Option<&ProcessIdentity> {
-        self.live
-            .iter()
-            .flatten()
-            .find(|identity| identity.pid() == pid)
+        self.identities().find(|identity| identity.pid() == pid)
     }
 
     /// Whether the process is alive.
@@ -273,7 +364,7 @@ impl TaskTable {
         self.lookup(pid).is_some()
     }
 
-    /// How many processes are alive.
+    /// Reserved user identities, including zombies; excludes the kernel supervisor.
     pub fn live_count(&self) -> usize {
         self.live_count
     }
@@ -292,7 +383,10 @@ impl TaskTable {
                 candidate + 1
             };
             let candidate = ProcessId(candidate);
-            if !self.is_live(candidate) {
+            if !self
+                .identities()
+                .any(|p| p.pid == candidate || p.group == candidate || p.session == candidate)
+            {
                 return Some(candidate);
             }
         }
@@ -310,6 +404,84 @@ impl Default for TaskTable {
 mod tests {
     use super::*;
     use std::vec::Vec;
+
+    #[test]
+    fn supervised_roots_inherit_kernel_session_without_consuming_user_slots() {
+        let mut t = TaskTable::new();
+        let root = t.spawn_supervised().unwrap();
+        let sup = t.supervisor().unwrap();
+        assert_eq!(root.parent(), Some(sup));
+        assert_eq!(root.group(), sup);
+        assert_eq!(root.session(), sup);
+        assert_eq!(t.live_count(), 1);
+        assert_ne!(root.pid(), sup);
+        for _ in 1..MAX_LIVE_PROCESSES {
+            t.spawn(Some(root.pid())).unwrap();
+        }
+        assert_eq!(t.live_count(), MAX_LIVE_PROCESSES);
+        assert_eq!(t.spawn_supervised(), Err(SpawnError::TableFull));
+        assert!(t.lookup(sup).is_some());
+    }
+    #[test]
+    fn group_session_permissions_and_failures_preserve_membership() {
+        let mut t = TaskTable::new();
+        let p = t.spawn_supervised().unwrap().pid();
+        let s = t.supervisor().unwrap();
+        let c = t.spawn(Some(p)).unwrap().pid();
+        let unrelated = t.spawn_supervised().unwrap().pid();
+        assert_eq!(t.setpgid(p, 0, -1), Err(-22));
+        assert_eq!(t.setpgid(p, -1, 0), Err(-3));
+        assert_eq!(t.setpgid(p, unrelated.get() as i32, 0), Err(-3));
+        assert_eq!(t.setpgid(p, 0, 999), Err(-1));
+        assert_eq!(t.lookup(p).unwrap().group(), s);
+        t.setpgid(p, c.get() as i32, 0).unwrap();
+        assert_eq!(t.lookup(c).unwrap().group(), c);
+        assert_eq!(t.setsid(c), Err(-1));
+        t.setpgid(c, 0, s.get() as i32).unwrap();
+        assert_eq!(t.setsid(c), Ok(c));
+        assert_eq!(t.setpgid(c, 0, 0), Err(-1));
+        assert_eq!(t.setpgid(p, c.get() as i32, p.get() as i32), Err(-1));
+        assert_eq!(t.lookup(c).unwrap().session(), c);
+    }
+    #[test]
+    fn orphaning_preserves_session_and_reserved_group_ids_after_leader_reap() {
+        let mut t = TaskTable::new();
+        let p = t.spawn_supervised().unwrap().pid();
+        let c = t.spawn(Some(p)).unwrap().pid();
+        t.setpgid(p, c.get() as i32, 0).unwrap();
+        let g = t.spawn(Some(c)).unwrap().pid();
+        let sid = t.lookup(g).unwrap().session();
+        t.exit(c).unwrap();
+        assert_eq!(t.lookup(g).unwrap().parent(), t.supervisor());
+        assert_eq!(t.lookup(g).unwrap().group(), c);
+        assert_eq!(t.lookup(g).unwrap().session(), sid);
+        t.next_candidate = c.get();
+        let new = t.spawn(Some(p)).unwrap().pid();
+        assert_ne!(new, c);
+        t.setpgid(p, new.get() as i32, c.get() as i32).unwrap(); // Leader PID no longer exists.
+        t.exit(g).unwrap();
+        t.exit(new).unwrap();
+        t.next_candidate = c.get();
+        assert_eq!(t.spawn(Some(p)).unwrap().pid(), c); // Last group reference is gone.
+    }
+    #[test]
+    fn session_id_stays_reserved_until_last_member_and_groups_are_session_local() {
+        let mut t = TaskTable::new();
+        let p = t.spawn_supervised().unwrap().pid();
+        let c = t.spawn(Some(p)).unwrap().pid();
+        t.setsid(c).unwrap();
+        let g = t.spawn(Some(c)).unwrap().pid();
+        t.setpgid(c, g.get() as i32, 0).unwrap();
+        t.exit(c).unwrap();
+        assert_eq!(t.lookup(g).unwrap().session(), c);
+        t.next_candidate = c.get();
+        let other = t.spawn(Some(p)).unwrap().pid();
+        assert_ne!(other, c);
+        assert_eq!(t.setpgid(p, other.get() as i32, g.get() as i32), Err(-1));
+        t.exit(g).unwrap();
+        t.next_candidate = c.get();
+        assert_eq!(t.spawn(Some(p)).unwrap().pid(), c);
+    }
 
     #[test]
     fn orphaning_at_exit_does_not_release_a_reserved_zombie_pid() {
@@ -545,11 +717,14 @@ mod tests {
     #[test]
     fn the_published_identity_follows_the_running_process() {
         let mut table = TaskTable::new();
-        let identity = table.spawn(None).expect("the first process");
+        let identity = table.spawn_supervised().expect("the first process");
         current::publish(identity);
         let observed = current::identity().expect("the identity is published");
         assert_eq!(observed.pid(), identity.pid());
         assert_eq!(observed.parent(), identity.parent());
+        assert_eq!(observed.group(), identity.group());
+        assert_eq!(observed.session(), identity.session());
+        assert_ne!(observed.pid(), observed.group());
         current::clear();
         assert_eq!(current::identity(), None);
     }

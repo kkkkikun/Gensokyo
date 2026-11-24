@@ -3,7 +3,7 @@ from pathlib import Path
 import re
 import sys
 text = Path(sys.argv[1]).read_text()
-for label in ('isolation, lineage, heap and wait error semantics', 'child fault isolated and reaped', 'zombie capacity and reuse', 'orphan continued without fabricated parent'):
+for label in ('isolation, lineage, heap and wait error semantics', 'child fault isolated and reaped', 'zombie capacity and reuse', 'orphan adopted by kernel supervisor'):
     assert text.count('PROCESS ' + label + ' OK') == 1, label
 assert text.count('PROCESS PROBE COMPLETE') == 1
 assert 'PROCESS FAIL:' not in text and 'Gensokyo: PANIC:' not in text and 'Gensokyo: TRAP ' not in text

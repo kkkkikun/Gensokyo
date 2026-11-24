@@ -1,5 +1,11 @@
 # 内核分阶段设计
 
+2026-11-23：新增[进程组/会话与内核监督者](design/job-control.md)，统一PID/PGID/SID保留、收养与组wait、sig0/SIGKILL以及只读真实pid_max。其他信号仍明确拒绝，非完整job control。阶段实证见[本轮记录](stages/2026-11-23-job-control.md)。
+
+
+2026-11-23：新增真实 RAM 文件 MAP_SHARED，见 [共享 VM 设计](design/shared-vm.md) 与 [阶段证据](stages/2026-11-23-shared-vm.md)。canonical 页、fork 和 fd IO 共用字节；映射存续期改变 EOF 明确 EBUSY，shared-anonymous/磁盘共享仍未实现。
+
+
 2026-11-23当前：[所有权/FD与SIGPIPE接手复审](design/ownership-fd.md)、[源码快照/实际验收](stages/2026-11-23-ownership-fd.md)。FP/ABI保留Antigravity贡献，Codex修pending并推进元数据/FD；当前LTP共同阻塞为MAP_SHARED，不能假作私有拷贝。
 
 最新（2026-11-23，未提交）：[动态链接与 POSIX 兼容增量设计](design/abi-compat.md)、[阶段验收与 LTP 再验证](stages/2026-11-23-abi-compat.md)。已完成 `newfstatat` `AT_EMPTY_PATH=0x1000`、`ioctl`（`-ENOTTY`/`-EBADF`）、只读 `/proc/meminfo`（零 per-lookup 分配、`meminfo_len` 长度一致）、每任务信号掩码/动作（`134=rt_sigaction`、`135=rt_sigprocmask`、`fork` 继承与 `SIGPIPE` `-EPIPE`）、`sched_getaffinity`（`123`）、`clock_gettime`（`113`）、`prlimit64`（`261`）、`writable-root` 预建 `/tmp` 及 `clone` `PARENT_SETTID`/`CHILD_CLEARTID`/`CHILD_SETTID` 事务性回滚；`run.CLVMSN8o`（`abi-check`）/ `run.UAh9cp91`（`persistent-check`）/ `run.rLFWu9JD`（`smoke`）全通过，6 项 LTP 中 `/musl/ltp/testcases/bin/exit01` 与 `/glibc/ltp/testcases/bin/exit01` 均已 **`exited=0`**（`exit01 1 TPASS`，`ltp_pass_count=null`），`getpid01`/`getppid01` 推进到 `tst_tmpdir.c:287 chown(...,-1,-38): ENOSYS`；固定原始盘保持 RV 两组各 **25/6/1**（`run.88259493`）。下方 `2026-11-22` 处按当时记录保留，并在此纠正当时把 `135` 误记为 `rt_sigaction`（实为 `134=rt_sigaction`、`135=rt_sigprocmask`）。

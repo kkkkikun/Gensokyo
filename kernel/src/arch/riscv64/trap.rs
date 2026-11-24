@@ -294,11 +294,15 @@ fn handle_user_trap(frame: &mut TrapFrame) -> usize {
             | SyscallOutcome::Wait { .. }
             | SyscallOutcome::File(_)
             | SyscallOutcome::Memory(_)
+            | SyscallOutcome::Process(_)
             | SyscallOutcome::Signal(_)
             | SyscallOutcome::Thread(_)) => {
                 frame.sepc += 4;
                 let context = frame.to_user_context();
                 let event = match request {
+                    SyscallOutcome::Process(request) => {
+                        crate::user::UserEvent::Process { context, request }
+                    }
                     SyscallOutcome::Thread(request) => {
                         crate::user::UserEvent::Thread { context, request }
                     }

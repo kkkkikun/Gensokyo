@@ -1,5 +1,8 @@
 # RV 独立地址空间的进程族
 
+2026-11-23扩展：旧文的无监督者/根和孤儿parent0/无进程组/只支持正pid或-1是历史边界。当前新增[进程组设计](job-control.md)：kernel run/reap continuation拥有真实身份与初始会话，初始用户根及孤儿由它监督；支持组wait和真实sig0/SIGKILL。64用户容量保留，kernel身份单列。既有MAP_SHARED见shared-vm.md，不能再把所有用户页描述成永远private。
+
+
 2026-11-20复审修正：旧process-loop在fork后子先运行并立即spin，故run.c85d58a8的超时只证明“含子任务的族可超时”，**不能证明父已经退出/孤儿超时**，前文对此的解释过强。探针现先yield让父真实退出，再由子验证getppid=0并打印PROCESS-ORPHAN-VERIFIED，随后无ecall自旋；run.b271479c的完整process-check已接受该加强断言，原失败/旧证据不删除。后续FD将write等也变为拥有型File事件；resume探针仍逐项验证64槽，但恢复次数变为2次yield+4次write=6，不以旧计数2误判。当前FD设计/实测边界见files.md（新阶段）。
 
 2026-11-19。前置整数现场恢复已接入真实父子进程：通用 raw clone(SIGCHLD)、exit、wait4 和 cooperative yield。内核不识别测例名、输出或期望 PID。实现入口为 `kernel/src/process.rs`、`mm/user.rs`、`syscall.rs`、`user.rs` 和 RV trap；早期仅身份分配的边界见 task.md，前置汇编约定见 user-context.md。

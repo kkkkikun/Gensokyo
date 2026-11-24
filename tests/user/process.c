@@ -31,6 +31,8 @@ static void require(int condition, const char *message) {
 
 __attribute__((noreturn)) void _start(void) {
     long parent = call(172, 0, 0, 0, 0);
+    long supervisor = call(173, 0, 0, 0, 0);
+    require(supervisor > 0 && supervisor != parent,"PROCESS FAIL: supervisor identity\n");
     long start = call(214, 0, 0, 0, 0);
     require(start > 0 && call(214, start + 4096, 0, 0, 0) == start + 4096, "PROCESS FAIL: heap setup\n");
     volatile unsigned char *heap = (void *)start;
@@ -96,8 +98,8 @@ __attribute__((noreturn)) void _start(void) {
         require(grandchild >= 0, "PROCESS FAIL: grandchild\n");
         if (grandchild == 0) {
             call(124, 0, 0, 0, 0);
-            require(call(173, 0, 0, 0, 0) == 0, "PROCESS FAIL: orphan parent\n");
-            out("PROCESS orphan continued without fabricated parent OK\n");
+            require(call(173, 0, 0, 0, 0) == supervisor, "PROCESS FAIL: orphan parent\n");
+            out("PROCESS orphan adopted by kernel supervisor OK\n");
             end(0);
         }
         end(0);

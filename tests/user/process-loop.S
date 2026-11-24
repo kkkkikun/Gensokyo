@@ -4,6 +4,10 @@
 .section .text.entry
 .globl _start
 _start:
+    li a7, 173
+    ecall
+    mv s0, a0 # Real supervisor inherited by the orphan after root exit.
+    blez s0, failed
     li a0, 17
     li a1, 0
     li a2, 0
@@ -27,7 +31,7 @@ child:
     ecall
     li a7, 173
     ecall
-    bnez a0, failed
+    bne a0, s0, failed
     li a0, 1
     la a1, orphan_marker
     li a2, 24

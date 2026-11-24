@@ -1,5 +1,11 @@
 # 验证与调试记录
 
+本阶段收口补充：run.eb8bdf32/c1189121…原盘66尝试、62exit0/4非零、无fault；adjudication-c413fb34匹配原checker，两组各27/5，mmap/munmap从失败转通过，剩五项明确保留。原盘不变、namespace heap完全回收；非官网分数。最终默认产物与源码注释变更的独立SHA对应见本阶段记录。
+
+
+2026-11-23 MAP_SHARED：先前4项LTP在共享结果区EOPNOTSUPP。Codex实现canonical RAM页、inode lease和fork分流，验证进程/别名/fd真实一致性。首轮run.f147ed90的探针误用未实现的pread64(67)，据unsupported日志修正为seek/read/write；run.45c98070通过机制与相关回归。run.ef719c25六项原LTP中四项已越过mmap，转为setpgid(0,0) ENOSYS的框架TBROK，两个exit01仍TPASS。保留失败与EOF长度锁EBUSY限制，完整快照/日志/根因见[阶段记录](stages/2026-11-23-shared-vm.md)。
+
+
 ## 2026-11-23：接手复审与LTP元数据阻塞
 
 Codex独立读FP/ABI实际代码与日志，发现被屏蔽的SIGPIPE返回EPIPE后未保存pending；先修队列/IGN丢弃/fork不继承/default解除屏蔽前终止、caught缺失交付路径明确拒绝，再进入新阶段。真实用户反例覆盖default/ignore/caught及资源回收。此前“proc lookup零分配”被源审否定：文本内联但路径临时Vec仍分配，已修注释/记录。

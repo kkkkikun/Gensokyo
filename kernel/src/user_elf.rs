@@ -413,7 +413,7 @@ pub fn run_bytes(
         },
         None => None,
     };
-    let identity = match tasks.spawn(None) {
+    let identity = match tasks.spawn_supervised() {
         Ok(identity) => identity,
         Err(error) => {
             crate::println!("Gensokyo: user elf: no process identity: {}", error);
@@ -433,7 +433,12 @@ pub fn run_bytes(
     let mut proc_fs = match filesystem {
         Some(lower) => match gensokyo::fs::procfs::ReadOnlyProc::new(lower, meminfo) {
             Ok(proc_fs) => Some(proc_fs),
-            Err(_) => return LoadOutcome::Rejected("proc namespace allocation failed"),
+            Err(_) => {
+                tasks
+                    .exit(identity.pid())
+                    .expect("rollback proc namespace failure");
+                return LoadOutcome::Rejected("proc namespace allocation failed");
+            }
         },
         None => None,
     };

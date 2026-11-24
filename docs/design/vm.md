@@ -1,5 +1,8 @@
 # 页粒度VM记录、私有映射与事务页表
 
+本文件保留最初 private VM 阶段设计与证据。2026-11-23 的 [共享 VM](shared-vm.md) 扩展了原边界：UserFrame 区分 private/shared，fork 对 shared 保留同页，整页 shared EOF 不分配物理页。下文“仅 private/拒绝 shared/所有页复制”是历史阶段范围，不能再作为当前全部行为。
+
+
 2026-11-20。真实GNU解释器在分配初始TLS时需要匿名mmap，不能通过返回未映射地址或绕开解释器继续。本阶段把地址空间从固定ELF/brk推进到可变私有映射；仍不是完整Linux VM、共享内存、COW或按需分页。
 
 ## 所有权与选择

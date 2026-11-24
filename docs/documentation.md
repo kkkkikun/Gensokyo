@@ -1,6 +1,12 @@
 # 文档资产维护指南
 
-2026-11-24 提交整理 7/13（用户已明确授权commit，未授权push）：功能代码取自历史dirty归档 run.eb8bdf32 / SHA256 c1189121b7d5a1b0a434cc4da959753e7586d54666557fb73a8ea9984982d900；提交不倒填历史日期。本次实际验证：make check (261 host tests, default RV/LA Clippy), contest RV/LA Clippy and make all；日志 logs/commit-split/validation/07.log。 AI范围：原功能实际贡献按原AI/来源/阶段文档保留；本次提取、审查、验证与提交说明由Codex完成。下文dirty/未授权/旧HEAD均是功能开发当时的历史记录，不描述本次发布状态。
+2026-11-24 提交整理 8/13（用户已明确授权commit，未授权push）：功能代码取自历史dirty归档 run.3bbb216e / SHA256 4cd0c3a3125bb742a5a5da724807904ca1e3add7611d0102a9ece94725614688；提交不倒填历史日期。本次实际验证：make check (266 host tests, default RV/LA Clippy), contest RV/LA Clippy and make all；日志 logs/commit-split/validation/08.log。 AI范围：原功能实际贡献按原AI/来源/阶段文档保留；本次提取、审查、验证与提交说明由Codex完成。下文dirty/未授权/旧HEAD均是功能开发当时的历史记录，不描述本次发布状态。
+
+2026-11-23：新增[进程组设计](design/job-control.md)与[阶段记录](stages/2026-11-23-job-control.md)，记录监督者/会话、PID引用保留、收养与组wait快照、SIGKILL的Context/阻塞FD清理、真实pid_max及原LTP新停点；不以框架推进或exit0冒充官网分数。
+
+
+2026-11-23：新增 [共享 VM 设计](design/shared-vm.md) 与 [阶段证据](stages/2026-11-23-shared-vm.md)，记录 canonical 页/lease、fork/fd 一致性、OOM 回滚、EOF/权限/配额、最终 heap 回收及 pread64 探针错误。六项原 LTP 的新停点为setpgid框架TBROK；原发布盘各27/5（较25/6/1新增mmap/munmap），判定单列，不作官网分数。
+
 
 当前接手阶段：[SIGPIPE复审与所有权/FD设计](design/ownership-fd.md)、[258门/原盘25项/LTP新阻塞](stages/2026-11-23-ownership-fd.md)。跨工具动态状态以handoff.md为准；区分先前执行者证据、本轮独立观察和未实现的共享映射。
 

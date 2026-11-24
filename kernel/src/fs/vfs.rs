@@ -27,22 +27,27 @@ impl Node {
         match self {
             Self::Disk(n) => n.is_directory(),
             Self::Memory(n) => n.kind() == Kind::Directory,
-            Self::Proc(k) => matches!(k, ProcKind::Root),
+            Self::Proc(k) => k.is_directory(),
         }
     }
     pub fn is_regular(&self) -> bool {
         match self {
             Self::Disk(n) => n.is_regular(),
             Self::Memory(n) => n.kind() == Kind::File,
-            Self::Proc(k) => matches!(k, ProcKind::Meminfo),
+            Self::Proc(k) => !k.is_directory(),
         }
     }
     pub fn mode(&self) -> u16 {
         match self {
             Self::Disk(n) => n.mode(),
             Self::Memory(n) => n.mode() as u16,
-            Self::Proc(ProcKind::Root) => 0o040555,
-            Self::Proc(ProcKind::Meminfo) => 0o100444,
+            Self::Proc(kind) => {
+                if kind.is_directory() {
+                    0o040555
+                } else {
+                    0o100444
+                }
+            }
         }
     }
 }

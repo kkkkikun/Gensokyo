@@ -21,7 +21,10 @@ accounts = re.findall(r"^Gensokyo: disk suite accounting: (.+): frames=(\d+)->(\
 assert len(accounts) == len(begins)
 for (path, before, after, live, heap_before, heap_after), expected in zip(accounts, begins):
     assert path == expected and before == after and live == "0" and heap_before == heap_after, path
-pids = re.findall(r"the program runs as pid=(\d+) parent=0", text)
+identities = re.findall(r"the program runs as pid=(\d+) parent=(\d+)", text)
+pids = [pid for pid, _ in identities]
+parents = {parent for _, parent in identities}
+assert len(parents) == 1 and "0" not in parents and not parents.intersection(pids)
 assert len(pids) == 10 and len(set(pids)) == 10
 for name in ("spinning", "zero-sp", "long-sleep"):
     matches = re.findall(r"Gensokyo: disk suite result: /musl/basic/" + name + r": timed-out deadline=(\d+) observed=(\d+)", text)

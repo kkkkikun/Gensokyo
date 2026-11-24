@@ -1,6 +1,12 @@
 # 参考来源
 
-2026-11-24 提交整理 7/13（用户已明确授权commit，未授权push）：功能代码取自历史dirty归档 run.eb8bdf32 / SHA256 c1189121b7d5a1b0a434cc4da959753e7586d54666557fb73a8ea9984982d900；提交不倒填历史日期。本次实际验证：make check (261 host tests, default RV/LA Clippy), contest RV/LA Clippy and make all；日志 logs/commit-split/validation/07.log。 AI范围：原功能实际贡献按原AI/来源/阶段文档保留；本次提取、审查、验证与提交说明由Codex完成。下文dirty/未授权/旧HEAD均是功能开发当时的历史记录，不描述本次发布状态。
+2026-11-24 提交整理 8/13（用户已明确授权commit，未授权push）：功能代码取自历史dirty归档 run.3bbb216e / SHA256 4cd0c3a3125bb742a5a5da724807904ca1e3add7611d0102a9ece94725614688；提交不倒填历史日期。本次实际验证：make check (266 host tests, default RV/LA Clippy), contest RV/LA Clippy and make all；日志 logs/commit-split/validation/08.log。 AI范围：原功能实际贡献按原AI/来源/阶段文档保留；本次提取、审查、验证与提交说明由Codex完成。下文dirty/未授权/旧HEAD均是功能开发当时的历史记录，不描述本次发布状态。
+
+2026-11-23进程组：网页工具连接失败后用curl直接读取[setpgid(2)](https://man7.org/linux/man-pages/man2/setpgid.2.html)、[setsid(2)](https://man7.org/linux/man-pages/man2/setsid.2.html)及[Linux v6.12 kernel/sys.c](https://github.com/torvalds/linux/blob/v6.12/kernel/sys.c)。忽略副本SHA256依次69a6535022713b483ff702de41ac99ed85203329cc291c708064004ecea94be6、52cbc1904742df69556104f71d3279f93581756579881c85cee8e37be37c7f30、e43eb875410d607ccf91ca00d88433052b58fdae4e4ccdd12c53c458f1ce1d69。另核对既有WSL /usr/include/asm-generic/unistd.h的kill129及setpgid/getpgid/getsid/setsid154–157。核对session/直接子/首领与错误顺序；独立在既有有界TaskTable实现，未复制Linux源码或引入GPL依赖。另直接读取[kernel sysctl文档](https://www.kernel.org/doc/html/latest/admin-guide/sysctl/kernel.html#pid-max)，忽略副本SHA19818c851fa066d05dd8df10875ddd8c0c176b0536540ffb5c3245516c629c71，确认pid_max为exclusive上界，文本来自本项目inclusive MAX_PROCESS_ID+1。
+
+
+2026-11-23 共享 VM：直接取得维护者 [mmap(2)](https://man7.org/linux/man-pages/man2/mmap.2.html)，忽略副本 logs/mmap-man7-shared.html 的 SHA256 为86675e35754bc15ac0f392afa4a9fe806b7cfa0770b4df2d04092a084b7774df。核对跨映射/文件可见性、关闭 fd、O_RDWR 权限、尾页与整页 EOF/SIGBUS。网页工具连接失败后用 curl 取得全文。未复制文档或 Linux 实现；本项目 Codex 独立编写 canonical page/lease 集成，既有 RAMFS 的 ArceOS 来源与许可保留。当前 EBUSY 长度锁明确非完整 Linux 截断语义。
+
 
 2026-11-23接手复审：直接读取维护者文档[chown(2)](https://man7.org/linux/man-pages/man2/chown.2.html)、[sigpending(2)](https://man7.org/linux/man-pages/man2/sigpending.2.html)，原文保留忽略的logs/review-*.html，用于核对-1保留、setid位、blocked/ignored/fork pending关系。没有复制其实现代码。fcntl与文件操作是本项目有界FD池/RAM节点的增量，SIGPIPE修正基于Antigravity原SignalState，来源/作者与实际审查贡献分开。捕获handler、非root凭据转换、完整信号与DAC语义未冒称实现。
 

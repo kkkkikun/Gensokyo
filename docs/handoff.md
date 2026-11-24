@@ -1,6 +1,6 @@
 # 跨工具交接检查点
 
-最后更新：2026-11-23，Codex。已完成对Antigravity的FP/ABI实际代码与证据复审，修复SIGPIPE pending边界，并完成真实所有权/权限与基础fcntl阶段。所有服务器任务均已结束并取回；当前没有构建、测试、后台任务或定时器在运行。停在可继续/交回的安全检查点，尚未开始MAP_SHARED实现。
+最后更新：2026-11-23，Codex本轮进行中。进程组/会话、真实kernel supervisor、组wait与sig0/SIGKILL首轮已通过；原LTP停点推进至pid_max，现补齐只读真实上界与杀死阻塞pipe的反例。run.d6b60f8a最终门已通过并收齐。当前服务器任务run.9c0f06be（六项LTP），本聊天exec session7277尚待收齐；只观察该任务，不启动替代。详见stages/2026-11-23-job-control.md。下列“当前动态检查点”的共享阶段是上一安全边界，待本轮全部结果收齐后整体更新。
 
 ## 接手与交回协议
 
@@ -15,53 +15,54 @@
 
 ### 代码、权限与贡献
 
-- 分支main，HEAD仍为0b3a76ab3c44ed50772bc764e69a880fef6eaae8。暂存区为空，大量修改/未跟踪成果仍未提交；没有新commit/push或官网提交。切勿只clone远程、reset或清理未知文件。
-- 先前Codex的RAMFS/VFS/root/pipe和Antigravity的FP/ABI/proc/信号登记等成果保留。Antigravity阶段见docs/stages/2026-11-22-fp-context.md和2026-11-23-abi-compat.md；本轮Codex增量见docs/design/ownership-fd.md和docs/stages/2026-11-23-ownership-fd.md，不能将其他工具贡献改写为自己或开发者独立完成。
-- 本轮涉及task/signal.rs、process.rs（pending纠正）、task/mod.rs和syscall.rs（真实root身份及6参数FileRequest）、file.rs/fd.rs（chown/chmod/fcntl）、fs/ramfs.rs及vfs/overlay/procfs转发、用户probe和固定运行器任务、文档。所有既有未跟踪vendor/config隐藏备份与文件仍须保留。
-- 当前只有不可变root调用方凭据，无setuid/setgid。文件uid/gid/mode独立可变。lower ext4/proc保持只读，原测试盘没有写入。
+- main，HEAD仍0b3a76ab3c44ed50772bc764e69a880fef6eaae8，暂存区为空，大量既有修改/未跟踪成果及本轮代码都尚未提交。没有新的commit/push或官网提交授权，不自动暂存、改写历史或发布。不要只clone远程、reset/stash/清理未知文件。
+- 先前RAMFS/VFS/root/pipe、Antigravity FP/ABI/proc/信号登记和Codex上一轮ownership-fd均保留。前序复审证据见stages/2026-11-23-ownership-fd.md；本阶段由Codex独立实现/审查/验证/文档，不将AI贡献改写为开发者独立掌握。
+- 本轮修改mm/user.rs、user_vm.rs、mod.rs，新mm/shared.rs；RAMFS FileData/page lease；file.rs共享mmap分支；user_probe.rs的OOM反例；新shared-vm.c/shared-probe.sh/check-shared-probe.py和两个固定运行器任务；设计/过程/来源/AI/索引/本检查点。已有未跟踪vendor/config隐藏备份等仍须保留。
 
-### 已核对的前序成果与本轮纠正
+### 已验收机制与架构边界
 
-- 直接审阅FP的32个F寄存器/fcsr、offset/layout、trap/entry/return/scrub、fork、16KiB trap栈与unsafe前提，核对实际FP/ABI测试日志、原LTP输出和默认产物SHA。Antigravity旧默认RV SHA为b5b8b32f8a03ba5503960557d08b46a71568327a83e3c9fdaa4c74a10d0dd117，已独立计算确认；没有复写其代码或把文档成功断言当完整兼容证明。
-- 发现blocked SIGPIPE原来直接EPIPE但未保留pending。已补排队、IGN丢弃、fork不继承pending、解除屏蔽后的默认终止；caught handler没有信号帧时，真实触发/解除屏蔽明确EOPNOTSUPP并保留状态，不假装交付或静默按默认杀死。sigaction候选表先成功copyout再发布。仍无完整handler/rt_sigreturn/异步信号和SIGCHLD自动回收语义。
-- proc文本/Node内联，但路径lookup有fallible Vec；旧“零per-lookup分配”表述已纠正。meminfo是程序族初始化时FramePool快照，不是实时宿主统计。
-- 新增174–177 getuid/euid/gid/egid；真实RAM fchown/fchownat、fchmod/fchmodat；fd-local CLOEXEC、共享APPEND/NONBLOCK、最低fd复制等fcntl子集。fchownat第5参数已由完整6参数文件事件承载，最大事件断言及FP布局保持。未支持的fcntl锁/ASYNC/DIRECT/NOATIME、console/pipe改owner等明确拒绝。
+- 新增真实RAM文件MAP_SHARED：首个共享请求将可搬迁Vec转换为独立size=align=4096的canonical堆页，fd读写、同文件别名与fork继承使用同一payload。堆是启动时预留identity RAM，不擦除FramePool生命周期、不共享含allocator元数据的Vec页、不把shared复制成private。Rc/NonNull/UnsafeCell与唯一hart/SIE0/无user borrow约定支撑安全性；详见design/shared-vm.md。
+- UserFrame区分private pool owner/shared inode lease，private仍eager copy；候选页表事务失败保留旧root/bytes/permissions。共享权限上限来自原fd O_RDWR与VFS可写，read-only映射不能mprotect升级写。
+- 共享lease保留旧inode，close/unlink不撤销映射，同名新建不同；PROT_NONE/整页EOF保留记录和fork克隆都保留lease。整页EOF无leaf并SIGBUS，尾页零初始化、fd以逻辑EOF为界。
+- 本阶段没有reverse mapping，因此任何存续lease下改变EOF（truncate/扩展write）明确EBUSY，不静默留下旧PTE；同长度允许，最后lease后可截断扩展并清零。无shared-anonymous、lower/proc shared cache、磁盘写回、msync、完整mapped-write时间戳、多hart并发。原未知flags拒绝也非完整Linux行为。
+- shared canonical缓存按inode持续计payload quota，额外allocator/Rc开销纳入最终完整heap审核；FramePool逐程序守恒保留，namespace最终Drop必须恢复完整HeapStats。
+- 前序仍有：immutable root credentials，真实RAM chown/chmod及基本fcntl；SIGPIPE pending纠正但无完整caught handler/rt_sigreturn；完整FP f0–f31/fcsr保存与fork；无CLONE_VM/futex/exec/真实初始父进程。LA仅构建公共库，无LA用户/PCI，known NX XFAIL保留。
 
-### 最新实证与限制
+### 最新实际结果
 
-- 默认原始发布盘RV musl/glibc两个basic组仍各25通过/6失败/1用户fault，无退化；失败execve/getppid/mount/munmap/times/umount，mmap fault。源适配夹具本轮没有重跑（其最近记录为此前24/7/1），不混用。不是官网分数。
-- 最终ownership-check：258宿主、默认/contest双架构Clippy、实际owner/ABI/pipe/FD/FP探针、默认双构建通过。ABI反例child7/reaped8、unknown0，owner child1/reaped2；页/任务逐程序守恒，FS持有量在整个namespace Drop后完整heap守恒。没有重跑全smoke或全LTP，不借旧检查当本轮验证。
-- 同六项原始LTP（exit01/getpid01/getppid01 x musl/glibc）的最终小批：两exit01继续TPASS/exit0；musl unknown0，glibc保留getrandom278一次回退。四getpid/getppid已越过chown/chmod，停在tst_test.c:120的4096B、fd3、MAP_SHARED结果区EOPNOTSUPP。观察器仍not_adjudicated、ltp_pass_count=null，不作正式LTP/官网计分。
-- LA仅默认构建/公共库，仍无LA用户/PCI链；known LA NX XFAIL保留。无CLONE_VM/futex、exec、MAP_SHARED、原文件copy-up/磁盘写回、完整权限/信号系统。getrandom278尚未实现，不用固定字节代替熵。
+- 原始pre-20250615 RV盘匹配原checker：musl/glibc现在各27通过/5失败，较前序各25/6/1新增mmap、munmap通过，无用户fault；剩execve/getppid/mount/times/umount。不是官网成绩。旧源适配夹具本阶段未重跑，不混用它的24/7/1。
+- 新shared用户探针、原VM、user/nested、process及双默认构建通过；261宿主及默认/contest双架构Clippy通过。父子/别名/fd实际共享，private隔离；权限拒绝、EOF SIGBUS、unlink/close/重建/部分unmap、map/unmap tableOOM回滚与最终回收均观察到。
+- 六项原始LTP（exit01/getpid01/getppid01×musl/glibc）：两exit01仍TPASS/exit0；四getpid/getppid均越过MAP_SHARED，现tst_test.c:1650 TBROK setpgid(0,0) ENOSYS，未进入主体。glibc278 getrandom fallback保留；其他unknown与cleanup227不掩盖。观察器not_adjudicated/ltp_pass_count=null，六项资源平衡、integrity[]。
+- 没有重跑全LTP/全smoke或LA用户态。全部任务已经结束，无待恢复/进行中ID。
 
-### 关键最新证据（未提交源码快照）
+### 关键证据（dirty源码归档，非commit）
 
-完整命令、源码归档SHA、实际日志与否定过程优先读docs/stages/2026-11-23-ownership-fd.md：
+详见stages/2026-11-23-shared-vm.md。完整命令、输入与原日志均在忽略logs/remote下，不清理。
 
-- run.85e67f89，归档199779b8706fac772c03373e06d56011a6e1259dc6e182d6fef090f953ed06e7：先修pending的完整abi-check含FP/process通过。
-- run.a7ac9d92：258宿主过后Clippy拒绝冗余Metadata struct update；失败保留，未进入用户probe。修复后run.bffb5bca通过owner/ABI/pipe/FD。
-- run.85f416ae：首次新LTP已越过chown，四项在chmod53 TBROK；不是测试主体失败。
-- run.49153afd，归档31943de1a0e6f1db482470b21cd9dc67e5e99897088e31bc5949de8c8c97bcf8：最终完整258门、双Clippy、owner/ABI/pipe/FD/FP、双构建，logs/ownership-probe.8PxtqUnt及abi-probe.iKbdnMfV。
-- run.54275bc0，归档00e2694e62f3c2cdf3c2eab1851c3989a021c14be85a2a8e80eddb1756c12a03：logs/ltp-probe.tyfBJdXa/summary.json，六个原ELF及完整消息/配置/SHA/实际kernel-rv.probe。四项在MAP_SHARED；原case源码和库未改。
-- run.e240d2e7，归档a8bf4ca1ee25332ea4d3741229fdd62d5bdb57ff68d660893b1d91f07281ccdb：logs/platform-probe.Bc5qR1dx/adjudication-f3f7a335/summary.json，两组25/6/1。原盘SHA仍95973543db6b84a9a5e70f30da466ce292867aff5b689fb14c88dc9406e378b8。
-- 最新默认RV SHA04b437a72b2fb47c3d19b5a57acc1dd707fbda3c6b23f42cf0ff3fb7a6d6a107，完整门/恢复产物/原盘门独立比较相同；LA构建SHAaf6694966d6d20735174618ae9485f7632aad0038fc651cb8c5887ae04708344。
-- LTP临时配置被测probe SHA7b2ed936a9f846452aad0a1cc0a5b9f3655306be7e47c9e93f683ac19f5b4c41，与恢复后的默认kernel不同；不能混用。早期/保留失败详见各阶段，不能清掉。
+| run | 归档SHA256 | 结果 |
+|---|---|---|
+| run.f147ed90 | 6f47f19a09172cecfaa44196e39e123a21d1d3a0824d41bcdf0039f9b3865f36 | 261宿主/四Clippy通过，探针误用未实现pread64(67)失败；后续未执行，失败保留 |
+| run.45c98070 | de13c4ac8e7c9df25e7edf1f635a47d7af16dee5f84f82fa03fbeedbbcffa68f | 修正为既有seek/read/write后shared、VM、user/nested、process、双构建通过，task/fetch0 |
+| run.ef719c25 | aa116985c728144ee46da5c4bed31a59afcfc0ec785d7e3e9a4ebb807768c68c | logs/ltp-probe.I3OAUpBB，六项原ELF；四项新停点setpgid，task/fetch0不是LTP主体通过 |
+| run.eb8bdf32 | c1189121b7d5a1b0a434cc4da959753e7586d54666557fb73a8ea9984982d900 | logs/platform-probe.mfI763UK，66尝试62exit0/4非零，整盘不变；adjudication-c413fb34原checker各27/5，判定器exit1保留失败 |
 
-### 建议下一聚焦阶段：真实MAP_SHARED
+- 最后默认RV SHA ad1ae7c548d3b6e040cec1df50b90fc3931894bc97ce9836b3e631cabeb28d74；LA55cd3c11ec2fd9d196d3cf1e576eb17035fb66c252c7d759a6f3d329f85eb470。前机制/LTP恢复默认RV56cf4c548a15b95d38018cfa1c1506e05303abc6cbb14841dc18e1b959450498，与最后run仅源码注释/文档差异，debug行信息变化，分别登记。
+- LTP真正被测probe SHA87fce9c19208f95dfc43f32536edaba53fb7d700114acf16075a650148ea2f64，subset盘前后7dc8e33b6e2129a69589de8733b08a135960de66b7299b9187e7e654eb0b7c5a，临时probe计划/lib原字节别名保持前阶段方式，非官网全环境。
+- 原压缩资产2b59aee4d26681b2d78a8faa615ac216f723a8ea157544e7867bbc8c77aac087，原4GiB盘95973543db6b84a9a5e70f30da466ce292867aff5b689fb14c88dc9406e378b8。原source/checker HEAD4b40ee92e8b594fb20e3957ebc2f79ad43aca538。
+- 旧logs/officer是早期19基线导出，原kernel/image hash不全，不能当当前27分或当前官网结果。
 
-先读docs/design/vm.md、root-namespace.md和ownership-fd.md，以及kernel/src/mm/{user.rs,owned.rs}、file.rs::memory、process.rs::fork和RAM文件backend。
+### 下一聚焦阶段
 
-当前4个新框架LTP的共享结果区是fd3、4096B文件映射。必须设计真实backing/frame共同所有权、fork继承、跨进程写入可见、解除映射/最后关闭释放、错误事务、EOF/截断边界；不能把MAP_SHARED当MAP_PRIVATE复制来“过测”。先用自有双进程共享/私有对照、失败/回收反例验证，再同六项LTP，最后相关核心/原盘里程碑。还没有进行中的实现，不要假定存在半成品。
-
-后续可能遇到/proc/sys/kernel/pid_max（应来自真实PID分配上界/正确边界含义）、getrandom、真实初始父进程、exec等；以新日志决定，不预填测试常量。LA用户/PCI仍是并列主线。标准caught信号交付尚缺，应保留明确拒绝而不是成功假象。
+1. 先读design/shared-vm.md与阶段记录，核对本轮源码及dirty状态；当前共享实现已验收，不要重新开始MAP_SHARED或重复同一服务器任务。
+2. 实现真实进程组ID/setpgid/getpgid等及必要的进程生命周期语义，不能对setpgid(0,0)空返成功。重点核对fork继承、pid/group存在性、退出/孤儿、错误条件，以及kill/group信号尚缺时的明确边界。四项原LTP停在此处，cleanup msync227未知与其他unknown单列，不能只按last-call猜根因。
+3. 用自有反例验证同族组归属/错误/回收，然后重跑同六项LTP。后续pid_max/getrandom/初始父进程/exec按新日志推进；LA用户/PCI仍须单独主线，勿无限只补框架。
+4. 每阶段同步设计/debug/AI/来源/索引/本文件，保留源码快照/原日志和失败。未授权commit不阻断实现，保留Conventional Commit草案；本轮草案见阶段文档，不捆绑既有分页/堆及其他工具全部改动。
 
 ### 运行器与服务器约束
 
-- 构建/QEMU继续用既有学校服务器固定镜像，不无关安装/拉镜像/改全局环境、不特权、不删除证据。私有config/remote.env与现有WSL SSH复用，不打印连接参数、密钥或凭据，不另提取Xshell认证。
-- 镜像docker.educg.net/cg/os-contest@sha256:8d501be54f4d8391d53037ef4d0dba7463115d1ea796c8f157d5d07a87af8d58；8CPU/16GiB/离线/非特权，nightly-2025-05-20，QEMU10.0.2。官网已给的RV/LA实际命令均1GiB/smp1，RV MMIO、LA PCI。不要擅改SMP或声称多核支持。
-- 固定任务用scripts/remote-native.ps1或WSL scripts/remote.sh；ownership-check两者均登记。LTP/原盘资产入口继续用native runner的ltp-probe或platform-probe，-AssetRun run.adadeec1仅复用已校验原资产，不是重播旧任务。-RecoverRun只观察/取回原结果；结果不确定不得新启同任务替代。
-- LTP是记录过的子集FS/库别名/临时boot-plan，不是官网全环境；保留probe配置与实际kernel哈希，结束恢复默认配置与双产物。日常只跑相关小批，不全LTP。only-doc改动只查文档，不重复无关内核回归。
-- 用户仍保留每次具体Git/平台发布控制。此前一次发布许可不覆盖新改动；不要git add .，无授权不commit/push/改写历史。无在途任务，可直接进行下一阶段的独立设计/实现/验证。
+固定学校镜像docker.educg.net/cg/os-contest@sha256:8d501be54f4d8391d53037ef4d0dba7463115d1ea796c8f157d5d07a87af8d58；容器8CPU/16GiB/offline/非特权，nightly2025-05-20、QEMU10.0.2；guest1GiB/smp1，RV MMIO/LA PCI。用既有私有config/remote.env和WSL SSH，不打印凭据、另提取Xshell认证、安装/拉镜像/改全局环境或清理证据。
+
+scripts/remote-native.ps1/remote.sh登记shared-check/shared-probe；LTP/原盘仍native入口，-AssetRun run.adadeec1仅复用已核验资产，-RecoverRun只观察/取回原结果。原任务不确定时禁止新启替代。临时runner在本机临时目录执行完删除，不修改原SSH权限。只改文档不重跑无关内核回归。
 
 ## 下一次交回时必须更新的字段
 

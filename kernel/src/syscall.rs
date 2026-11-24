@@ -118,8 +118,16 @@ pub struct SignalRequest {
     pub args: [usize; 4],
 }
 
+/// Process-table operations are deferred until no active user-space borrow.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProcessRequest {
+    pub number: usize,
+    pub args: [i32; 2],
+}
+
 /// What the kernel does with a system call.
 pub enum SyscallOutcome {
+    Process(ProcessRequest),
     Thread(ThreadRequest),
     Signal(SignalRequest),
     Memory(MemoryRequest),
@@ -169,6 +177,10 @@ const VERSION: &str = concat!("Gensokyo ", env!("CARGO_PKG_VERSION"));
 /// successful result for a call it does not implement.
 pub fn dispatch(request: &SyscallRequest, user: &mut UserAddressSpace<'_, '_>) -> SyscallOutcome {
     match request.number {
+        129 | 154..=157 => SyscallOutcome::Process(ProcessRequest {
+            number: request.number,
+            args: [request.args[0] as u32 as i32, request.args[1] as u32 as i32],
+        }),
         96 | 99 | 100 | 123 | 261 => SyscallOutcome::Thread(ThreadRequest {
             number: request.number,
             args: [
@@ -241,7 +253,7 @@ pub fn dispatch(request: &SyscallRequest, user: &mut UserAddressSpace<'_, '_>) -
             }
             let pid = pid as isize;
             let options = request.args[2] as u32;
-            if pid == 0 || pid < -1 || options & !1 != 0 {
+            if options & !1 != 0 {
                 return SyscallOutcome::Return(ERRNO_EINVAL);
             }
             if request.args[3] != 0 {

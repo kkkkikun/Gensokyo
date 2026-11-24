@@ -33,6 +33,10 @@ pub enum UserEnd {
 #[allow(clippy::large_enum_variant)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UserEvent {
+    Process {
+        context: crate::arch::user::UserContext,
+        request: crate::syscall::ProcessRequest,
+    },
     Thread {
         context: crate::arch::user::UserContext,
         request: crate::syscall::ThreadRequest,
@@ -242,6 +246,7 @@ pub unsafe fn run_user(
             UserEvent::Fork { mut context, .. }
             | UserEvent::Wait { mut context, .. }
             | UserEvent::Memory { mut context, .. }
+            | UserEvent::Process { mut context, .. }
             | UserEvent::Signal { mut context, .. }
             | UserEvent::Thread { mut context, .. } => {
                 // This convenience owns no process table/queue. Production
