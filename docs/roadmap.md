@@ -1,5 +1,8 @@
 # Gensokyo 比赛内核开发路线（初稿）
 
+2026-11-23当前getrandom阶段已验收：core六项+random十项共16原ELF观察，14项主体TPASS/exit0，random04两libc仍NOFILE setup EPERM；basic原checker保持各28/32，非官网成绩。下一聚焦候选为真实per-process NOFILE软/硬限制（fork继承与FD分配约束）以进入04主体，不空返setrlimit成功。basic execve等四项、LA用户/PCI、全信号仍为独立缺口。下文旧“最新/当前”按各历史run解释，不能代替本轮状态；见[getrandom记录](stages/2026-11-23-getrandom.md)。
+
+
 2026-11-23 ELF 生命周期阶段后：已在 `shared-vm`、`job-control` 与 `elf-lifetime` 依次打通共享映射、进程组/会话/监督者与 ELF 启动缓冲回收，首批六项原 LTP 全部 `exited=0` 且主体 `TPASS`（未构成正式 LTP 评分），原始 `basic` 盘保持两组各 `28/32`。后续建议按真实新失败驱动推进：扩展更多原始 LTP 测例观察（含 `103` `setitimer`、`227`、`278` `getrandom` 等实际调用栈），或推进 `basic` 剩余四项（`execve`/`mount`/`times`/`umount`）及 LoongArch 64 用户态接入。
 
 11/23接手后：258门与相关回归、原盘两组25/32保持；LTP四项由chown/chmod推进到共享结果区。优先下一阶段以真实MAP_SHARED公共机制解锁框架，先设计页/backing所有权、fork共享与释放/截断边界，再定向验证/重跑同六项。后续pid_max、getrandom、exec、LA链依据真实新阻塞继续，不把小批观测当平台分数。

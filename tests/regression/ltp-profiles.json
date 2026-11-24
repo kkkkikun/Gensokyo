@@ -12,6 +12,9 @@
       "getrandom03",
       "getrandom04",
       "getrandom05"
+    ],
+    "nofile": [
+      "getrandom04"
     ]
   }
 }

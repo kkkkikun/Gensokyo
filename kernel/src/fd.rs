@@ -16,6 +16,7 @@ pub const MAX_OPEN_FILES: usize = 256;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
     BadFd,
+    InvalidMinimum,
     TableFull,
     OpenFilesFull,
     NoMemory,
@@ -133,7 +134,30 @@ impl<'a, T> Table<'a, T> {
 
     /// Same non-reentrant sole-hart preflight contract, for atomic fd pairs.
     pub fn check_open_capacity_n(&self, pool: &OpenFiles<T>, count: usize) -> Result<(), Error> {
-        if self.slots.iter().filter(|s| s.is_none()).count() < count {
+        self.check_open_capacity_n_limited(pool, count, MAX_FDS)
+    }
+    /// User allocations pass the task's current, validated NOFILE soft bound.
+    /// Existing descriptors above it remain accessible. Clamp defensively to
+    /// physical storage; never interpret the limit as an open-descriptor count.
+    pub fn check_open_capacity_limited(
+        &self,
+        pool: &OpenFiles<T>,
+        limit: usize,
+    ) -> Result<(), Error> {
+        self.check_open_capacity_n_limited(pool, 1, limit)
+    }
+    pub fn check_open_capacity_n_limited(
+        &self,
+        pool: &OpenFiles<T>,
+        count: usize,
+        limit: usize,
+    ) -> Result<(), Error> {
+        if self.slots[..limit.min(MAX_FDS)]
+            .iter()
+            .filter(|s| s.is_none())
+            .count()
+            < count
+        {
             return Err(Error::TableFull);
         }
         if pool.slots.borrow().iter().filter(|s| s.is_none()).count() < count {
@@ -148,6 +172,7 @@ impl<'a, T> Table<'a, T> {
         }
     }
 
+    /// Trusted bootstrap convenience; user operations use open_limited.
     pub fn open(
         &mut self,
         pool: &'a OpenFiles<T>,
@@ -155,9 +180,20 @@ impl<'a, T> Table<'a, T> {
         flags: u32,
         cloexec: bool,
     ) -> Result<usize, Error> {
+        self.open_limited(pool, object, flags, cloexec, MAX_FDS)
+    }
+    pub fn open_limited(
+        &mut self,
+        pool: &'a OpenFiles<T>,
+        object: T,
+        flags: u32,
+        cloexec: bool,
+        limit: usize,
+    ) -> Result<usize, Error> {
         let fd = self
             .slots
             .iter()
+            .take(limit.min(MAX_FDS))
             .position(Option::is_none)
             .ok_or(Error::TableFull)?;
         let handle = pool.open(object, flags)?;
@@ -177,10 +213,20 @@ impl<'a, T> Table<'a, T> {
         flags: [u32; 2],
         cloexec: bool,
     ) -> Result<[usize; 2], Error> {
-        self.check_open_capacity_n(pool, 2)?;
+        self.open_pair_limited(pool, objects, flags, cloexec, MAX_FDS)
+    }
+    pub fn open_pair_limited(
+        &mut self,
+        pool: &'a OpenFiles<T>,
+        objects: [T; 2],
+        flags: [u32; 2],
+        cloexec: bool,
+        limit: usize,
+    ) -> Result<[usize; 2], Error> {
+        self.check_open_capacity_n_limited(pool, 2, limit)?;
         let [first, second] = objects;
-        let a = self.open(pool, first, flags[0], cloexec)?;
-        match self.open(pool, second, flags[1], cloexec) {
+        let a = self.open_limited(pool, first, flags[0], cloexec, limit)?;
+        match self.open_limited(pool, second, flags[1], cloexec, limit) {
             Ok(b) => Ok([a, b]),
             Err(error) => {
                 self.close(a).expect("pair rollback owns fd");
@@ -209,9 +255,19 @@ impl<'a, T> Table<'a, T> {
     }
 
     pub fn duplicate(&mut self, old: usize) -> Result<usize, Error> {
-        self.duplicate_from(old, 0, false)
+        self.duplicate_limited(old, MAX_FDS)
     }
 
+    pub fn duplicate_limited(&mut self, old: usize, limit: usize) -> Result<usize, Error> {
+        self.duplicate_from_limited(old, 0, false, limit)
+            .map_err(|e| {
+                if e == Error::InvalidMinimum {
+                    Error::TableFull
+                } else {
+                    e
+                }
+            })
+    }
     /// Share the same open description at the lowest unused fd >= minimum;
     /// descriptor flags are independent even when offset/status are shared.
     pub fn duplicate_from(
@@ -220,15 +276,29 @@ impl<'a, T> Table<'a, T> {
         minimum: usize,
         cloexec: bool,
     ) -> Result<usize, Error> {
+        self.duplicate_from_limited(old, minimum, cloexec, MAX_FDS)
+    }
+    pub fn duplicate_from_limited(
+        &mut self,
+        old: usize,
+        minimum: usize,
+        cloexec: bool,
+        limit: usize,
+    ) -> Result<usize, Error> {
         let original = self
             .slots
             .get(old)
             .and_then(Option::as_ref)
             .ok_or(Error::BadFd)?;
+        let limit = limit.min(MAX_FDS);
+        if minimum >= limit {
+            return Err(Error::InvalidMinimum);
+        }
         let fd = self
             .slots
             .iter()
             .enumerate()
+            .take(limit)
             .skip(minimum)
             .find(|(_, slot)| slot.is_none())
             .map(|(fd, _)| fd)
@@ -260,6 +330,15 @@ impl<'a, T> Table<'a, T> {
     /// raw dup3: identical descriptors are EINVAL at the syscall boundary.
     /// Duplicate before replacing the target, so failure leaves it unchanged.
     pub fn duplicate_to(&mut self, old: usize, new: usize, cloexec: bool) -> Result<usize, Error> {
+        self.duplicate_to_limited(old, new, cloexec, MAX_FDS)
+    }
+    pub fn duplicate_to_limited(
+        &mut self,
+        old: usize,
+        new: usize,
+        cloexec: bool,
+        limit: usize,
+    ) -> Result<usize, Error> {
         if old == new {
             return Err(Error::BadFd);
         }
@@ -268,7 +347,7 @@ impl<'a, T> Table<'a, T> {
             .get(old)
             .and_then(Option::as_ref)
             .ok_or(Error::BadFd)?;
-        if new >= MAX_FDS {
+        if new >= limit.min(MAX_FDS) {
             return Err(Error::BadFd);
         }
         let handle = original.handle.duplicate()?;
@@ -304,6 +383,67 @@ impl<'a, T> Table<'a, T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lowered_bound_is_a_number_boundary_not_a_count_and_preserves_high_fds() {
+        let pool = OpenFiles::new().unwrap();
+        let mut t = Table::new();
+        for i in 0..3 {
+            assert_eq!(t.open(&pool, i, 0, false), Ok(i));
+        }
+        t.duplicate_to(0, 100, true).unwrap();
+        assert_eq!(t.open_limited(&pool, 9, 0, false, 3), Err(Error::TableFull));
+        assert_eq!(t.duplicate_limited(100, 3), Err(Error::TableFull));
+        assert_eq!(t.description(100).unwrap().object, 0);
+        t.close(0).unwrap();
+        assert_eq!(t.open_limited(&pool, 7, 0, false, 3), Ok(0));
+        assert_eq!(t.description(100).unwrap().object, 0);
+        assert_eq!(t.description(0).unwrap().object, 7);
+        let child = t.fork_copy().unwrap();
+        assert_eq!(child.description(100).unwrap().object, 0);
+        drop(child);
+        drop(t);
+        assert_eq!(pool.live_descriptions(), 0);
+    }
+    #[test]
+    fn soft_bound_pair_preflight_and_target_replacement_fail_without_mutation() {
+        let pool = OpenFiles::new().unwrap();
+        let mut t = Table::new();
+        for i in 0..3 {
+            t.open(&pool, i, 0, false).unwrap();
+        }
+        assert_eq!(
+            t.open_pair_limited(&pool, [8, 9], [0, 1], false, 4),
+            Err(Error::TableFull)
+        );
+        assert_eq!(pool.live_descriptions(), 3);
+        assert!(t.description(3).is_err());
+        assert_eq!(t.duplicate_to_limited(0, 2, false, 2), Err(Error::BadFd));
+        assert_eq!(t.description(2).unwrap().object, 2);
+        t.close(2).unwrap();
+        assert_eq!(
+            t.open_pair_limited(&pool, [8, 9], [0, 1], false, 4),
+            Ok([2, 3])
+        );
+    }
+    #[test]
+    fn fcntl_minimum_and_zero_bound_have_distinct_errno_from_plain_dup() {
+        let pool = OpenFiles::new().unwrap();
+        let mut t = Table::new();
+        t.open(&pool, 1, 0, false).unwrap();
+        assert_eq!(
+            t.duplicate_from_limited(0, 3, true, 3),
+            Err(Error::InvalidMinimum)
+        );
+        assert_eq!(t.duplicate_from_limited(99, 3, true, 3), Err(Error::BadFd));
+        assert_eq!(
+            t.duplicate_from_limited(0, 0, false, 0),
+            Err(Error::InvalidMinimum)
+        );
+        assert_eq!(t.duplicate_limited(0, 0), Err(Error::TableFull));
+        assert_eq!(t.close_on_exec(0), Ok(false));
+        assert_eq!(t.duplicate_from_limited(0, 2, true, 3), Ok(2));
+    }
 
     #[test]
     fn pipe_peer_liveness_tracks_last_shared_description_not_each_fd() {

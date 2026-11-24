@@ -1,5 +1,8 @@
 # 动态链接与 POSIX 兼容增量设计
 
+2026-11-23扩展：[NOFILE设计](nofile.md)取代下文原prlimit“所有配额变化均拒绝/排除Zombie”的旧边界。当前NOFILE为Task实际可变/继承元数据，支持163/164/261、旧输出EFAULT后的已提交状态与实际FD分配限制；其他资源仍固定查询/变化拒绝，不宣称完整rlimit。历史阶段记录保留。
+
+
 2026-11-23接手复审补充：后续[所有权/FD设计](ownership-fd.md)修复本阶段blocked SIGPIPE未保存pending的问题，并明确caught handler的拒绝路径。proc文本/Node是内联的，但resolve_target有fallible临时Vec，不能把本页原“零per-lookup分配”表述当实测结论；文本为程序族初始化时FramePool快照。原验证证据保留，最新行为以接手阶段为准。
 
 2026-11-23。基于 RV64 用户浮点现场之后在 `run.364395ce` 与 `run.83675648` 中观测到的真实阻塞，补齐 `glibc` 动态链接器、`glibc _Fork`、`musl`/`glibc` LTP harness 初始化及单进程 POSIX 基础信号/资源/时钟兼容子集。

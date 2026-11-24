@@ -1,5 +1,8 @@
 # Gensokyo
 
+当前未提交开发检查点（2026-11-23）：真实有界getrandom与trusted boot流、无seed等待/回收已验证。原始core/random共16个LTP ELF的小批中14项主体TPASS/exit0，2项仍NOFILE setup失败；原basic盘匹配checker两组保持28/32，均非官网成绩。[设计与限制](docs/design/getrandom.md)、[阶段证据](docs/stages/2026-11-23-getrandom.md)、[跨工具检查点](docs/handoff.md)。
+
+
 2026-11-23接手增量（Antigravity，未提交）：承接 Codex `job-control` 阶段后，先通过 `PageError::OutOfMemory`、`Heap::peak_used` 与 `ForkFailures` 遥测实证定位 `musl/getpid01` 的 `fork ENOMEM` 为主/解释器 ELF 缓冲滞留 `2 MiB` 堆引发的 `vm-metadata` 耗尽，随后将 `user_elf`/`disk_elf` 改为按值移交并提前释放主/解释器缓冲，新增 `elf-lifetime` 大型 ELF 并发 fork 反例。同态树通过 `abi-check`/`elf-chain`/`job-check`/`smoke` 全部门禁，首批六项原 LTP（`exit01`/`getpid01`/`getppid01` musl+glibc）全部 `exited=0` 且主体 `TPASS`（未替代官方裁定），原始 `basic` 盘离线 checker 判定保持两组各 `28/32` 无回退。见[ELF 生命周期阶段](docs/stages/2026-11-23-elf-lifetime.md)与[实时交接](docs/handoff.md)。
 
 2026-11-23接手增量（Codex，未提交）：复核Antigravity的FP/ABI源码与证据后，修复blocked SIGPIPE的pending/解除屏蔽语义，增加真实RAM属主/权限与基础fcntl、六参数文件事件。258宿主、双Clippy/构建及owner/ABI/pipe/FD/FP探针通过，原始basic盘两组保持25/6/1。六项LTP中两exit01保持TPASS/exit0，另外四项越过chown/chmod到MAP_SHARED结果区阻塞；无正式LTP/官网分数。见[接手与验收](docs/stages/2026-11-23-ownership-fd.md)、[实时交接](docs/handoff.md)。

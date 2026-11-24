@@ -1,5 +1,8 @@
 # 内核分阶段设计
 
+2026-11-23新增[每任务NOFILE](design/nofile.md)：真实soft/hard、fork/peer/zombie元数据、raw163/164/261，以及FD分配数字边界。验证错误不改限；old copyout EFAULT保留已提交值。阶段实证见[本轮记录](stages/2026-11-23-nofile.md)。
+
+
 2026-11-23新增[有界getrandom](design/getrandom.md)：复用trusted boot流，任意长度与AT_RANDOM混读的耗尽原子性，256B短读、真实无seed等待/清理；新增LTP core/random固定profile。实际证据见[阶段记录](stages/2026-11-23-getrandom.md)。
 
 

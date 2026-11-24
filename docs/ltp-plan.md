@@ -1,6 +1,11 @@
 # LTP 早期接入与定向修复
 
+2026-11-23增加nofile profile（仅getrandom04×两libc）与native ltp-nofile，先单失败再random相关十项，避免每次全套。Task实际限制与FD分配约束已接通；原04两项由setup EPERM推进至主体TPASS/返回100。其余unknown仍保留，详见[阶段](stages/2026-11-23-nofile.md)。
+
+
 2026-11-23新增tests/regression/ltp-profiles.json（core三项/random五项），scripts/ltp-profile.py先校验固定有界选择并记录manifest SHA；native -Task ltp-random复用原资产。report按selection.json列出实际/缺失，旧记录仍默认core，重复/未选ELF为integrity error；原ELF/库未改。随机profile的04先被NOFILE EPERM挡住，应实现真实可继承软限制和FD分配约束后再验，不空返成功。参见[当前阶段](stages/2026-11-23-getrandom.md)。
+
+以下为前序阶段按run保留的历史记录；其“当前/下一步”不覆盖上面的最新检查点。
 
 
 2026-11-23 ELF 生命周期收口（Antigravity）：在完成 `shared-vm` 与 `job-control` 后，先以 `run.dbecaa2c` 证实 `musl/getpid01` 的 `fork ENOMEM` 源自 `vm-metadata=1`（主/解释器 ELF 缓冲滞留 `2 MiB` 堆），修复 `user_elf`/`disk_elf` 生命周期并在 `run.f3886909` 验证同六项原始 LTP 全部 `exited=0` 且主体输出 `TPASS`（`musl/getpid01` 峰值由 `2091504` 降至 `956480`、`children=101 reaped=102`，`unsupported=[3, 103, 227]` / glibc `[4, 278, 227]`；仍保持 `ltp_verdict=not_adjudicated`、`ltp_pass_count=null`、`platform_score_confirmed=false`，不外推全量 LTP 通过）。详情见[ELF 生命周期阶段](stages/2026-11-23-elf-lifetime.md)。

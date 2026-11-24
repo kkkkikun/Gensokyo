@@ -1,6 +1,9 @@
 # AI 使用记录
 
-2026-11-24 提交整理 10/13（用户已明确授权commit，未授权push）：功能代码取自历史dirty归档 run.e0befe20 / SHA256 0e16187a3a6101444e68e92c1f3638483d2a9b803cd3a3b5cdc0bf689abea838；提交不倒填历史日期。本次实际验证：make check (271 host tests, default RV/LA Clippy), contest RV/LA Clippy and make all；日志 logs/commit-split/validation/10.log。 AI范围：原功能实际贡献按原AI/来源/阶段文档保留；本次提取、审查、验证与提交说明由Codex完成。下文dirty/未授权/旧HEAD均是功能开发当时的历史记录，不描述本次发布状态。
+2026-11-24 提交整理 11/13（用户已明确授权commit，未授权push）：功能代码取自历史dirty归档 run.57bae3e7 / SHA256 40cae0a2481aaa078f92185adeea2ceab606995a994fbf27b4825eda584ef79a；提交不倒填历史日期。本次实际验证：make check (275 host tests, default RV/LA Clippy), contest RV/LA Clippy and make all；日志 logs/commit-split/validation/11.log。 AI范围：原功能实际贡献按原AI/来源/阶段文档保留；本次提取、审查、验证与提交说明由Codex完成。下文dirty/未授权/旧HEAD均是功能开发当时的历史记录，不描述本次发布状态。
+
+2026-11-23 Codex自主实现Task-owned NOFILE与limited FD分配，不把soft当打开数量、不复制限额到FD表、不空返setrlimit成功；依据Linux顺序保留copyout EFAULT的已提交新值。编写host/RV反例、固定运行器与nofile单失败profile，串行服务器验证、直接读原日志并定稿文档。无MiniMax委派、未新增第三方依赖、未把AI成果写成开发者独立掌握，详见[NOFILE阶段](stages/2026-11-23-nofile.md)。
+
 
 2026-11-23 Codex接回复审Antigravity ELF生命周期：直接核对Owned Vec释放/Program无借用/PreparedImage入口、OOM分型和六run产物SHA及原LTP/失败峰值。保留其贡献与证据，不重写成自己或开发者独立完成。随后独立实现getrandom policy、单源/等待/用户copy、ChaCha耗尽原子性及原LTP profile，编写自有host/RV/no-seed反例与文档；无MiniMax委派。原算法沿既有RFC实现，没有复制Linux/LTP源码入内核；详见[getrandom阶段](stages/2026-11-23-getrandom.md)。
 

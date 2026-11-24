@@ -49,6 +49,7 @@ fn copy_bytes(bytes: &[u8]) -> Result<Vec<u8>, i64> {
 fn fd_error(error: fd::Error) -> i64 {
     match error {
         fd::Error::BadFd => -9,
+        fd::Error::InvalidMinimum => -22,
         fd::Error::TableFull => -24,
         fd::Error::OpenFilesFull => -23,
         fd::Error::NoMemory | fd::Error::RefOverflow => -12,
@@ -462,10 +463,11 @@ impl<'a> Files<'a> {
         fs: &mut Option<&mut dyn FileSystem>,
         space: &mut UserAddressSpace<'_, '_>,
         request: crate::syscall::FileRequest,
+        nofile: usize,
     ) -> FileOutcome {
         if request.number == 59 {
             return FileOutcome::Return(
-                self.create_pipe(pool, space, request.args)
+                self.create_pipe(pool, space, request.args, nofile)
                     .unwrap_or_else(|e| e),
             );
         }
@@ -473,7 +475,7 @@ impl<'a> Files<'a> {
             return outcome;
         }
         FileOutcome::Return(
-            self.dispatch_inner(pool, fs, space, request)
+            self.dispatch_inner(pool, fs, space, request, nofile)
                 .unwrap_or_else(|error| error),
         )
     }
@@ -483,6 +485,7 @@ impl<'a> Files<'a> {
         pool: &'a fd::OpenFiles<Target>,
         space: &UserAddressSpace<'_, '_>,
         a: [usize; 6],
+        nofile: usize,
     ) -> Result<i64, i64> {
         let flags = a[1] as u32;
         if flags & !(0x800 | 0x80000) != 0 {
@@ -490,7 +493,7 @@ impl<'a> Files<'a> {
         }
         space.check_writable(a[0], 8).map_err(|_| -14)?;
         self.table
-            .check_open_capacity_n(pool, 2)
+            .check_open_capacity_n_limited(pool, 2, nofile)
             .map_err(fd_error)?;
         let (read, write) = gensokyo::pipe::pair().map_err(|e| match e {
             gensokyo::pipe::Error::Exhausted => -23,
@@ -498,11 +501,12 @@ impl<'a> Files<'a> {
         })?;
         let ids = self
             .table
-            .open_pair(
+            .open_pair_limited(
                 pool,
                 [Target::Pipe(read), Target::Pipe(write)],
                 [flags & 0x800, (flags & 0x800) | 1],
                 flags & 0x80000 != 0,
+                nofile,
             )
             .map_err(fd_error)?;
         let mut bytes = [0; 8];
@@ -759,6 +763,7 @@ impl<'a> Files<'a> {
         fs: &mut Option<&mut dyn FileSystem>,
         space: &mut UserAddressSpace<'_, '_>,
         request: crate::syscall::FileRequest,
+        nofile: usize,
     ) -> Result<i64, i64> {
         let a = request.args;
         let descriptor = a[0] as u32 as i32 as usize;
@@ -790,15 +795,16 @@ impl<'a> Files<'a> {
             25 => {
                 // fcntl(2): fd-local CLOEXEC versus shared description flags.
                 match a[1] as u32 as i32 {
-                    0 | 1030 => {
-                        if a[2] >= fd::MAX_FDS {
-                            return Err(-22);
-                        }
-                        self.table
-                            .duplicate_from(descriptor, a[2], a[1] as u32 == 1030)
-                            .map(|n| n as i64)
-                            .map_err(fd_error)
-                    }
+                    0 | 1030 => self
+                        .table
+                        .duplicate_from_limited(
+                            descriptor,
+                            a[2] as u32 as usize,
+                            a[1] as u32 == 1030,
+                            nofile,
+                        )
+                        .map(|n| n as i64)
+                        .map_err(fd_error),
                     1 => self
                         .table
                         .close_on_exec(descriptor)
@@ -1055,7 +1061,7 @@ impl<'a> Files<'a> {
             }
             23 => self
                 .table
-                .duplicate(descriptor)
+                .duplicate_limited(descriptor, nofile)
                 .map(|fd| fd as i64)
                 .map_err(fd_error),
             24 => {
@@ -1064,7 +1070,7 @@ impl<'a> Files<'a> {
                     return Err(-22);
                 }
                 self.table
-                    .duplicate_to(descriptor, new, a[2] as u32 != 0)
+                    .duplicate_to_limited(descriptor, new, a[2] as u32 != 0, nofile)
                     .map(|fd| fd as i64)
                     .map_err(fd_error)
             }
@@ -1109,7 +1115,9 @@ impl<'a> Files<'a> {
                 if flags & (0x40 | 0x10000) == (0x40 | 0x10000) {
                     return Err(-22);
                 }
-                self.table.check_open_capacity(pool).map_err(fd_error)?;
+                self.table
+                    .check_open_capacity_limited(pool, nofile)
+                    .map_err(fd_error)?;
                 let path = self.path(fs, space, a[1], a[0] as u32 as i32)?;
                 // Allocation may precede validation, but the normalized bytes
                 // are used only after lookup/create validates every component.
@@ -1144,7 +1152,7 @@ impl<'a> Files<'a> {
                     filesystem.truncate(&node, 0).map_err(fs_error)?;
                 }
                 self.table
-                    .open(
+                    .open_limited(
                         pool,
                         Target::Node {
                             node,
@@ -1152,6 +1160,7 @@ impl<'a> Files<'a> {
                         },
                         flags & !(0x80000 | 0x40 | 0x80 | 0x200),
                         flags & 0x80000 != 0,
+                        nofile,
                     )
                     .map(|fd| fd as i64)
                     .map_err(fd_error)

@@ -1,5 +1,5 @@
 param(
-    [ValidateSet('random-check','ltp-random','job-boot','job-check','shared-probe','shared-check','ownership-check','ltp-probe','abi-check','abi-probe','fp-check','fp-probe','pipe-check','pipe-probe','root-accept','persistent-check','root-basic','writable-check','writable-probe','vfs-check','ramfs-delivery','ramfs-check','smp-probe','candidate-check','contest-boot','thread-core','thread-probe','thread-check','format','resume-check','resume-probe','process-check','process-probe','fd-probe','fd-check','fd-baseline','interpreter-analysis','vm-core','vm-check','vm-probe','elf-chain','elf-check','metadata-probe','metadata-check','metadata-accept','platform-probe','platform-inspect','basic-baseline','delivery-check','check','build')]
+    [ValidateSet('ltp-nofile','nofile-check','random-check','ltp-random','job-boot','job-check','shared-probe','shared-check','ownership-check','ltp-probe','abi-check','abi-probe','fp-check','fp-probe','pipe-check','pipe-probe','root-accept','persistent-check','root-basic','writable-check','writable-probe','vfs-check','ramfs-delivery','ramfs-check','smp-probe','candidate-check','contest-boot','thread-core','thread-probe','thread-check','format','resume-check','resume-probe','process-check','process-probe','fd-probe','fd-check','fd-baseline','interpreter-analysis','vm-core','vm-check','vm-probe','elf-chain','elf-check','metadata-probe','metadata-check','metadata-accept','platform-probe','platform-inspect','basic-baseline','delivery-check','check','build')]
     [string]$Task = 'resume-check',
     [ValidatePattern('^run\.[a-f0-9]{8}$')]
     [string]$RecoverRun,
@@ -16,6 +16,7 @@ Set-Location -LiteralPath $ProjectPath
 $projectPhysical = (Resolve-Path -LiteralPath '.').ProviderPath
 if (!(Test-Path AGENTS.md) -or !(Test-Path scripts/remote.sh)) { throw 'Not the authorized project root' }
 $taskMap = @{
+    'nofile-check' = 'make check && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target riscv64imac-unknown-none-elf --features contest -- -D warnings && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target loongarch64-unknown-none-softfloat --features contest -- -D warnings && bash scripts/nofile-probe.sh && bash scripts/abi-probe.sh && bash scripts/fd-probe.sh && bash scripts/pipe-probe.sh && bash scripts/job-probe.sh && make all'
     'random-check' = 'make check && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target riscv64imac-unknown-none-elf --features contest -- -D warnings && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target loongarch64-unknown-none-softfloat --features contest -- -D warnings && bash scripts/random-probe.sh && bash scripts/abi-probe.sh && bash scripts/job-probe.sh && bash scripts/fp-probe.sh && make all'
     'job-boot' = 'make check && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target riscv64imac-unknown-none-elf --features contest -- -D warnings && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target loongarch64-unknown-none-softfloat --features contest -- -D warnings && bash scripts/job-probe.sh && bash scripts/abi-probe.sh && bash scripts/contest-boot.sh && bash scripts/disk-suite.sh && make all'
     'job-check' = 'make check && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target riscv64imac-unknown-none-elf --features contest -- -D warnings && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target loongarch64-unknown-none-softfloat --features contest -- -D warnings && bash scripts/job-probe.sh && bash scripts/process-probe.sh && bash scripts/shared-probe.sh && bash scripts/abi-probe.sh && bash scripts/fp-probe.sh && make all'
@@ -24,6 +25,7 @@ $taskMap = @{
     'ownership-check' = 'make check && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target riscv64imac-unknown-none-elf --features contest -- -D warnings && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target loongarch64-unknown-none-softfloat --features contest -- -D warnings && bash scripts/ownership-probe.sh && bash scripts/abi-probe.sh && bash scripts/pipe-probe.sh && bash scripts/fd-probe.sh && bash scripts/fp-probe.sh && make all'
     'ltp-probe' = 'bash scripts/ltp-probe.sh'
     'ltp-random' = 'bash scripts/ltp-probe.sh random'
+    'ltp-nofile' = 'bash scripts/ltp-probe.sh nofile'
     'abi-check' = 'make check && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target riscv64imac-unknown-none-elf --features contest -- -D warnings && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target loongarch64-unknown-none-softfloat --features contest -- -D warnings && bash scripts/abi-probe.sh && bash scripts/pipe-probe.sh && bash scripts/metadata-probe.sh && bash scripts/fd-probe.sh && bash scripts/fp-probe.sh && bash scripts/process-probe.sh && make all'
     'abi-probe' = 'bash scripts/abi-probe.sh && make all'
     'fp-check' = 'make check && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target riscv64imac-unknown-none-elf --features contest -- -D warnings && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target loongarch64-unknown-none-softfloat --features contest -- -D warnings && bash scripts/fp-probe.sh && bash scripts/process-probe.sh && bash scripts/resume-probe.sh && bash scripts/pipe-probe.sh && bash scripts/probe-user.sh && make all'
@@ -92,7 +94,7 @@ $knownPath = $wslHome + '/.ssh/known_hosts'
 $image = 'docker.educg.net/cg/os-contest@sha256:8d501be54f4d8391d53037ef4d0dba7463115d1ea796c8f157d5d07a87af8d58'
 $officialAssetHash = '2b59aee4d26681b2d78a8faa615ac216f723a8ea157544e7867bbc8c77aac087'
 $officialAsset = Join-Path $projectPhysical 'tests-artifacts/platform/pre-20250615/sdcard-rv.img.xz'
-if ($Task -in @('ltp-random','ltp-probe','platform-probe','platform-inspect','candidate-check','smp-probe') -and !$RecoverRun -and !$AssetRun) {
+if ($Task -in @('ltp-nofile','ltp-random','ltp-probe','platform-probe','platform-inspect','candidate-check','smp-probe') -and !$RecoverRun -and !$AssetRun) {
     if (!(Test-Path -LiteralPath $officialAsset) -or (Get-Item -LiteralPath $officialAsset).Length -ne 284247048) { throw 'Pinned official RV asset missing or wrong size' }
     if ((Get-FileHash -LiteralPath $officialAsset -Algorithm SHA256).Hash.ToLowerInvariant() -ne $officialAssetHash) { throw 'Official RV release digest mismatch' }
 }
@@ -196,7 +198,7 @@ docker run --rm --pull=never --network=none --cpus=8 --memory=16g --pids-limit=5
     Invoke-Native { & scp.exe @scpArgs $archive ("{0}:{1}/source.tar.gz" -f $target,$remoteRun) 1> "$resultDir/upload.log" 2>> "$resultDir/client.private.err" }
     if ($LASTEXITCODE -ne 0) { throw 'Source upload failed; no task was launched' }
     Invoke-ProjectSsh "cd '$remoteRun' && printf '%s  source.tar.gz\n' '$archiveHash' | sha256sum -c - && tar -xzf source.tar.gz --touch" "$resultDir/extract.log"
-    if ($Task -in @('ltp-random','ltp-probe','platform-probe','platform-inspect','candidate-check','smp-probe')) {
+    if ($Task -in @('ltp-nofile','ltp-random','ltp-probe','platform-probe','platform-inspect','candidate-check','smp-probe')) {
         # Public, pinned data only. Separate from source and credentials;
         # validate both ends before any driver can execute. Keep the original.
         if ($AssetRun) {

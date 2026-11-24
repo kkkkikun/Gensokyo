@@ -2,11 +2,11 @@
 
 用户已授权按commit-plan执行提交，未授权push或平台提交。未改写既有历史，不倒填提交时间；源码工作区已保存，13个逻辑单元沿真实测试归档整理。
 
-当前单元：10/13，`feat(random): implement bounded getrandom requests`。
+当前单元：11/13，`feat(task): enforce inherited NOFILE limits on descriptor allocation`。
 
-功能代码取自历史dirty归档 run.e0befe20 / SHA256 0e16187a3a6101444e68e92c1f3638483d2a9b803cd3a3b5cdc0bf689abea838；提交不倒填历史日期。
+功能代码取自历史dirty归档 run.57bae3e7 / SHA256 40cae0a2481aaa078f92185adeea2ceab606995a994fbf27b4825eda584ef79a；提交不倒填历史日期。
 
-本次实际验证：make check (271 host tests, default RV/LA Clippy), contest RV/LA Clippy and make all；日志 logs/commit-split/validation/10.log。
+本次实际验证：make check (275 host tests, default RV/LA Clippy), contest RV/LA Clippy and make all；日志 logs/commit-split/validation/11.log。
 
 历史服务器运行证据只证明对应dirty归档；本次验证结果单列，不能冒充中间提交的官方评分。仅文档补充后不重复无关内核测试。所有阶段仍保留LA用户/PCI与已知NX XFAIL、剩余basic/LTP限制。
 
@@ -27,6 +27,7 @@
 | 8 | make check (266 host tests, default RV/LA Clippy), contest RV/LA Clippy and make all | 97fca281204c31eef7f5df89212bb3c72e65a8a092f045bac431a579359bb06a |
 | 9 | make check (266 host tests, default RV/LA Clippy), contest RV/LA Clippy and make all | 5be4db3019bfffa88f6c811ab7360b54330df0e53d749691e5310ea6a016f50c |
 | 10 | make check (271 host tests, default RV/LA Clippy), contest RV/LA Clippy and make all | 21360bf0ce708503e20890e061d6c0a69f7583497914676ab586114705810843 |
+| 11 | make check (275 host tests, default RV/LA Clippy), contest RV/LA Clippy and make all | 4d113c574304468198720555421a85d357843a875f10fe500a87d8b2a9406ee5 |
 
 已提交hash（下列为当前单元之前的真实父提交）：
 
@@ -39,3 +40,4 @@
 7. `94d8843fb270` feat(mm): share file-backed pages across fork
 8. `3a22bb28c1fe` feat(task): manage process groups and supervised families
 9. `1aa2f4076931` fix(elf): release image buffers before running process families
+10. `5a9422d36d53` feat(random): implement bounded getrandom requests

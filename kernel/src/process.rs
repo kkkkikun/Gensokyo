@@ -45,6 +45,7 @@ struct Task<'pool, 'storage, 'files> {
     files: Option<crate::file::Files<'files>>,
     thread: gensokyo::task::thread::ThreadState,
     signals: gensokyo::task::signal::SignalState,
+    nofile: gensokyo::task::resource::NoFile,
 }
 
 impl Task<'_, '_, '_> {
@@ -195,6 +196,7 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
                 filesystem,
                 task.space.as_mut().expect("live space"),
                 request,
+                task.nofile.soft(),
             )
         };
         match outcome {
@@ -284,6 +286,120 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
             }
         }
         0
+    }
+
+    /// Linux applies a valid new limit before copying the old value out.
+    /// EFAULT on old_ptr therefore retains the new setting; validation/copyin
+    /// errors leave it unchanged. Copy-only snapshots survive target mutation.
+    fn rlimit(&mut self, caller: usize, request: crate::syscall::ThreadRequest) -> Result<(), i64> {
+        use gensokyo::task::resource::Limit;
+        let a = request.args;
+        let (pid, resource, new_ptr, old_ptr, read_new, write_old) = match request.number {
+            163 => (0, a[0] as u32, 0, a[1], false, true),
+            164 => (0, a[0] as u32, a[1], 0, true, false),
+            261 => (
+                a[0] as u32 as i32,
+                a[1] as u32,
+                a[2],
+                a[3],
+                a[2] != 0,
+                a[3] != 0,
+            ),
+            _ => unreachable!("rlimit ABI"),
+        };
+        // Copy input first, including when old/new overlap or pid is missing.
+        let next = if read_new {
+            let space = self.slots[caller]
+                .as_ref()
+                .expect("rlimit caller")
+                .space
+                .as_ref()
+                .expect("live caller");
+            let mut raw = [0; 16];
+            space
+                .copy_from_user(new_ptr, &mut raw)
+                .map_err(|_| -14i64)?;
+            Some(Limit::from_bytes(raw))
+        } else {
+            None
+        };
+        let target = if pid == 0 {
+            caller
+        } else {
+            self.slots
+                .iter()
+                .position(|t| {
+                    t.as_ref()
+                        .is_some_and(|t| i64::from(t.pid.get()) == i64::from(pid))
+                })
+                .ok_or_else(|| {
+                    if self
+                        .table
+                        .supervisor()
+                        .is_some_and(|s| i64::from(s.get()) == i64::from(pid))
+                    {
+                        -95i64
+                    } else {
+                        -3
+                    }
+                })?
+        };
+        // All user tasks currently have the same immutable root credentials.
+        // Zombie metadata remains present after its Files/VM have been dropped.
+        let old = match resource {
+            7 => self.slots[target]
+                .as_ref()
+                .expect("rlimit target")
+                .nofile
+                .get(),
+            2 => Limit {
+                soft: gensokyo::mm::user::MAX_HEAP_BYTES as u64,
+                hard: gensokyo::mm::user::MAX_HEAP_BYTES as u64,
+            },
+            3 => Limit {
+                soft: gensokyo::elf::USER_STACK_BYTES,
+                hard: gensokyo::elf::USER_STACK_BYTES,
+            },
+            4 | 8 => Limit { soft: 0, hard: 0 },
+            6 => Limit {
+                soft: MAX_LIVE_PROCESSES as u64,
+                hard: MAX_LIVE_PROCESSES as u64,
+            },
+            9 => {
+                let n =
+                    (gensokyo::mm::user::USER_VA_END - gensokyo::mm::user::USER_VA_START) as u64;
+                Limit { soft: n, hard: n }
+            }
+            0 | 1 | 5 | 10..=15 => Limit {
+                soft: u64::MAX,
+                hard: u64::MAX,
+            },
+            _ => return Err(-22),
+        };
+        if let Some(next) = next {
+            next.validate()?;
+            if resource == 7 {
+                self.slots[target]
+                    .as_mut()
+                    .expect("rlimit target")
+                    .nofile
+                    .set(next)?;
+            } else if next != old {
+                return Err(-1);
+            }
+        }
+        if write_old {
+            let space = self.slots[caller]
+                .as_ref()
+                .expect("rlimit caller")
+                .space
+                .as_ref()
+                .expect("live caller");
+            space
+                .copy_to_user(old_ptr, &old.bytes())
+                .map_err(|_| -14i64)?;
+        }
+        Ok(())
     }
 
     fn service_random(
@@ -488,6 +604,7 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
                                             files: Some(files),
                                             thread,
                                             signals,
+                                            nofile: parent.nofile,
                                         });
                                         self.children += 1;
                                         (identity.pid().get() as i64, None)
@@ -636,6 +753,7 @@ pub fn run<'pool, 'storage>(
         files: Some(files),
         thread: gensokyo::task::thread::ThreadState::new(),
         signals: gensokyo::task::signal::SignalState::new(),
+        nofile: Default::default(),
     });
     let mut cursor = 0usize;
     // A syscall event is an ownership boundary, not necessarily a voluntary
@@ -897,87 +1015,7 @@ pub fn run<'pool, 'storage>(
                             }
                         }
                     }
-                    261 => {
-                        let pid = a[0] as u32 as i32;
-                        let caller_pid = family.slots[index]
-                            .as_ref()
-                            .expect("rlimit caller")
-                            .pid
-                            .get();
-                        let valid_pid = if pid == 0 || pid as u32 == caller_pid {
-                            true
-                        } else if pid > 0 {
-                            family.slots.iter().flatten().any(|t| {
-                                t.pid.get() == pid as u32 && !matches!(t.state, State::Zombie(_))
-                            })
-                        } else {
-                            false
-                        };
-                        let resource = a[1] as u32;
-                        let limit = match resource {
-                            2 => Some((
-                                gensokyo::mm::user::MAX_HEAP_BYTES as u64,
-                                gensokyo::mm::user::MAX_HEAP_BYTES as u64,
-                            )),
-                            3 => Some((
-                                gensokyo::elf::USER_STACK_BYTES,
-                                gensokyo::elf::USER_STACK_BYTES,
-                            )),
-                            4 | 8 => Some((0, 0)),
-                            6 => Some((MAX_LIVE_PROCESSES as u64, MAX_LIVE_PROCESSES as u64)),
-                            7 => Some((gensokyo::fd::MAX_FDS as u64, gensokyo::fd::MAX_FDS as u64)),
-                            9 => Some((
-                                (gensokyo::mm::user::USER_VA_END
-                                    - gensokyo::mm::user::USER_VA_START)
-                                    as u64,
-                                (gensokyo::mm::user::USER_VA_END
-                                    - gensokyo::mm::user::USER_VA_START)
-                                    as u64,
-                            )),
-                            0 | 1 | 5 | 10..=15 => Some((u64::MAX, u64::MAX)),
-                            _ => None,
-                        };
-                        if !valid_pid {
-                            -3
-                        } else if let Some((cur, max)) = limit {
-                            let space = family.slots[index]
-                                .as_ref()
-                                .expect("rlimit caller")
-                                .space
-                                .as_ref()
-                                .expect("live space");
-                            let new_ptr = a[2];
-                            let old_ptr = a[3];
-                            let mut err = 0i64;
-                            if new_ptr != 0 {
-                                let mut raw = [0u8; 16];
-                                if space.copy_from_user(new_ptr, &mut raw).is_err() {
-                                    err = -14;
-                                } else {
-                                    let new_cur = u64::from_le_bytes(raw[..8].try_into().unwrap());
-                                    let new_max = u64::from_le_bytes(raw[8..].try_into().unwrap());
-                                    if new_cur > new_max {
-                                        err = -22;
-                                    } else if new_cur != cur || new_max != max {
-                                        err = -1;
-                                    }
-                                }
-                            }
-                            if err == 0 && old_ptr != 0 {
-                                let mut out = [0u8; 16];
-                                out[..8].copy_from_slice(&cur.to_le_bytes());
-                                out[8..].copy_from_slice(&max.to_le_bytes());
-                                if space.check_writable(old_ptr, 16).is_err()
-                                    || space.copy_to_user(old_ptr, &out).is_err()
-                                {
-                                    err = -14;
-                                }
-                            }
-                            err
-                        } else {
-                            -22
-                        }
-                    }
+                    163 | 164 | 261 => family.rlimit(index, request).map_or_else(|e| e, |_| 0),
                     _ => unreachable!("decoded thread request"),
                 };
                 context.registers[10] = value as usize;

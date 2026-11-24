@@ -1,6 +1,9 @@
 # 文档资产维护指南
 
-2026-11-24 提交整理 10/13（用户已明确授权commit，未授权push）：功能代码取自历史dirty归档 run.e0befe20 / SHA256 0e16187a3a6101444e68e92c1f3638483d2a9b803cd3a3b5cdc0bf689abea838；提交不倒填历史日期。本次实际验证：make check (271 host tests, default RV/LA Clippy), contest RV/LA Clippy and make all；日志 logs/commit-split/validation/10.log。 AI范围：原功能实际贡献按原AI/来源/阶段文档保留；本次提取、审查、验证与提交说明由Codex完成。下文dirty/未授权/旧HEAD均是功能开发当时的历史记录，不描述本次发布状态。
+2026-11-24 提交整理 11/13（用户已明确授权commit，未授权push）：功能代码取自历史dirty归档 run.57bae3e7 / SHA256 40cae0a2481aaa078f92185adeea2ceab606995a994fbf27b4825eda584ef79a；提交不倒填历史日期。本次实际验证：make check (275 host tests, default RV/LA Clippy), contest RV/LA Clippy and make all；日志 logs/commit-split/validation/11.log。 AI范围：原功能实际贡献按原AI/来源/阶段文档保留；本次提取、审查、验证与提交说明由Codex完成。下文dirty/未授权/旧HEAD均是功能开发当时的历史记录，不描述本次发布状态。
+
+2026-11-23新增[NOFILE设计](design/nofile.md)、[阶段证据](stages/2026-11-23-nofile.md)：状态所属Task/zombie、数字边界、非统一回滚的copyout错误、文件/pair失败无副作用、真实原getrandom04单失败验证及相关批回归。
+
 
 2026-11-23新增[getrandom设计](design/getrandom.md)与[阶段记录](stages/2026-11-23-getrandom.md)：ELF接手实证、原getrandom01–05两libc前后对照、无seed等待/预算/SIGKILL和资源回收、有限随机流边界。LTP profile保留NOT_RUN/duplicate/未选项审计，不把exit0/TPASS观察变为官网分数。
 

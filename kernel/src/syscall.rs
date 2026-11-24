@@ -181,7 +181,7 @@ pub fn dispatch(request: &SyscallRequest, user: &mut UserAddressSpace<'_, '_>) -
             number: request.number,
             args: [request.args[0] as u32 as i32, request.args[1] as u32 as i32],
         }),
-        96 | 99 | 100 | 123 | 261 | 278 => SyscallOutcome::Thread(ThreadRequest {
+        96 | 99 | 100 | 123 | 163 | 164 | 261 | 278 => SyscallOutcome::Thread(ThreadRequest {
             number: request.number,
             args: [
                 request.args[0],
