@@ -1,6 +1,6 @@
 # 拥有型用户整数现场与让出/恢复
 
-后续已接 [真实进程族](process.md) 与 [RISC-V 用户浮点现场](fp-context.md)：`UserEvent` 增加 `Fork`/`Wait` 的拥有型续点，`run_user` 自检包装与生产切片诊断分离；RV64 `UserContext` / `TrapFrame` 与 `user.S` / `trap.S` 已扩展至保存恢复 `f0`–`f31`、`fcsr` 与 `sstatus.FS`（U 态 `Initial`/`Clean`/`Dirty`，S 态保持 `FS=Off` 并在 S 态 trap 上通过 `.Lskip_fp_save` 零填充 `TrapFrame` FP 槽位以避免触发 `cause=2`），`TRAP_STACK_SIZE` 增至 `16384`；`loongarch64` 仍无用户态与 FPU 现场。下文是前置单 runnable 整数现场阶段记录，其未实现项不能覆盖后续实现或扩大当前 LA/FPU 支持。
+后续已接 [真实进程族](process.md)、[RISC-V 用户浮点现场](fp-context.md) 与 [动态链接与 POSIX 兼容](abi-compat.md)：`UserEvent` 增加 `Fork`（含 `stack`/`flags`/`parent_tid`/`child_tid`）、`Wait` 与 `Signal`（`SignalRequest` 派发 `rt_sigaction=134` / `rt_sigprocmask=135`）的拥有型续点，且 `UserEvent <= 608B` 编译期断言不变；`run_user` 自检包装与生产切片诊断分离；RV64 `UserContext` / `TrapFrame` 与 `user.S` / `trap.S` 已扩展至保存恢复 `f0`–`f31`、`fcsr` 与 `sstatus.FS`（U 态 `Initial`/`Clean`/`Dirty`，S 态保持 `FS=Off` 并在 S 态 trap 上通过 `.Lskip_fp_save` 零填充 `TrapFrame` FP 槽位以避免触发 `cause=2`），`TRAP_STACK_SIZE` 增至 `16384`；`loongarch64` 仍无用户态与 FPU 现场。下文是前置单 runnable 整数现场阶段记录，其未实现项不能覆盖后续实现或扩大当前 LA/FPU 支持。
 
 2026-11-19。真实fork/wait需要在没有活动trap借用时操作进程和地址空间；直接在syscall的独占空间借用里复制/切换不合适。本阶段先提供必要的可恢复入口，不宣称已有父子进程或多任务调度。
 

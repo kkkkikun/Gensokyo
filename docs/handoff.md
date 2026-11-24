@@ -1,6 +1,6 @@
 # 跨工具交接检查点
 
-最后更新：2026-11-22，Antigravity（Gemini 4 Hydrogen）。用户决定在 Codex 与 Antigravity 之间持续切换，采用共享工作树＋本文件，不做原生会话迁移。当前没有运行中的构建、测试、定时器或远程命令；RV64 用户浮点现场已实现并通过服务器核心/LTP再探针/原盘对照验证，交由 Codex 接手后续阶段。
+最后更新：2026-11-23，Codex接手中。已经核对Antigravity的实际FP/ABI源码、日志与默认产物SHA，保留所有未提交成果。先修复被阻塞SIGPIPE丢失的问题（run.85e67f89完整abi-check通过），再推进真实RAM所有权/六参数FileRequest/基础fcntl。当前唯一运行任务为native runner的ownership-check，run.bffb5bca，Codex exec session82009；OWNERSHIP用户probe已通过，整体任务尚未收尾，接手时只观察原任务，不重启。下方原Antigravity检查点暂保留供对照，当前变动以此段为准；本阶段结束会整理新的完整检查点。
 
 ## 接手与交回协议
 
@@ -16,54 +16,56 @@
 ### 代码与发布
 
 - 分支 `main`，HEAD：`0b3a76ab3c44ed50772bc764e69a880fef6eaae8`，此前初步候选已发布。当前工作树有大量修改与未跟踪文件，暂存区为空；无任何新 `commit`/`push`。
-- 工作树包含之前跨阶段的 `vendor/{axerrno,axfs_ramfs,axfs_vfs,lock_api,scopeguard,spin}`、`config/vendor-hidden`、`fs`、pipe 与 LTP 探针工具，以及本阶段 `fp-context` 新增/修改内容：
-  - 内核：`kernel/src/arch/riscv64/{user.rs,user.S,trap.rs,trap.S}`、`kernel/src/{user.rs,process.rs}`
-  - 测试与远程脚本：`tests/user/{fp-dirty.S,fp-state.S,fp-helpers.S,fp-fork.c,fp-clean-after.S}`、`scripts/{fp-probe.sh,check-fp-probe.py,remote.sh,remote-native.ps1}`
-  - 文档：`docs/design/fp-context.md`、`docs/stages/2026-11-22-fp-context.md`，以及同步更新的 `docs/{design.md,design/user-context.md,debug-log.md,ai-usage.md,references.md,documentation.md,roadmap.md,ltp-plan.md,handoff.md}` 与 `README.md`。
+- 工作树在已有 `fp-context` 与前置改动基础上，本阶段（`abi-compat`）新增/修改内容：
+  - 内核：`kernel/src/fs/{procfs.rs,vfs.rs,mod.rs}`、`kernel/src/task/{signal.rs,mod.rs}`、`kernel/src/{mm/owned.rs,file.rs,syscall.rs,user.rs,process.rs,time.rs,user_elf.rs,disk_suite.rs}`、`kernel/src/arch/riscv64/{time.rs,trap.rs}`
+  - 测试与远程脚本：`tests/user/abi-compat.c`、`scripts/{abi-probe.sh,check-abi-probe.py,remote.sh,remote-native.ps1}`
+  - 文档：`docs/design/abi-compat.md`、`docs/stages/2026-11-23-abi-compat.md`，以及同步更新的 `docs/{design.md,design/user-context.md,debug-log.md,ai-usage.md,references.md,documentation.md,roadmap.md,ltp-plan.md,handoff.md}` 与 `README.md`。
 - 仓库身份/remote 只允许本仓库配置；不要设置 global Git 身份或远程。原 GitLab 认证由用户完成，禁止读取/复制/打印凭据。
 - 根 `AGENTS.md` 是项目规范，本文状态记录不是 commit 授权，也不能覆盖用户后续新指示。
 
 ### 进行中的进程或远程任务
 
-- **无**。所有构建、本地 regression、服务器任务（`run.UALpfQw1`、`run.5BoagOGv`、`run.364395ce`、`run.e0228781`）均已结束并取回产物与日志，没有挂起的后台进程或定时器。
+- **无**。所有构建、本地 Python 回归、服务器任务（最终轮 `run.CLVMSN8o`、`run.UAh9cp91`、`run.rLFWu9JD`、`run.587c3586`、`run.88259493` 及前置/失败记录 `run.1gw98bMh`、`run.83675648`、`run.rvgrsda6`、`run.hY2PRtGj`、`run.tuggsBkm`）均已结束并取回产物与日志，没有挂起的后台进程或定时器。
 
 ### 真实进度
 
-- **默认 `contest`（RV64）**：单 hart，除既有整数现场、ELF/PIE/动态解释器、私有 `fork`/`clone`/协作调度/`exit`/`wait`、VFS/RAMFS/FD/`pipe2`/阻塞恢复、私有 `mmap`/`munmap`/`mprotect` 与 `AT_RANDOM` 外，现已完整实现 **RV64 用户浮点现场**（`UserContext` `528B` / `TrapFrame` `560B` / `TRAP_STACK_SIZE` `16384B` / `UserEvent` `<= 608B`）：
-  - `riscv64_enter_user` 与 `riscv64_unwind_to_kernel` 显式擦除硬件 `f0`–`f31`/`fcsr`；`riscv64_resume_user` 恢复完整 64 位 FP 与 `fcsr` 后以 `FS=Clean` 返回。
-  - `riscv64_trap_entry` 按 `sstatus.FS` 分流：U 态进入保存 `f0`–`f31`/`fcsr` 并清 `FS=Off`，保证 Rust S 态严格无浮点权限；S 态 trap（`FS == Off`）跳至 `.Lskip_fp_save` 用 `sd zero` 清零 `TrapFrame` FP 槽位而不执行浮点指令，消除递归 `cause=2`。
-  - `fork()` 按值复制 `parent.context`（含 `f0`–`f31` 与 `fcsr`），子进程与父进程跨调度/pipe 同步/子进程故障完全隔离。
+- **纠偏记录**：此前 `fp-context` 文档将 `run.364395ce` `/musl/ltp/testcases/bin/exit01` 触发的 36 次 syscall `135` 告警误称为 `rt_sigaction=135`。已核对 `/usr/include/asm-generic/unistd.h` 纠正：`134 = __NR_rt_sigaction`，`135 = __NR_rt_sigprocmask`。
+- **默认 `contest`（RV64）本阶段新增能力**：
+  - `newfstatat`（`79`）支持 `AT_EMPTY_PATH=0x1000`（含 `fd` 与 `AT_FDCWD=-100`）；`ioctl`（`29`）对合法 FD 返回 `-ENOTTY`（`-25`）、无效 FD 返回 `-EBADF`（`-9`），彻底打通 `glibc` `ld-linux-riscv64-lp64d.so.1` 动态装载 `libc.so.6`。
+  - 只读合成 `/proc` 与 `/proc/meminfo`（`fs/procfs.rs`，基于 `FramePool::total_frames()*4` 与 `free_frames()*4` KiB 格式输出，零 per-lookup 堆分配，报告 `meminfo_len as u64` 与 `file.rs` 长度截断保持一致，写入/创建/删除返回 `-EROFS`）。
+  - 单进程 `SignalState`（`task/signal.rs`：`134=rt_sigaction`、`135=rt_sigprocmask`，24B RV64 `struct sigaction`，`SIGKILL`/`SIGSTOP` 不可屏蔽/捕获，事务性用户内存校验，`fork_copy()` 继承，僵尸释放前 `clear()`，`SIGPIPE` `SIG_IGN`/阻塞返回 `-EPIPE`）与 `123=sched_getaffinity`（单 hart 掩码 `1u64`，返回值 `8`）。
+  - `113=clock_gettime`（复用 `Timebase::now_timespec_signed`，支持时钟 `0|1|4|5|6|7`）、`261=prlimit64`（返回内核真实边界 `MAX_HEAP_BYTES`/`USER_STACK_BYTES`/`MAX_LIVE_PROCESSES`/`MAX_FDS`/`USER_VA_END-USER_VA_START`，校验 `cur <= max` 与非变更约束）、`writable-root` 启动时按需创建 RAM `/tmp`（`0o1777`），以及无 `CLONE_VM` 独立 `fork` 下支持 `CLONE_PARENT_SETTID | CLONE_CHILD_CLEARTID | CLONE_CHILD_SETTID | SIGCHLD`（含无效 `ctid` `-14` 时 `table.exit()` 与资源完整回滚、`set_tid_address` 登记）。
 - **回归与核心验收（全部通过）**：
-  - `run.UALpfQw1`（`bash scripts/remote.sh fp-check`）：`fmt --all --check`、254 项宿主测试、默认与 `contest` 双架构 Clippy（`-D warnings`）、`fp-probe.sh`（故障/超时清零、首进 33 槽全零、跨 `RESUME`/`SP=0 yield`/`File` 99 个非零 slot、`-march=rv64gc -mabi=lp64d` C/汇编双任务 `frm`/`fflags`/`fork` 继承与隔离、`fp-clean-after`）、`process-probe`、`resume-probe`、`pipe-probe`、`probe-user`（含 `trap-nested` `frame-size=560`）与 `make all` 全部通过。
-  - `run.5BoagOGv`（`bash scripts/remote.sh smoke`，同源码归档）：46 项通过、2 项已知 `loongarch64/paging-noexec` XFAIL、`release`+`debug` `user-probe`、`trap-nested` 与 `check-elf.py`（核验 `kernel-rv` 为 soft-float ABI）全部通过。
-  - WSL 本地 Python 回归（`python3 -m unittest discover -s tests/regression -v`）：27 项通过（脚本/日志契约，不充当内核测试）。
-  - 另修正 `scripts/remote-native.ps1` 在非 TTY Windows PowerShell 5.1 下被 OpenSSH stderr 提示误中止的 bug（新增 `Invoke-Native` ＋ `-T`/`RequestTTY=no`；保留原失败 `run.8e0812a9`/`run.abe9eb04`）。
-- **固定原始发布盘 `platform-probe`（`run.e0228781`＋本地 pinned `4b40ee92` checker）**：66 程序观察 `58 exited_zero_unjudged / 6 failed_exit / 2 faulted`，RV `musl`/`glibc` 两组仍各 **25 通过、6 失败、1 用户 fault**（`execve`/`getppid`/`mount`/`munmap`/`times`/`umount` 失败，`mmap` fault），原盘 SHA `95973543...` 前后不变，无回归。
-- **首批 6 项未改写 LTP 再探针（`run.364395ce`，子集 FS/运行库适配＋probe boot-plan，非官网完整环境）**：**6 项全部消除 `cause=2` 启动浮点异常**（`ltp_verdict=not_adjudicated`, `ltp_pass_count=null`，仍不计为平台通过）：
-  - `/musl/ltp/testcases/bin/exit01`：完成 `fork`/`wait`（`children=1 reaped=2`），输出 `exit01 1 TPASS : exit() test PASSED`；因 syscall `135`（`rt_sigaction`）36 次 `ENOSYS` 触发 `tst_sig.c:215 TWARN`，`Exited(4)`。
-  - `/musl/ltp/testcases/bin/{getpid01,getppid01}`：`TBROK: Failed to open FILE '/proc/meminfo' for reading: ENOENT (2)`，`Exited(2)`（`unsupported=2 first=123 last=29`）。
-  - `/glibc/ltp/testcases/bin/{exit01,getpid01,getppid01}`：`context resumptions: 17`、`unsupported=0`，停在动态链接器 `libc.so.6: cannot stat shared object: Invalid argument`，`Exited(127)`。
-- **LA 与其他未实现项**：LA 仍仅有内核/公共模块构建与既有内核回归，没有用户态、FPU 或 PCI 执行链；已知 `loongarch64/paging-noexec` XFAIL 保留。RV 尚无共享/COW/按需 VM、`exec`、信号（`rt_sigaction`）、`/proc/meminfo` 或完整多线程/`futex`。
+  - `run.CLVMSN8o`（`bash scripts/remote.sh abi-check`）：`fmt --all --check`、257 项宿主单测、默认与 `contest` 双架构 Clippy（`-D warnings`）、`abi-probe`（覆盖 `AT_EMPTY_PATH`、`/proc/meminfo`、`ioctl`、`sched_getaffinity`、`rt_sigaction`/`rt_sigprocmask`/`fork` 隔离/`SIGPIPE`、`clock_gettime`、`/tmp` 读写删、`prlimit64`、`clone` TID 标志与 `-14` 回滚，`children=4 reaped=5`、`unsupported=0`、`frames=260939->260939`、`root namespace released` `balanced=true`）、`pipe`/`metadata`/`fd`/`fp`/`process` 五套探针与 `make all` 全部通过（`Status: 0`）。
+  - `run.UAh9cp91`（`bash scripts/remote.sh persistent-check`）：27 项 Python 回归、`make check`、默认与 `contest,writable-root` 双架构 Clippy、`persistent-probe` 与 `make all` 全部通过（`Status: 0`，证明预建 `/tmp` 未破坏跨程序持久化与全命名空间堆回收）。
+  - `run.rLFWu9JD`（`bash scripts/remote.sh smoke`）：46 项 QEMU 通过、2 项 `loongarch64/paging-noexec` XFAIL、`release`+`debug` `user-probe`、`trap-nested`、`check-elf.py` 与 `make all` 全部通过（`Status: 0`）。
+  - WSL 本地 Python 回归（`python3 -m unittest discover -s tests/regression -v`）：27 项全部通过（`Ran 27 tests in 0.492s OK`，`run.UAh9cp91` 亦在容器内同步验证通过）。
+- **固定原始发布盘 `platform-probe`（`run.88259493`＋本地 pinned `4b40ee92` checker `adjudication-0b059318`）**：66 程序 `58 exited_zero_unjudged / 6 failed_exit / 2 faulted`，RV `musl`/`glibc` 两组仍各 **`25 passed, 6 failed, 1 faulted`**（`execve`/`getppid`/`mount`/`munmap`/`times`/`umount` 失败，`mmap` `-95` fault），原盘 SHA `95973543db6b84a9a5e70f30da466ce292867aff5b689fb14c88dc9406e378b8` 不变，无回归。
+- **6 项未改写 LTP 再探针（`run.587c3586`，`logs/ltp-probe.kKm59nux`，非官网全环境，`ltp_verdict=not_adjudicated`, `ltp_pass_count=null`）**：
+  - `/musl/ltp/testcases/bin/exit01`：**`exited=0`**，`exit01 1 TPASS : exit() test PASSED`，`children=1 reaped=2`，`unsupported=0`、`frames=260939->260939`。
+  - `/glibc/ltp/testcases/bin/exit01`：**`exited=0`**（首次跑通 `ld.so` + glibc `_Fork`），`exit01 1 TPASS : exit() test PASSED`，`children=1 reaped=2`，`unsupported=[1,278,278]`（`278=getrandom` 返回 `-ENOSYS` 后 libc 自行回退）、`frames=260939->260939`。
+  - `/musl/ltp/testcases/bin/{getpid01,getppid01}` 与 `/glibc/ltp/testcases/bin/{getpid01,getppid01}`：均已越过 `/proc/meminfo`、`/tmp` `mkdtemp` 与 `clock_gettime`，全部停在 `tst_tmpdir.c:287: TBROK: chown(/tmp/LTP_...,-1,-38) failed: ENOSYS (38)`（`musl`: `unsupported=[3,176,25]`；`glibc`: `unsupported=[3,278,54]`）。
+- **其他未实现项**：无异步信号投递/`rt_sigreturn`、无 `CLONE_VM`/futex/线程、无 `execve`、`fchownat`/`getgid`/`fcntl`/`getrandom`、无 `MAP_SHARED`、无 LA 用户态或 FPU。
 
-### 建议下一阶段（Codex 接手方向）
+### 建议下一阶段（接手方向）
 
-1. **优先定位并修复 `glibc` 动态链接器 `libc.so.6: cannot stat shared object: Invalid argument`**：`run.364395ce` 显示 `glibc` 3 项 `unsupported syscalls=0`，说明不是缺失系统调用号，而是已实现的文件路径/符号链接/`fstatat`/`fstat`/`statx` 分支返回了 `EINVAL`。建议先查 `logs/remote/run.364395ce/logs/ltp-probe.vTG3rSnm/serial.log` 与 `kernel/src/file.rs`、`kernel/src/fs/{vfs.rs,ramfs.rs,overlay.rs}`，定位后以定向文件回归＋6 项 `ltp-probe` 验证。
-2. **围绕真实阻塞按收益排序推进系统调用**：
-   - `musl exit01` 仅差 `rt_sigaction`（135）即可清除 `TWARN`；
-   - `musl getpid01/getppid01` 需最小 `/proc/meminfo`（或对应 `tst_memutils` 依赖）；
-   - 原盘 `basic` 尚余 7 项缺口（`execve`/`getppid`/`mount`/`munmap`/`times`/`umount` 与 `mmap` fault），可结合得分与 LTP 通用度评估先后。
-3. **验证纪律**：若修改内核代码，服务器跑核心/smoke（`bash scripts/remote.sh ...`）并用 `scripts/remote-native.ps1 -Task ltp-probe -AssetRun run.adadeec1` / `platform-probe` 对照；始终保持内核 `S` 态 `FS=Off` 与默认/probe 工件隔离，不伪造未执行的通过结论。
+1. **优先打通 `getpid01`/`getppid01` 共同阻塞（`176=getgid`/`177=getegid`、`54=fchownat`、`25=fcntl`、`278=getrandom`）**：
+   - `tst_tmpdir.c:287` 因 `getgid`（`176`）返回 `-38` 后将其传入 `fchownat`（`54`），`musl` 清理/目录路径同时触发 `fcntl`（`25`），`glibc` 触发 `getrandom`（`278`，当前已有启动 CSPRNG `BootEntropy`/ChaCha20 或有界熵接口，注意勿伪造固定常量）。
+   - `fchownat` 需严格遵守下层 ext4 只读 `-EROFS`、空路径/`AT_EMPTY_PATH` 与 RAMFS 所有权/用户指针校验。完成后复跑定向 `abi-check` + `ltp-probe` 观察 `getpid01`/`getppid01` 是否进入本体或暴露 `/proc/sys/kernel/pid_max` / 共享结果区。
+2. **评估 `basic` 剩余 7 项缺口与 LA 用户态主线**：`execve`（`221`）、`times`（`153`）、`mount`/`umount`（`40`/`39`）、`MAP_SHARED` 及 `loongarch64` 用户态/FPU/PCI 盘路径。
 
 ### 关键证据入口
 
-完整归档 SHA256、命令、被测产物哈希与 6 项 LTP 对照表见 `docs/stages/2026-11-22-fp-context.md`（以及前置 `docs/stages/2026-11-22-pipes.md`）：
+完整归档 SHA256、中间失败尝试（`run.rvgrsda6`/`run.hY2PRtGj`/`run.tuggsBkm`）、命令、被测产物哈希与 6 项 LTP 三阶段对照表见 `docs/stages/2026-11-23-abi-compat.md`（前序见 `docs/stages/2026-11-22-fp-context.md`）：
 
-- `docs/design/fp-context.md`、`docs/stages/2026-11-22-fp-context.md`：RV64 FP 设计依据与本阶段完整验算表。
-- `logs/remote/run.UALpfQw1/`：归档 `dfe1fe08830a33d36f42ceb8a04cfbd7a68298548122c678782c44ab80a7bbd7`，`fp-check` 全套（含 `logs/fp-probe.UJ5BVFzX/` 与 `logs/probe-trap-nested.log`）。
-- `logs/remote/run.5BoagOGv/`：归档 `dfe1fe08...`，`smoke`（46+2 XFAIL、`release`+`debug` `user-probe`、`trap-nested`、`check-elf.py`）。
-- `logs/remote/run.364395ce/`：归档 `f99f3c407e2e2e412b02b2746fa7328e7d233d681fa65eb3f723f65709f226d2`，`ltp-probe`（`logs/ltp-probe.vTG3rSnm/{summary.json,inputs.sha256,serial.log}`；`kernel-rv.probe` SHA `ce3b50016d6a8df36b115a149dfef5cd388cca2662f660b2f0a422973f76c31c`）。
-- `logs/remote/run.e0228781/`：归档 `cc091955d25f0320133559d12c13218ca1d387233e4429394853bf24dc121ce2`，`platform-probe`＋`logs/platform-probe.z0GJi43w/adjudication-70bc040b/summary.json`（RV 两组各 25/6/1）。
-- 保留失败记录：`logs/remote/run.8e0812a9/` 与 `logs/remote/run.abe9eb04/`（PS5.1 非 TTY stderr 问题，已修复并回归通过）；前置记录 `run.07feaadf`、`run.28c3c370`；`logs/officer/` 为较旧 19 项官网导出。
+- `docs/design/abi-compat.md`、`docs/stages/2026-11-23-abi-compat.md`：本阶段完整设计依据、纠偏说明与验算表。
+- `logs/remote/run.CLVMSN8o/`：归档 `6c5f72d77c6e22e68c659012d10689b24eb327622e382ffeab4bf4d64635b1ac`，`abi-check` 全套（含 `logs/abi-probe.b4KIxt4w/`）。
+- `logs/remote/run.UAh9cp91/`：同归档 SHA，`persistent-check`（含 27 项 Python 回归、`contest,writable-root` Clippy、`logs/persistent-probe.UTKWk5Bm/`）。
+- `logs/remote/run.rLFWu9JD/`：同归档 SHA，`smoke`（46+2 XFAIL、`release`+`debug` `user-probe`、`trap-nested`、`check-elf.py`）。
+- `logs/remote/run.587c3586/`：归档 `2c38ca11dea89030b041c1cfaf14f5eea773f84c05397fa6fffebf2a148a75f8`，`ltp-probe`（`logs/ltp-probe.kKm59nux/{summary.json,inputs.sha256,case-*.serial.log}`；`kernel-rv.probe` SHA `0e6a19d4f2200d32514c585e6876ce44b7689ad15b10c46fa229eb6d6d008e41`）。
+- `logs/remote/run.88259493/`：归档 `00ce3241a2fe8b07f9d0d12ace2d2f5d1a8ba92fe787d56df812288d4bc4bc15`，`platform-probe`＋`logs/platform-probe.gVndORFl/adjudication-0b059318/summary.json`（RV 两组各 25/6/1）。
+- 五轮最终默认 `contest` 二进制完全一致：`kernel-rv` `b5b8b32f8a03ba5503960557d08b46a71568327a83e3c9fdaa4c74a10d0dd117`、`kernel-la` `d30f428273dbf13c812326a2289310b31ba28bb7987e02b2641c8217d51ea303`。
+- 历史与保留失败：`run.1gw98bMh`、`run.83675648`、`run.rvgrsda6`、`run.hY2PRtGj`、`run.tuggsBkm`；更早 `run.UALpfQw1`、`run.5BoagOGv`、`run.364395ce`、`run.e0228781`、`run.8e0812a9`、`run.abe9eb04`。
 
 ### 运行器与服务器约束
 

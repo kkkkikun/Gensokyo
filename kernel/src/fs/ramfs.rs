@@ -88,7 +88,9 @@ struct Node {
     quota: Rc<Quota>,
     inode: u64,
     kind: Kind,
-    mode: u32,
+    mode: Cell<u32>,
+    uid: Cell<u32>,
+    gid: Cell<u32>,
     linked: Cell<bool>,
     parent: Option<Weak<Node>>,
     parent_inode: u64,
@@ -130,7 +132,7 @@ impl Handle {
         self.0.kind
     }
     pub fn mode(&self) -> u32 {
-        self.0.mode
+        self.0.mode.get()
     }
 }
 
@@ -211,7 +213,9 @@ impl RamFs {
             quota: quota.clone(),
             inode,
             kind,
-            mode: mode & 0o7777,
+            mode: Cell::new(mode & 0o7777),
+            uid: Cell::new(0),
+            gid: Cell::new(0),
             linked: Cell::new(true),
             parent,
             parent_inode,
@@ -427,6 +431,36 @@ impl RamFs {
         node.0.ctime.set(self.quota.now.get());
         Ok(())
     }
+    /// Called only after root-credential permission checks at the VFS caller.
+    /// IDs of u32::MAX retain that field. No allocation, name replacement or
+    /// data mutation occurs; old open handles observe the same updated inode.
+    pub fn chown(&mut self, node: &Handle, uid: u32, gid: u32) -> Result<()> {
+        self.validate(node)?;
+        if uid != u32::MAX {
+            node.0.uid.set(uid);
+        }
+        if gid != u32::MAX {
+            node.0.gid.set(gid);
+        }
+        if node.0.kind == Kind::File {
+            let mut mode = node.0.mode.get() & !0o4000;
+            // Non-group-executable SGID has mandatory-locking meaning in the
+            // Linux ABI; it is not the executable setgid privilege bit.
+            if mode & 0o010 != 0 {
+                mode &= !0o2000;
+            }
+            node.0.mode.set(mode);
+        }
+        node.0.ctime.set(self.quota.now.get());
+        Ok(())
+    }
+    /// Root-only frontend policy; change permission bits, not kind or owner.
+    pub fn chmod(&mut self, node: &Handle, mode: u32) -> Result<()> {
+        self.validate(node)?;
+        node.0.mode.set(mode & 0o7777);
+        node.0.ctime.set(self.quota.now.get());
+        Ok(())
+    }
     pub fn metadata(&self, node: &Handle) -> Result<Metadata> {
         self.validate(node)?;
         let contents = node.0.contents.try_borrow().map_err(|_| Error::Busy)?;
@@ -442,12 +476,14 @@ impl RamFs {
         };
         Ok(Metadata {
             inode: node.0.inode,
-            mode: node.0.mode
+            mode: node.0.mode.get()
                 | match node.0.kind {
                     Kind::File => 0o100000,
                     Kind::Directory => 0o040000,
                 },
             links: if node.0.linked.get() { links } else { 0 },
+            uid: node.0.uid.get(),
+            gid: node.0.gid.get(),
             size,
             block_size: 4096,
             // RAMFS owns heap bytes, not allocated sectors of a block device.
@@ -455,7 +491,6 @@ impl RamFs {
             atime: node.0.atime.get(),
             mtime: node.0.mtime.get(),
             ctime: node.0.ctime.get(),
-            ..Metadata::default()
         })
     }
     pub fn read_dir(&self, node: &Handle) -> Result<Vec<DirectoryEntry>> {

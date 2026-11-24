@@ -1,6 +1,15 @@
 # AI 使用记录
 
-2026-11-24 提交整理 5/13（用户已明确授权commit，未授权push）：功能代码取自历史dirty归档 run.88259493 / SHA256 00ce3241a2fe8b07f9d0d12ace2d2f5d1a8ba92fe787d56df812288d4bc4bc15；提交不倒填历史日期。本次实际验证：make check (257 host tests, default RV/LA Clippy), contest RV/LA Clippy and make all；日志 logs/commit-split/validation/05.log。 AI范围：原功能实际贡献按原AI/来源/阶段文档保留；本次提取、审查、验证与提交说明由Codex完成。下文dirty/未授权/旧HEAD均是功能开发当时的历史记录，不描述本次发布状态。
+2026-11-24 提交整理 6/13（用户已明确授权commit，未授权push）：功能代码取自历史dirty归档 run.e240d2e7 / SHA256 a8bf4ca1ee25332ea4d3741229fdd62d5bdb57ff68d660893b1d91f07281ccdb；提交不倒填历史日期。本次实际验证：make check (258 host tests, default RV/LA Clippy), contest RV/LA Clippy and make all；日志 logs/commit-split/validation/06.log。 AI范围：原功能实际贡献按原AI/来源/阶段文档保留；本次提取、审查、验证与提交说明由Codex完成。下文dirty/未授权/旧HEAD均是功能开发当时的历史记录，不描述本次发布状态。
+
+## 2026-11-23：动态链接、信号掩码与 POSIX 兼容增量（Antigravity / Gemini 4 Hydrogen）
+
+- **工具与角色**：本阶段由用户授权 Antigravity（底层模型报告为 `Gemini 4 Hydrogen`）在完成 `fp-context` 后直接推进后续阶段；前序历史阶段仍归属对应开发者、MiniMax、Codex 与此前轮次，不混淆归功。
+- **AI 实际完成范围**：
+  - 通过反汇编镜像内 `ld-linux-riscv64-lp64d.so.1` 与 `libc.so.6` 定位 `AT_EMPTY_PATH` 与 `_Fork` `clone(0x01200011)`，并对照 `/usr/include/asm-generic/unistd.h` 发现并明确纠正前阶段文档将 `135` 误标为 `rt_sigaction` 的笔误（`134=rt_sigaction`、`135=rt_sigprocmask`）。
+  - 自主实现并经服务器验证：`fs/procfs.rs` 只读 `/proc/meminfo` 与 `FramePool::total_frames()`、`task/signal.rs` 每任务 `SignalState`（`134`/`135`/`fork_copy`/`clear`/`SIGPIPE`）、`file.rs` `newfstatat` `AT_EMPTY_PATH` 与 `ioctl(29)`、`syscall.rs`/`time.rs`/`arch/riscv64/time.rs` `clock_gettime(113)` 与 `sched_getaffinity(123)`、`process.rs` `prlimit64(261)` 与无 `CLONE_VM` `clone` TID 标志事务/回滚，以及 `disk_suite.rs` `writable-root` 启动创建 `/tmp`。
+  - 编写并维护 `tests/user/abi-compat.c`、`scripts/abi-probe.sh` 与 `scripts/check-abi-probe.py`，收集全部成功与中间失败证据（`run.1gw98bMh`、`run.83675648`、`run.rvgrsda6`、`run.hY2PRtGj`、`run.tuggsBkm`、`run.CLVMSN8o`、`run.UAh9cp91`、`run.rLFWu9JD`、`run.587c3586`、`run.88259493` + 本地 `4b40ee92` 裁定），同步更新设计与交接文档。
+  - 未执行 `git commit`、`git push` 或历史改写，未触发后台定时任务。
 
 ## 2026-11-22：RISC-V 用户浮点现场（Antigravity / Gemini 4 Hydrogen）
 

@@ -1,5 +1,5 @@
 param(
-    [ValidateSet('ltp-probe','abi-check','abi-probe','fp-check','fp-probe','pipe-check','pipe-probe','root-accept','persistent-check','root-basic','writable-check','writable-probe','vfs-check','ramfs-delivery','ramfs-check','smp-probe','candidate-check','contest-boot','thread-core','thread-probe','thread-check','format','resume-check','resume-probe','process-check','process-probe','fd-probe','fd-check','fd-baseline','interpreter-analysis','vm-core','vm-check','vm-probe','elf-chain','elf-check','metadata-probe','metadata-check','metadata-accept','platform-probe','platform-inspect','basic-baseline','delivery-check','check','build')]
+    [ValidateSet('ownership-check','ltp-probe','abi-check','abi-probe','fp-check','fp-probe','pipe-check','pipe-probe','root-accept','persistent-check','root-basic','writable-check','writable-probe','vfs-check','ramfs-delivery','ramfs-check','smp-probe','candidate-check','contest-boot','thread-core','thread-probe','thread-check','format','resume-check','resume-probe','process-check','process-probe','fd-probe','fd-check','fd-baseline','interpreter-analysis','vm-core','vm-check','vm-probe','elf-chain','elf-check','metadata-probe','metadata-check','metadata-accept','platform-probe','platform-inspect','basic-baseline','delivery-check','check','build')]
     [string]$Task = 'resume-check',
     [ValidatePattern('^run\.[a-f0-9]{8}$')]
     [string]$RecoverRun,
@@ -16,6 +16,7 @@ Set-Location -LiteralPath $ProjectPath
 $projectPhysical = (Resolve-Path -LiteralPath '.').ProviderPath
 if (!(Test-Path AGENTS.md) -or !(Test-Path scripts/remote.sh)) { throw 'Not the authorized project root' }
 $taskMap = @{
+    'ownership-check' = 'make check && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target riscv64imac-unknown-none-elf --features contest -- -D warnings && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target loongarch64-unknown-none-softfloat --features contest -- -D warnings && bash scripts/ownership-probe.sh && bash scripts/abi-probe.sh && bash scripts/pipe-probe.sh && bash scripts/fd-probe.sh && bash scripts/fp-probe.sh && make all'
     'ltp-probe' = 'bash scripts/ltp-probe.sh'
     'abi-check' = 'make check && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target riscv64imac-unknown-none-elf --features contest -- -D warnings && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target loongarch64-unknown-none-softfloat --features contest -- -D warnings && bash scripts/abi-probe.sh && bash scripts/pipe-probe.sh && bash scripts/metadata-probe.sh && bash scripts/fd-probe.sh && bash scripts/fp-probe.sh && bash scripts/process-probe.sh && make all'
     'abi-probe' = 'bash scripts/abi-probe.sh && make all'

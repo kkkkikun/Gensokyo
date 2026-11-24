@@ -45,6 +45,11 @@ static void require(int ok, const char *msg) {
     }
 }
 
+static void unsupported_handler(int signal) {
+    (void)signal;
+    require(0,"unexpected handler delivery");
+}
+
 static int eq_bytes(const unsigned char *a, const unsigned char *b, int n) {
     for (int i = 0; i < n; ++i) {
         if (a[i] != b[i]) {
@@ -222,6 +227,40 @@ __attribute__((noreturn)) void _start(void) {
         require(0, "DFL unblocked SIGPIPE must terminate");
     }
     require(call(260, child, (long)&status, 0, 0) == child && status == 13, "wait default SIGPIPE child");
+    for(int discard=0;discard<2;++discard){
+        child=call(220,17,0,0,0);
+        require(child>=0,"fork pending SIGPIPE child");
+        if(child==0){
+            struct kernel_sigaction dfl={0,0,0},ign={1,0,0};
+            word blk=1UL<<12;
+            require(call(134,13,(long)&dfl,0,8)==0 && call(135,0,(long)&blk,0,8)==0,"queue setup");
+            require(call(64,p[1],(long)"x",1,0)==-32,"masked write queues SIGPIPE");
+            if(discard){
+                require(call(134,13,(long)&ign,0,8)==0 && call(134,13,(long)&dfl,0,8)==0,"IGN discards pending");
+            }
+            call(135,1,(long)&blk,0,8);
+            require(discard,"unblocked default SIGPIPE must terminate before return");
+            end(14);
+        }
+        require(call(260,child,(long)&status,0,0)==child && status==(discard?(14<<8):13),"pending default/ignore wait status");
+    }
+    child=call(220,17,0,0,0);
+    require(child>=0,"fork unsupported caught SIGPIPE");
+    if(child==0){
+        // Valid user handler address registration is supported, but actual
+        // handler delivery is not. The write must reject that missing path
+        // explicitly, rather than apply the default fatal disposition.
+        struct kernel_sigaction caught={(word)unsupported_handler,0,0},ign={1,0,0};
+        require(call(134,13,(long)&caught,0,8)==0,"register caught action");
+        require(call(64,p[1],(long)"x",1,0)==-95,"caught delivery explicitly unsupported");
+        word blk=1UL<<12;
+        require(call(135,0,(long)&blk,0,8)==0,"block pending caught signal");
+        require(call(135,1,(long)&blk,0,8)==-95,"unmask cannot pretend caught delivery");
+        require(call(134,13,(long)&ign,0,8)==0,"clear unsupported pending");
+        require(call(135,1,(long)&blk,0,8)==0,"unmask after discard");
+        end(16);
+    }
+    require(call(260,child,(long)&status,0,0)==child && status==(16<<8),"caught action not silently fatal");
     require(call(57, p[1], 0, 0, 0) == 0, "close broken writer");
     require(call(134, 13, 0, (long)&old, 8) == 0 && old.handler == 1, "parent SIG_IGN preserved");
     out("ABI signals and fork isolation OK\n");

@@ -162,14 +162,18 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
             }
             crate::file::FileOutcome::Signal(signal) => {
                 let task = self.slots[index].as_mut().unwrap();
-                if signal == gensokyo::task::signal::SIGPIPE
-                    && (task.signals.is_ignored(signal) || task.signals.is_blocked(signal))
-                {
-                    task.context
-                        .as_mut()
-                        .expect("saved signal continuation")
-                        .registers[10] = (-32i64) as usize;
-                    task.state = State::Ready;
+                if signal == gensokyo::task::signal::SIGPIPE {
+                    let unsupported_handler = task.signals.raise_pipe();
+                    if let Some(fatal) = task.signals.take_default_pipe() {
+                        self.stop(index, UserEnd::Signaled(fatal));
+                    } else {
+                        task.context
+                            .as_mut()
+                            .expect("saved signal continuation")
+                            .registers[10] =
+                            (if unsupported_handler { -95i64 } else { -32i64 }) as usize;
+                        task.state = State::Ready;
+                    }
                 } else {
                     self.stop(index, UserEnd::Signaled(signal));
                 }
@@ -495,6 +499,21 @@ pub fn run<'pool, 'storage>(
         }
         family.wake_waiters();
         family.reap_orphans();
+        // Returning from sigprocmask/sigaction can unblock a previously queued
+        // default SIGPIPE. Deliver before the next U entry, never drop it when
+        // reporting EPIPE while blocked. No user borrow is alive here.
+        for index in 0..family.slots.len() {
+            let signal = family.slots[index].as_mut().and_then(|task| {
+                if matches!(task.state, State::Zombie(_)) {
+                    None
+                } else {
+                    task.signals.take_default_pipe()
+                }
+            });
+            if let Some(signal) = signal {
+                family.stop(index, UserEnd::Signaled(signal));
+            }
+        }
         // No user references or FD-pool borrows survive a failed attempt.
         // Retry owned requests on the kernel root; never reexecute ecall or
         // advance its already-saved sepc a second time. Private mm means each

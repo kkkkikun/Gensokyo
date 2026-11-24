@@ -1,7 +1,16 @@
 # LTP 早期接入与定向修复
 
-2026-11-22进展（最新 `run.364395ce`，RV64 FP 现场接入后重跑）：同批 6 个原始发布盘 LTP ELF（`exit01`/`getpid01`/`getppid01` × `musl`/`glibc`，仍在记录在案的子集 FS/运行库适配与 probe boot-plan 下运行）**全部越过原 `cause=2` 启动浮点 fault**，首次暴露后续真实运行库/harness 缺口（`ltp_verdict=not_adjudicated`, `ltp_pass_count=null`，不计作平台 LTP 通过）：
-- `/musl/ltp/testcases/bin/exit01`：`Exited(4)`，`context resumptions: 10`，`children=1 reaped=2`，打印 `exit01 1 TPASS : exit() test PASSED`；因 `unsupported syscalls count=36 first=135 last=135`（`rt_sigaction` 返回 `ENOSYS`）触发 36 条 `tst_sig.c:215 TWARN` 导致退出码 4。
+2026-11-23进展（最新 `run.587c3586`，完成 `AT_EMPTY_PATH`/只读 `/proc/meminfo`/`SignalState`/`sched_getaffinity`/`ioctl`/`clock_gettime`/`prlimit64`/`writable-root` `/tmp` 与 `_Fork` `clone` TID 标志后重跑）：同批 6 个原始发布盘 LTP ELF（仍在记录在案的子集 FS/运行库适配与 probe boot-plan 下运行，非官网完整环境，不计作平台 LTP 通过：`ltp_verdict=not_adjudicated`, `ltp_pass_count=null`）：
+- `/musl/ltp/testcases/bin/exit01`：**`exited=0`**，`context resumptions: 42`，`children=1 reaped=2`，`unsupported=0`，输出 `exit01 1 TPASS : exit() test PASSED`。
+- `/glibc/ltp/testcases/bin/exit01`：**`exited=0`**（首次跑通 `ld.so` 装载与 glibc `_Fork`），`context resumptions: 63`，`children=1 reaped=2`，`unsupported syscalls count=1 first=278 last=278`（`278=getrandom` 返回 `-ENOSYS` 后回退），输出 `exit01 1 TPASS : exit() test PASSED`。
+- `/musl/ltp/testcases/bin/{getpid01,getppid01}` 与 `/glibc/ltp/testcases/bin/{getpid01,getppid01}`：均已越过 `ld.so`、`/proc/meminfo`、`/tmp` `mkdtemp` 与 `clock_gettime`，全部停在 `tst_tmpdir.c:287: TBROK: chown(/tmp/LTP_...,-1,-38) failed: ENOSYS (38)`（`musl`: `Exited(2)`、`unsupported=3 first=176 last=25`；`glibc`: `Exited(2)`、`unsupported=3 first=278 last=54`）。
+
+当前下一门槛：补齐并验证 `getgid`/`getegid`（`176`/`177`）、遵循下层只读边界的 `fchownat`（`54`）、常用 `fcntl`（`25`）与基于真实熵池的 `getrandom`（`278`），再重跑 `ltp-probe` 暴露 `getpid01`/`getppid01` 本体需求；不因测试名简单而伪造常量或跳过真实缺口。
+
+> 纠偏说明：下文 `run.364395ce` 原记录中将 syscall `135` 记作 `rt_sigaction`；核对 `/usr/include/asm-generic/unistd.h` 后确认 `134 = __NR_rt_sigaction`、`135 = __NR_rt_sigprocmask`。
+
+2026-11-22进展（前序 `run.364395ce`，RV64 FP 现场接入后重跑）：同批 6 个原始发布盘 LTP ELF（`exit01`/`getpid01`/`getppid01` × `musl`/`glibc`，仍在记录在案的子集 FS/运行库适配与 probe boot-plan 下运行）**全部越过原 `cause=2` 启动浮点 fault**，首次暴露后续真实运行库/harness 缺口（`ltp_verdict=not_adjudicated`, `ltp_pass_count=null`，不计作平台 LTP 通过）：
+- `/musl/ltp/testcases/bin/exit01`：`Exited(4)`，`context resumptions: 10`，`children=1 reaped=2`，打印 `exit01 1 TPASS : exit() test PASSED`；因 `unsupported syscalls count=36 first=135 last=135`（原误记为 `rt_sigaction`，实为 `rt_sigprocmask` 返回 `ENOSYS`）触发 36 条 `tst_sig.c:215 TWARN` 导致退出码 4。
 - `/musl/ltp/testcases/bin/getpid01` 与 `getppid01`：`Exited(2)`，`context resumptions: 4`，`unsupported=2 first=123 last=29`，阻塞在 `tst_memutils.c:91: TBROK: Failed to open FILE '/proc/meminfo' for reading: ENOENT (2)`。
 - `/glibc/ltp/testcases/bin/{exit01,getpid01,getppid01}`：`Exited(127)`，`context resumptions: 17`，`unsupported syscalls=0`，在动态链接阶段报 `error while loading shared libraries: libc.so.6: cannot stat shared object: Invalid argument`。
 

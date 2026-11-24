@@ -122,6 +122,20 @@ fn parent(path: &[u8]) -> Result<(&[u8], &[u8]), FsError> {
 }
 
 impl FileSystem for RootOverlay<'_> {
+    fn chmod(&mut self, node: &Node, mode: u32) -> Result<(), FsError> {
+        if self.own(node) {
+            self.state.memory.chmod(node, mode)
+        } else {
+            Err(FsError::ReadOnly)
+        }
+    }
+    fn chown(&mut self, node: &Node, uid: u32, gid: u32) -> Result<(), FsError> {
+        if self.own(node) {
+            self.state.memory.chown(node, uid, gid)
+        } else {
+            Err(FsError::ReadOnly)
+        }
+    }
     fn lookup(&mut self, path: &[u8]) -> Result<Node, FsError> {
         valid(path)?;
         let mut logical = Vec::new();

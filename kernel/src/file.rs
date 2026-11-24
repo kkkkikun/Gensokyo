@@ -443,7 +443,7 @@ impl<'a> Files<'a> {
         &mut self,
         pool: &'a fd::OpenFiles<Target>,
         space: &UserAddressSpace<'_, '_>,
-        a: [usize; 4],
+        a: [usize; 6],
     ) -> Result<i64, i64> {
         let flags = a[1] as u32;
         if flags & !(0x800 | 0x80000) != 0 {
@@ -724,6 +724,119 @@ impl<'a> Files<'a> {
         let a = request.args;
         let descriptor = a[0] as u32 as i32 as usize;
         match request.number {
+            52 | 53 => {
+                let (node, mode) = if request.number == 52 {
+                    let description = self.table.description(descriptor).map_err(fd_error)?;
+                    let Target::Node { node, .. } = &description.object else {
+                        return Err(-95);
+                    };
+                    (node.clone(), a[1] as u32)
+                } else {
+                    // RV64 legacy fchmodat has three arguments, no flags.
+                    let path = self.path(fs, space, a[1], a[0] as u32 as i32)?;
+                    (
+                        fs.as_deref_mut()
+                            .ok_or(-19)?
+                            .lookup(&path)
+                            .map_err(fs_error)?,
+                        a[2] as u32,
+                    )
+                };
+                fs.as_deref_mut()
+                    .ok_or(-19)?
+                    .chmod(&node, mode)
+                    .map_err(fs_error)?;
+                Ok(0)
+            }
+            25 => {
+                // fcntl(2): fd-local CLOEXEC versus shared description flags.
+                match a[1] as u32 as i32 {
+                    0 | 1030 => {
+                        if a[2] >= fd::MAX_FDS {
+                            return Err(-22);
+                        }
+                        self.table
+                            .duplicate_from(descriptor, a[2], a[1] as u32 == 1030)
+                            .map(|n| n as i64)
+                            .map_err(fd_error)
+                    }
+                    1 => self
+                        .table
+                        .close_on_exec(descriptor)
+                        .map(i64::from)
+                        .map_err(fd_error),
+                    2 => {
+                        self.table
+                            .set_close_on_exec(descriptor, a[2] & 1 != 0)
+                            .map_err(fd_error)?;
+                        Ok(0)
+                    }
+                    3 => Ok(i64::from(
+                        self.table
+                            .description(descriptor)
+                            .map_err(fd_error)?
+                            .status_flags,
+                    )),
+                    4 => {
+                        let mut description =
+                            self.table.description(descriptor).map_err(fd_error)?;
+                        // Unsupported mutable flags: ASYNC/DIRECT/NOATIME.
+                        if a[2] & (0x2000 | 0x4000 | 0x40000) != 0 {
+                            return Err(-95);
+                        }
+                        let mask = 0x400 | 0x800;
+                        description.status_flags =
+                            (description.status_flags & !mask) | (a[2] as u32 & mask);
+                        Ok(0)
+                    }
+                    _ => {
+                        let _fd = self.table.description(descriptor).map_err(fd_error)?;
+                        Err(-95)
+                    }
+                }
+            }
+            54 | 55 => {
+                let (node, uid, gid) = if request.number == 55 {
+                    let description = self.table.description(descriptor).map_err(fd_error)?;
+                    let Target::Node { node, .. } = &description.object else {
+                        return Err(-95);
+                    };
+                    (node.clone(), a[1] as u32, a[2] as u32)
+                } else {
+                    if a[4] as u32 & !(AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW) != 0 {
+                        return Err(-22);
+                    }
+                    let raw = self.read_user_path(space, a[1])?;
+                    let dirfd = a[0] as u32 as i32;
+                    let node = if raw.is_empty() {
+                        if a[4] as u32 & AT_EMPTY_PATH == 0 {
+                            return Err(-2);
+                        }
+                        if dirfd == AT_FDCWD {
+                            self.cwd_node.clone().ok_or(-19)?
+                        } else {
+                            let description =
+                                self.table.description(dirfd as usize).map_err(fd_error)?;
+                            let Target::Node { node, .. } = &description.object else {
+                                return Err(-95);
+                            };
+                            node.clone()
+                        }
+                    } else {
+                        let path = self.resolve_path(fs, raw, dirfd)?;
+                        fs.as_deref_mut()
+                            .ok_or(-19)?
+                            .lookup(&path)
+                            .map_err(fs_error)?
+                    };
+                    (node, a[2] as u32, a[3] as u32)
+                };
+                fs.as_deref_mut()
+                    .ok_or(-19)?
+                    .chown(&node, uid, gid)
+                    .map_err(fs_error)?;
+                Ok(0)
+            }
             166 => {
                 let old = self.umask;
                 self.umask = a[0] as u32 & 0o777;
@@ -1096,7 +1209,7 @@ impl<'a> Files<'a> {
                         Ok(crate::syscall::standalone_file(
                             crate::syscall::FileRequest {
                                 number: request.number,
-                                args: [1, a[1], a[2], 0],
+                                args: [1, a[1], a[2], 0, 0, 0],
                             },
                             space,
                         ))

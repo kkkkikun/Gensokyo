@@ -1,8 +1,9 @@
 //! Read-only synthetic `/proc` overlay exposing real memory accounting.
 //!
 //! Only `/proc` and `/proc/meminfo` exist here, backed by fixed inline formatting
-//! from the boot's physical frame pool totals. No heap allocations occur per
-//! lookup/read, no lower ext4 or RAMFS nodes are modified, and mutations inside
+//! from a program family's physical frame-pool snapshot. Text/node storage is
+//! inline; path resolution still uses fallible temporary Vec allocations.
+//! No lower ext4 or RAMFS nodes are modified, and mutations inside
 //! `/proc` return `ReadOnly` (`-EROFS`).
 
 use alloc::vec::Vec;
@@ -210,6 +211,20 @@ impl<'a> ReadOnlyProc<'a> {
 }
 
 impl FileSystem for ReadOnlyProc<'_> {
+    fn chmod(&mut self, node: &Node, mode: u32) -> Result<(), FsError> {
+        if matches!(node, Node::Proc(_)) {
+            Err(FsError::ReadOnly)
+        } else {
+            self.lower.chmod(node, mode)
+        }
+    }
+    fn chown(&mut self, node: &Node, uid: u32, gid: u32) -> Result<(), FsError> {
+        if matches!(node, Node::Proc(_)) {
+            Err(FsError::ReadOnly)
+        } else {
+            self.lower.chown(node, uid, gid)
+        }
+    }
     fn lookup(&mut self, path: &[u8]) -> Result<Node, FsError> {
         Ok(self.resolve_target(path)?.0)
     }

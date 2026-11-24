@@ -209,6 +209,17 @@ impl<'a, T> Table<'a, T> {
     }
 
     pub fn duplicate(&mut self, old: usize) -> Result<usize, Error> {
+        self.duplicate_from(old, 0, false)
+    }
+
+    /// Share the same open description at the lowest unused fd >= minimum;
+    /// descriptor flags are independent even when offset/status are shared.
+    pub fn duplicate_from(
+        &mut self,
+        old: usize,
+        minimum: usize,
+        cloexec: bool,
+    ) -> Result<usize, Error> {
         let original = self
             .slots
             .get(old)
@@ -217,14 +228,33 @@ impl<'a, T> Table<'a, T> {
         let fd = self
             .slots
             .iter()
-            .position(Option::is_none)
+            .enumerate()
+            .skip(minimum)
+            .find(|(_, slot)| slot.is_none())
+            .map(|(fd, _)| fd)
             .ok_or(Error::TableFull)?;
         let handle = original.handle.duplicate()?;
         self.slots[fd] = Some(Descriptor {
             handle,
-            close_on_exec: false,
+            close_on_exec: cloexec,
         });
         Ok(fd)
+    }
+
+    pub fn close_on_exec(&self, fd: usize) -> Result<bool, Error> {
+        self.slots
+            .get(fd)
+            .and_then(Option::as_ref)
+            .map(|s| s.close_on_exec)
+            .ok_or(Error::BadFd)
+    }
+    pub fn set_close_on_exec(&mut self, fd: usize, value: bool) -> Result<(), Error> {
+        self.slots
+            .get_mut(fd)
+            .and_then(Option::as_mut)
+            .ok_or(Error::BadFd)?
+            .close_on_exec = value;
+        Ok(())
     }
 
     /// raw dup3: identical descriptors are EINVAL at the syscall boundary.

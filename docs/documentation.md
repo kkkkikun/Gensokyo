@@ -1,10 +1,12 @@
 # 文档资产维护指南
 
-2026-11-24 提交整理 5/13（用户已明确授权commit，未授权push）：功能代码取自历史dirty归档 run.88259493 / SHA256 00ce3241a2fe8b07f9d0d12ace2d2f5d1a8ba92fe787d56df812288d4bc4bc15；提交不倒填历史日期。本次实际验证：make check (257 host tests, default RV/LA Clippy), contest RV/LA Clippy and make all；日志 logs/commit-split/validation/05.log。 AI范围：原功能实际贡献按原AI/来源/阶段文档保留；本次提取、审查、验证与提交说明由Codex完成。下文dirty/未授权/旧HEAD均是功能开发当时的历史记录，不描述本次发布状态。
+2026-11-24 提交整理 6/13（用户已明确授权commit，未授权push）：功能代码取自历史dirty归档 run.e240d2e7 / SHA256 a8bf4ca1ee25332ea4d3741229fdd62d5bdb57ff68d660893b1d91f07281ccdb；提交不倒填历史日期。本次实际验证：make check (258 host tests, default RV/LA Clippy), contest RV/LA Clippy and make all；日志 logs/commit-split/validation/06.log。 AI范围：原功能实际贡献按原AI/来源/阶段文档保留；本次提取、审查、验证与提交说明由Codex完成。下文dirty/未授权/旧HEAD均是功能开发当时的历史记录，不描述本次发布状态。
 
 跨工具协作入口：[实时交接检查点](handoff.md)。用户选择Codex与Antigravity共用工作树、每阶段更新交接，不做原生会话迁移；接手前核对实际diff/未跟踪文件，逐次Git授权与证据规范保持。
 
-最新（2026-11-22，未提交）：[fp-context设计](design/fp-context.md)、[RISC-V用户浮点现场阶段](stages/2026-11-22-fp-context.md)。覆盖 `UserContext`/`TrapFrame` 扩展、S 态 `FS=Off` 与 `.Lskip_fp_save` 隔离、RV 浮点/fork/clean-after 探针、`remote-native.ps1` PS5.1 TTY 修复、`run.UALpfQw1`/`run.5BoagOGv`/`run.364395ce`（LTP 全部越过 `cause=2` 并暴露新阻塞层）及 `run.e0228781`（原盘保持 25/6/1）；不把 `musl exit01` 的 `TPASS` 文本记为 LTP 通过（`ltp_pass_count=null`）。
+最新（2026-11-23，未提交）：[动态链接与 POSIX 兼容设计](design/abi-compat.md)、[动态链接/信号/LTP再验证阶段](stages/2026-11-23-abi-compat.md)。覆盖 `newfstatat` `AT_EMPTY_PATH=0x1000`、`ioctl(29)`、只读 `/proc/meminfo`（零 per-lookup 分配）、每任务 `SignalState`（`134=rt_sigaction`、`135=rt_sigprocmask`、`fork_copy`/`SIGPIPE`）、`sched_getaffinity(123)`、`clock_gettime(113)`、`prlimit64(261)`、`writable-root` 启动 `/tmp` 与 `clone` TID 标志事务/回滚；`run.CLVMSN8o`/`run.UAh9cp91`/`run.rLFWu9JD`（46+2）、`run.587c3586`（`/musl/ltp/.../exit01` 与 `/glibc/ltp/.../exit01` 均 **`exited=0`**，仍 `ltp_pass_count=null`）及 `run.88259493`（原盘保持 **25/6/1**）全部收口，并纠正前阶段把 `135` 误记为 `rt_sigaction`（实为 `134=rt_sigaction`、`135=rt_sigprocmask`）。
+
+前序（2026-11-22，未提交）：[fp-context设计](design/fp-context.md)、[RISC-V用户浮点现场阶段](stages/2026-11-22-fp-context.md)。覆盖 `UserContext`/`TrapFrame` 扩展、S 态 `FS=Off` 与 `.Lskip_fp_save` 隔离、RV 浮点/fork/clean-after 探针、`remote-native.ps1` PS5.1 TTY 修复、`run.UALpfQw1`/`run.5BoagOGv`/`run.364395ce`（LTP 全部越过 `cause=2` 并暴露新阻塞层）及 `run.e0228781`（原盘保持 25/6/1）；不把 `musl exit01` 的 `TPASS` 文本记为 LTP 通过（`ltp_pass_count=null`）。
 
 历史索引：[pipe设计](design/pipes.md)、[25/32与小批LTP阶段](stages/2026-11-22-pipes.md)。保留cfg构建失败、原pipe输出交错被checker拒绝、预算/运行库适配和6项FP启动fault；来源、AI、提交拆分草案同步，不把task0或LTP进入U态记成主体通过。
 

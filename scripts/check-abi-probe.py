@@ -18,7 +18,7 @@ assert text.count("ABI PROBE COMPLETE\n") == 1
 assert not any(s in text for s in ("ABI FAIL", "Gensokyo: PANIC:", "Gensokyo: TRAP "))
 assert "disk suite result: /musl/basic/abi_compat: exited=0" in text
 assert "unsupported syscalls count=0 first=0 last=0" in text
-assert "process family children=4 reaped=5" in text
+assert "process family children=7 reaped=8" in text
 assert text.count("heap-audit=namespace-lifetime") == 1
 accounts = re.findall(r"frames=(\d+)->(\d+) live=(\d+) heap=(.+)->(.+)$", text, re.M)
 assert len(accounts) == 1

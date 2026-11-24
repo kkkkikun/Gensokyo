@@ -1,12 +1,16 @@
 # 参考来源
 
-2026-11-24 提交整理 5/13（用户已明确授权commit，未授权push）：功能代码取自历史dirty归档 run.88259493 / SHA256 00ce3241a2fe8b07f9d0d12ace2d2f5d1a8ba92fe787d56df812288d4bc4bc15；提交不倒填历史日期。本次实际验证：make check (257 host tests, default RV/LA Clippy), contest RV/LA Clippy and make all；日志 logs/commit-split/validation/05.log。 AI范围：原功能实际贡献按原AI/来源/阶段文档保留；本次提取、审查、验证与提交说明由Codex完成。下文dirty/未授权/旧HEAD均是功能开发当时的历史记录，不描述本次发布状态。
+2026-11-24 提交整理 6/13（用户已明确授权commit，未授权push）：功能代码取自历史dirty归档 run.e240d2e7 / SHA256 a8bf4ca1ee25332ea4d3741229fdd62d5bdb57ff68d660893b1d91f07281ccdb；提交不倒填历史日期。本次实际验证：make check (258 host tests, default RV/LA Clippy), contest RV/LA Clippy and make all；日志 logs/commit-split/validation/06.log。 AI范围：原功能实际贡献按原AI/来源/阶段文档保留；本次提取、审查、验证与提交说明由Codex完成。下文dirty/未授权/旧HEAD均是功能开发当时的历史记录，不描述本次发布状态。
+
+- **动态链接、`signal`/`clone`/`prlimit64`/`clock` ABI 核对（2026-11-23 `abi-compat` 阶段）**：
+  - WSL Linux UAPI 头文件 `/usr/include/asm-generic/unistd.h`（核对 `134 = __NR_rt_sigaction`、`135 = __NR_rt_sigprocmask`、`123 = __NR_sched_getaffinity`、`29 = __NR_ioctl`、`113 = __NR_clock_gettime`、`261 = __NR_prlimit64`、`220 = __NR_clone`、`176 = __NR_getgid`、`54 = __NR_fchownat`、`25 = __NR_fcntl`、`278 = __NR_getrandom`）、`/usr/include/asm-generic/signal.h` / `signal-defs.h`（`SIG_BLOCK`/`SIG_UNBLOCK`/`SIG_SETMASK`、`SIGKILL`/`SIGSTOP`/`SIGPIPE`）、`linux/sched.h`（`CLONE_PARENT_SETTID`/`CLONE_CHILD_CLEARTID`/`CLONE_CHILD_SETTID`/`CSIGNAL`）与 `linux/fcntl.h`（`AT_EMPTY_PATH=0x1000`）。本阶段由项目代码在自有 `fs::procfs`、`task::signal`、`file.rs`、`process.rs` 与 `syscall.rs` 中独立实现，未复制 Linux 或 glibc 源码。
+  - 本地交叉库反汇编核对：`riscv64-linux-gnu-objdump` 检查 `/usr/riscv64-linux-gnu/lib/ld-linux-riscv64-lp64d.so.1`（`0x156a8..0x156da` `fstat64` 调用 `newfstatat` `AT_EMPTY_PATH`）及官方运行时 `libc.so.6` 中 `__libc_sigaction`（`0x35b36..0x35ba6`，确认 24 字节 RV64 内核 `struct sigaction` 布局、无 `sa_restorer`）与 `_Fork@@GLIBC_2.34`（`0x92084..0x920c0`，确认 `clone` 传入 `0x0120_0011` 与 `a4=ctid`）。
 
 - **RISC-V 浮点架构与特权级规范（2026-11-22 `fp-context` 阶段）**：
   - *The RISC-V Instruction Set Manual, Volume II: Privileged Architecture* (v1.12)：`sstatus.FS` 字段定义（bits 14:13，`00=Off`、`01=Initial`、`10=Clean`、`11=Dirty`）、`sstatus.SD` 汇总语义与 `sstatus.UXL=2`（bits 33:32，`UXL=64` 常量 `0x2_0000_0000`）。本阶段由 `kernel/src/arch/riscv64/user.rs` 与 `user.S`/`trap.S` 按项目现有 `UserContext`/`TrapFrame` 结构独立实现，未使用外部代码片段。
   - *The RISC-V Instruction Set Manual, Volume I: Unprivileged ISA*：`F`/`D` 扩展 32 个 64 位浮点寄存器（`f0`–`f31`，`FLEN=64`、`fsd`/`fld` 保持双精度及单精度 NaN-boxing 语义）及 `fcsr`（含舍入模式 `frm` 与异常累积标志 `fflags`）。
   - GNU Binutils (`riscv64-linux-gnu-objdump -M no-aliases`)：用于验证 `fp_fork.elf` 实际包含压缩浮点栈指令 `c.fsdsp`/`c.fldsp` 并避免默认反汇编别名显示为 `fsd`/`fld`。
-  - LTP 再探针与运行时错误码核对（基于 `run.364395ce` 实际运行日志与已有 Linux v6.12 `asm-generic/unistd.h` 核对）：RV64 Linux syscall `135` 对应 `rt_sigaction`，`123`/`29` 在当前探针中亦有记录；`glibc` 动态链接器报 `libc.so.6: cannot stat shared object: Invalid argument`，对应接下来待排查的 `file.rs` stat/symlink 相关路径。
+  - LTP 再探针与运行时错误码核对（2026-11-22 `run.364395ce`；**2026-11-23 已纠偏**）：原记录曾把 `exit01` 触发的 syscall `135` 误记为 `rt_sigaction`；已依据 `/usr/include/asm-generic/unistd.h` 纠正为 `134 = rt_sigaction`、`135 = rt_sigprocmask`（`123 = sched_getaffinity`、`29 = ioctl`）。`glibc` 动态链接器报 `libc.so.6: cannot stat shared object: Invalid argument`，最终确认对应 `newfstatat(fd, "", &st, AT_EMPTY_PATH)`。
 
 Pipe ring/阻塞队列接口由本项目AI独立实现，没有导入Linux pipe.c实现。实际核对WSL Linux UAPI `/usr/include/linux/limits.h` 的PIPE_BUF=4096与`/usr/include/asm-generic/signal.h`的SIGPIPE=13，pipe2号59沿用已取得的Linux v6.12 asm-generic/unistd.h；远程pipe.c/limits.h请求遇429未取得，不写成已审该版本实现。初始FIFO/FD/Context所有权沿用本项目已验证接口。
 

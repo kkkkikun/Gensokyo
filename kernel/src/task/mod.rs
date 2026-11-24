@@ -26,6 +26,12 @@ pub mod current;
 pub mod signal;
 pub mod thread;
 
+/// All bootstrap families currently run with immutable root credentials.
+/// There is no setuid/setgid or user-namespace transition yet; fork inherits
+/// this identity. File ownership metadata is distinct and may be changed.
+pub const ROOT_UID: u32 = 0;
+pub const ROOT_GID: u32 = 0;
+
 use core::fmt;
 
 /// The largest process identifier the kernel hands out.

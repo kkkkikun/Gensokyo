@@ -84,12 +84,12 @@ pub struct SyscallRequest {
 }
 
 /// Owned request decoded at the trap boundary; all supported file calls use
-/// at most four arguments. User pointers remain integers until kernel-root
+/// up to six ABI arguments (fchownat needs the fifth). User pointers remain integers until kernel-root
 /// dispatch checks the caller's owned address space.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FileRequest {
     pub number: usize,
-    pub args: [usize; 4],
+    pub args: [usize; 6],
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -192,16 +192,19 @@ pub fn dispatch(request: &SyscallRequest, user: &mut UserAddressSpace<'_, '_>) -
             number: request.number,
             args: request.args,
         }),
-        17 | 23 | 24 | 29 | 34 | 35 | 46 | 48 | 49 | 56 | 57 | 59 | 61 | 62 | 63 | 79 | 80
-        | 166 | SYS_WRITE | SYS_WRITEV => SyscallOutcome::File(FileRequest {
+        17 | 23 | 24 | 25 | 29 | 34 | 35 | 46 | 48 | 49 | 52 | 53 | 54 | 55 | 56 | 57 | 59 | 61
+        | 62 | 63 | 79 | 80 | 166 | SYS_WRITE | SYS_WRITEV => SyscallOutcome::File(FileRequest {
             number: request.number,
-            args: [
-                request.args[0],
-                request.args[1],
-                request.args[2],
-                request.args[3],
-            ],
+            args: request.args,
         }),
+        174 | 175 => SyscallOutcome::Return(
+            gensokyo::task::current::identity()
+                .map_or(ERRNO_ESRCH, |_| i64::from(gensokyo::task::ROOT_UID)),
+        ),
+        176 | 177 => SyscallOutcome::Return(
+            gensokyo::task::current::identity()
+                .map_or(ERRNO_ESRCH, |_| i64::from(gensokyo::task::ROOT_GID)),
+        ),
         SYS_GETPID => SyscallOutcome::Return(getpid()),
         SYS_GETPPID => SyscallOutcome::Return(
             gensokyo::task::current::identity().map_or(ERRNO_ESRCH, |identity| {

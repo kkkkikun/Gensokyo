@@ -79,6 +79,12 @@ pub trait FileSystem {
     fn truncate(&mut self, _node: &Node, _size: u64) -> Result<(), FsError> {
         Err(FsError::ReadOnly)
     }
+    fn chown(&mut self, _node: &Node, _uid: u32, _gid: u32) -> Result<(), FsError> {
+        Err(FsError::ReadOnly)
+    }
+    fn chmod(&mut self, _node: &Node, _mode: u32) -> Result<(), FsError> {
+        Err(FsError::ReadOnly)
+    }
     fn create(&mut self, _path: &[u8], _kind: Kind, _mode: u32) -> Result<Node, FsError> {
         Err(FsError::ReadOnly)
     }
@@ -236,6 +242,14 @@ impl MemoryVolume {
     }
 }
 impl FileSystem for MemoryVolume {
+    fn chmod(&mut self, node: &Node, mode: u32) -> Result<(), FsError> {
+        let handle = self.handle(node)?.clone();
+        self.fs.chmod(&handle, mode).map_err(ram_error)
+    }
+    fn chown(&mut self, node: &Node, uid: u32, gid: u32) -> Result<(), FsError> {
+        let handle = self.handle(node)?.clone();
+        self.fs.chown(&handle, uid, gid).map_err(ram_error)
+    }
     fn lookup(&mut self, path: &[u8]) -> Result<Node, FsError> {
         valid_path(path)?;
         let mut node = self.fs.root();
@@ -358,6 +372,20 @@ impl<'a> RamMount<'a> {
     }
 }
 impl FileSystem for RamMount<'_> {
+    fn chmod(&mut self, node: &Node, mode: u32) -> Result<(), FsError> {
+        if self.memory.own(node) {
+            self.memory.chmod(node, mode)
+        } else {
+            self.lower.chmod(node, mode)
+        }
+    }
+    fn chown(&mut self, node: &Node, uid: u32, gid: u32) -> Result<(), FsError> {
+        if self.memory.own(node) {
+            self.memory.chown(node, uid, gid)
+        } else {
+            self.lower.chown(node, uid, gid)
+        }
+    }
     fn lookup(&mut self, path: &[u8]) -> Result<Node, FsError> {
         valid_path(path)?;
         let mut logical = Vec::new();
