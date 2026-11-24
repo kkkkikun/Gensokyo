@@ -653,6 +653,65 @@ fn check_vm_memory(
         }
         parent.copy_from_user(MMAP_BASE, &mut byte).unwrap();
         assert_eq!(byte, [0]);
+        // Real canonical RAM pages: table rollback must not replace an old
+        // private page or leak mapping leases. Fork retains physical identity.
+        let mut fs =
+            gensokyo::fs::ramfs::RamFs::new(Default::default(), Default::default()).unwrap();
+        let f = fs
+            .create(
+                &fs.root(),
+                b"shared",
+                gensokyo::fs::ramfs::Kind::File,
+                0o600,
+            )
+            .unwrap();
+        fs.truncate(&f, PAGE_SIZE as u64).unwrap();
+        let mut shared = f.shared_pages(0, PAGE_SIZE, true).unwrap().into_iter();
+        parent.probe_vm_table_budget(0);
+        let old = parent.mapping_at(MMAP_BASE).unwrap();
+        assert_eq!(
+            unsafe {
+                parent.map_region(MMAP_BASE, PAGE_SIZE, Permissions::RW, true, |_, _| {
+                    Ok(MemoryBacking::FileShared(shared.next().unwrap()))
+                })
+            },
+            Err(UserError::Page(gensokyo::mm::paging::PageError::NoFrames))
+        );
+        assert_eq!(parent.mapping_at(MMAP_BASE).unwrap(), old);
+        fs.truncate(&f, (2 * PAGE_SIZE) as u64)
+            .expect("failed transaction dropped shared lease");
+        let mut shared = f.shared_pages(0, 2 * PAGE_SIZE, true).unwrap().into_iter();
+        unsafe {
+            parent
+                .map_region(MMAP_BASE, 2 * PAGE_SIZE, Permissions::RW, true, |_, _| {
+                    Ok(MemoryBacking::FileShared(shared.next().unwrap()))
+                })
+                .unwrap();
+        }
+        let physical = parent.mapping_at(MMAP_BASE).unwrap().physical;
+        {
+            let mut child = parent.fork_copy(tables, store).unwrap();
+            assert_eq!(child.mapping_at(MMAP_BASE).unwrap().physical, physical);
+            child.copy_to_user(MMAP_BASE, b"S").unwrap();
+            parent.copy_from_user(MMAP_BASE, &mut byte).unwrap();
+            assert_eq!(byte, [b'S']);
+            fs.read_at(&f, 0, &mut byte).unwrap();
+            assert_eq!(byte, [b'S']);
+        }
+        let prior = parent.mapping_at(MMAP_BASE).unwrap();
+        parent.probe_vm_table_budget(0);
+        assert_eq!(
+            unsafe { parent.unmap_region(MMAP_BASE, 2 * PAGE_SIZE) },
+            Err(UserError::Page(gensokyo::mm::paging::PageError::NoFrames))
+        );
+        assert_eq!(parent.mapping_at(MMAP_BASE).unwrap(), prior);
+        assert_eq!(fs.truncate(&f, 0), Err(gensokyo::fs::ramfs::Error::Busy));
+        unsafe {
+            parent.unmap_region(MMAP_BASE, 2 * PAGE_SIZE).unwrap();
+        }
+        fs.truncate(&f, 0)
+            .expect("last unmap releases length guard");
+        crate::println!("Gensokyo: shared VM transaction probe passed: canonical fork identity, fd coherence, map/unmap table OOM rollback and lease release");
         // Heap ownership is retained across permission changes/unmap/remap;
         // brk must reclaim a no-access replacement without a stale leaf.
         unsafe {

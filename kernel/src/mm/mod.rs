@@ -6,6 +6,7 @@ pub mod heap;
 pub mod owned;
 pub mod paging;
 pub mod phys;
+pub mod shared;
 pub mod user;
 // The bounded arena of the memory that a device may reach. The module exists
 // only together with the guest driver library that asks for that memory.

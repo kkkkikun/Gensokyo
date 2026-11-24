@@ -1,5 +1,11 @@
 # 验证与调试记录
 
+## 2026-11-23：接手复审与LTP元数据阻塞
+
+Codex独立读FP/ABI实际代码与日志，发现被屏蔽的SIGPIPE返回EPIPE后未保存pending；先修队列/IGN丢弃/fork不继承/default解除屏蔽前终止、caught缺失交付路径明确拒绝，再进入新阶段。真实用户反例覆盖default/ignore/caught及资源回收。此前“proc lookup零分配”被源审否定：文本内联但路径临时Vec仍分配，已修注释/记录。
+
+所有权初版258宿主过后Clippy抓到已填完Metadata所有字段却仍用struct update，去掉冗余，不压警告，失败run.a7ac9d92保留。fchownat需要第5参数，扩FileRequest为6并保留最大事件断言。真实uid/gid/mode/fcntl探针通过后，四项LTP由chown ENOSYS推进到chmod ENOSYS；补同一元数据层后停在tst_test.c:120的MAP_SHARED结果区EOPNOTSUPP。两exit01的TPASS/exit0保持，最终原盘25/6/1无退化；完整日志和语义限制见ownership-fd设计/阶段。未以返回常量、忽略原盘只读或私有拷贝掩盖共享机制缺口。
+
 ## 2026-11-23：glibc 动态链接 `AT_EMPTY_PATH`、`/proc/meminfo`、`134/135` 纠偏、`_Fork` `clone` 与持久化审计对齐
 
 - **诊断 `glibc` 动态链接器 `libc.so.6: cannot stat shared object: Invalid argument`**：`run.364395ce` 显示 `glibc` 三项在 `unsupported=0` 下于早期装载失败。直接反汇编镜像内 `/usr/riscv64-linux-gnu/lib/ld-linux-riscv64-lp64d.so.1`（`0x63fc..0x6406` -> `0x156a8..0x156da`）确认：`openat` 成功打开共享库后，`fstat64` 调用 `newfstatat(fd, "", &st, AT_EMPTY_PATH=0x1000)`，此前 `kernel/src/file.rs` 拒绝非零 `flags` 且把空路径当作普通查找返回 `-ENOENT`。按目标边界在 `file.rs` 支持 `AT_EMPTY_PATH=0x1000`（含 `fd` 与 `AT_FDCWD`）并新增 `ioctl(29)` 返回 `-ENOTTY`/`-EBADF` 后，第一批验证 `run.83675648` 三项 `glibc` 用例全部穿过 `ld.so` 与 `libc.so.6` 加载。

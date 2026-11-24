@@ -1,6 +1,12 @@
 # AI 使用记录
 
-2026-11-24 提交整理 6/13（用户已明确授权commit，未授权push）：功能代码取自历史dirty归档 run.e240d2e7 / SHA256 a8bf4ca1ee25332ea4d3741229fdd62d5bdb57ff68d660893b1d91f07281ccdb；提交不倒填历史日期。本次实际验证：make check (258 host tests, default RV/LA Clippy), contest RV/LA Clippy and make all；日志 logs/commit-split/validation/06.log。 AI范围：原功能实际贡献按原AI/来源/阶段文档保留；本次提取、审查、验证与提交说明由Codex完成。下文dirty/未授权/旧HEAD均是功能开发当时的历史记录，不描述本次发布状态。
+2026-11-24 提交整理 7/13（用户已明确授权commit，未授权push）：功能代码取自历史dirty归档 run.eb8bdf32 / SHA256 c1189121b7d5a1b0a434cc4da959753e7586d54666557fb73a8ea9984982d900；提交不倒填历史日期。本次实际验证：make check (261 host tests, default RV/LA Clippy), contest RV/LA Clippy and make all；日志 logs/commit-split/validation/07.log。 AI范围：原功能实际贡献按原AI/来源/阶段文档保留；本次提取、审查、验证与提交说明由Codex完成。下文dirty/未授权/旧HEAD均是功能开发当时的历史记录，不描述本次发布状态。
+
+## 2026-11-23：Codex接手Antigravity并复审推进
+
+用户要求先核对真实改动与证据。Codex直接审查FP汇编/布局/CSR/栈、ABI/信号/proc/fork实现，核对服务器task.log、用户串口与产物SHA；保留Antigravity的FP/动态链接及ABI成果，未冒称自己或开发者独立完成。源审定位blocked SIGPIPE丢pending和proc零lookup分配表述不实，先修并实际验收；再自主实现root凭据查询、RAM所有权/权限、基础fcntl与完整FileRequest参数，撰写真实用户反例和设计/调试/来源/提交草案。
+
+实际258门、相关FP/ABI/pipe/FD/owner回归、6项LTP与原盘收口分别对应阶段快照。LTP四项由chown/chmod阻塞推进到MAP_SHARED框架结果区，两exit01仍TPASS/exit0，未知278保留；不记正式LTP/官网分数，不假造共享映射。未暂存/commit/push，交接检查点同步，旧贡献和失败日志保留。
 
 ## 2026-11-23：动态链接、信号掩码与 POSIX 兼容增量（Antigravity / Gemini 4 Hydrogen）
 

@@ -1,5 +1,7 @@
 # 分层构建、测试与修复循环
 
+2026-11-23 ownership-check：make check/默认与contest双Clippy、真实owner/ABI/pipe/FD/FP、默认双构建；新metadata/signal语义先定向反例，再同六项LTP观察，再在组合阶段收口一次原始basic盘。最新258宿主/原盘两组25项及LTP MAP_SHARED阻塞见stages/2026-11-23-ownership-fd.md。不要每次小改跑完整smoke或全LTP；阶段中间失败保留，且不同run命令以其原run.txt为准。
+
 IPC循环：pipe-probe定向验证字节、PIPE_BUF/向量/错误回滚、阻塞reader/writer、EOF、默认SIGPIPE、配额公平性和全阻塞预算；pipe-check扩至254宿主、默认/contest双Clippy、进程/恢复/线程/FD与双构建。原盘在本轮调度策略收口后再跑，两个basic组各25/32。后续FP/harness修复只先跑固定6个原始LTP ELF的ltp-probe，不全跑；native runner固定资产SHA复用同一原包，保存临时boot-plan与实际probe kernel，恢复默认配置/产物。启动拒绝/用户fault与LTP判定分开，相关契约在WSL27项通过；未借本机脚本检查声称服务器内核又跑了一遍。
 
 跨程序FS循环：persistent-check/root-accept验证跨组程序身份与字节、namespace Drop的完整heap平衡；root-accept再加FD/metadata/VM门。默认heap不再按每程序相等判定，报告先确认唯一且完整的最终namespace audit，再标注heap_scope；缺失/颠倒/不平衡的audit拒绝放宽。23项Linux契约与249宿主、原始盘每组24/32见root-namespace阶段；后续导出日志兼容的增量脚本测试另在WSL通过24契约，未因此重复跑无关内核门。日常先单失败/相关机制，原始盘只在此类里程碑重跑。

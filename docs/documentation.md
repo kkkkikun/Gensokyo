@@ -1,6 +1,8 @@
 # 文档资产维护指南
 
-2026-11-24 提交整理 6/13（用户已明确授权commit，未授权push）：功能代码取自历史dirty归档 run.e240d2e7 / SHA256 a8bf4ca1ee25332ea4d3741229fdd62d5bdb57ff68d660893b1d91f07281ccdb；提交不倒填历史日期。本次实际验证：make check (258 host tests, default RV/LA Clippy), contest RV/LA Clippy and make all；日志 logs/commit-split/validation/06.log。 AI范围：原功能实际贡献按原AI/来源/阶段文档保留；本次提取、审查、验证与提交说明由Codex完成。下文dirty/未授权/旧HEAD均是功能开发当时的历史记录，不描述本次发布状态。
+2026-11-24 提交整理 7/13（用户已明确授权commit，未授权push）：功能代码取自历史dirty归档 run.eb8bdf32 / SHA256 c1189121b7d5a1b0a434cc4da959753e7586d54666557fb73a8ea9984982d900；提交不倒填历史日期。本次实际验证：make check (261 host tests, default RV/LA Clippy), contest RV/LA Clippy and make all；日志 logs/commit-split/validation/07.log。 AI范围：原功能实际贡献按原AI/来源/阶段文档保留；本次提取、审查、验证与提交说明由Codex完成。下文dirty/未授权/旧HEAD均是功能开发当时的历史记录，不描述本次发布状态。
+
+当前接手阶段：[SIGPIPE复审与所有权/FD设计](design/ownership-fd.md)、[258门/原盘25项/LTP新阻塞](stages/2026-11-23-ownership-fd.md)。跨工具动态状态以handoff.md为准；区分先前执行者证据、本轮独立观察和未实现的共享映射。
 
 跨工具协作入口：[实时交接检查点](handoff.md)。用户选择Codex与Antigravity共用工作树、每阶段更新交接，不做原生会话迁移；接手前核对实际diff/未跟踪文件，逐次Git授权与证据规范保持。
 

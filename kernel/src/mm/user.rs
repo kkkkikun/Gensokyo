@@ -1,6 +1,6 @@
 //! Restricted, independently owned user address space.
 //!
-//! Each process owns its pages; eager fork copies initialized user memory
+//! Each process owns its mapping records; eager fork copies private memory
 //! while the parent is inactive. Scheduling and files belong elsewhere.
 //! The user window is a fixed hole in the low half
 //! of the virtual address space, so the kernel half can stay at its current
@@ -10,7 +10,8 @@
 //!
 //! - Every user mapping carries the user bit. Kernel mappings keep `U=0`, so
 //!   user mode can never reach kernel code, data, stacks or page tables.
-//! - The space owns its table pages and its user data frames. The kernel half
+//! - The space owns its tables and private frames, or holds explicit canonical
+//!   file-page leases. The kernel half
 //!   is a copy that shares the kernel's data frames without owning them, so
 //!   dropping the space never releases a kernel frame.
 //! - User memory is reachable only through [`UserAddressSpace::copy_from_user`]
@@ -18,8 +19,8 @@
 //!   check the permission bits before touching physical memory, so a user
 //!   pointer never becomes a Rust slice.
 //! - Physical addresses are only dereferenced through [`super::phys`], and only
-//!   for frames the pool owns and the [`super::phys::IdentityRam`] marker
-//!   vouches for.
+//!   for owned pool RAM or complete canonical file pages in the reserved
+//!   identity-mapped kernel heap (the unsafe shared-map caller vouches for it).
 
 use super::owned::{FramePool, OwnedFrames};
 use super::paging::{
@@ -70,6 +71,8 @@ pub fn heap_limit(start: usize) -> Option<usize> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UserError {
     BackingIo,
+    /// Shared file mapping lacks write access on its original descriptor.
+    AccessDenied,
     /// The address or the range lies outside the user window.
     OutOfRange,
     /// The range length overflowed the address space.
@@ -247,15 +250,38 @@ pub enum HeapChange {
     },
 }
 
+/// Data ownership is explicit: private pool frames copy on fork; canonical
+/// file pages clone their lease and keep the same bytes. No lifetime erasure.
+enum UserFrame<'pool, 'storage> {
+    Private(OwnedFrames<'pool, 'storage>),
+    Shared(crate::fs::ramfs::SharedFilePage),
+}
+impl UserFrame<'_, '_> {
+    fn address(&self) -> PhysAddr {
+        match self {
+            Self::Private(f) => f.address(),
+            // SAFETY: only unsafe map_region creates this variant after its
+            // identity-heap guarantee. Owner stays alive with this record.
+            Self::Shared(p) => unsafe { p.identity_address() },
+        }
+    }
+    fn may_write(&self) -> bool {
+        match self {
+            Self::Private(_) => true,
+            Self::Shared(p) => p.writable,
+        }
+    }
+}
+
 /// One mapped page of the user heap.
 struct UserPage<'pool, 'storage> {
     /// The virtual address of the page.
     address: usize,
-    /// The frame that backs the page.
-    frame: OwnedFrames<'pool, 'storage>,
+    /// A private frame or shared-file owner; never a bare physical pointer.
+    frame: UserFrame<'pool, 'storage>,
     /// Desired access, retained even when PROT_NONE has no hardware leaf.
     permissions: Permissions,
-    /// File-private pages wholly beyond EOF fault instead of becoming zeros.
+    /// File pages wholly beyond EOF fault instead of becoming anonymous zeros.
     beyond_eof: bool,
 }
 
@@ -284,7 +310,7 @@ pub struct UserHeap<'pool, 'storage> {
     ///
     /// They wait here until the caller releases them after the translation
     /// cache has been invalidated.
-    retired: Vec<OwnedFrames<'pool, 'storage>>,
+    retired: Vec<UserFrame<'pool, 'storage>>,
 }
 
 impl<'pool, 'storage> UserHeap<'pool, 'storage> {
@@ -457,7 +483,7 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
         let frame = owned.address();
         self.pages.push(UserPage {
             address,
-            frame: owned,
+            frame: UserFrame::Private(owned),
             permissions: Permissions {
                 user: true,
                 ..permissions
@@ -467,9 +493,11 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
         Ok(frame)
     }
 
-    /// Eagerly copy user memory into a new, inactive space. Kernel data stays
+    /// Eagerly copy private memory and retain shared file-page leases in a new
+    /// inactive space. Kernel data stays
     /// shared U=0 via the supplied kernel tables; every user page/table frame
-    /// is newly owned. Parent mappings/bytes never change, including failure.
+    /// is newly owned except explicit shared file data. Parent mappings/bytes
+    /// never change during preparation, including failure.
     ///
     /// Call only while the parent is frozen on the sole hart with interrupts
     /// disabled and the physical-view contract held. No active user-space
@@ -518,14 +546,24 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
             .map_err(|_| UserError::OutOfMemory)?;
         for page in &self.pages {
             self.verify_owned_page(page)?;
-            let owned = child.allocate_user_frame()?;
-            let destination = owned.address();
-            // SAFETY: the parent owns initialized source RAM and is frozen;
-            // the fresh child frame is distinct, zeroed, owned and mapped in
-            // the kernel's physical view. Both spans are exactly one page.
-            unsafe {
-                phys::copy_identity(self.store.ram, page.frame.address(), destination, PAGE_SIZE)
+            let frame = match &page.frame {
+                UserFrame::Shared(shared) => UserFrame::Shared(shared.clone()),
+                UserFrame::Private(_) => {
+                    let owned = child.allocate_user_frame()?;
+                    // SAFETY: frozen parent, distinct new initialized frame,
+                    // both one full identity-mapped page, no user borrow.
+                    unsafe {
+                        phys::copy_identity(
+                            self.store.ram,
+                            page.frame.address(),
+                            owned.address(),
+                            PAGE_SIZE,
+                        )
+                    };
+                    UserFrame::Private(owned)
+                }
             };
+            let destination = frame.address();
             child.publish_owned_page(
                 page.address,
                 destination,
@@ -534,7 +572,7 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
             )?;
             child.pages.push(UserPage {
                 address: page.address,
-                frame: owned,
+                frame,
                 permissions: page.permissions,
                 beyond_eof: page.beyond_eof,
             });
@@ -543,17 +581,23 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
             child.set_heap(heap.start, heap.limit)?;
             for page in &heap.pages {
                 self.verify_owned_page(page)?;
-                let owned = child.allocate_user_frame()?;
-                let destination = owned.address();
-                // SAFETY: same disjoint/frozen owned-frame argument as above.
-                unsafe {
-                    phys::copy_identity(
-                        self.store.ram,
-                        page.frame.address(),
-                        destination,
-                        PAGE_SIZE,
-                    )
+                let frame = match &page.frame {
+                    UserFrame::Shared(shared) => UserFrame::Shared(shared.clone()),
+                    UserFrame::Private(_) => {
+                        let owned = child.allocate_user_frame()?;
+                        // SAFETY: frozen private source, distinct fresh page.
+                        unsafe {
+                            phys::copy_identity(
+                                self.store.ram,
+                                page.frame.address(),
+                                owned.address(),
+                                PAGE_SIZE,
+                            )
+                        };
+                        UserFrame::Private(owned)
+                    }
                 };
+                let destination = frame.address();
                 child.publish_owned_page(
                     page.address,
                     destination,
@@ -567,7 +611,7 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
                     .pages
                     .push(UserPage {
                         address: page.address,
-                        frame: owned,
+                        frame,
                         permissions: page.permissions,
                         beyond_eof: page.beyond_eof,
                     });
@@ -828,7 +872,7 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
         let heap = self.heap.as_mut().ok_or(UserError::OutOfRange)?;
         heap.pages.push(UserPage {
             address,
-            frame: owned,
+            frame: UserFrame::Private(owned),
             permissions: Permissions {
                 user: true,
                 ..Permissions::RW

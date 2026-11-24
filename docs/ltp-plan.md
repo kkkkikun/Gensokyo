@@ -1,5 +1,7 @@
 # LTP 早期接入与定向修复
 
+2026-11-23当前：FP/ABI由Antigravity推进后，Codex复审并修blocked SIGPIPE，接入实际getuid/gid、chown/chmod、基础fcntl。同六项最终run.54275bc0：两exit01仍TPASS/exit0，四getpid/getppid已越过临时目录所有权/权限，停在框架4096B、fd3、MAP_SHARED结果区EOPNOTSUPP。下一机制为真正共享页/backing/fork/回收，不用私有副本假成功；getrandom278回退仍保留。详见ownership-fd阶段，未宣称正式LTP得分。
+
 2026-11-23进展（最新 `run.587c3586`，完成 `AT_EMPTY_PATH`/只读 `/proc/meminfo`/`SignalState`/`sched_getaffinity`/`ioctl`/`clock_gettime`/`prlimit64`/`writable-root` `/tmp` 与 `_Fork` `clone` TID 标志后重跑）：同批 6 个原始发布盘 LTP ELF（仍在记录在案的子集 FS/运行库适配与 probe boot-plan 下运行，非官网完整环境，不计作平台 LTP 通过：`ltp_verdict=not_adjudicated`, `ltp_pass_count=null`）：
 - `/musl/ltp/testcases/bin/exit01`：**`exited=0`**，`context resumptions: 42`，`children=1 reaped=2`，`unsupported=0`，输出 `exit01 1 TPASS : exit() test PASSED`。
 - `/glibc/ltp/testcases/bin/exit01`：**`exited=0`**（首次跑通 `ld.so` 装载与 glibc `_Fork`），`context resumptions: 63`，`children=1 reaped=2`，`unsupported syscalls count=1 first=278 last=278`（`278=getrandom` 返回 `-ENOSYS` 后回退），输出 `exit01 1 TPASS : exit() test PASSED`。

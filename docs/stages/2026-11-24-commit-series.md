@@ -2,11 +2,11 @@
 
 用户已授权按commit-plan执行提交，未授权push或平台提交。未改写既有历史，不倒填提交时间；源码工作区已保存，13个逻辑单元沿真实测试归档整理。
 
-当前单元：6/13，`feat(fs): retain file ownership and descriptor metadata`。
+当前单元：7/13，`feat(mm): share file-backed pages across fork`。
 
-功能代码取自历史dirty归档 run.e240d2e7 / SHA256 a8bf4ca1ee25332ea4d3741229fdd62d5bdb57ff68d660893b1d91f07281ccdb；提交不倒填历史日期。
+功能代码取自历史dirty归档 run.eb8bdf32 / SHA256 c1189121b7d5a1b0a434cc4da959753e7586d54666557fb73a8ea9984982d900；提交不倒填历史日期。
 
-本次实际验证：make check (258 host tests, default RV/LA Clippy), contest RV/LA Clippy and make all；日志 logs/commit-split/validation/06.log。
+本次实际验证：make check (261 host tests, default RV/LA Clippy), contest RV/LA Clippy and make all；日志 logs/commit-split/validation/07.log。
 
 历史服务器运行证据只证明对应dirty归档；本次验证结果单列，不能冒充中间提交的官方评分。仅文档补充后不重复无关内核测试。所有阶段仍保留LA用户/PCI与已知NX XFAIL、剩余basic/LTP限制。
 
@@ -23,6 +23,7 @@
 | 4 | make check (254 host tests, default RV/LA Clippy), contest RV/LA Clippy and make all | 787a00d2f519e05b1a73d1d384395c62766f48a96ba64964e8cc5f92609bdedf |
 | 5 | make check (257 host tests, default RV/LA Clippy), contest RV/LA Clippy and make all | 6a1f35658dbf33c61f9ca7f48fa95c5da3e9c005102160e01de44c2401174382 |
 | 6 | make check (258 host tests, default RV/LA Clippy), contest RV/LA Clippy and make all | 85a38e6559a0ca7c4afd0493abfde5375b36939d046e45359bf0d01cf541d8b3 |
+| 7 | make check (261 host tests, default RV/LA Clippy), contest RV/LA Clippy and make all | 756b2f58d65b97a5d12b30e1f04be7c531ac62e59d54b7d114df61e9f63e3b1f |
 
 已提交hash（下列为当前单元之前的真实父提交）：
 
@@ -31,3 +32,4 @@
 3. `5199ba2f2357` feat(ipc): support pipes and resumable file waits
 4. `eaff7fb16df4` feat(riscv64): preserve user floating-point contexts
 5. `319a5f21183c` feat(abi): support dynamic libc process bootstrap
+6. `65403c7b3380` feat(fs): retain file ownership and descriptor metadata

@@ -1,4 +1,5 @@
-//! Inactive-space VM transactions. Data frames remain uniquely owned; page
+//! Inactive-space VM transactions. Private frames own their storage; shared
+//! file pages retain canonical inode leases. Both use the same atomic table swap; page
 //! tables are copied into a private candidate, mutated, then swapped only
 //! after every fallible step succeeded. This favors rollback clarity over
 //! fine-grained page-table journals at the current bounded scale.
@@ -9,9 +10,9 @@ pub const MMAP_BASE: usize = 0x3000_0000;
 pub const MAX_MAP_BYTES: usize = 16 * 1024 * 1024;
 const MAX_VM_PAGES: usize = 8192;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MemoryBacking {
     Anonymous,
+    FileShared(crate::fs::ramfs::SharedFilePage),
     FilePrivate { beyond_eof: bool },
 }
 
@@ -150,7 +151,7 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
         Err(UserError::NoFrames)
     }
 
-    /// Commit an eager, uniquely owned mapping, optionally replacing user
+    /// Commit eager private frames or explicit canonical shared leases, replacing user
     /// pages. Initializer receives a zeroed kernel page and a mapping-relative
     /// offset; it never receives user memory. A failed backing read/allocation
     /// leaves old roots, mappings and bytes unchanged. Metadata capacity may
@@ -161,6 +162,8 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
     /// this inactive space already invalidated, and no active-space borrow or
     /// other CPU/device reference to its user pages. Old roots/frames are
     /// reclaimed immediately only because that contract excludes stale users.
+    /// Shared backing must be allocated in the reserved identity-mapped kernel
+    /// heap. Its complete aligned page contains only file bytes, no metadata.
     pub unsafe fn map_region(
         &mut self,
         address: usize,
@@ -223,19 +226,35 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
             .try_reserve_exact(count)
             .map_err(|_| UserError::OutOfMemory)?;
         for (index, a) in (address..end).step_by(PAGE_SIZE).enumerate() {
-            let frame = self.allocate_user_frame()?;
             let mut buffer = [0u8; PAGE_SIZE];
             let backing = initialize(index * PAGE_SIZE, &mut buffer)?;
-            // SAFETY: fresh uniquely owned, initialized RAM, marker covers a
-            // full aligned page; buffer is kernel memory and cannot alias it.
-            unsafe {
-                phys::copy_to_identity(self.store.ram, frame.address(), &buffer);
-            }
+            let beyond_eof = match &backing {
+                MemoryBacking::FilePrivate { beyond_eof } => *beyond_eof,
+                MemoryBacking::FileShared(p) => p.beyond_eof(),
+                MemoryBacking::Anonymous => false,
+            };
+            let frame = match backing {
+                MemoryBacking::FileShared(p) => {
+                    if permissions.write && !p.writable {
+                        return Err(UserError::AccessDenied);
+                    }
+                    UserFrame::Shared(p)
+                }
+                _ => {
+                    let frame = self.allocate_user_frame()?;
+                    // SAFETY: new unique full aligned initialized RAM page,
+                    // separate kernel buffer; inactive-root contract holds.
+                    unsafe {
+                        phys::copy_to_identity(self.store.ram, frame.address(), &buffer);
+                    }
+                    UserFrame::Private(frame)
+                }
+            };
             fresh.push(UserPage {
                 address: a,
                 frame,
                 permissions,
-                beyond_eof: matches!(backing, MemoryBacking::FilePrivate { beyond_eof: true }),
+                beyond_eof,
             });
         }
         let (mut tables, mut store) = self.shadow_tables()?;
@@ -355,7 +374,11 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
             permissions.read = true;
         }
         for a in (address..end).step_by(PAGE_SIZE) {
-            self.verify_owned_page(self.owned_page(a).ok_or(UserError::NotMapped)?)?;
+            let page = self.owned_page(a).ok_or(UserError::NotMapped)?;
+            self.verify_owned_page(page)?;
+            if permissions.write && !page.frame.may_write() {
+                return Err(UserError::AccessDenied);
+            }
         }
         let (mut tables, mut store) = self.shadow_tables()?;
         for a in (address..end).step_by(PAGE_SIZE) {

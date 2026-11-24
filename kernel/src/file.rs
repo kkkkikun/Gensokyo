@@ -104,6 +104,7 @@ impl<'a> Files<'a> {
                 UserError::NotUser | UserError::DeviceMapping => -1,
                 UserError::NotMapped => -12,
                 UserError::BackingIo => -5,
+                UserError::AccessDenied => -13,
                 UserError::Overflow => -22,
                 UserError::OutOfRange => -22,
                 other => panic!("VM ownership/page-table invariant failed: {:?}", other),
@@ -137,12 +138,12 @@ impl<'a> Files<'a> {
         }
         let flags = a[3];
         match flags & 3 {
-            2 => {}
+            1 | 2 => {}
             0 => return Err(-22),
             _ => return Err(-95),
-        } // no fake MAP_SHARED private copy.
+        } // SHARED_VALIDATE and unknown sharing modes remain unsupported.
         let allowed =
-            2 | 0x10 | 0x20 | 0x800 | 0x1000 | 0x2000 | 0x4000 | 0x8000 | 0x20000 | 0x100000;
+            3 | 0x10 | 0x20 | 0x800 | 0x1000 | 0x2000 | 0x4000 | 0x8000 | 0x20000 | 0x100000;
         if flags & !allowed != 0 || a[1] == 0 {
             return Err(-22);
         }
@@ -162,8 +163,11 @@ impl<'a> Files<'a> {
         };
         let replace = flags & 0x10 != 0 && flags & 0x100000 == 0;
         if flags & 0x20 != 0 {
-            // SAFETY: inactive-root boundary; zeroed anonymous data has no
-            // backing or external references. The VM owns every new frame.
+            if flags & 3 == 1 {
+                return Err(-95);
+            } // No shared-anonymous backend yet.
+              // SAFETY: inactive-root boundary; zeroed anonymous data has no
+              // backing or external references. The VM owns every new frame.
             unsafe {
                 space.map_region(address, a[1], permissions, replace, |_, _| {
                     Ok(MemoryBacking::Anonymous)
@@ -185,6 +189,38 @@ impl<'a> Files<'a> {
             let node = node.clone();
             let filesystem = fs.as_deref_mut().ok_or(-19)?;
             let file_size = filesystem.metadata(&node).map_err(fs_error)?.1.size;
+            if flags & 3 == 1 {
+                let writable = description.status_flags & 3 == 2 && filesystem.writable(&node);
+                if permissions.write && !writable {
+                    return Err(-13);
+                }
+                let Node::Memory(handle) = &node else {
+                    return Err(-95);
+                };
+                let pages =
+                    handle
+                        .shared_pages(a[5] as u64, a[1], writable)
+                        .map_err(|e| match e {
+                            gensokyo::fs::ramfs::Error::NoMemory => -12,
+                            gensokyo::fs::ramfs::Error::NoSpace => -28,
+                            gensokyo::fs::ramfs::Error::Busy => -16,
+                            _ => -22,
+                        })?;
+                let mut pages = pages.into_iter();
+                // SAFETY: canonical pages own full page-aligned heap allocations;
+                // boot heap is reserved identity RAM. Family stopped users,
+                // invalidated TLBs and holds no byte borrow. Leases outlive leaves.
+                unsafe {
+                    space.map_region(address, a[1], permissions, replace, |_, _| {
+                        Ok(MemoryBacking::FileShared(
+                            pages.next().expect("shared range"),
+                        ))
+                    })
+                }
+                .map_err(error)?;
+                crate::arch::paging::flush_instructions();
+                return Ok(address as i64);
+            }
             // Read at explicit file positions: mmap never changes the shared
             // open-description offset. A closed fd cannot invalidate the
             // eager private copy; wholly beyond-EOF pages remain faulting.

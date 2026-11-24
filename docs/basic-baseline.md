@@ -1,5 +1,7 @@
 # 32项 basic 的首轮默认启动基线
 
+11/23 Codex接手收口：真实所有权/权限/fcntl与SIGPIPE修正后，run.e240d2e7的原盘两个RV组仍各25/6/1，盘摘要不变、namespace heap回收；参见stages/2026-11-23-ownership-fd.md。不是沿用旧运行断言无回归；本轮源适配夹具未重跑，未产生新的官网成绩。
+
 当前原始发布盘：run.07feaadf的RV musl/glibc各 **25通过、6失败、1用户fault**，新增pipe，原checker未改。剩余execve/getppid/mount/munmap/times/umount失败，mmap异常；源夹具本轮未重跑，旧24项不能当本轮源夹具25项。首轮pipe虽然真实传输/exit0，但cpid输出交错曾被原checker拒绝；完整修正/配额公平性和来源见[阶段记录](stages/2026-11-22-pipes.md)。不是官网得分。
 
 2026-11-22最新：增量RAM命名空间已默认启用，源夹具和固定原始发布盘RV两组均 **24通过、7失败、1用户fault**。新增chdir/close/mkdir_/openat/unlink；原盘run.1abfef03由匹配发布版本原checker逐项验证，详见[阶段记录](stages/2026-11-22-root-namespace.md)。仍失败execve/getppid/mount/munmap/pipe/times/umount，mmap异常；无本轮官网分数、LA用户或LTP结果。以下19项等按历史快照保留。
