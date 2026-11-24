@@ -1,5 +1,7 @@
 # 32项 basic 的首轮默认启动基线
 
+2026-11-22最新：增量RAM命名空间已默认启用，源夹具和固定原始发布盘RV两组均 **24通过、7失败、1用户fault**。新增chdir/close/mkdir_/openat/unlink；原盘run.1abfef03由匹配发布版本原checker逐项验证，详见[阶段记录](stages/2026-11-22-root-namespace.md)。仍失败execve/getppid/mount/munmap/pipe/times/umount，mmap异常；无本轮官网分数、LA用户或LTP结果。以下19项等按历史快照保留。
+
 2026-11-22最新：线程登记/退出清理已完成。固定pre-20250615原盘（run.33d22ddc）66程序均实际运行，两组各19通过/12失败/1fault；匹配tag原checker接受的19项现unknown0、exit0且资源平衡，不是平台得分。234宿主/双Clippy/用户与线程/进程/恢复/VM回归、源夹具19/32保持；过滤隐藏文件/空缓存离线双ELF构建run.765dfce0通过。LA官方0、LTP未执行；默认协议run.9ed8e4b2也通过（两组/空盘/无盘/双启动）；公开候选文件清单已审阅，尚未暂存或获准提交。见[线程阶段](stages/2026-11-22-thread-exit.md)。
 
 以下较早记录按其阶段快照保留，不代表当前状态。

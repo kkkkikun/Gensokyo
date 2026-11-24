@@ -1,6 +1,8 @@
 # 文档资产维护指南
 
-2026-11-24 提交整理 2/13（用户已明确授权commit，未授权push）：功能代码取自历史dirty归档 run.1abfef03 / SHA256 f51b01774c547ad58f9f52a6bc5df62bac239bfc4a4f055b5e3d0d5b4aaddab7；提交不倒填历史日期。本次实际验证：make check (249 host tests, default RV/LA Clippy), contest RV/LA Clippy and make all；日志 logs/commit-split/validation/02.log。 AI范围：原功能实际贡献按原AI/来源/阶段文档保留；本次提取、审查、验证与提交说明由Codex完成。下文dirty/未授权/旧HEAD均是功能开发当时的历史记录，不描述本次发布状态。
+2026-11-24 提交整理 3/13（用户已明确授权commit，未授权push）：功能代码取自历史dirty归档 run.28c3c370 / SHA256 b44b2b71e27b12b32aacdc2028264918c71202c83f15c7a5b6ae0180c88bc12e；提交不倒填历史日期。本次实际验证：make check (254 host tests, default RV/LA Clippy), contest RV/LA Clippy and make all；日志 logs/commit-split/validation/03.log。 AI范围：原功能实际贡献按原AI/来源/阶段文档保留；本次提取、审查、验证与提交说明由Codex完成。下文dirty/未授权/旧HEAD均是功能开发当时的历史记录，不描述本次发布状态。
+
+最新：[跨程序命名空间设计](design/root-namespace.md)、[24/32阶段证据与提交草案](stages/2026-11-22-root-namespace.md)。区分24项checker接受、58次exit0与尚无本轮官网成绩；完整失败、原始盘SHA、scope变更和最终heap回收均保留。
 
 最新用户执行：[可写文件设计](design/writable-files.md)、[阶段证据](stages/2026-11-22-writable-files.md)。记录真实RV写链、fork/旧inode、失败前缀/FD耗尽、失联cwd反例及完整回收；默认root仍只读，开发/tmp生命周期明确，不据自有探针增加官方计数。
 

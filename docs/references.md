@@ -1,6 +1,8 @@
 # 参考来源
 
-2026-11-24 提交整理 2/13（用户已明确授权commit，未授权push）：功能代码取自历史dirty归档 run.1abfef03 / SHA256 f51b01774c547ad58f9f52a6bc5df62bac239bfc4a4f055b5e3d0d5b4aaddab7；提交不倒填历史日期。本次实际验证：make check (249 host tests, default RV/LA Clippy), contest RV/LA Clippy and make all；日志 logs/commit-split/validation/02.log。 AI范围：原功能实际贡献按原AI/来源/阶段文档保留；本次提取、审查、验证与提交说明由Codex完成。下文dirty/未授权/旧HEAD均是功能开发当时的历史记录，不描述本次发布状态。
+2026-11-24 提交整理 3/13（用户已明确授权commit，未授权push）：功能代码取自历史dirty归档 run.28c3c370 / SHA256 b44b2b71e27b12b32aacdc2028264918c71202c83f15c7a5b6ae0180c88bc12e；提交不倒填历史日期。本次实际验证：make check (254 host tests, default RV/LA Clippy), contest RV/LA Clippy and make all；日志 logs/commit-split/validation/03.log。 AI范围：原功能实际贡献按原AI/来源/阶段文档保留；本次提取、审查、验证与提交说明由Codex完成。下文dirty/未授权/旧HEAD均是功能开发当时的历史记录，不描述本次发布状态。
+
+新增增量命名空间 `kernel/src/fs/overlay.rs` 与跨组用户探针由Codex在现有有界RamFs/Node接口上实现，没有复制Linux OverlayFS或其他内核实现；RAM文件字节行为的原ArceOS来源/许可继续适用，不能将增量层独立设计等同于全部文件系统独立原创。架构差异与未引入copy-up/whiteout边界见design/root-namespace.md。
 
 可写syscall的号码与open标志直接核对Linux v6.12 [asm-generic/unistd.h](https://github.com/torvalds/linux/blob/v6.12/include/uapi/asm-generic/unistd.h)（SHA256 aec51e459e2b113bcf8e16c99be09d5384fe3f4fa4a16100dfe0e71dbc0e172a）及[fcntl.h](https://github.com/torvalds/linux/blob/v6.12/include/uapi/asm-generic/fcntl.h)（0908276bc4c3da9314d4986bd07c19f9ce8f403f602d40a8be0599249db95515）；原文留在忽略logs目录，未复制Linux实现。可写frontend/自有用户probe与原RAMFS来源区分，有限语义见design/writable-files.md。
 

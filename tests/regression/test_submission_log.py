@@ -8,6 +8,21 @@ spec.loader.exec_module(module)
 
 
 class ExternalTranscriptTests(unittest.TestCase):
+    def test_retained_heap_requires_complete_namespace_audit(self):
+        active = 'Gensokyo: root namespace active: additive RAM, lower files readonly\n'
+        case = ('Gensokyo: disk suite begin: /musl/basic/write\n'
+                'Gensokyo: disk suite result: /musl/basic/write: exited=0\n'
+                'Gensokyo: disk suite accounting: frames=1->1 live=0 heap=x->y\n')
+        audit = 'Gensokyo: root namespace released: heap=base->base balanced=true\n'
+        complete = module.inspect(active + case + audit)
+        self.assertTrue(complete['namespace_heap_verified'])
+        self.assertTrue(complete['cases'][0]['balanced_resources'])
+        self.assertEqual(complete['cases'][0]['heap_scope'], 'namespace')
+        truncated = module.inspect(active + case)
+        self.assertFalse(truncated['namespace_heap_verified'])
+        self.assertFalse(truncated['cases'][0]['balanced_resources'])
+        self.assertIsNotNone(truncated['namespace_heap_error'])
+
     def test_boot_only_is_not_a_test_attempt(self):
         data = module.inspect('qemu-system-loongarch64 -smp 1\nGensokyo: boot plan not run: no user path\nGensokyo: boot ok\nGensokyo: shutdown\n')
         self.assertEqual(data['cases'], [])

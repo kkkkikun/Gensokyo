@@ -18,6 +18,13 @@ pub enum Target {
     Input,
     Output,
     Node { node: Node, path: Vec<u8> },
+    Pipe(gensokyo::pipe::Endpoint),
+}
+
+pub enum FileOutcome {
+    Return(i64),
+    Wait,
+    Signal(u8),
 }
 
 pub struct Files<'a> {
@@ -346,9 +353,179 @@ impl<'a> Files<'a> {
         fs: &mut Option<&mut dyn FileSystem>,
         space: &mut UserAddressSpace<'_, '_>,
         request: crate::syscall::FileRequest,
-    ) -> i64 {
-        self.dispatch_inner(pool, fs, space, request)
-            .unwrap_or_else(|error| error)
+    ) -> FileOutcome {
+        if request.number == 59 {
+            return FileOutcome::Return(
+                self.create_pipe(pool, space, request.args)
+                    .unwrap_or_else(|e| e),
+            );
+        }
+        if let Some(outcome) = self.pipe_io(space, request) {
+            return outcome;
+        }
+        FileOutcome::Return(
+            self.dispatch_inner(pool, fs, space, request)
+                .unwrap_or_else(|error| error),
+        )
+    }
+
+    fn create_pipe(
+        &mut self,
+        pool: &'a fd::OpenFiles<Target>,
+        space: &UserAddressSpace<'_, '_>,
+        a: [usize; 4],
+    ) -> Result<i64, i64> {
+        let flags = a[1] as u32;
+        if flags & !(0x800 | 0x80000) != 0 {
+            return Err(-22);
+        }
+        space.check_writable(a[0], 8).map_err(|_| -14)?;
+        self.table
+            .check_open_capacity_n(pool, 2)
+            .map_err(fd_error)?;
+        let (read, write) = gensokyo::pipe::pair().map_err(|e| match e {
+            gensokyo::pipe::Error::Exhausted => -23,
+            _ => -12,
+        })?;
+        let ids = self
+            .table
+            .open_pair(
+                pool,
+                [Target::Pipe(read), Target::Pipe(write)],
+                [flags & 0x800, (flags & 0x800) | 1],
+                flags & 0x80000 != 0,
+            )
+            .map_err(fd_error)?;
+        let mut bytes = [0; 8];
+        bytes[..4].copy_from_slice(&(ids[0] as i32).to_le_bytes());
+        bytes[4..].copy_from_slice(&(ids[1] as i32).to_le_bytes());
+        if space.copy_to_user(a[0], &bytes).is_err() {
+            self.table.close(ids[1]).expect("pipe copy rollback writer");
+            self.table.close(ids[0]).expect("pipe copy rollback reader");
+            return Err(-14);
+        }
+        Ok(0)
+    }
+
+    fn pipe_io(
+        &self,
+        space: &UserAddressSpace<'_, '_>,
+        request: crate::syscall::FileRequest,
+    ) -> Option<FileOutcome> {
+        use gensokyo::pipe::{Error, CAPACITY, PIPE_BUF};
+        let a = request.args;
+        if !matches!(request.number, 63 | 64 | 66) {
+            return None;
+        }
+        let description = self.table.description(a[0] as u32 as i32 as usize).ok()?;
+        let Target::Pipe(pipe) = &description.object else {
+            return None;
+        };
+        let result = (|| -> Result<usize, i64> {
+            if request.number == 63 {
+                if !pipe.is_reader() {
+                    return Err(-9);
+                }
+                if a[2] > isize::MAX as usize {
+                    return Err(-22);
+                }
+                let mut buffer = [0; CAPACITY];
+                let count = pipe.peek(&mut buffer[..a[2].min(CAPACITY)]).map_err(|e| {
+                    if e == Error::WouldBlock {
+                        -11
+                    } else {
+                        -9
+                    }
+                })?;
+                if count == 0 {
+                    return Ok(0);
+                }
+                space
+                    .copy_to_user(a[1], &buffer[..count])
+                    .map_err(|_| -14)?;
+                pipe.discard(count)
+                    .expect("inactive-root read cannot race pipe");
+                return Ok(count);
+            }
+            if pipe.is_reader() {
+                return Err(-9);
+            }
+            let vector = request.number == 66;
+            let count = if vector { a[2] } else { 1 };
+            if vector && count > 1024 {
+                return Err(-22);
+            }
+            if count == 0 {
+                return Ok(0);
+            }
+            let mut total = if vector { 0usize } else { a[2] };
+            if vector {
+                space.check_readable(a[1], count * 16).map_err(|_| -14)?;
+                for i in 0..count {
+                    let mut record = [0; 16];
+                    space
+                        .copy_from_user(a[1] + i * 16, &mut record)
+                        .map_err(|_| -14)?;
+                    let length = u64::from_le_bytes(record[8..].try_into().unwrap()) as usize;
+                    total = total.checked_add(length).ok_or(-22)?;
+                }
+            }
+            if total > isize::MAX as usize {
+                return Err(-22);
+            }
+            if total == 0 {
+                return Ok(0);
+            }
+            if !pipe.has_readers() {
+                return Err(-32);
+            }
+            let mut buffer = [0; CAPACITY];
+            let mut used = 0;
+            for i in 0..count {
+                if used == CAPACITY {
+                    break;
+                }
+                let (address, length) = if vector {
+                    let mut record = [0; 16];
+                    space
+                        .copy_from_user(a[1] + i * 16, &mut record)
+                        .map_err(|_| -14)?;
+                    (
+                        u64::from_le_bytes(record[..8].try_into().unwrap()) as usize,
+                        u64::from_le_bytes(record[8..].try_into().unwrap()) as usize,
+                    )
+                } else {
+                    (a[1], a[2])
+                };
+                let want = length.min(CAPACITY - used);
+                if want == 0 {
+                    continue;
+                }
+                if space
+                    .copy_from_user(address, &mut buffer[used..used + want])
+                    .is_err()
+                {
+                    if used == 0 {
+                        return Err(-14);
+                    } else {
+                        break;
+                    }
+                }
+                used += want;
+            }
+            pipe.write(&buffer[..used], total <= PIPE_BUF)
+                .map_err(|e| match e {
+                    Error::WouldBlock => -11,
+                    Error::BrokenPipe => -32,
+                    _ => -9,
+                })
+        })();
+        Some(match result {
+            Ok(count) => FileOutcome::Return(count as i64),
+            Err(-11) if description.status_flags & 0x800 == 0 => FileOutcome::Wait,
+            Err(-32) => FileOutcome::Signal(13),
+            Err(error) => FileOutcome::Return(error),
+        })
     }
 
     /// User buffers are copied into bounded kernel storage before each write.
@@ -565,6 +742,16 @@ impl<'a> Files<'a> {
                         Metadata {
                             inode: 1,
                             mode: 0o020666,
+                            links: 1,
+                            block_size: 4096,
+                            ..Metadata::default()
+                        },
+                    ),
+                    Target::Pipe(pipe) => (
+                        0,
+                        Metadata {
+                            inode: pipe.inode(),
+                            mode: 0o010600,
                             links: 1,
                             block_size: 4096,
                             ..Metadata::default()
@@ -836,6 +1023,7 @@ impl<'a> Files<'a> {
             64 | 66 => {
                 let description = self.table.description(descriptor).map_err(fd_error)?;
                 match &description.object {
+                    Target::Pipe(_) => unreachable!("pipe IO is intercepted before file dispatch"),
                     Target::Input => Err(-9),
                     Target::Node { .. } => {
                         if description.status_flags & 3 == 0 {

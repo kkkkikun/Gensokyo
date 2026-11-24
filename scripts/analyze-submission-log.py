@@ -13,9 +13,20 @@ import re
 import subprocess
 import sys
 import uuid
+try:
+    from resource_accounting import namespace_heap_verified
+except ModuleNotFoundError:  # Also permit import as a module from project root.
+    from scripts.resource_accounting import namespace_heap_verified
 
 
 def inspect(text):
+    namespace = "Gensokyo: root namespace active:" in text
+    namespace_error = None
+    try:
+        namespace_ok = namespace_heap_verified(text)
+    except AssertionError as error:
+        namespace_ok = False
+        namespace_error = str(error)
     starts = list(re.finditer(r'^Gensokyo: disk suite begin: (.+)$', text, re.M))
     rows = []
     for i, start in enumerate(starts):
@@ -23,7 +34,7 @@ def inspect(text):
         terminal = re.findall(r'^Gensokyo: disk suite result: ' + re.escape(start[1]) + r': (.+)$', payload, re.M)
         unknown = re.findall(r'unsupported syscalls count=(\d+) first=(\d+) last=(\d+)', payload)
         account = re.findall(r'frames=(\d+)->(\d+) live=(\d+) heap=(.+)->(.+)$', payload, re.M)
-        balanced = len(account) == 1 and account[0][0] == account[0][1] and account[0][2] == '0' and account[0][3] == account[0][4]
+        balanced = len(account) == 1 and account[0][0] == account[0][1] and account[0][2] == '0' and (namespace_ok if namespace else account[0][3] == account[0][4])
         state = 'incomplete'
         if len(terminal) == 1:
             value = terminal[0]
@@ -31,12 +42,13 @@ def inspect(text):
                      else 'timed_out' if value.startswith('timed-out') else 'rejected' if value.startswith('rejected=') else 'failed_exit')
         rows.append({'path': start[1], 'observation': state, 'kernel_results': terminal,
                      'unsupported_calls': [list(map(int, x)) for x in unknown],
-                     'balanced_resources': balanced, 'payload': payload})
+                     'balanced_resources': balanced, 'heap_scope': 'namespace' if namespace else 'program', 'payload': payload})
     groups = re.findall(r'^#### OS COMP TEST GROUP START (.+) ####$', text, re.M)
     protocol = all(text.count(f'#### OS COMP TEST GROUP START {g} ####') == 1 and
                    text.count(f'#### OS COMP TEST GROUP END {g} ####') == 1 and
                    text.index(f'#### OS COMP TEST GROUP START {g} ####') < text.index(f'#### OS COMP TEST GROUP END {g} ####') for g in groups)
     return {'reported_qemu_command': text.splitlines()[0] if text else None,
+            'namespace_heap_verified': namespace_ok, 'namespace_heap_error': namespace_error,
             'groups': groups, 'group_boundaries_complete': protocol,
             'kernel_boot_complete': 'Gensokyo: boot ok' in text and 'Gensokyo: shutdown' in text,
             'kernel_fatal': 'Gensokyo: PANIC:' in text or 'Gensokyo: TRAP ' in text,

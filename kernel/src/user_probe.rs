@@ -809,6 +809,13 @@ fn report(line: &mut ReportLine, report: &Report, outcome: &UserEnd) {
         }
     }
     match outcome {
+        #[cfg(all(
+            target_arch = "riscv64",
+            any(feature = "user-elf", feature = "disk-elf")
+        ))]
+        UserEnd::Signaled(signal) => {
+            let _ = write!(line, "outcome=signaled signal={signal} exit-code=- fault-cause=- fault-address=- fault-pc=- ");
+        }
         #[cfg(feature = "disk-suite")]
         UserEnd::TimedOut { .. } => {
             let _ = write!(

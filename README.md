@@ -1,6 +1,8 @@
 # Gensokyo
 
-本轮（2026-11-22，未提交）：[可写用户文件链](docs/design/writable-files.md)已通过真实RV程序，覆盖创建/读写/截断/删除、fork共享、open-unlink和错误回滚；246宿主、双架构Clippy/构建、FD/metadata/VM回归通过。开发feature `contest,writable-tmp` 每程序族持有/tmp，默认比赛配置仍只读；最新基础源夹具仍19通过/12失败/1fault，无新增官方分数。下一步是跨程序持有的通用可写命名空间；[阶段证据](docs/stages/2026-11-22-writable-files.md)保留快照与限制。
+最新（2026-11-22，未提交）：默认比赛配置已使用[跨程序增量RAM命名空间](docs/design/root-namespace.md)，原盘保持只读。固定官方原始盘的RV musl/glibc两组各 **24通过、7失败、1用户fault**，匹配原checker，比上一版本各增加5项；源夹具同为24/32。249宿主、默认双Clippy/构建、跨组持有和FD/metadata/VM回归通过，最终namespace堆完整回收。没有新增官网分数，LA用户/LTP仍未运行；[快照与限制](docs/stages/2026-11-22-root-namespace.md)保留全部失败。
+
+上一轮（2026-11-22，未提交）：[可写用户文件链](docs/design/writable-files.md)通过真实RV程序，开发feature `contest,writable-tmp` 每程序族持有/tmp，当时默认仍只读、基础源夹具19/12/1；该阶段历史由上方最新命名空间阶段推进，不冒充新增官网分数。
 
 开发进展（2026-11-22，未提交）：首轮[官网日志审查](docs/stages/2026-11-22-first-platform.md)确认1GiB/smp1、RV两组已执行、LA用户路径0。ArceOS组件原包保留，现已完成[有界RAMFS与统一VFS节点](docs/design/bounded-ramfs.md)：246默认/248组件宿主、双架构真实配额/挂载/open-unlink/堆失败回收探针通过，相关旧回归保持19/12/1。尚未接用户可写syscall，不能记新增官方通过；[快照证据](docs/stages/2026-11-22-bounded-vfs.md)与[移植计划](docs/porting-plan.md)说明边界。
 
@@ -12,7 +14,7 @@
 
 用于操作系统比赛与学习的 Rust 内核。默认 make all 生成 RISC-V 与 LoongArch 内核；RV可从固定比赛ext4盘串行运行有限的真实Linux ABI程序，LA目前限内核构建与启动。
 
-当前支持单核启动、内存发现、物理页分配/回收、分页、固定堆和异常诊断。RV支持受限用户态、静态ELF/PIE与真实解释器/有限auxv、独立地址空间fork/clone、协作调度、exit/wait、真实身份、uname、有界brk、gettimeofday/nanosleep，及FD/默认只读文件、开发配置可写RAM文件、真实stat/目录、私有匿名/文件mmap、munmap/mprotect事务和受信启动熵派生的AT_RANDOM。固定pre-2025 basic **静态构建适配源夹具：RV 19通过、12失败、1用户fault，LA 0/32**。尚无共享/COW/按需VM、默认root可写、exec/pipe、完整共享线程/futex、抢占调度或LA用户态；nanosleep仍轮询占CPU，ext4有界且元数据CRC未校验。LTP/平台得分未验证，总目标继续。
+当前支持单核启动、内存发现、物理页分配/回收、分页、固定堆和异常诊断。RV支持受限用户态、静态ELF/PIE与真实解释器/有限auxv、独立地址空间fork/clone、协作调度、exit/wait、真实身份、uname、有界brk、gettimeofday/nanosleep，及FD/原盘只读文件、跨程序新增RAM文件与目录、真实stat/目录、私有匿名/文件mmap、munmap/mprotect事务和受信启动熵派生的AT_RANDOM。固定源夹具与原始发布盘RV每组均24通过/7失败/1用户fault，LA用户0。尚无共享/COW/按需VM、原文件复制写入/磁盘写回、exec/pipe、完整共享线程/futex、抢占调度或LA用户态；nanosleep仍轮询占CPU，ext4有界且元数据CRC未校验。LTP/本轮官网分数未验证，总目标继续。
 
 **原盘有限子集已经实跑通过**：未改写的pre-20250615盘66个程序（含辅助）有50 exit0/14失败退出/2fault。匹配release tag的原checker两组各19/32通过，通过项同时满足exit0、unknown0、资源平衡；其余12失败/1fault明确保留。未提交平台，不能据此报告得分。见[原盘证据](docs/platform-image-audit.md)与[候选验收](docs/submission-readiness.md)。
 

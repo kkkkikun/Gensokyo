@@ -25,6 +25,7 @@ struct Wait {
 enum State {
     Ready,
     Waiting(Wait),
+    FileWaiting(crate::syscall::FileRequest),
     Zombie(i32),
 }
 
@@ -55,6 +56,7 @@ pub struct FamilyResult {
     pub refused_breaks: usize,
     pub children: usize,
     pub reaped: usize,
+    pub file_blocks: usize,
 }
 
 struct Family<'pool, 'storage, 'table, 'files> {
@@ -66,6 +68,7 @@ struct Family<'pool, 'storage, 'table, 'files> {
     refused_breaks: usize,
     children: usize,
     reaped: usize,
+    file_blocks: usize,
 }
 
 impl Drop for Family<'_, '_, '_, '_> {
@@ -91,7 +94,7 @@ fn user_identity_clear() {
     gensokyo::task::current::clear();
 }
 
-impl Family<'_, '_, '_, '_> {
+impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
     fn result(&self, end: UserEnd) -> FamilyResult {
         // Remaining tasks are synchronously reclaimed by Drop before this
         // result reaches the loader, including budget-aborted descendants.
@@ -110,6 +113,7 @@ impl Family<'_, '_, '_, '_> {
             refused_breaks: refused,
             children: self.children,
             reaped: self.reaped.saturating_add(pending),
+            file_blocks: self.file_blocks,
         }
     }
     fn reap(&mut self, index: usize) {
@@ -117,6 +121,46 @@ impl Family<'_, '_, '_, '_> {
         assert!(matches!(task.state, State::Zombie(_)) && task.space.is_none());
         self.table.exit(task.pid).expect("reserved zombie identity");
         self.reaped += 1;
+    }
+
+    fn service_file(
+        &mut self,
+        index: usize,
+        pool: &'files gensokyo::fd::OpenFiles<crate::file::Target>,
+        filesystem: &mut Option<&mut dyn crate::file::FileSystem>,
+        request: crate::syscall::FileRequest,
+        context: Option<UserContext>,
+    ) {
+        let outcome = {
+            let task = self.slots[index].as_mut().expect("live file caller");
+            if let Some(context) = context {
+                task.context = Some(context);
+            }
+            task.files.as_mut().expect("live file state").dispatch(
+                pool,
+                filesystem,
+                task.space.as_mut().expect("live space"),
+                request,
+            )
+        };
+        match outcome {
+            crate::file::FileOutcome::Return(value) => {
+                let task = self.slots[index].as_mut().unwrap();
+                task.context
+                    .as_mut()
+                    .expect("saved file continuation")
+                    .registers[10] = value as usize;
+                task.state = State::Ready;
+            }
+            crate::file::FileOutcome::Wait => {
+                let task = self.slots[index].as_mut().unwrap();
+                if !matches!(task.state, State::FileWaiting(_)) {
+                    self.file_blocks = self.file_blocks.saturating_add(1);
+                }
+                task.state = State::FileWaiting(request);
+            }
+            crate::file::FileOutcome::Signal(signal) => self.stop(index, UserEnd::Signaled(signal)),
+        }
     }
 
     fn reap_orphans(&mut self) {
@@ -301,6 +345,7 @@ impl Family<'_, '_, '_, '_> {
 fn wait_status(end: UserEnd) -> i32 {
     match end {
         UserEnd::Exited(code) => ((code as u32 & 0xff) << 8) as i32,
+        UserEnd::Signaled(signal) => i32::from(signal),
         UserEnd::Faulted(fault) => match fault.cause {
             2 => 4,
             3 => 5,
@@ -352,6 +397,7 @@ pub fn run<'pool, 'storage>(
         refused_breaks: 0,
         children: 0,
         reaped: 0,
+        file_blocks: 0,
     };
     family
         .slots
@@ -368,6 +414,11 @@ pub fn run<'pool, 'storage>(
         thread: gensokyo::task::thread::ThreadState::new(),
     });
     let mut cursor = 0usize;
+    // A syscall event is an ownership boundary, not necessarily a voluntary
+    // scheduling point. Bound consecutive completed calls to avoid both
+    // excessive interleaving/context switches and syscall-loop starvation.
+    const CALL_QUANTUM: usize = 16;
+    let mut completed_calls = 0usize;
     loop {
         #[cfg(feature = "disk-suite")]
         if let Some(end) = crate::arch::watchdog::expired() {
@@ -377,6 +428,21 @@ pub fn run<'pool, 'storage>(
         }
         family.wake_waiters();
         family.reap_orphans();
+        // No user references or FD-pool borrows survive a failed attempt.
+        // Retry owned requests on the kernel root; never reexecute ecall or
+        // advance its already-saved sepc a second time. Private mm means each
+        // blocked caller's iovec table stays frozen while other tasks run.
+        for index in 0..family.slots.len() {
+            let request = family.slots[index]
+                .as_ref()
+                .and_then(|task| match task.state {
+                    State::FileWaiting(request) => Some(request),
+                    _ => None,
+                });
+            if let Some(request) = request {
+                family.service_file(index, &open_files, &mut filesystem, request, None);
+            }
+        }
         if family.slots.iter().all(Option::is_none) {
             break;
         }
@@ -386,8 +452,14 @@ pub fn run<'pool, 'storage>(
                 family.slots[index]
                     .as_ref()
                     .is_some_and(|task| matches!(task.state, State::Ready))
-            })
-            .expect("acyclic child waits must have a runnable task or reapable zombie");
+            });
+        let Some(index) = index else {
+            // A pipe can legitimately have every task waiting. S-mode IRQs
+            // stay disabled: poll the existing absolute family deadline at
+            // the loop head rather than panic, fake EOF or return EAGAIN.
+            core::hint::spin_loop();
+            continue;
+        };
         cursor = (index + 1) % family.slots.len();
         let (space_pointer, context, pid) = {
             let task = family.slots[index].as_mut().expect("ready task");
@@ -513,19 +585,8 @@ pub fn run<'pool, 'storage>(
                 context.registers[10] = value as usize;
                 task.context = Some(context);
             }
-            UserEvent::File {
-                mut context,
-                request,
-            } => {
-                let task = family.slots[index].as_mut().expect("file caller");
-                let value = task.files.as_mut().expect("live file state").dispatch(
-                    &open_files,
-                    &mut filesystem,
-                    task.space.as_mut().expect("live space"),
-                    request,
-                );
-                context.registers[10] = value as usize;
-                task.context = Some(context);
+            UserEvent::File { context, request } => {
+                family.service_file(index, &open_files, &mut filesystem, request, Some(context));
             }
             UserEvent::Stopped(end) => {
                 #[cfg(feature = "disk-suite")]
@@ -555,6 +616,22 @@ pub fn run<'pool, 'storage>(
                     nohang,
                 });
             }
+        }
+        if matches!(
+            event,
+            UserEvent::File { .. } | UserEvent::Thread { .. } | UserEvent::Memory { .. }
+        ) && family.slots[index]
+            .as_ref()
+            .is_some_and(|task| matches!(task.state, State::Ready))
+        {
+            completed_calls += 1;
+            if completed_calls < CALL_QUANTUM {
+                cursor = index;
+            } else {
+                completed_calls = 0;
+            }
+        } else {
+            completed_calls = 0;
         }
     }
     let result = family.result(family.root_end.expect("family root ended"));

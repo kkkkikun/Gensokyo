@@ -1,5 +1,7 @@
 # 内核分阶段设计
 
+最新默认配置：[跨程序增量命名空间](design/root-namespace.md)、[原始盘24/32验收](stages/2026-11-22-root-namespace.md)。原盘不改，新增RAM文件跨程序/组保留，目录身份/别名保持；每程序检查页/任务，heap在namespace Drop后完整检查，不伪称每程序heap相等。下方可写/tmp等“当前”表述属于此前阶段。
+
 当前用户链：[可写文件 syscall](design/writable-files.md)、[验收快照](stages/2026-11-22-writable-files.md)。真实RV程序已使用创建/写入/截断/删除、fork共享挂载与open-unlink；显式开发feature每程序族持有/tmp，默认比赛仍只读，不把临时策略冒充跨程序持久或root可写。
 
 当前新增工作：[有界 RAMFS 与统一 VFS 节点](design/bounded-ramfs.md)、[阶段证据](stages/2026-11-22-bounded-vfs.md)。完成稳定元数据、可失败分配、配额与 open-unlink 生命周期、显式挂载路由及 FD 节点重构；默认用户路径仍只读。原包不改的[移植基线](design/ported-ramfs.md)保留为前一阶段；后续仍需可写 syscall、用户探针与跨程序挂载持有量统计。

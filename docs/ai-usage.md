@@ -1,6 +1,10 @@
 # AI 使用记录
 
-2026-11-24 提交整理 2/13（用户已明确授权commit，未授权push）：功能代码取自历史dirty归档 run.1abfef03 / SHA256 f51b01774c547ad58f9f52a6bc5df62bac239bfc4a4f055b5e3d0d5b4aaddab7；提交不倒填历史日期。本次实际验证：make check (249 host tests, default RV/LA Clippy), contest RV/LA Clippy and make all；日志 logs/commit-split/validation/02.log。 AI范围：原功能实际贡献按原AI/来源/阶段文档保留；本次提取、审查、验证与提交说明由Codex完成。下文dirty/未授权/旧HEAD均是功能开发当时的历史记录，不描述本次发布状态。
+2026-11-24 提交整理 3/13（用户已明确授权commit，未授权push）：功能代码取自历史dirty归档 run.28c3c370 / SHA256 b44b2b71e27b12b32aacdc2028264918c71202c83f15c7a5b6ae0180c88bc12e；提交不倒填历史日期。本次实际验证：make check (254 host tests, default RV/LA Clippy), contest RV/LA Clippy and make all；日志 logs/commit-split/validation/03.log。 AI范围：原功能实际贡献按原AI/来源/阶段文档保留；本次提取、审查、验证与提交说明由Codex完成。下文dirty/未授权/旧HEAD均是功能开发当时的历史记录，不描述本次发布状态。
+
+## 2026-11-22：跨程序命名空间和默认24/32
+
+Codex实现按lower dev/inode身份索引的增量RAM层、跨程序/组owner借用与默认策略，主动保留原文件只读边界，未移植完整内核/OverlayFS或伪造copy-up。审查别名、cwd/FD身份、open-unlink、quota/cache失败与namespace释放，编写真正跨组用户程序和分层资源检查/坏audit反例。直接核对服务器源归档、完整串口、原盘/产物SHA和匹配原checker，每组24/7/1而非58次exit0计分。文档、来源与Conventional草案由Codex撰写；未声称开发者独立掌握，无本阶段暂存/提交/推送。导出日志分析器随后补namespace-scope兼容，WSL24项脚本契约通过，未借旧内核测试声称新运行。
 
 ## 2026-11-22：可写用户文件阶段
 

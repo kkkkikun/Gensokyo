@@ -17,6 +17,7 @@ pub mod elf;
 pub mod fd;
 pub mod fs;
 pub mod mm;
+pub mod pipe;
 pub mod random;
 pub mod task;
 pub mod time;

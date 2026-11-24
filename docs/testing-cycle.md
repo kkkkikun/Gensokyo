@@ -1,5 +1,7 @@
 # 分层构建、测试与修复循环
 
+跨程序FS循环：persistent-check/root-accept验证跨组程序身份与字节、namespace Drop的完整heap平衡；root-accept再加FD/metadata/VM门。默认heap不再按每程序相等判定，报告先确认唯一且完整的最终namespace audit，再标注heap_scope；缺失/颠倒/不平衡的audit拒绝放宽。23项Linux契约与249宿主、原始盘每组24/32见root-namespace阶段；后续导出日志兼容的增量脚本测试另在WSL通过24契约，未因此重复跑无关内核门。日常先单失败/相关机制，原始盘只在此类里程碑重跑。
+
 可写文件循环：`writable-probe` 只跑显式开发配置的真实RV用户探针并恢复默认产物；`writable-check` 加246宿主/双Clippy、FD/metadata/VM相关回归和默认双构建。文件边界修正先重跑probe，影响cwd/共享描述符时扩大到相关机制。默认basic在阶段收口单跑一次，19/12/1非零如实保留，不每次全量LTP。具体快照见stages/2026-11-22-writable-files.md。
 
 组件移植循环：ramfs-check运行默认/组件宿主、双Clippy、两架构真实操作与heap回收、默认构建（最新246/248，逐快照见bounded-vfs阶段记录）；ramfs-delivery用过滤源码和空target重复组件host/双运行及21项Linux契约，不跑无关全LTP。VFS/FD边界重构的vfs-check包含FD/metadata/VM/解释器及静态basic基线；已知19/12/1会返回非零，须读逐项结果。小范围挂载修正只重跑相关组件门，不重复全套。官网用户导出日志由analyze-submission-log.py单独摘要，源hash/未知字段保留，参照checker不是平台分数。

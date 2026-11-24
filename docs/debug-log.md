@@ -1,5 +1,9 @@
 # 验证与调试记录
 
+## 2026-11-22：持有数据与逐程序heap判断
+
+可写FS跨程序保留后，逐程序heap相等不再是正确不变量。没有删除资源验收或把差额一概标作FS：保留每程序frames/live与原始HeapStats，额外记录语义节点/文件容量/shadow数量，最终Drop完整namespace后对比创建前的全HeapStats。跨musl→glibc用户探针特意保留文件和打开FD，核验字节/dev/inode、旧inode与最终回收；异常audit反例拒绝递延。默认原盘run.1abfef03各组24/7/1，原盘SHA不变。mmap的file len已为27而仍fault，结合-95地址与当前拒绝MAP_SHARED分支定位后续缺口，不再把所有mmap失败归因于文件创建；不伪造共享映射成功。见root-namespace设计与阶段。
+
 ## 2026-11-22：可写 syscall 后的目录句柄身份
 
 首轮run.c3548b2a真实可写用户探针和FD/metadata/VM门通过后，源审发现旧只读路径模型的语义缺口：删除目录再重建同名目录，旧dirfd/cwd的路径字符串会指向新inode。不是发现崩溃后才确认，也没有把首轮成功当完整支持。修复为保留Node并在相对路径/getcwd边界核对(dev,inode)，失联ENOENT；显式不支持完整detached-dentry遍历。run.bbd39def加入删除/重建/旧句柄不得创建新文件反例并复跑相关门通过。EMFILE在create/TRUNC前预检，真实探针核对名字未创建和原长度未变；writev后向量EFAULT保留已写前缀。证据见writable-files阶段。

@@ -43,7 +43,10 @@ const PAGE_SIZE: u64 = 4096;
 /// of a program can hand more bytes to the loader than it accepts.
 pub const MAX_PROGRAM_BYTES: usize = 1024 * 1024;
 /// Largest number of user pages a program may map, including the stack.
-const MAX_USER_PAGES: usize = 64;
+// Initial resident image+interpreter+stack budget, separate from the checked
+// user VA window and later mmap/brk limits. Real release LTP images need up
+// to 237 load pages plus the 16-page stack; retain a bounded 1MiB startup cap.
+const MAX_USER_PAGES: usize = 256;
 // Deterministic placement inside the restricted user window, not ASLR.
 const MAIN_PIE_BIAS: u64 = 0x0100_0000;
 const INTERPRETER_BIAS: u64 = 0x2000_0000;
@@ -449,6 +452,10 @@ pub fn run_bytes(
         "Gensokyo: user elf: process family children={} reaped={}",
         family.children,
         family.reaped
+    );
+    crate::println!(
+        "Gensokyo: user elf: blocked pipe calls: {}",
+        family.file_blocks
     );
     crate::println!(
         "Gensokyo: user elf: live processes after the run: {}",

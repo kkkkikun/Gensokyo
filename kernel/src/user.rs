@@ -14,6 +14,12 @@ use gensokyo::mm::PhysAddr;
 pub enum UserEnd {
     /// The program called `exit` with this code.
     Exited(i32),
+    /// Default terminating signal; no handler or shared signal state implied.
+    #[cfg(all(
+        target_arch = "riscv64",
+        any(feature = "user-elf", feature = "disk-elf")
+    ))]
+    Signaled(u8),
     /// The program took a fault.
     Faulted(UserFault),
     /// The wall-clock run budget expired. This is not an exit or assertion.

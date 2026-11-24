@@ -1,0 +1,190 @@
+//! Bounded anonymous byte pipes, owned by the shared open-description pool.
+//!
+//! Each endpoint is deliberately not Clone: dup/fork share the existing open
+//! description, so its final Drop changes peer liveness exactly once. No user
+//! reference or waiter lives in this object. The process family owns blocked
+//! continuations. Rc/Cell/RefCell require the existing sole-hart SIE=0 boundary.
+
+use alloc::rc::Rc;
+use core::{
+    cell::{Cell, RefCell},
+    sync::atomic::{AtomicUsize, Ordering},
+};
+
+pub const CAPACITY: usize = 4096;
+pub const PIPE_BUF: usize = 4096;
+static NEXT_INODE: AtomicUsize = AtomicUsize::new(2); // dev0/inode1 is console.
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error {
+    NoMemory,
+    Exhausted,
+    BadEnd,
+    WouldBlock,
+    BrokenPipe,
+    Invalid,
+}
+struct Ring {
+    bytes: [u8; CAPACITY],
+    head: usize,
+    length: usize,
+}
+struct Shared {
+    ring: RefCell<Ring>,
+    readers: Cell<usize>,
+    writers: Cell<usize>,
+    inode: u64,
+}
+pub struct Endpoint {
+    shared: Rc<Shared>,
+    reader: bool,
+}
+impl Drop for Endpoint {
+    fn drop(&mut self) {
+        let peers = if self.reader {
+            &self.shared.readers
+        } else {
+            &self.shared.writers
+        };
+        peers.set(peers.get().checked_sub(1).expect("owned pipe endpoint"));
+    }
+}
+
+pub fn pair() -> Result<(Endpoint, Endpoint), Error> {
+    let inode = NEXT_INODE
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+        .map_err(|_| Error::Exhausted)?;
+    let shared = Rc::try_new(Shared {
+        ring: RefCell::new(Ring {
+            bytes: [0; CAPACITY],
+            head: 0,
+            length: 0,
+        }),
+        readers: Cell::new(1),
+        writers: Cell::new(1),
+        inode: inode as u64,
+    })
+    .map_err(|_| Error::NoMemory)?;
+    Ok((
+        Endpoint {
+            shared: shared.clone(),
+            reader: true,
+        },
+        Endpoint {
+            shared,
+            reader: false,
+        },
+    ))
+}
+
+impl Endpoint {
+    pub fn inode(&self) -> u64 {
+        self.shared.inode
+    }
+    pub fn is_reader(&self) -> bool {
+        self.reader
+    }
+    /// Peek never consumes bytes. Publish to the inactive user's checked
+    /// buffer before discard; do not schedule or change the pipe in between.
+    pub fn peek(&self, out: &mut [u8]) -> Result<usize, Error> {
+        if !self.reader {
+            return Err(Error::BadEnd);
+        }
+        if out.is_empty() {
+            return Ok(0);
+        }
+        let ring = self.shared.ring.borrow();
+        if ring.length == 0 && self.shared.writers.get() != 0 {
+            return Err(Error::WouldBlock);
+        }
+        let count = out.len().min(ring.length);
+        for (i, byte) in out[..count].iter_mut().enumerate() {
+            *byte = ring.bytes[(ring.head + i) % CAPACITY];
+        }
+        Ok(count)
+    }
+    pub fn discard(&self, count: usize) -> Result<(), Error> {
+        if !self.reader {
+            return Err(Error::BadEnd);
+        }
+        let mut ring = self.shared.ring.borrow_mut();
+        if count > ring.length {
+            return Err(Error::Invalid);
+        }
+        ring.head = (ring.head + count) % CAPACITY;
+        ring.length -= count;
+        Ok(())
+    }
+    pub fn has_readers(&self) -> bool {
+        self.shared.readers.get() != 0
+    }
+    /// Atomic writes up to PIPE_BUF either commit all input or block. Larger
+    /// caller requests may commit a bounded prefix. No partial commit on error.
+    pub fn write(&self, input: &[u8], atomic: bool) -> Result<usize, Error> {
+        if self.reader {
+            return Err(Error::BadEnd);
+        }
+        if input.is_empty() {
+            return Ok(0);
+        }
+        if !self.has_readers() {
+            return Err(Error::BrokenPipe);
+        }
+        let mut ring = self.shared.ring.borrow_mut();
+        let free = CAPACITY - ring.length;
+        if free == 0 || (atomic && input.len() > free) {
+            return Err(Error::WouldBlock);
+        }
+        let count = input.len().min(free);
+        for (i, byte) in input[..count].iter().enumerate() {
+            let at = (ring.head + ring.length + i) % CAPACITY;
+            ring.bytes[at] = *byte;
+        }
+        ring.length += count;
+        Ok(count)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn byte_order_wrap_eof_and_peer_liveness() {
+        let (read, write) = pair().unwrap();
+        let mut out = [0; CAPACITY];
+        assert_eq!(read.peek(&mut out), Err(Error::WouldBlock));
+        assert_eq!(write.write(&[b'a'; CAPACITY], true), Ok(CAPACITY));
+        assert_eq!(read.peek(&mut out[..3000]), Ok(3000));
+        assert!(out[..3000].iter().all(|&b| b == b'a'));
+        read.discard(3000).unwrap();
+        assert_eq!(write.write(&[b'b'; 3000], true), Ok(3000));
+        drop(write);
+        assert_eq!(read.peek(&mut out), Ok(CAPACITY));
+        assert!(out[..1096].iter().all(|&b| b == b'a'));
+        assert!(out[1096..].iter().all(|&b| b == b'b'));
+        read.discard(CAPACITY).unwrap();
+        assert_eq!(read.peek(&mut out), Ok(0));
+    }
+    #[test]
+    fn atomic_capacity_and_failed_publish_do_not_consume() {
+        let (read, write) = pair().unwrap();
+        write.write(&[1; CAPACITY - 2], true).unwrap();
+        assert_eq!(write.write(b"abc", true), Err(Error::WouldBlock));
+        assert_eq!(write.write(b"abc", false), Ok(2));
+        let mut out = [0; CAPACITY];
+        assert_eq!(read.peek(&mut out), Ok(CAPACITY));
+        assert_eq!(read.peek(&mut out), Ok(CAPACITY));
+        assert_eq!(&out[CAPACITY - 2..], b"ab");
+        assert_eq!(read.discard(CAPACITY + 1), Err(Error::Invalid));
+        drop(read);
+        assert_eq!(write.write(b"x", true), Err(Error::BrokenPipe));
+        assert_eq!(write.write(b"", true), Ok(0));
+    }
+    #[test]
+    fn endpoints_have_one_identity_and_enforce_direction() {
+        let (read, write) = pair().unwrap();
+        assert_eq!(read.inode(), write.inode());
+        assert_eq!(read.write(b"x", true), Err(Error::BadEnd));
+        assert_eq!(write.peek(&mut [0]), Err(Error::BadEnd));
+    }
+}

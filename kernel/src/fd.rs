@@ -128,10 +128,15 @@ impl<'a, T> Table<'a, T> {
     /// and open the caller must not schedule, re-enter FD operations or lend
     /// the pool to a callback that changes it. Open itself never allocates.
     pub fn check_open_capacity(&self, pool: &OpenFiles<T>) -> Result<(), Error> {
-        if !self.slots.iter().any(Option::is_none) {
+        self.check_open_capacity_n(pool, 1)
+    }
+
+    /// Same non-reentrant sole-hart preflight contract, for atomic fd pairs.
+    pub fn check_open_capacity_n(&self, pool: &OpenFiles<T>, count: usize) -> Result<(), Error> {
+        if self.slots.iter().filter(|s| s.is_none()).count() < count {
             return Err(Error::TableFull);
         }
-        if !pool.slots.borrow().iter().any(Option::is_none) {
+        if pool.slots.borrow().iter().filter(|s| s.is_none()).count() < count {
             return Err(Error::OpenFilesFull);
         }
         Ok(())
@@ -161,6 +166,27 @@ impl<'a, T> Table<'a, T> {
             close_on_exec: cloexec,
         });
         Ok(fd)
+    }
+
+    /// Publish both lowest free descriptors or neither. All storage was
+    /// preallocated; no callback, scheduling or user access occurs here.
+    pub fn open_pair(
+        &mut self,
+        pool: &'a OpenFiles<T>,
+        objects: [T; 2],
+        flags: [u32; 2],
+        cloexec: bool,
+    ) -> Result<[usize; 2], Error> {
+        self.check_open_capacity_n(pool, 2)?;
+        let [first, second] = objects;
+        let a = self.open(pool, first, flags[0], cloexec)?;
+        match self.open(pool, second, flags[1], cloexec) {
+            Ok(b) => Ok([a, b]),
+            Err(error) => {
+                self.close(a).expect("pair rollback owns fd");
+                Err(error)
+            }
+        }
     }
 
     /// Exclusive description borrow. Caller must release it before close,
@@ -248,6 +274,47 @@ impl<'a, T> Table<'a, T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pipe_peer_liveness_tracks_last_shared_description_not_each_fd() {
+        let pool = OpenFiles::new().unwrap();
+        let mut parent = Table::new();
+        let (read, write) = crate::pipe::pair().unwrap();
+        assert_eq!(
+            parent.open_pair(&pool, [read, write], [0, 1], false),
+            Ok([0, 1])
+        );
+        let extra = parent.duplicate(1).unwrap();
+        let mut child = parent.fork_copy().unwrap();
+        parent.close(1).unwrap();
+        parent.close(extra).unwrap();
+        assert_eq!(
+            parent.description(0).unwrap().object.peek(&mut [0]),
+            Err(crate::pipe::Error::WouldBlock)
+        );
+        child.close(1).unwrap();
+        child.close(extra).unwrap();
+        assert_eq!(parent.description(0).unwrap().object.peek(&mut [0]), Ok(0));
+        drop(parent);
+        drop(child);
+        assert_eq!(pool.live_descriptions(), 0);
+    }
+
+    #[test]
+    fn fd_pair_cannot_publish_only_one_fd_when_table_has_one_slot() {
+        let pool = OpenFiles::new().unwrap();
+        let mut table = Table::new();
+        table.open(&pool, 0, 0, false).unwrap();
+        for _ in 1..MAX_FDS - 1 {
+            table.duplicate(0).unwrap();
+        }
+        assert_eq!(
+            table.open_pair(&pool, [1, 2], [0, 1], false),
+            Err(Error::TableFull)
+        );
+        assert_eq!(pool.live_descriptions(), 1);
+        assert_eq!(table.open(&pool, 3, 0, false), Ok(MAX_FDS - 1));
+    }
 
     #[test]
     fn dup_and_fork_share_offset_but_close_and_exec_are_local() {
