@@ -124,6 +124,19 @@ impl<'a, T> Default for Table<'a, T> {
 }
 
 impl<'a, T> Table<'a, T> {
+    /// Preflight a side-effecting open on the sole hart. Between this check
+    /// and open the caller must not schedule, re-enter FD operations or lend
+    /// the pool to a callback that changes it. Open itself never allocates.
+    pub fn check_open_capacity(&self, pool: &OpenFiles<T>) -> Result<(), Error> {
+        if !self.slots.iter().any(Option::is_none) {
+            return Err(Error::TableFull);
+        }
+        if !pool.slots.borrow().iter().any(Option::is_none) {
+            return Err(Error::OpenFilesFull);
+        }
+        Ok(())
+    }
+
     pub fn new() -> Self {
         Self {
             slots: core::array::from_fn(|_| None),

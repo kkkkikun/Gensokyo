@@ -48,6 +48,11 @@ const PROGRAM_NAME: &[u8] = user_elf::DEFAULT_PROGRAM_NAME;
 /// disk and the bytes of a program in the initrd are bounded the same way.
 pub const MAX_PROGRAM_BYTES: u64 = user_elf::MAX_PROGRAM_BYTES as u64;
 
+pub struct FilePolicy<'a> {
+    pub options: RunOptions<'a>,
+    pub additions: Option<&'a mut gensokyo::fs::overlay::RootState>,
+}
+
 /// Read the program from the disk and run it.
 ///
 /// The bytes of the program are read completely before the program starts.
@@ -73,7 +78,10 @@ pub fn run(
         kernel,
         &mut volume,
         PROGRAM_PATH,
-        RunOptions::named(PROGRAM_NAME),
+        FilePolicy {
+            options: RunOptions::named(PROGRAM_NAME),
+            additions: None,
+        },
         tasks,
     )
 }
@@ -144,9 +152,10 @@ pub fn run_path(
     kernel: &KernelPaging<'_, '_>,
     volume: &mut ReadOnlyVolume<SectorDevice>,
     path: &[u8],
-    options: RunOptions<'_>,
+    policy: FilePolicy<'_>,
     tasks: &mut TaskTable,
 ) -> LoadOutcome {
+    let options = policy.options;
     let node = match volume.lookup(path) {
         Ok(node) => node,
         Err(error) => {
@@ -231,13 +240,52 @@ pub fn run_path(
                 return LoadOutcome::Rejected("invalid file namespace");
             }
         };
-    user_elf::run_bytes(
-        pool,
-        ram,
-        kernel,
-        &bytes,
-        options,
-        tasks,
-        Some(&mut namespace),
-    )
+    #[cfg(feature = "writable-tmp")]
+    let mut mounted = match gensokyo::fs::vfs::RamMount::new(
+        &mut namespace,
+        b"/tmp",
+        gensokyo::fs::ramfs::Limits::default(),
+        gensokyo::fs::metadata::Timestamp::default(),
+    ) {
+        Ok(mounted) => mounted,
+        Err(_) => return LoadOutcome::Rejected("temporary RAM mount failed"),
+    };
+    #[cfg(not(feature = "writable-tmp"))]
+    {
+        if let Some(state) = policy.additions {
+            let mut overlay = gensokyo::fs::overlay::RootOverlay::new(&mut namespace, state);
+            return user_elf::run_bytes(
+                pool,
+                ram,
+                kernel,
+                &bytes,
+                options,
+                tasks,
+                Some(&mut overlay),
+            );
+        }
+        user_elf::run_bytes(
+            pool,
+            ram,
+            kernel,
+            &bytes,
+            options,
+            tasks,
+            Some(&mut namespace),
+        )
+    }
+    #[cfg(feature = "writable-tmp")]
+    {
+        let _ = policy.additions;
+        // The development mount is scoped to the family, unlike root state.
+        user_elf::run_bytes(
+            pool,
+            ram,
+            kernel,
+            &bytes,
+            options,
+            tasks,
+            Some(&mut mounted),
+        )
+    }
 }

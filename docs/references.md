@@ -1,6 +1,14 @@
 # 参考来源
 
-2026-11-24 提交整理 1/13（用户已明确授权commit，未授权push）：可选依赖导入层，功能集保持父提交；依赖/来源取自保存的工作区快照。本次实际验证：make check (234 host tests, default RV/LA Clippy), contest RV/LA Clippy and make all, optional ramfs-probe dependency checks on both targets；日志 logs/commit-split/validation/01.log。 AI范围：原功能实际贡献按原AI/来源/阶段文档保留；本次提取、审查、验证与提交说明由Codex完成。下文dirty/未授权/旧HEAD均是功能开发当时的历史记录，不描述本次发布状态。
+2026-11-24 提交整理 2/13（用户已明确授权commit，未授权push）：功能代码取自历史dirty归档 run.1abfef03 / SHA256 f51b01774c547ad58f9f52a6bc5df62bac239bfc4a4f055b5e3d0d5b4aaddab7；提交不倒填历史日期。本次实际验证：make check (249 host tests, default RV/LA Clippy), contest RV/LA Clippy and make all；日志 logs/commit-split/validation/02.log。 AI范围：原功能实际贡献按原AI/来源/阶段文档保留；本次提取、审查、验证与提交说明由Codex完成。下文dirty/未授权/旧HEAD均是功能开发当时的历史记录，不描述本次发布状态。
+
+可写syscall的号码与open标志直接核对Linux v6.12 [asm-generic/unistd.h](https://github.com/torvalds/linux/blob/v6.12/include/uapi/asm-generic/unistd.h)（SHA256 aec51e459e2b113bcf8e16c99be09d5384fe3f4fa4a16100dfe0e71dbc0e172a）及[fcntl.h](https://github.com/torvalds/linux/blob/v6.12/include/uapi/asm-generic/fcntl.h)（0908276bc4c3da9314d4986bd07c19f9ce8f403f602d40a8be0599249db95515）；原文留在忽略logs目录，未复制Linux实现。可写frontend/自有用户probe与原RAMFS来源区分，有限语义见design/writable-files.md。
+
+新增适配 `kernel/src/fs/ramfs.rs` 的文件字节行为来自下述axfs_ramfs 0.1.2 `file.rs`（Yuekai Jia，选择Apache-2.0），代码位置保留来源；新增有界分配/所有权/元数据与VFS挂载为本项目AI辅助适配，具体差异见design/bounded-ramfs.md。vendor原包保持不变，不把改写适配的结论倒记为原包具备的能力。
+
+## 2026-11-22：官方参考家族 RAMFS 组件
+
+已直接阅读用户给出的ref/doc/ref-info.md（2025材料），据此评估复用；不将其解释为全部本届条款已核实。[axfs_crates](https://github.com/arceos-org/axfs_crates/tree/2841e2dd7ef131cc98d465863f7b3badeb72907e) 的axfs_ramfs/vfs0.1.2、[axerrno0.1.0](https://github.com/arceos-org/axerrno/tree/fc9676b267e9dddd89d65720403e24d420928cc9)选择声明中的Apache-2.0；spin0.9.8 MIT、lock_api0.4.14和scopeguard1.2.0保留原MIT/Apache声明。直接下载static.crates.io原发布包，全部源码保持原字节；六包版本/包SHA/源commit/声明见[锁定清单](ramfs-import-manifest.json)。标准[Apache许可全文](https://www.apache.org/licenses/LICENSE-2.0.txt)另附docs/licenses，不冒称发布包本来带该文件。新Cargo目录校验清单覆盖归档全部文件、package为原归档SHA，隐藏原文件按字节备份；没有删除校验项或修改上游源码掩盖差异。设计/边界见design/ported-ramfs.md。
 
 ## 2026-11-22：线程登记 ABI
 

@@ -158,17 +158,16 @@ pub fn dispatch(request: &SyscallRequest, user: &mut UserAddressSpace<'_, '_>) -
             number: request.number,
             args: request.args,
         }),
-        17 | 23 | 24 | 48 | 49 | 56 | 57 | 61 | 62 | 63 | 79 | 80 | SYS_WRITE | SYS_WRITEV => {
-            SyscallOutcome::File(FileRequest {
-                number: request.number,
-                args: [
-                    request.args[0],
-                    request.args[1],
-                    request.args[2],
-                    request.args[3],
-                ],
-            })
-        }
+        17 | 23 | 24 | 34 | 35 | 46 | 48 | 49 | 56 | 57 | 61 | 62 | 63 | 79 | 80 | 166
+        | SYS_WRITE | SYS_WRITEV => SyscallOutcome::File(FileRequest {
+            number: request.number,
+            args: [
+                request.args[0],
+                request.args[1],
+                request.args[2],
+                request.args[3],
+            ],
+        }),
         SYS_GETPID => SyscallOutcome::Return(getpid()),
         SYS_GETPPID => SyscallOutcome::Return(
             gensokyo::task::current::identity().map_or(ERRNO_ESRCH, |identity| {

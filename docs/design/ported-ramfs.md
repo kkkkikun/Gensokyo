@@ -1,7 +1,5 @@
 # ArceOS RAMFS 的组件移植基线
 
-> 提交范围说明：本单元仅登记离线组件、原始输入与许可证。本文含后续集成的回顾记录，这些进展由后续提交交付，不表示当前中间树已连接用户可写VFS。
-
 目标：利用官方参考家族的独立组件加快可写VFS工作，保留已有ext4只读装载、FD共享偏移和私有VM所有权。首阶段只验证原组件的可复现源码闭包、双架构编译与实际内核操作；没有向用户syscall挂载，也没有增加basic/LTP通过数。
 
 来源为 axfs_crates 的axfs_ramfs/axfs_vfs 0.1.2，发布源码commit `2841e2dd7ef131cc98d465863f7b3badeb72907e`。从static.crates.io下载原始crate包，逐文件生成完整Cargo目录校验清单，包摘要为下载归档SHA；源码未修改，不从旁边项目的修改版整体搬入。axerrno固定0.1.0（不是本地0.1.2兼容转发包），避免无关0.2/strum宏依赖；新增spin0.9.8、lock_api0.4.14、scopeguard1.2.0，旧11包版本/校验不变。精确元数据见ramfs-import-manifest.json。

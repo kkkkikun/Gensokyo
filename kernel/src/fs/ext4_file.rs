@@ -106,7 +106,8 @@ impl IdentityCounter {
 ///
 /// The counter is a global, but it is only a counter: it holds no file
 /// system, no file and no state of a volume.
-static VOLUME_IDENTITIES: IdentityCounter = IdentityCounter::new(usize::MAX);
+// Reserve the upper half of anonymous minors for writable memory mounts.
+static VOLUME_IDENTITIES: IdentityCounter = IdentityCounter::new(1 << 19);
 
 /// A file that a path of a volume names.
 ///

@@ -1,4 +1,5 @@
 #![no_std]
+#![feature(allocator_api)]
 
 //! Boot-memory descriptions, frame bookkeeping, explicit native PTE formats
 //! and process identity.

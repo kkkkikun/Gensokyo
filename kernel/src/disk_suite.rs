@@ -78,6 +78,7 @@ pub fn run(
         BatchPolicy {
             budget,
             bindings: &[],
+            additions: None,
         },
     )
     .is_none()
@@ -116,6 +117,26 @@ pub fn run_plan(
     };
     let mut tasks = TaskTable::new();
     let mut groups_run = 0;
+    // Retained filesystem data may grow between families. Check pages/tasks
+    // each time, but audit the entire heap at the namespace lifetime boundary.
+    // This does not relabel every per-program heap delta as filesystem memory.
+    let namespace_before = crate::heap::stats();
+    let mut additions = if cfg!(all(
+        feature = "writable-root",
+        not(feature = "writable-tmp")
+    )) {
+        crate::println!("Gensokyo: root namespace active: additive RAM, lower files readonly");
+        match gensokyo::fs::overlay::RootState::new() {
+            Ok(state) => Some(state),
+            Err(_) => {
+                crate::println!("Gensokyo: root namespace allocation failed");
+                return;
+            }
+        }
+    } else {
+        None
+    };
+    let persistent = additions.is_some();
     for group in plan.groups() {
         let discovery = match boot_programs::discover_directory(&mut volume, group.directory) {
             Ok(discovery) => discovery,
@@ -154,6 +175,7 @@ pub fn run_plan(
             BatchPolicy {
                 budget,
                 bindings: plan.bindings(),
+                additions: additions.as_mut(),
             },
         )
         .is_none()
@@ -167,6 +189,20 @@ pub fn run_plan(
         crate::println!("#### OS COMP TEST GROUP END {} ####", group.label);
         groups_run += 1;
     }
+    drop(additions);
+    if persistent {
+        let namespace_after = crate::heap::stats();
+        let balanced = namespace_before == namespace_after;
+        crate::println!(
+            "Gensokyo: root namespace released: heap={:?}->{:?} balanced={}",
+            namespace_before,
+            namespace_after,
+            balanced
+        );
+        if !balanced {
+            crate::arch::shutdown(true);
+        }
+    }
     crate::println!("Gensokyo: boot plan finished: groups-run={groups_run}");
 }
 
@@ -175,6 +211,7 @@ pub fn run_plan(
 struct BatchPolicy<'a> {
     budget: gensokyo::time::Timespec,
     bindings: &'a [gensokyo::fs::namespace::Binding<'a>],
+    additions: Option<&'a mut gensokyo::fs::overlay::RootState>,
 }
 
 fn run_batch(
@@ -184,7 +221,7 @@ fn run_batch(
     volume: &mut ReadOnlyVolume<SectorDevice>,
     discovery: &boot_programs::Discovery,
     tasks: &mut TaskTable,
-    policy: BatchPolicy<'_>,
+    mut policy: BatchPolicy<'_>,
 ) -> Option<()> {
     let mut exited = 0;
     let mut failed = 0;
@@ -204,7 +241,11 @@ fn run_batch(
         options.directory = &path[..parent.max(1)];
         options.budget = Some(policy.budget);
         options.bindings = policy.bindings;
-        match disk_elf::run_path(pool, ram, kernel, volume, path, options, tasks) {
+        let file_policy = disk_elf::FilePolicy {
+            options,
+            additions: policy.additions.as_deref_mut(),
+        };
+        match disk_elf::run_path(pool, ram, kernel, volume, path, file_policy, tasks) {
             LoadOutcome::Ran(UserEnd::TimedOut { deadline, observed }) => {
                 timed_out += 1;
                 crate::println!(
@@ -244,7 +285,14 @@ fn run_batch(
             heap_before,
             heap_after
         );
-        if frames_before != frames_after || tasks.live_count() != 0 || heap_before != heap_after {
+        if let Some(state) = &policy.additions {
+            let (usage, shadows) = state.usage();
+            crate::println!("Gensokyo: namespace retained: nodes={} file-capacity={} shadows={} heap-audit=namespace-lifetime", usage.nodes, usage.data_capacity, shadows);
+        }
+        if frames_before != frames_after
+            || tasks.live_count() != 0
+            || (policy.additions.is_none() && heap_before != heap_after)
+        {
             crate::println!("Gensokyo: disk suite stopped: resource accounting changed");
             return None;
         }

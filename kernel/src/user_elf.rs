@@ -104,7 +104,12 @@ fn read_interpreter(
     if !node.is_regular() {
         return Err("interpreter is not a regular file");
     }
-    let size = usize::try_from(node.size()).map_err(|_| "interpreter size overflow")?;
+    let file_size = filesystem
+        .metadata(&node)
+        .map_err(|_| "interpreter metadata failed")?
+        .1
+        .size;
+    let size = usize::try_from(file_size).map_err(|_| "interpreter size overflow")?;
     if size == 0 || size > MAX_PROGRAM_BYTES {
         return Err("interpreter size outside bound");
     }

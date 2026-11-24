@@ -1,5 +1,9 @@
 # Gensokyo
 
+本轮（2026-11-22，未提交）：[可写用户文件链](docs/design/writable-files.md)已通过真实RV程序，覆盖创建/读写/截断/删除、fork共享、open-unlink和错误回滚；246宿主、双架构Clippy/构建、FD/metadata/VM回归通过。开发feature `contest,writable-tmp` 每程序族持有/tmp，默认比赛配置仍只读；最新基础源夹具仍19通过/12失败/1fault，无新增官方分数。下一步是跨程序持有的通用可写命名空间；[阶段证据](docs/stages/2026-11-22-writable-files.md)保留快照与限制。
+
+开发进展（2026-11-22，未提交）：首轮[官网日志审查](docs/stages/2026-11-22-first-platform.md)确认1GiB/smp1、RV两组已执行、LA用户路径0。ArceOS组件原包保留，现已完成[有界RAMFS与统一VFS节点](docs/design/bounded-ramfs.md)：246默认/248组件宿主、双架构真实配额/挂载/open-unlink/堆失败回收探针通过，相关旧回归保持19/12/1。尚未接用户可写syscall，不能记新增官方通过；[快照证据](docs/stages/2026-11-22-bounded-vfs.md)与[移植计划](docs/porting-plan.md)说明边界。
+
 2026-11-22发布进展：用户已明确授权本轮候选逻辑拆分commit/push及试测，身份/远程仅本项目设置；具体提交和官网结果分列见[发布记录](docs/stages/2026-11-22-publication.md)。此前“未获授权/未提交”仅对应当时阶段，不能覆盖后续实际状态。
 
 按去年技术规则的初步有限功能候选已准备就绪：最终run.ab4c57bf验证过滤独立源码/空缓存离线双构建、独立产物官方原盘及同产物RV/LA启动关机。见[逐项验收](docs/submission-readiness.md)与[提交范围和正文草案](docs/candidate-commit.md)。没有Git或平台提交；完整比赛能力/材料/有效成绩仍未完成。
@@ -8,7 +12,7 @@
 
 用于操作系统比赛与学习的 Rust 内核。默认 make all 生成 RISC-V 与 LoongArch 内核；RV可从固定比赛ext4盘串行运行有限的真实Linux ABI程序，LA目前限内核构建与启动。
 
-当前支持单核启动、内存发现、物理页分配/回收、分页、固定堆和异常诊断。RV支持受限用户态、静态ELF/PIE与真实解释器/有限auxv、独立地址空间fork/clone、协作调度、exit/wait、真实身份、uname、有界brk、gettimeofday/nanosleep，及FD/只读文件、真实stat/目录、私有匿名/文件mmap、munmap/mprotect事务和受信启动熵派生的AT_RANDOM。固定pre-2025 basic **静态构建适配源夹具：RV 19通过、12失败、1用户fault，LA 0/32**。尚无共享/COW/按需VM、可写VFS、exec/pipe、完整共享线程/futex、抢占调度或LA用户态；nanosleep仍轮询占CPU，ext4有界且元数据CRC未校验。LTP/平台得分未验证，总目标继续。
+当前支持单核启动、内存发现、物理页分配/回收、分页、固定堆和异常诊断。RV支持受限用户态、静态ELF/PIE与真实解释器/有限auxv、独立地址空间fork/clone、协作调度、exit/wait、真实身份、uname、有界brk、gettimeofday/nanosleep，及FD/默认只读文件、开发配置可写RAM文件、真实stat/目录、私有匿名/文件mmap、munmap/mprotect事务和受信启动熵派生的AT_RANDOM。固定pre-2025 basic **静态构建适配源夹具：RV 19通过、12失败、1用户fault，LA 0/32**。尚无共享/COW/按需VM、默认root可写、exec/pipe、完整共享线程/futex、抢占调度或LA用户态；nanosleep仍轮询占CPU，ext4有界且元数据CRC未校验。LTP/平台得分未验证，总目标继续。
 
 **原盘有限子集已经实跑通过**：未改写的pre-20250615盘66个程序（含辅助）有50 exit0/14失败退出/2fault。匹配release tag的原checker两组各19/32通过，通过项同时满足exit0、unknown0、资源平衡；其余12失败/1fault明确保留。未提交平台，不能据此报告得分。见[原盘证据](docs/platform-image-audit.md)与[候选验收](docs/submission-readiness.md)。
 

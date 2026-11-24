@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Keep kernel outcomes, upstream verdicts and unsupported calls separate."""
 from pathlib import Path
+from resource_accounting import namespace_heap_verified
 import json
 import hashlib
 import re
@@ -10,6 +11,7 @@ import sys
 log, checker_dir = map(Path, sys.argv[1:])
 manifest = json.loads(Path('tests/regression/basic.json').read_text())
 text = log.read_text()
+namespace_heap_ok = namespace_heap_verified(text)
 assert text.count('QEMU command:') == 1 and '-initrd' not in text
 assert 'Gensokyo: PANIC:' not in text and 'Gensokyo: TRAP ' not in text
 assert 'Gensokyo: boot plan finished: groups-run=1' in text
@@ -34,9 +36,9 @@ for index, entry in enumerate(entries):
     accounts = re.findall(r'frames=(\d+)->(\d+) live=(\d+) heap=(.+)->(.+)$', segment, re.M)
     assert len(accounts) == 1
     before, after, live, heap_before, heap_after = accounts[0]
-    assert before == after and live == '0' and heap_before == heap_after
+    assert before == after and live == '0' and (heap_before == heap_after or namespace_heap_ok)
     audit = re.findall(r'unsupported syscalls count=(\d+) first=(\d+) last=(\d+)', segment)
-    row = {'name': name, 'kernel_result': result[0], 'serial_log': segment_path.name,
+    row = {'heap_scope': 'namespace' if namespace_heap_ok else 'program', 'name': name, 'kernel_result': result[0], 'serial_log': segment_path.name,
            'unsupported_calls': dict(zip(('count','first','last'), map(int, audit[0]))) if audit else None}
     if name == 'test_echo':
         row.update(status='auxiliary', upstream_result=None)

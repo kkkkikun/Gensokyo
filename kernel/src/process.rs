@@ -336,7 +336,7 @@ pub fn run<'pool, 'storage>(
             return Err("no open-file pool memory");
         }
     };
-    let files = match crate::file::Files::initial(&open_files, entry.cwd) {
+    let files = match crate::file::Files::initial(&open_files, entry.cwd, &mut filesystem) {
         Ok(files) => files,
         Err(_) => {
             table.exit(root).expect("owned root identity");

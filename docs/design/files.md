@@ -1,5 +1,7 @@
 # 描述符、共享打开描述与只读路径
 
+2026-11-22后续：[统一节点与有界RAMFS](bounded-ramfs.md)、[可写文件syscall](writable-files.md)已经实现并验证开发feature的真实用户链。本页的只读/未实现说明保留为原阶段历史；默认contest仍为只读，不能据新增开发feature声称root或跨程序持久可写。
+
 2026-11-20后续：[真实元数据/目录](file-metadata.md)已接fstat/newfstatat/getdents64及不透明共享cookie；本页“stat/getdents未实现”保留为FD阶段历史边界。当前新增验证以该模块实际结果为准，不把历史17/32或新宿主通过提前改为官方新计数。
 
 2026-11-20。本阶段接入真实FD与磁盘读取，下一阶段仍须可写VFS、stat/目录读取、exec和pipe，整体提交目标不缩减为只读。当前实现未以返回常量或测试名特判补接口；最终支持数以服务器逐项矩阵为准。

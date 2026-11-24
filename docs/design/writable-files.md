@@ -1,0 +1,31 @@
+# 可写文件 syscall 的第一条用户链
+
+2026-11-22。前置是 [有界 RAMFS/VFS](bounded-ramfs.md)。本阶段让真实用户程序使用一般创建、读写、追加、截断与删除接口，不通过返回常量或测试名判定结果。默认 contest 仍借用只读 ext4 namespace；`contest,writable-tmp` 是显式开发策略，给每个**程序族**一处 `/tmp` RAM 挂载。父子进程共享它，整个族退出、关闭所有 FD/cwd 后释放。它不声称跨两个独立程序持久，也没有写测试磁盘或提供 root overlay。
+
+## 实现与约定
+
+`syscall.rs` 将 mkdirat(34)、unlinkat(35)、ftruncate(46)、umask(166) 纳入已有 FileRequest/kernel-root 事件；openat(56)、read(63)、write(64)、writev(66) 在 file.rs 按统一 VFS 后端处理。仍是非抢占 S 模式、单 hart，用户地址空间失活、TLB 清理后操作，trap 不分配，不新增 unsafe 或保存内核调用栈。four-argument FileRequest 足够这些接口；mmap 继续使用独立六参数事件。
+
+open 支持 RDONLY/WRONLY/RDWR、CREAT/EXCL/TRUNC/APPEND、DIRECTORY/NOFOLLOW/CLOEXEC 与已有 LARGEFILE/NONBLOCK 标志。未知位和 access-mode=3 拒绝；当前明确不支持只读 TRUNC、CREAT|DIRECTORY、O_PATH/O_TMPFILE、符号链接等范围。读只写 FD 返回 EBADF，写只读 FD 返回 EBADF，写目录拒绝；只读 lower 不因 transport 可写而放行。文件私有 mmap 要求可读 FD，写只读/共享映射原有限制继续成立。尚无完整 DAC/ACL：现有任务均 UID0，执行检查仍要求 regular 文件有 execute 位。
+
+创建 mode 应用调用方 umask（初始0022，只保留低0777掩码，fork复制但后续修改各自独立），文件/目录本体元数据由后端生成。mkdir 接受尾随 `/`；unlink 先完整 lookup 再处理尾斜杠和 AT_REMOVEDIR，保持 `/regular/` 类型错误与非空目录错误。后端对删除 `.`/`..` 等仍有明确有限错误行为，不宣称覆盖完整 Linux pathname errno 优先级。
+
+OpenFiles 是 fallible 预分配槽池、Table 是固定槽数组。新增 `check_open_capacity` 在路径修改前检查 EMFILE/ENFILE；规范描述符路径分配在 create/truncate 前完成。其后到实际 open 不调度、不重入 FD、不把 pool 交给后端，open 本身无分配，所以失败不能悄悄创建文件或截断原文件。这个契约依赖当前封闭调用路径，不是可并发 reservation API；未来可抢占/多核必须改成真正预留槽位。
+
+write 先拷贝至最多4096B内核缓冲，再调用 write_at；一次 syscall 最多写4096B并可合法短写。writev 最多1024项，先校验整个 iovec 表、每项长度和总长度（不超过 isize::MAX），再逐向量处理；U 停止、无共享 mm/其他 hart，后端不写用户内存，表不会在两遍读取之间改变。后续数据缓冲 EFAULT/后端错误返回已成功前缀，推进相同共享 description 的 offset；首个错误无写入。零长度忽略数据地址，不推进 offset。APPEND 在 syscall 内从实际 metadata.size 取起点，整个向量过程不调度；不把 seek 值当追加位置，不宣称 SMP 原子追加。
+
+ftruncate 校验可写 FD 与非负长度，后端负责真实缩短/补零、配额与可失败扩容；不修改共享 offset。新 size 在 read、SEEK_END、fstat、私有 mmap 等操作边界重新读取。新旧文件句柄不能仅靠名称相同被混用：unlink 后老 FD 保留原节点，新建同名有新 inode，最后引用释放才退还配额。
+
+## cwd/dirfd 的受限身份语义
+
+先前只读实现用已验证路径字符串拼相对名。可写目录出现后，这会把“被删除目录的旧句柄”带到同名新 inode，不能沿用。现在初始 cwd/chdir/fork 都保留 Node，dirfd 本就持 Node；每次相对解析先用路径核对 `(dev,inode)` 身份，失联或已替换返回 ENOENT，getcwd 同样拒绝已失联路径。绝对路径仍可用于逃离失联 cwd。
+
+这是明确的有界实现，**不是完整 detached dentry 路径遍历**：Linux 对部分已删除 cwd/dirfd 的 `..` 等行为更丰富，本阶段选择拒绝，避免重定向到无关文件。没有 rename、硬链接和完整目录持久引用机制，未来扩大范围需引入真正的目录项/挂载父引用。用户探针专门删除并重建 cwd/dirfd 同名目录，核验不会向新 inode 创建文件。
+
+## 用户探针与后续
+
+`tests/user/writable.c` 是自有 raw-ABI 用户探针，脚本生成普通 ELF/真实 ext4 输入，用独立 feature 内核运行。检查真实字节、stat mode/nlink、父子共享追加与偏移、独立 umask、EXCL/TRUNC、只读拒绝、writev前缀、EFAULT/EMFILE/尺寸错误保留、open-unlink与同名重建、最后全部任务/页/堆回收。磁盘运行前后 SHA 相同；串口必须包含断言标记、实际 exit0、unknown0、子进程回收、完全资源平衡与正常关机。不是官方 basic 或 LTP，通过不记分。
+
+共同后端继续支持 RV/LA 编译；真实用户 syscall 探针只有 RV，LA 用户/PCI 链未完成。后续面向 basic 的一般 root 可写策略必须把 namespace/RAM 状态移到跨程序持有层，并单列 FS 持有量与任务泄漏；不能简单把本开发 feature 设为默认、悄悄重置每个程序的数据。随后继续 exec/pipe、早期少量原始 LTP 和 LA 用户执行链。
+
+另一个明确限制：当前开发挂载初始化时间为软件 epoch 的 Timestamp::default，尚未向每个文件事件接入时钟推进；探针没有把它说成真实 RTC 时间或验证 POSIX 时间戳更新。目录 cookie 仍是有界枚举索引，并发修改下的完整 Linux readdir 语义也未声称支持。

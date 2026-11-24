@@ -1,0 +1,424 @@
+//! Additive, boot-owned RAM entries over an unchanged read-only lower tree.
+//!
+//! Existing lower files are never copied up, modified or removed. New entries
+//! may be created in any resolved directory and retain real open-unlink
+//! lifetimes. Lower-directory identity is preserved; aliases of the same
+//! (device,inode) share additions. No whiteouts, rename, hardlinks or disk writes.
+//! The owner outlives each borrowed namespace and each process family. Sole
+//! hart, SIE=0 and inactive user roots are required, as for the RAM backend.
+
+use super::{
+    ext4_ro::FsError,
+    metadata::{Metadata, Timestamp},
+    ramfs::{Handle, Kind, Limits, Usage},
+    vfs::{Entry, FileSystem, MemoryVolume, Node},
+};
+use alloc::vec::Vec;
+
+struct Shadow {
+    key: (u64, u64),
+    directory: Handle,
+}
+
+/// This owner holds only filesystem data, never user address spaces or FDs.
+/// Internal shadow directories are quota-charged caches, not visible inodes.
+pub struct RootState {
+    memory: MemoryVolume,
+    shadows: Vec<Shadow>,
+}
+impl RootState {
+    pub fn new() -> Result<Self, FsError> {
+        Ok(Self {
+            memory: MemoryVolume::new(
+                Limits {
+                    nodes: 256,
+                    ..Limits::default()
+                },
+                Timestamp::default(),
+            )?,
+            shadows: Vec::new(),
+        })
+    }
+    pub fn usage(&self) -> (Usage, usize) {
+        (self.memory.fs.usage(), self.shadows.len())
+    }
+}
+
+pub struct RootOverlay<'a> {
+    lower: &'a mut dyn FileSystem,
+    state: &'a mut RootState,
+}
+impl<'a> RootOverlay<'a> {
+    pub fn new(lower: &'a mut dyn FileSystem, state: &'a mut RootState) -> Self {
+        Self { lower, state }
+    }
+    fn own(&self, node: &Node) -> bool {
+        matches!(node, Node::Memory(n) if self.state.memory.fs.owns(n))
+    }
+    fn shadow(&mut self, node: &Node) -> Result<Option<Handle>, FsError> {
+        let (dev, meta) = self.lower.metadata(node)?;
+        Ok(self
+            .state
+            .shadows
+            .iter()
+            .find(|s| s.key == (dev, meta.inode))
+            .map(|s| s.directory.clone()))
+    }
+    fn parent_handle(&mut self, node: &Node) -> Result<Handle, FsError> {
+        if let Node::Memory(n) = node {
+            if self.own(node) {
+                return Ok(n.clone());
+            }
+        }
+        if let Some(handle) = self.shadow(node)? {
+            return Ok(handle);
+        }
+        let (dev, meta) = self.lower.metadata(node)?;
+        if !node.is_directory() {
+            return Err(FsError::NotDirectory);
+        }
+        self.state
+            .shadows
+            .try_reserve(1)
+            .map_err(|_| FsError::NoMemory)?;
+        // Fixed-width private names avoid formatting/allocation and collisions.
+        let value = self.state.shadows.len();
+        let mut name = [b'0'; 16];
+        for (i, byte) in name.iter_mut().rev().enumerate() {
+            *byte = b"0123456789abcdef"[(value >> (i * 4)) & 15];
+        }
+        let root = self.state.memory.fs.root();
+        let directory = self
+            .state
+            .memory
+            .fs
+            .create(&root, &name, Kind::Directory, meta.mode)
+            .map_err(super::vfs::ram_error)?;
+        self.state.shadows.push(Shadow {
+            key: (dev, meta.inode),
+            directory: directory.clone(),
+        });
+        Ok(directory)
+    }
+}
+
+fn valid(path: &[u8]) -> Result<(), FsError> {
+    if path.is_empty() || path[0] != b'/' || path.len() > 4096 || path.contains(&0) {
+        return Err(FsError::InvalidPath("absolute bounded overlay path"));
+    }
+    Ok(())
+}
+fn parent(path: &[u8]) -> Result<(&[u8], &[u8]), FsError> {
+    valid(path)?;
+    let i = path
+        .iter()
+        .rposition(|&b| b == b'/')
+        .ok_or(FsError::InvalidName)?;
+    let name = &path[i + 1..];
+    if name.is_empty() || name == b"." || name == b".." {
+        return Err(FsError::InvalidName);
+    }
+    Ok((&path[..i.max(1)], name))
+}
+
+impl FileSystem for RootOverlay<'_> {
+    fn lookup(&mut self, path: &[u8]) -> Result<Node, FsError> {
+        valid(path)?;
+        let mut logical = Vec::new();
+        logical
+            .try_reserve_exact(path.len())
+            .map_err(|_| FsError::NoMemory)?;
+        logical.push(b'/');
+        let mut stack = Vec::new();
+        stack.try_reserve_exact(33).map_err(|_| FsError::NoMemory)?;
+        stack.push((self.lower.lookup(b"/")?, 1));
+        let mut count = 0;
+        for part in path.split(|&b| b == b'/').skip(1) {
+            let current = &stack.last().expect("root entry").0;
+            if !current.is_directory() {
+                return Err(FsError::NotDirectory);
+            }
+            if part.is_empty() {
+                continue;
+            }
+            count += 1;
+            if count > 32 {
+                return Err(FsError::InvalidPath("component count"));
+            }
+            if part == b"." {
+                continue;
+            }
+            if part == b".." {
+                if stack.len() > 1 {
+                    stack.pop();
+                }
+                logical.truncate(stack.last().unwrap().1);
+                continue;
+            }
+            if part.len() > 255 {
+                return Err(FsError::InvalidPath("component length"));
+            }
+            if logical.len() > 1 {
+                logical.push(b'/');
+            }
+            logical.extend_from_slice(part);
+            let node = if self.own(current) {
+                let Node::Memory(handle) = current else {
+                    unreachable!()
+                };
+                self.state
+                    .memory
+                    .fs
+                    .lookup(handle, part)
+                    .map(Node::Memory)
+                    .map_err(super::vfs::ram_error)?
+            } else if let Some(shadow) = self.shadow(current)? {
+                match self.state.memory.fs.lookup(&shadow, part) {
+                    Ok(node) => Node::Memory(node),
+                    Err(super::ramfs::Error::NotFound) => self.lower.lookup(&logical)?,
+                    Err(error) => return Err(super::vfs::ram_error(error)),
+                }
+            } else {
+                self.lower.lookup(&logical)?
+            };
+            stack.push((node, logical.len()));
+        }
+        Ok(stack.pop().unwrap().0)
+    }
+    fn read_at(&mut self, node: &Node, offset: u64, out: &mut [u8]) -> Result<usize, FsError> {
+        if self.own(node) {
+            self.state.memory.read_at(node, offset, out)
+        } else {
+            self.lower.read_at(node, offset, out)
+        }
+    }
+    fn metadata(&mut self, node: &Node) -> Result<(u64, Metadata), FsError> {
+        if self.own(node) {
+            return self.state.memory.metadata(node);
+        }
+        let (dev, mut meta) = self.lower.metadata(node)?;
+        if node.is_directory() {
+            if let Some(shadow) = self.shadow(node)? {
+                let extra = self
+                    .state
+                    .memory
+                    .fs
+                    .read_dir(&shadow)
+                    .map_err(super::vfs::ram_error)?
+                    .into_iter()
+                    .filter(|e| e.name != b"." && e.name != b".." && e.kind == Kind::Directory)
+                    .count();
+                meta.links = meta
+                    .links
+                    .checked_add(extra as u32)
+                    .ok_or(FsError::Overflow)?;
+            }
+        }
+        Ok((dev, meta))
+    }
+    fn read_dir(&mut self, node: &Node, path: &[u8]) -> Result<Vec<Entry>, FsError> {
+        if self.own(node) {
+            let mut entries = self.state.memory.read_dir(node, path)?;
+            if let Some(dotdot) = entries.iter_mut().find(|e| e.name() == b"..") {
+                for shadow in &self.state.shadows {
+                    let inode = self
+                        .state
+                        .memory
+                        .fs
+                        .metadata(&shadow.directory)
+                        .map_err(super::vfs::ram_error)?
+                        .inode;
+                    if dotdot.inode == inode {
+                        dotdot.inode = shadow.key.1;
+                        break;
+                    }
+                }
+            }
+            return Ok(entries);
+        }
+        let mut entries = self.lower.read_dir(node, path)?;
+        if let Some(shadow) = self.shadow(node)? {
+            let extra = self
+                .state
+                .memory
+                .fs
+                .read_dir(&shadow)
+                .map_err(super::vfs::ram_error)?;
+            entries
+                .try_reserve(extra.len())
+                .map_err(|_| FsError::NoMemory)?;
+            for entry in extra {
+                if entry.name == b"." || entry.name == b".." {
+                    continue;
+                }
+                if entries.iter().any(|old| old.name() == entry.name) {
+                    return Err(FsError::AlreadyExists);
+                }
+                entries.push(Entry {
+                    inode: entry.inode,
+                    file_type: if entry.kind == Kind::Directory { 2 } else { 1 },
+                    name: entry.name,
+                });
+            }
+        }
+        Ok(entries)
+    }
+    fn writable(&self, node: &Node) -> bool {
+        self.own(node) || node.is_directory()
+    }
+    fn write_at(&mut self, node: &Node, offset: u64, input: &[u8]) -> Result<usize, FsError> {
+        if self.own(node) {
+            self.state.memory.write_at(node, offset, input)
+        } else {
+            Err(FsError::ReadOnly)
+        }
+    }
+    fn truncate(&mut self, node: &Node, size: u64) -> Result<(), FsError> {
+        if self.own(node) {
+            self.state.memory.truncate(node, size)
+        } else {
+            Err(FsError::ReadOnly)
+        }
+    }
+    fn create(&mut self, path: &[u8], kind: Kind, mode: u32) -> Result<Node, FsError> {
+        let (base, name) = parent(path)?;
+        let directory = self.lookup(base)?;
+        match self.lookup(path) {
+            Ok(_) => return Err(FsError::AlreadyExists),
+            Err(FsError::NotFound) => {}
+            Err(error) => return Err(error),
+        }
+        let handle = self.parent_handle(&directory)?;
+        self.state
+            .memory
+            .fs
+            .create(&handle, name, kind, mode)
+            .map(Node::Memory)
+            .map_err(super::vfs::ram_error)
+    }
+    fn remove(&mut self, path: &[u8], kind: Kind) -> Result<(), FsError> {
+        let (base, name) = parent(path)?;
+        let directory = self.lookup(base)?;
+        let node = self.lookup(path)?;
+        if !self.own(&node) {
+            return Err(FsError::ReadOnly);
+        }
+        let handle = self.parent_handle(&directory)?;
+        self.state
+            .memory
+            .fs
+            .remove(&handle, name, kind)
+            .map_err(super::vfs::ram_error)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn lower() -> MemoryVolume {
+        MemoryVolume::new(Limits::default(), Timestamp::default()).unwrap()
+    }
+    #[test]
+    fn persists_across_borrows_without_replacing_lower_directory_identity() {
+        let mut lower = lower();
+        let root = lower.lookup(b"/").unwrap();
+        let identity = lower.metadata(&root).unwrap();
+        let mut state = RootState::new().unwrap();
+        let old;
+        {
+            let mut fs = RootOverlay::new(&mut lower, &mut state);
+            old = fs.create(b"/new", Kind::File, 0o600).unwrap();
+            fs.write_at(&old, 0, b"persist").unwrap();
+            fs.create(b"/dir", Kind::Directory, 0o700).unwrap();
+            let current = fs.lookup(b"/").unwrap();
+            let meta = fs.metadata(&current).unwrap();
+            assert_eq!((identity.0, identity.1.inode), (meta.0, meta.1.inode));
+            assert_eq!(meta.1.links, identity.1.links + 1);
+            let dir = fs.lookup(b"/dir").unwrap();
+            assert_eq!(
+                fs.read_dir(&dir, b"/dir")
+                    .unwrap()
+                    .iter()
+                    .find(|e| e.name() == b"..")
+                    .unwrap()
+                    .inode(),
+                identity.1.inode
+            );
+        }
+        let mut fs = RootOverlay::new(&mut lower, &mut state);
+        let node = fs.lookup(b"/new").unwrap();
+        let mut bytes = [0; 7];
+        assert_eq!(fs.read_at(&node, 0, &mut bytes), Ok(7));
+        assert_eq!(&bytes, b"persist");
+        fs.remove(b"/new", Kind::File).unwrap();
+        let new = fs.create(b"/new", Kind::File, 0o600).unwrap();
+        assert_ne!(
+            fs.metadata(&old).unwrap().1.inode,
+            fs.metadata(&new).unwrap().1.inode
+        );
+        assert_eq!(fs.metadata(&old).unwrap().1.links, 0);
+        assert_eq!(fs.read_at(&old, 0, &mut bytes), Ok(7));
+    }
+    #[test]
+    fn merged_listing_type_checks_and_unchanged_lower_bytes() {
+        let mut lower = lower();
+        let file = lower.create(b"/original", Kind::File, 0o600).unwrap();
+        lower.write_at(&file, 0, b"disk").unwrap();
+        let mut state = RootState::new().unwrap();
+        let mut fs = RootOverlay::new(&mut lower, &mut state);
+        assert_eq!(fs.write_at(&file, 0, b"bad"), Err(FsError::ReadOnly));
+        assert_eq!(fs.remove(b"/original", Kind::File), Err(FsError::ReadOnly));
+        assert_eq!(
+            fs.create(b"/original/../bad", Kind::File, 0o600).err(),
+            Some(FsError::NotDirectory)
+        );
+        fs.create(b"/newdir", Kind::Directory, 0o700).unwrap();
+        fs.create(b"/newdir/child", Kind::File, 0o600).unwrap();
+        assert_eq!(
+            fs.remove(b"/newdir", Kind::Directory),
+            Err(FsError::DirectoryNotEmpty)
+        );
+        let root = fs.lookup(b"/").unwrap();
+        let entries = fs.read_dir(&root, b"/").unwrap();
+        assert!(entries.iter().any(|e| e.name() == b"original"));
+        assert!(entries.iter().any(|e| e.name() == b"newdir"));
+        let mut bytes = [0; 4];
+        fs.read_at(&file, 0, &mut bytes).unwrap();
+        assert_eq!(&bytes, b"disk");
+    }
+    struct Alias(MemoryVolume);
+    impl FileSystem for Alias {
+        fn lookup(&mut self, path: &[u8]) -> Result<Node, FsError> {
+            if path == b"/alias" {
+                self.0.lookup(b"/base")
+            } else {
+                self.0.lookup(path)
+            }
+        }
+        fn read_at(&mut self, n: &Node, o: u64, b: &mut [u8]) -> Result<usize, FsError> {
+            self.0.read_at(n, o, b)
+        }
+        fn metadata(&mut self, n: &Node) -> Result<(u64, Metadata), FsError> {
+            self.0.metadata(n)
+        }
+        fn read_dir(&mut self, n: &Node, p: &[u8]) -> Result<Vec<Entry>, FsError> {
+            self.0.read_dir(n, p)
+        }
+    }
+    #[test]
+    fn lower_aliases_share_the_same_added_children() {
+        let mut lower = Alias(lower());
+        lower.0.create(b"/base", Kind::Directory, 0o755).unwrap();
+        let mut state = RootState::new().unwrap();
+        let mut fs = RootOverlay::new(&mut lower, &mut state);
+        let file = fs.create(b"/alias/new", Kind::File, 0o600).unwrap();
+        fs.write_at(&file, 0, b"yes").unwrap();
+        let other = fs.lookup(b"/base/new").unwrap();
+        assert_eq!(
+            fs.metadata(&file).unwrap().1.inode,
+            fs.metadata(&other).unwrap().1.inode
+        );
+        fs.remove(b"/base/new", Kind::File).unwrap();
+        assert_eq!(fs.lookup(b"/alias/new").err(), Some(FsError::NotFound));
+    }
+}

@@ -204,6 +204,18 @@ extern "C" fn rust_main(arg0: usize, arg1: usize, arg2: usize) -> ! {
     unsafe { heap::initialize(&pool) };
     heap::check();
     heap::maybe_trigger_oom();
+    #[cfg(feature = "ramfs-probe")]
+    {
+        let before = heap::stats();
+        gensokyo::fs::ramfs_probe::check().expect("imported RAM filesystem probe");
+        gensokyo::fs::ramfs_probe::check_bounded_kernel_heap();
+        gensokyo::fs::vfs::check_mounts();
+        let after = heap::stats();
+        assert_eq!(before, after, "RAM filesystem component leaked heap");
+        println!("Gensokyo: imported RAM filesystem probe passed: rounds=32 lifecycle/bytes/heap");
+        println!("Gensokyo: bounded RAM filesystem probe passed: quota/open-unlink/overflow/real-heap-OOM");
+        println!("Gensokyo: VFS mount probe passed: lower/RAM ownership, dotdot and open-unlink");
+    }
     address_space.maybe_trigger_fault();
 
     // The user-mode probes run in their own address space and return to the

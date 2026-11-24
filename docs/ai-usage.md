@@ -1,6 +1,18 @@
 # AI 使用记录
 
-2026-11-24 提交整理 1/13（用户已明确授权commit，未授权push）：可选依赖导入层，功能集保持父提交；依赖/来源取自保存的工作区快照。本次实际验证：make check (234 host tests, default RV/LA Clippy), contest RV/LA Clippy and make all, optional ramfs-probe dependency checks on both targets；日志 logs/commit-split/validation/01.log。 AI范围：原功能实际贡献按原AI/来源/阶段文档保留；本次提取、审查、验证与提交说明由Codex完成。下文dirty/未授权/旧HEAD均是功能开发当时的历史记录，不描述本次发布状态。
+2026-11-24 提交整理 2/13（用户已明确授权commit，未授权push）：功能代码取自历史dirty归档 run.1abfef03 / SHA256 f51b01774c547ad58f9f52a6bc5df62bac239bfc4a4f055b5e3d0d5b4aaddab7；提交不倒填历史日期。本次实际验证：make check (249 host tests, default RV/LA Clippy), contest RV/LA Clippy and make all；日志 logs/commit-split/validation/02.log。 AI范围：原功能实际贡献按原AI/来源/阶段文档保留；本次提取、审查、验证与提交说明由Codex完成。下文dirty/未授权/旧HEAD均是功能开发当时的历史记录，不描述本次发布状态。
+
+## 2026-11-22：可写用户文件阶段
+
+Codex继续自主实现VFS可写syscall、FD容量预检、umask/fork、用户缓冲拷贝/向量短写、显式/tmp开发策略和raw-ABI用户探针。审查发现目录删除/同名重建会使字符串cwd/dirfd错误重定向，增加Node身份核对及定向反例后复验。直接读取服务器完整日志、源码快照、实际字节断言与资源统计，撰写设计/失败与修正/阶段/来源及Conventional草案。原始upstream包与来源不变；未声称开发者独立掌握、默认root可写或新增得分，未暂存/提交/推送。
+
+## 2026-11-22：有界 RAMFS / VFS 适配
+
+Codex审查原组件的infallible分配与偏移边界，编写有明确来源的受维护适配、稳定元数据/配额/句柄生命周期、统一Node/FileSystem和显式挂载路由，重构FD读取/私有映射以获取当前长度。自主源审发现并修正dotdot路由、挂载父inode/别名、虚拟挂载点及祖先删除问题；编写宿主和双架构实际内核回归，并核对原静态basic基线。原发布包没有修改；上游贡献和Apache选项保留，未声称开发者独立原创/掌握或新增官方得分。设计、失败/修正、快照及Conventional草案由Codex整理，仍无本阶段commit/push授权；Antigravity导出按用户要求推迟。
+
+## 2026-11-22：首轮官网证据与组件移植
+
+用户报告官网运行完成并提供原始日志。Codex实现只读摘要/原版本checker比较，保留未知平台分数、commit/盘/ELF摘要；RV66尝试/两组参照checker各19，LA0尝试。依据官方参考清单筛选依赖/架构边界，直接采用未经改动的ArceOS发布组件，选择原许可中的Apache选项，锁定六包源码与SHA；编写独立可信操作/生命周期探针，在服务器两架构和过滤独立树验证。首轮heap stats cfg编译失败保留。当前仅移植验证基线，未接用户可写FS、无新增官方通过、无LTP执行；不能写成开发者独立原创或已掌握。新变更未暂存/提交/推送。
 
 ## 2026-11-22：授权后的逻辑提交与首次发布
 

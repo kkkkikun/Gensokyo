@@ -190,6 +190,13 @@ const FILE_TYPE_MAX: u8 = 7;
 /// Why a read of the format failed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FsError {
+    ReadOnly,
+    AlreadyExists,
+    DirectoryNotEmpty,
+    NoSpace,
+    FileTooLarge,
+    Busy,
+    InvalidName,
     /// The device could not be read.
     IoError,
     /// A block of the file system lies outside of the device.
@@ -233,6 +240,13 @@ pub enum FsError {
 impl core::fmt::Display for FsError {
     fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
+            Self::ReadOnly => write!(formatter, "the mount is read-only"),
+            Self::AlreadyExists => write!(formatter, "the entry already exists"),
+            Self::DirectoryNotEmpty => write!(formatter, "the directory is not empty"),
+            Self::NoSpace => write!(formatter, "the filesystem quota is exhausted"),
+            Self::FileTooLarge => write!(formatter, "the file exceeds its size bound"),
+            Self::Busy => write!(formatter, "the filesystem object is borrowed"),
+            Self::InvalidName => write!(formatter, "the entry name is invalid"),
             Self::IoError => write!(formatter, "the device could not be read"),
             Self::OutsideDevice => write!(formatter, "a block lies outside of the device"),
             Self::NoMemory => write!(formatter, "the memory of the kernel is not enough"),

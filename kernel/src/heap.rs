@@ -116,6 +116,7 @@ pub unsafe fn initialize(pool: &FramePool<'_>) {
 /// exists for the probes of the block device, which have to show that the
 /// memory of a request is still held.
 #[cfg(any(
+    feature = "ramfs-probe",
     feature = "block-timeout",
     all(target_arch = "riscv64", feature = "disk-suite")
 ))]

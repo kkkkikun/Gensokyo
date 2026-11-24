@@ -2,64 +2,29 @@
 //!
 //! The bootstrap lends a filesystem for the whole family. There is no global
 //! mutable volume. Each process owns its cwd and descriptor table; shared open
-//! descriptions own offsets. The current backend is read-only ext4: mutation
-//! requests fail explicitly, pending a general writable VFS layer.
+//! descriptions own offsets. Mutations dispatch only to writable VFS nodes;
+//! the default ext4 namespace remains read-only. No user reference survives
+//! this inactive-root, sole-hart event boundary.
 
 use alloc::vec::Vec;
 use gensokyo::fd;
-use gensokyo::fs::ext4_file::{Node, ReadOnlyVolume};
-use gensokyo::fs::ext4_ro::DirEntry;
-use gensokyo::fs::ext4_ro::{BlockRead, FsError};
+use gensokyo::fs::ext4_ro::FsError;
 use gensokyo::fs::metadata::{self, Metadata};
+use gensokyo::fs::ramfs::Kind;
+pub use gensokyo::fs::vfs::{FileSystem, Node};
 use gensokyo::mm::user::UserAddressSpace;
-
-pub trait FileSystem {
-    fn lookup(&mut self, path: &[u8]) -> Result<Node, FsError>;
-    fn read_at(&mut self, node: &Node, offset: u64, out: &mut [u8]) -> Result<usize, FsError>;
-    fn metadata(&mut self, node: &Node) -> Result<(u64, Metadata), FsError>;
-    fn read_dir(&mut self, node: &Node, path: &[u8]) -> Result<Vec<DirEntry>, FsError>;
-}
-
-impl<D: BlockRead> FileSystem for ReadOnlyVolume<D> {
-    fn metadata(&mut self, node: &Node) -> Result<(u64, Metadata), FsError> {
-        let device = metadata::anonymous_device(self.identity() as u64).ok_or(FsError::Overflow)?;
-        self.metadata(node).map(|metadata| (device, metadata))
-    }
-    fn read_dir(&mut self, node: &Node, _path: &[u8]) -> Result<Vec<DirEntry>, FsError> {
-        self.read_dir(node)
-    }
-    fn lookup(&mut self, path: &[u8]) -> Result<Node, FsError> {
-        self.lookup(path)
-    }
-    fn read_at(&mut self, node: &Node, offset: u64, out: &mut [u8]) -> Result<usize, FsError> {
-        self.read_at(node, offset, out)
-    }
-}
-
-impl<D: BlockRead> FileSystem for gensokyo::fs::namespace::ReadOnlyNamespace<'_, '_, D> {
-    fn lookup(&mut self, path: &[u8]) -> Result<Node, FsError> {
-        self.lookup(path)
-    }
-    fn read_at(&mut self, node: &Node, offset: u64, out: &mut [u8]) -> Result<usize, FsError> {
-        self.read_at(node, offset, out)
-    }
-    fn metadata(&mut self, node: &Node) -> Result<(u64, Metadata), FsError> {
-        self.metadata(node)
-    }
-    fn read_dir(&mut self, node: &Node, path: &[u8]) -> Result<Vec<DirEntry>, FsError> {
-        self.read_dir(node, path)
-    }
-}
 
 pub enum Target {
     Input,
     Output,
-    Disk { node: Node, path: Vec<u8> },
+    Node { node: Node, path: Vec<u8> },
 }
 
 pub struct Files<'a> {
     table: fd::Table<'a, Target>,
     cwd: Vec<u8>,
+    cwd_node: Option<Node>,
+    umask: u32,
 }
 
 fn copy_bytes(bytes: &[u8]) -> Result<Vec<u8>, i64> {
@@ -80,6 +45,13 @@ fn fd_error(error: fd::Error) -> i64 {
 
 fn fs_error(error: FsError) -> i64 {
     match error {
+        FsError::ReadOnly => -30,
+        FsError::AlreadyExists => -17,
+        FsError::DirectoryNotEmpty => -39,
+        FsError::NoSpace => -28,
+        FsError::FileTooLarge => -27,
+        FsError::Busy => -16,
+        FsError::InvalidName => -22,
         FsError::NotFound => -2,
         FsError::NotDirectory => -20,
         FsError::IsDirectory => -21,
@@ -189,14 +161,18 @@ impl<'a> Files<'a> {
         } else {
             let fd = a[4] as u32 as i32 as usize;
             let description = self.table.description(fd).map_err(fd_error)?;
-            let Target::Disk { node, .. } = &description.object else {
+            if description.status_flags & 3 == 1 {
+                return Err(-13);
+            }
+            let Target::Node { node, .. } = &description.object else {
                 return Err(-9);
             };
             if !node.is_regular() {
                 return Err(-19);
             }
-            let node = *node;
+            let node = node.clone();
             let filesystem = fs.as_deref_mut().ok_or(-19)?;
+            let file_size = filesystem.metadata(&node).map_err(fs_error)?.1.size;
             // Read at explicit file positions: mmap never changes the shared
             // open-description offset. A closed fd cannot invalidate the
             // eager private copy; wholly beyond-EOF pages remain faulting.
@@ -207,10 +183,10 @@ impl<'a> Files<'a> {
                     let position = (a[5] as u64)
                         .checked_add(offset as u64)
                         .ok_or(UserError::Overflow)?;
-                    if position >= node.size() {
+                    if position >= file_size {
                         return Ok(MemoryBacking::FilePrivate { beyond_eof: true });
                     }
-                    let count = (node.size() - position).min(buffer.len() as u64) as usize;
+                    let count = (file_size - position).min(buffer.len() as u64) as usize;
                     let got = filesystem
                         .read_at(&node, position, &mut buffer[..count])
                         .map_err(|_| UserError::BackingIo)?;
@@ -225,7 +201,15 @@ impl<'a> Files<'a> {
         crate::arch::paging::flush_instructions();
         Ok(address as i64)
     }
-    pub fn initial(pool: &'a fd::OpenFiles<Target>, cwd: &[u8]) -> Result<Self, i64> {
+    pub fn initial(
+        pool: &'a fd::OpenFiles<Target>,
+        cwd: &[u8],
+        fs: &mut Option<&mut dyn FileSystem>,
+    ) -> Result<Self, i64> {
+        let cwd_node = match fs.as_deref_mut() {
+            Some(filesystem) => Some(filesystem.lookup(cwd).map_err(fs_error)?),
+            None => None,
+        };
         let mut table = fd::Table::new();
         table
             .open(pool, Target::Input, 0, false)
@@ -239,17 +223,25 @@ impl<'a> Files<'a> {
         Ok(Self {
             table,
             cwd: copy_bytes(cwd)?,
+            cwd_node,
+            umask: 0o022,
         })
     }
 
     pub fn fork_copy(&self) -> Result<Self, i64> {
         let cwd = copy_bytes(&self.cwd)?;
         let table = self.table.fork_copy().map_err(fd_error)?;
-        Ok(Self { table, cwd })
+        Ok(Self {
+            table,
+            cwd,
+            cwd_node: self.cwd_node.clone(),
+            umask: self.umask,
+        })
     }
 
     fn path(
         &self,
+        fs: &mut Option<&mut dyn FileSystem>,
         space: &UserAddressSpace<'_, '_>,
         address: usize,
         dirfd: i32,
@@ -269,15 +261,18 @@ impl<'a> Files<'a> {
                     return Ok(raw);
                 }
                 let description;
-                let base = if dirfd == -100 {
-                    &self.cwd[..]
+                let (base, base_node) = if dirfd == -100 {
+                    (&self.cwd[..], self.cwd_node.as_ref())
                 } else {
                     description = self.table.description(dirfd as usize).map_err(fd_error)?;
                     match &description.object {
-                        Target::Disk { node, path } if node.is_directory() => &path[..],
+                        Target::Node { node, path } if node.is_directory() => {
+                            (&path[..], Some(node))
+                        }
                         _ => return Err(-20),
                     }
                 };
+                Self::validate_directory(fs, base, base_node)?;
                 let joined_length = base.len() + usize::from(!base.ends_with(b"/")) + raw.len();
                 if joined_length >= 4096 {
                     return Err(-36);
@@ -294,6 +289,26 @@ impl<'a> Files<'a> {
             raw.push(byte[0]);
         }
         Err(-36)
+    }
+
+    /// This path-based frontend deliberately rejects detached/replaced cwd or
+    /// dirfd names, rather than redirecting an old directory handle into a new
+    /// same-named inode. Full Linux detached-dentry traversal is not supported.
+    fn validate_directory(
+        fs: &mut Option<&mut dyn FileSystem>,
+        path: &[u8],
+        expected: Option<&Node>,
+    ) -> Result<(), i64> {
+        if let Some(expected) = expected {
+            let filesystem = fs.as_deref_mut().ok_or(-19)?;
+            let actual = filesystem.lookup(path).map_err(fs_error)?;
+            let old = filesystem.metadata(expected).map_err(fs_error)?;
+            let new = filesystem.metadata(&actual).map_err(fs_error)?;
+            if (old.0, old.1.inode) != (new.0, new.1.inode) {
+                return Err(-2);
+            }
+        }
+        Ok(())
     }
 
     /// Normalize only AFTER filesystem lookup validated each component's
@@ -336,6 +351,122 @@ impl<'a> Files<'a> {
             .unwrap_or_else(|error| error)
     }
 
+    /// User buffers are copied into bounded kernel storage before each write.
+    /// The iovec table cannot change: U is inactive, no shared mm or other hart
+    /// runs, and the backend never writes user memory. Validate every descriptor
+    /// and the total length before committing the first vector. Later buffer
+    /// faults preserve a successful prefix and its shared description offset.
+    fn write_file(
+        &mut self,
+        fs: &mut Option<&mut dyn FileSystem>,
+        space: &UserAddressSpace<'_, '_>,
+        request: crate::syscall::FileRequest,
+    ) -> Result<i64, i64> {
+        let a = request.args;
+        let vector = request.number == 66;
+        let count = if vector { a[2] } else { 1 };
+        if vector && count > 1024 {
+            return Err(-22);
+        }
+        if count == 0 {
+            return Ok(0);
+        }
+        if vector {
+            space.check_readable(a[1], count * 16).map_err(|_| -14)?;
+            let mut total = 0usize;
+            for index in 0..count {
+                let mut record = [0; 16];
+                space
+                    .copy_from_user(a[1] + index * 16, &mut record)
+                    .map_err(|_| -14)?;
+                let length = u64::from_le_bytes(record[8..].try_into().unwrap());
+                let length = usize::try_from(length).map_err(|_| -22)?;
+                total = total
+                    .checked_add(length)
+                    .filter(|&n| n <= isize::MAX as usize)
+                    .ok_or(-22)?;
+            }
+        } else if a[2] > isize::MAX as usize {
+            return Err(-22);
+        }
+        let mut description = self
+            .table
+            .description(a[0] as u32 as i32 as usize)
+            .map_err(fd_error)?;
+        let Target::Node { node, .. } = &description.object else {
+            return Err(-9);
+        };
+        let node = node.clone();
+        if !node.is_regular() {
+            return Err(-21);
+        }
+        let filesystem = fs.as_deref_mut().ok_or(-19)?;
+        let mut position = if description.status_flags & 0x400 != 0 {
+            filesystem.metadata(&node).map_err(fs_error)?.1.size
+        } else {
+            description.offset
+        };
+        let mut written = 0;
+        for index in 0..count {
+            if written == 4096 {
+                break;
+            }
+            let (address, length) = if vector {
+                let mut record = [0; 16];
+                space
+                    .copy_from_user(a[1] + index * 16, &mut record)
+                    .map_err(|_| -14)?;
+                (
+                    u64::from_le_bytes(record[..8].try_into().unwrap()) as usize,
+                    u64::from_le_bytes(record[8..].try_into().unwrap()) as usize,
+                )
+            } else {
+                (a[1], a[2])
+            };
+            let want = length.min(4096 - written);
+            if want == 0 {
+                continue;
+            }
+            let result = (|| {
+                let end = position
+                    .checked_add(want as u64)
+                    .filter(|&n| n <= i64::MAX as u64)
+                    .ok_or(-27)?;
+                let mut buffer = [0; 4096];
+                space
+                    .copy_from_user(address, &mut buffer[..want])
+                    .map_err(|_| -14)?;
+                let got = filesystem
+                    .write_at(&node, position, &buffer[..want])
+                    .map_err(fs_error)?;
+                if got > want {
+                    return Err(-5);
+                }
+                position = end - (want - got) as u64;
+                Ok(got)
+            })();
+            match result {
+                Ok(got) => {
+                    written += got;
+                    if got != 0 {
+                        description.offset = position;
+                    }
+                    if got < length {
+                        break;
+                    }
+                }
+                Err(error) => {
+                    return if written == 0 {
+                        Err(error)
+                    } else {
+                        Ok(written as i64)
+                    }
+                }
+            }
+        }
+        Ok(written as i64)
+    }
+
     fn dispatch_inner(
         &mut self,
         pool: &'a fd::OpenFiles<Target>,
@@ -346,21 +477,71 @@ impl<'a> Files<'a> {
         let a = request.args;
         let descriptor = a[0] as u32 as i32 as usize;
         match request.number {
+            166 => {
+                let old = self.umask;
+                self.umask = a[0] as u32 & 0o777;
+                Ok(i64::from(old))
+            }
+            34 | 35 => {
+                let mut path = self.path(fs, space, a[1], a[0] as u32 as i32)?;
+                let filesystem = fs.as_deref_mut().ok_or(-19)?;
+                if request.number == 34 {
+                    while path.len() > 1 && path.ends_with(b"/") {
+                        path.pop();
+                    }
+                    filesystem
+                        .create(&path, Kind::Directory, a[2] as u32 & 0o7777 & !self.umask)
+                        .map_err(fs_error)?;
+                } else {
+                    if a[2] as u32 & !0x200 != 0 {
+                        return Err(-22);
+                    }
+                    // Resolve before trimming: /file/ must still be ENOTDIR.
+                    filesystem.lookup(&path).map_err(fs_error)?;
+                    while path.len() > 1 && path.ends_with(b"/") {
+                        path.pop();
+                    }
+                    let kind = if a[2] as u32 & 0x200 != 0 {
+                        Kind::Directory
+                    } else {
+                        Kind::File
+                    };
+                    filesystem.remove(&path, kind).map_err(fs_error)?;
+                }
+                Ok(0)
+            }
+            46 => {
+                let description = self.table.description(descriptor).map_err(fd_error)?;
+                if description.status_flags & 3 == 0 {
+                    return Err(-22);
+                }
+                if a[1] > i64::MAX as usize {
+                    return Err(-22);
+                }
+                let Target::Node { node, .. } = &description.object else {
+                    return Err(-22);
+                };
+                fs.as_deref_mut()
+                    .ok_or(-19)?
+                    .truncate(node, a[1] as u64)
+                    .map_err(fs_error)?;
+                Ok(0)
+            }
             48 => {
                 let mode = a[2] as u32;
                 if mode & !7 != 0 {
                     return Err(-22);
                 }
-                let path = self.path(space, a[1], a[0] as u32 as i32)?;
+                let path = self.path(fs, space, a[1], a[0] as u32 as i32)?;
                 let node = fs
                     .as_deref_mut()
                     .ok_or(-19)?
                     .lookup(&path)
                     .map_err(fs_error)?;
                 // All current bootstrap tasks have real/effective UID0.
-                // Root can read/search, but the backing mount is readonly;
+                // Root can read/search; writable access depends on the mount.
                 // executing a regular file still requires an execute bit.
-                if mode & 2 != 0 {
+                if mode & 2 != 0 && !fs.as_deref_mut().ok_or(-19)?.writable(&node) {
                     return Err(-30);
                 }
                 if mode & 1 != 0 && node.is_regular() && node.mode() & 0o111 == 0 {
@@ -371,7 +552,7 @@ impl<'a> Files<'a> {
             80 => {
                 let description = self.table.description(descriptor).map_err(fd_error)?;
                 let (device, data) = match &description.object {
-                    Target::Disk { node, .. } => fs
+                    Target::Node { node, .. } => fs
                         .as_deref_mut()
                         .ok_or(-19)?
                         .metadata(node)
@@ -399,7 +580,7 @@ impl<'a> Files<'a> {
                 if a[3] as u32 & !(0x100 | 0x800) != 0 {
                     return Err(-22);
                 }
-                let path = self.path(space, a[1], a[0] as u32 as i32)?;
+                let path = self.path(fs, space, a[1], a[0] as u32 as i32)?;
                 let filesystem = fs.as_deref_mut().ok_or(-19)?;
                 let node = filesystem.lookup(&path).map_err(fs_error)?;
                 let (device, data) = filesystem.metadata(&node).map_err(fs_error)?;
@@ -410,7 +591,7 @@ impl<'a> Files<'a> {
             }
             61 => {
                 let mut description = self.table.description(descriptor).map_err(fd_error)?;
-                let Target::Disk { node, path } = &description.object else {
+                let Target::Node { node, path } = &description.object else {
                     return Err(-20);
                 };
                 if !node.is_directory() {
@@ -433,7 +614,7 @@ impl<'a> Files<'a> {
                     let kind = metadata::dirent_type(entry.file_type()).ok_or(-5)?;
                     let Some(size) = metadata::dirent_bytes(
                         &mut buffer[used..capacity],
-                        u64::from(entry.inode()),
+                        entry.inode(),
                         (next + 1) as i64,
                         kind,
                         entry.name(),
@@ -462,6 +643,7 @@ impl<'a> Files<'a> {
                 Ok(used as i64)
             }
             17 => {
+                Self::validate_directory(fs, &self.cwd, self.cwd_node.as_ref())?;
                 let count = self.cwd.len() + 1;
                 if a[1] < count {
                     return Err(-34);
@@ -489,7 +671,7 @@ impl<'a> Files<'a> {
                     .map_err(fd_error)
             }
             49 => {
-                let path = self.path(space, a[0], -100)?;
+                let path = self.path(fs, space, a[0], -100)?;
                 let node = fs
                     .as_deref_mut()
                     .ok_or(-19)?
@@ -499,6 +681,7 @@ impl<'a> Files<'a> {
                     return Err(-20);
                 }
                 self.cwd = Self::canonical(&path)?;
+                self.cwd_node = Some(node);
                 Ok(0)
             }
             56 => {
@@ -506,29 +689,70 @@ impl<'a> Files<'a> {
                 if flags & 3 == 3 {
                     return Err(-22);
                 }
-                // Supported readonly regular/directory opens. Mutation is not
-                // silently accepted even if the disk transport is writable.
-                if flags & (3 | 0x40 | 0x80 | 0x200 | 0x400) != 0 {
-                    return Err(-30);
-                }
-                if flags & !(0x80000 | 0x10000 | 0x20000 | 0x8000 | 0x800) != 0 {
+                if flags
+                    & !(3
+                        | 0x40
+                        | 0x80
+                        | 0x200
+                        | 0x400
+                        | 0x80000
+                        | 0x10000
+                        | 0x20000
+                        | 0x8000
+                        | 0x800)
+                    != 0
+                {
                     return Err(-22);
                 }
-                let path = self.path(space, a[1], a[0] as u32 as i32)?;
-                let node = fs
-                    .as_deref_mut()
-                    .ok_or(-19)?
-                    .lookup(&path)
-                    .map_err(fs_error)?;
+                // Explicit subset: no read-only truncation or O_CREAT directory.
+                if flags & 0x200 != 0 && flags & 3 == 0 {
+                    return Err(-22);
+                }
+                if flags & (0x40 | 0x10000) == (0x40 | 0x10000) {
+                    return Err(-22);
+                }
+                self.table.check_open_capacity(pool).map_err(fd_error)?;
+                let path = self.path(fs, space, a[1], a[0] as u32 as i32)?;
+                // Allocation may precede validation, but the normalized bytes
+                // are used only after lookup/create validates every component.
+                let stored_path = Self::canonical(&path)?;
+                let filesystem = fs.as_deref_mut().ok_or(-19)?;
+                let node = match filesystem.lookup(&path) {
+                    Ok(node) => {
+                        if flags & (0x40 | 0x80) == (0x40 | 0x80) {
+                            return Err(-17);
+                        }
+                        node
+                    }
+                    Err(FsError::NotFound) if flags & 0x40 != 0 => {
+                        // Allocate the canonical descriptor path before mutation.
+                        // Backend create validates the unnormalized parent first.
+                        filesystem
+                            .create(&path, Kind::File, a[3] as u32 & 0o7777 & !self.umask)
+                            .map_err(fs_error)?
+                    }
+                    Err(error) => return Err(fs_error(error)),
+                };
                 if flags & 0x10000 != 0 && !node.is_directory() {
                     return Err(-20);
                 }
-                let path = Self::canonical(&path)?;
+                if flags & 3 != 0 && node.is_directory() {
+                    return Err(-21);
+                }
+                if flags & 3 != 0 && !filesystem.writable(&node) {
+                    return Err(-30);
+                }
+                if flags & 0x200 != 0 {
+                    filesystem.truncate(&node, 0).map_err(fs_error)?;
+                }
                 self.table
                     .open(
                         pool,
-                        Target::Disk { node, path },
-                        flags & !0x80000,
+                        Target::Node {
+                            node,
+                            path: stored_path,
+                        },
+                        flags & !(0x80000 | 0x40 | 0x80 | 0x200),
                         flags & 0x80000 != 0,
                     )
                     .map(|fd| fd as i64)
@@ -540,14 +764,21 @@ impl<'a> Files<'a> {
             }
             62 => {
                 let mut description = self.table.description(descriptor).map_err(fd_error)?;
-                let Target::Disk { node, .. } = &description.object else {
+                let Target::Node { node, .. } = &description.object else {
                     return Err(-29);
                 };
                 let directory = node.is_directory();
                 let base = match a[2] as u32 {
                     0 => 0,
                     1 => description.offset as i128,
-                    2 if !directory => node.size() as i128,
+                    2 if !directory => {
+                        fs.as_deref_mut()
+                            .ok_or(-19)?
+                            .metadata(node)
+                            .map_err(fs_error)?
+                            .1
+                            .size as i128
+                    }
                     _ => return Err(-22),
                 };
                 let new = base + (a[1] as i64 as i128);
@@ -562,22 +793,32 @@ impl<'a> Files<'a> {
             }
             63 => {
                 let mut description = self.table.description(descriptor).map_err(fd_error)?;
-                let Target::Disk { node, .. } = &description.object else {
+                if description.status_flags & 3 == 1 {
+                    return Err(-9);
+                }
+                let Target::Node { node, .. } = &description.object else {
                     return Err(if matches!(&description.object, Target::Input) {
                         -95
                     } else {
                         -9
                     });
                 };
-                let node = *node;
+                let node = node.clone();
                 if node.is_directory() {
                     return Err(-21);
                 }
                 // Bound the single syscall, not the file. A legal short read
                 // limits kernel latency/memory and leaves the shared offset.
+                let file_size = fs
+                    .as_deref_mut()
+                    .ok_or(-19)?
+                    .metadata(&node)
+                    .map_err(fs_error)?
+                    .1
+                    .size;
                 let want = a[2]
                     .min(4096)
-                    .min(node.size().saturating_sub(description.offset) as usize);
+                    .min(file_size.saturating_sub(description.offset) as usize);
                 if want == 0 {
                     return Ok(0);
                 }
@@ -596,7 +837,13 @@ impl<'a> Files<'a> {
                 let description = self.table.description(descriptor).map_err(fd_error)?;
                 match &description.object {
                     Target::Input => Err(-9),
-                    Target::Disk { .. } => Err(-9),
+                    Target::Node { .. } => {
+                        if description.status_flags & 3 == 0 {
+                            return Err(-9);
+                        }
+                        drop(description);
+                        self.write_file(fs, space, request)
+                    }
                     Target::Output => {
                         drop(description);
                         Ok(crate::syscall::standalone_file(

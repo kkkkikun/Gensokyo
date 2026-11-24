@@ -12,7 +12,6 @@ publish = false
 # The library is MIT licensed; its sources and its licence are in
 # `vendor/virtio-drivers`.
 virtio-drivers = { version = "0.7.5", optional = true, default-features = false, features = ["alloc"] }
-
 # Official reference-family component, isolated until the mount/Node adapter
 # and allocation bounds are implemented. The Apache-2.0 option is recorded.
 axfs_ramfs = { version = "=0.1.2", optional = true }
@@ -20,8 +19,13 @@ axfs_vfs = { version = "=0.1.2", optional = true }
 axerrno = { version = "=0.1.0", optional = true }
 
 [features]
-# Offline reference components; not connected to the user namespace yet.
+# Trusted component probe only; this does not enable writable user mounts.
 ramfs-probe = ["dep:axfs_ramfs", "dep:axfs_vfs", "dep:axerrno"]
+# Development policy: one /tmp RAM mount per program family, shared by its
+# fork children and dropped on return. Not cross-program persistent storage.
+writable-tmp = ["disk-elf"]
+# Boot-owned additive namespace. Existing disk files remain read-only.
+writable-root = ["disk-suite"]
 # Deliberately trigger the panic path during a separate boot smoke check.
 boot-panic = []
 # Negative check: deliberately omit BSS clearing; boot must report the failure.
@@ -99,4 +103,4 @@ disk-elf = ["virtio-probe", "virtio-blk"]
 # boot. This is a development boot policy, not a shell or a scored suite.
 disk-suite = ["disk-elf"]
 # Use the explicit external boot plan rather than scanning every ELF on disk.
-contest = ["disk-suite"]
+contest = ["disk-suite", "writable-root"]

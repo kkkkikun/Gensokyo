@@ -1,6 +1,12 @@
 # 文档资产维护指南
 
-2026-11-24 提交整理 1/13（用户已明确授权commit，未授权push）：可选依赖导入层，功能集保持父提交；依赖/来源取自保存的工作区快照。本次实际验证：make check (234 host tests, default RV/LA Clippy), contest RV/LA Clippy and make all, optional ramfs-probe dependency checks on both targets；日志 logs/commit-split/validation/01.log。 AI范围：原功能实际贡献按原AI/来源/阶段文档保留；本次提取、审查、验证与提交说明由Codex完成。下文dirty/未授权/旧HEAD均是功能开发当时的历史记录，不描述本次发布状态。
+2026-11-24 提交整理 2/13（用户已明确授权commit，未授权push）：功能代码取自历史dirty归档 run.1abfef03 / SHA256 f51b01774c547ad58f9f52a6bc5df62bac239bfc4a4f055b5e3d0d5b4aaddab7；提交不倒填历史日期。本次实际验证：make check (249 host tests, default RV/LA Clippy), contest RV/LA Clippy and make all；日志 logs/commit-split/validation/02.log。 AI范围：原功能实际贡献按原AI/来源/阶段文档保留；本次提取、审查、验证与提交说明由Codex完成。下文dirty/未授权/旧HEAD均是功能开发当时的历史记录，不描述本次发布状态。
+
+最新用户执行：[可写文件设计](design/writable-files.md)、[阶段证据](stages/2026-11-22-writable-files.md)。记录真实RV写链、fork/旧inode、失败前缀/FD耗尽、失联cwd反例及完整回收；默认root仍只读，开发/tmp生命周期明确，不据自有探针增加官方计数。
+
+最新适配：[有界 RAMFS/VFS 设计](design/bounded-ramfs.md)、[服务器快照与回归](stages/2026-11-22-bounded-vfs.md)。后端可写真字节，默认用户 syscall 尚未接入；新增组件断言不计官方通过。未提交改动与前次已发布候选分开记录。
+
+最新：[首轮官网日志](stages/2026-11-22-first-platform.md)、[移植选型](porting-plan.md)、[RAMFS基线设计/验证](design/ported-ramfs.md)。区分用户导出串口的真实尝试、参照checker接受和未提供的平台分数；移植组件通过不记作用户可写FS或新增官方通过。
 
 2026-11-22发布进展：用户已明确授权本轮候选逻辑拆分commit/push及试测，身份/远程仅本项目设置；具体提交和官网结果分列见[发布记录](stages/2026-11-22-publication.md)。此前“未获授权/未提交”仅对应当时阶段，不能覆盖后续实际状态。
 

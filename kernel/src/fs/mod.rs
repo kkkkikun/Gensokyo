@@ -1,9 +1,15 @@
 //! The file systems of the kernel.
 //!
-//! The modules of this directory read the format of a file system. They read
-//! only: none of them has an interface to write, to flush or to repair.
+//! The default contest path keeps ext4 unchanged and owns bounded additive
+//! RAM entries across families. Typed nodes retain their real backend identity.
+//! The optional component probe also compares the pristine imported RAMFS.
 
 pub mod ext4_file;
 pub mod ext4_ro;
 pub mod metadata;
 pub mod namespace;
+pub mod overlay;
+pub mod ramfs;
+#[cfg(feature = "ramfs-probe")]
+pub mod ramfs_probe;
+pub mod vfs;

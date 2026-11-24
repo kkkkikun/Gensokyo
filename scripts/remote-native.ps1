@@ -1,5 +1,5 @@
 param(
-    [ValidateSet('smp-probe','candidate-check','contest-boot','thread-core','thread-probe','thread-check','format','resume-check','resume-probe','process-check','process-probe','fd-probe','fd-check','fd-baseline','interpreter-analysis','vm-core','vm-check','vm-probe','elf-chain','elf-check','metadata-probe','metadata-check','metadata-accept','platform-probe','platform-inspect','basic-baseline','delivery-check','check','build')]
+    [ValidateSet('root-accept','persistent-check','root-basic','writable-check','writable-probe','vfs-check','ramfs-delivery','ramfs-check','smp-probe','candidate-check','contest-boot','thread-core','thread-probe','thread-check','format','resume-check','resume-probe','process-check','process-probe','fd-probe','fd-check','fd-baseline','interpreter-analysis','vm-core','vm-check','vm-probe','elf-chain','elf-check','metadata-probe','metadata-check','metadata-accept','platform-probe','platform-inspect','basic-baseline','delivery-check','check','build')]
     [string]$Task = 'resume-check',
     [ValidatePattern('^run\.[a-f0-9]{8}$')]
     [string]$RecoverRun,
@@ -16,6 +16,14 @@ Set-Location -LiteralPath $ProjectPath
 $projectPhysical = (Resolve-Path -LiteralPath '.').ProviderPath
 if (!(Test-Path AGENTS.md) -or !(Test-Path scripts/remote.sh)) { throw 'Not the authorized project root' }
 $taskMap = @{
+    'root-accept' = 'bash scripts/root-accept.sh'
+    'persistent-check' = 'python3 -m unittest discover -s tests/regression -v && make check && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target riscv64imac-unknown-none-elf --features contest,writable-root -- -D warnings && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target loongarch64-unknown-none-softfloat --features contest,writable-root -- -D warnings && bash scripts/persistent-probe.sh && make all'
+    'root-basic' = 'env FEATURES=contest,writable-root bash scripts/basic-baseline.sh'
+    'writable-check' = 'make check && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target riscv64imac-unknown-none-elf --features contest,writable-tmp -- -D warnings && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target loongarch64-unknown-none-softfloat --features contest,writable-tmp -- -D warnings && bash scripts/writable-probe.sh && bash scripts/fd-probe.sh && bash scripts/metadata-probe.sh && bash scripts/vm-probe.sh && make all'
+    'writable-probe' = 'bash scripts/writable-probe.sh && make all'
+    'vfs-check' = 'make check && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target riscv64imac-unknown-none-elf --features contest -- -D warnings && cargo +nightly-2025-05-20 test --lib --config config/cargo.toml --offline --locked --features ramfs-probe && bash scripts/ramfs-probe.sh && bash scripts/fd-probe.sh && bash scripts/metadata-probe.sh && bash scripts/vm-probe.sh && bash scripts/elf-chain-probe.sh && bash scripts/basic-baseline.sh'
+    'ramfs-delivery' = 'python3 -m unittest discover -s tests/regression -v && bash scripts/check-delivery.sh ramfs'
+    'ramfs-check' = 'python3 scripts/prepare-vendor.py && cargo +nightly-2025-05-20 generate-lockfile --config config/cargo.toml --offline && make check && cargo +nightly-2025-05-20 test --lib --config config/cargo.toml --offline --locked --features ramfs-probe && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target riscv64imac-unknown-none-elf --features ramfs-probe -- -D warnings && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target loongarch64-unknown-none-softfloat --features ramfs-probe -- -D warnings && bash scripts/ramfs-probe.sh && make all'
     'smp-probe' = 'env QEMU_SMP=2 MEMORY=2G bash scripts/platform-probe.sh'
     'candidate-check' = 'python3 -m unittest discover -s tests/regression -v && bash scripts/check-delivery.sh platform'
     'contest-boot' = 'bash scripts/contest-boot.sh'

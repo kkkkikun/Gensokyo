@@ -1,5 +1,9 @@
 # 分层构建、测试与修复循环
 
+可写文件循环：`writable-probe` 只跑显式开发配置的真实RV用户探针并恢复默认产物；`writable-check` 加246宿主/双Clippy、FD/metadata/VM相关回归和默认双构建。文件边界修正先重跑probe，影响cwd/共享描述符时扩大到相关机制。默认basic在阶段收口单跑一次，19/12/1非零如实保留，不每次全量LTP。具体快照见stages/2026-11-22-writable-files.md。
+
+组件移植循环：ramfs-check运行默认/组件宿主、双Clippy、两架构真实操作与heap回收、默认构建（最新246/248，逐快照见bounded-vfs阶段记录）；ramfs-delivery用过滤源码和空target重复组件host/双运行及21项Linux契约，不跑无关全LTP。VFS/FD边界重构的vfs-check包含FD/metadata/VM/解释器及静态basic基线；已知19/12/1会返回非零，须读逐项结果。小范围挂载修正只重跑相关组件门，不重复全套。官网用户导出日志由analyze-submission-log.py单独摘要，源hash/未知字段保留，参照checker不是平台分数。
+
 候选里程碑新增candidate-check：仅在冻结候选时，从过滤隐藏路径的独立源码树和空target离线双构建，再跑未改官方盘及同产物双启动。日常仍使用thread/fd/vm等聚焦入口，不把候选全量门或全LTP变成每次小修复的必经循环。
 
 线程登记循环：thread-core跑234宿主/双默认及contest Clippy、内核owner-death/只读拒写/回收与原user/nested、双构建；thread-check先真实登记/查询/父子握手，再process/resume/VM与源夹具basic。原盘里程碑另跑，checker可重分析已有日志，无需每改全跑LTP。新证据见[线程登记](design/thread-exit.md)。

@@ -5,7 +5,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 origin=$PWD
 mode=${1:-build}
-[[ "$mode" == build || "$mode" == platform ]] || { echo 'Unknown delivery mode' >&2; exit 2; }
+[[ "$mode" == build || "$mode" == platform || "$mode" == ramfs ]] || { echo 'Unknown delivery mode' >&2; exit 2; }
 mkdir -p logs
 evidence=$(mktemp -d logs/delivery.XXXXXXXX)
 chmod 755 "$evidence"
@@ -48,6 +48,13 @@ cd "$evidence/source"
 # /tmp is private to this disposable container and is not downloaded as logs.
 export CARGO_TARGET_DIR
 CARGO_TARGET_DIR=$(mktemp -d /tmp/gensokyo-delivery-target.XXXXXXXX)
+if [[ "$mode" == ramfs ]]; then
+    python3 scripts/prepare-vendor.py
+    cargo +nightly-2025-05-20 test --lib --config config/cargo.toml --offline --locked --features ramfs-probe
+    bash scripts/ramfs-probe.sh
+    echo 'RAMFS FILTERED DELIVERY OK: fresh offline build and dual trusted component execution'
+    exit 0
+fi
 make all FEATURES=disk-suite
 sha256sum kernel-rv kernel-la >../suite-kernels.sha256
 make all

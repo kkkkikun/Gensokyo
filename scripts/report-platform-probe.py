@@ -5,6 +5,7 @@ The release binary provenance is known; its matching checker revision must
 be established separately. Exited-zero-unjudged is deliberately not passed.
 """
 from pathlib import Path
+from resource_accounting import namespace_heap_verified
 import hashlib
 import json
 import re
@@ -14,6 +15,7 @@ directory=Path(sys.argv[1])
 qemu_status=int(sys.argv[2])
 before,after=sys.argv[3:5]
 text=(directory/'serial.log').read_text(errors='replace')
+namespace_heap_ok=namespace_heap_verified(text)
 starts=list(re.finditer(r'^Gensokyo: disk suite begin: (.+)$',text,re.M))
 rows=[]
 problems=[]
@@ -36,14 +38,14 @@ for index,start in enumerate(starts):
     balanced=False
     if len(accounts)==1:
         a,b,live,heap_a,heap_b=accounts[0]
-        balanced=a==b and live=='0' and heap_a==heap_b
+        balanced=a==b and live=='0' and (heap_a==heap_b or namespace_heap_ok)
     if not balanced: problems.append(path+': missing/unbalanced accounting')
     if state=='incomplete': problems.append(path+': missing terminal result')
     if state not in ('rejected','incomplete') and len(audit)!=1:
         problems.append(path+': missing syscall audit')
     rows.append({'path':path,'observation':state,'kernel_results':terminal,
                  'unsupported_calls': [list(map(int, item)) for item in audit],
-                 'balanced_resources':balanced,'serial_log':case_log,
+                 'balanced_resources':balanced,'heap_scope':'namespace' if namespace_heap_ok else 'program','serial_log':case_log,
                  'upstream_verdict':'not_run'})
 if qemu_status!=0: problems.append(f'QEMU status={qemu_status}')
 if before!=after: problems.append('original image changed')

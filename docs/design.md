@@ -1,5 +1,9 @@
 # 内核分阶段设计
 
+当前用户链：[可写文件 syscall](design/writable-files.md)、[验收快照](stages/2026-11-22-writable-files.md)。真实RV程序已使用创建/写入/截断/删除、fork共享挂载与open-unlink；显式开发feature每程序族持有/tmp，默认比赛仍只读，不把临时策略冒充跨程序持久或root可写。
+
+当前新增工作：[有界 RAMFS 与统一 VFS 节点](design/bounded-ramfs.md)、[阶段证据](stages/2026-11-22-bounded-vfs.md)。完成稳定元数据、可失败分配、配额与 open-unlink 生命周期、显式挂载路由及 FD 节点重构；默认用户路径仍只读。原包不改的[移植基线](design/ported-ramfs.md)保留为前一阶段；后续仍需可写 syscall、用户探针与跨程序挂载持有量统计。
+
 当前推进：[线程登记与退出清理](design/thread-exit.md)。真实任务登记、有界用户内存robust遍历和退出生命周期。没有共享线程/futex/PI支持；原盘两组各19/32通过、unknown0和资源平衡；完整证据见[阶段审查](stages/2026-11-22-thread-exit.md)。
 
 最新：[页粒度私有VM事务](design/vm.md)与[受信启动熵/AT_RANDOM](design/startup-random.md)已实跑，230门及旧相关回归保持。原盘66程序进入main路径，匹配tag的原checker两组各19接受，但启动96/99尚未实现，工程状态unsupported，不能据此宣布可提交或平台成绩。下一步真实登记/退出清理；历史0执行/mmap缺失段落按快照保留。
