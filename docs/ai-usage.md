@@ -1,6 +1,6 @@
 # AI 使用记录
 
-2026-11-24 提交整理 8/13（用户已明确授权commit，未授权push）：功能代码取自历史dirty归档 run.3bbb216e / SHA256 4cd0c3a3125bb742a5a5da724807904ca1e3add7611d0102a9ece94725614688；提交不倒填历史日期。本次实际验证：make check (266 host tests, default RV/LA Clippy), contest RV/LA Clippy and make all；日志 logs/commit-split/validation/08.log。 AI范围：原功能实际贡献按原AI/来源/阶段文档保留；本次提取、审查、验证与提交说明由Codex完成。下文dirty/未授权/旧HEAD均是功能开发当时的历史记录，不描述本次发布状态。
+2026-11-24 提交整理 9/13（用户已明确授权commit，未授权push）：功能代码取自历史dirty归档 run.d5102f17 / SHA256 ba063d065deb8dc0313549722f46da8527f405b5ca82d039e03e9ec8bd51424d；提交不倒填历史日期。本次实际验证：make check (266 host tests, default RV/LA Clippy), contest RV/LA Clippy and make all；日志 logs/commit-split/validation/09.log。 AI范围：原功能实际贡献按原AI/来源/阶段文档保留；本次提取、审查、验证与提交说明由Codex完成。下文dirty/未授权/旧HEAD均是功能开发当时的历史记录，不描述本次发布状态。
 
 2026-11-23 Codex自主实现与审查进程组、会话、kernel supervisor、PID保留/收养、组wait快照和真实sig0/SIGKILL；补齐真实allocator上界的只读proc pid_max。编写自有用户/宿主反例及运行器门、直接检查服务器原日志；没有MiniMax委派，不把AI工作写成开发者独立掌握。前阶段共享页/FP/信号成果保留，见[本轮阶段](stages/2026-11-23-job-control.md)。无Git发布授权与提交。
 

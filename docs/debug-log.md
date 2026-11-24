@@ -1,5 +1,8 @@
 # 验证与调试记录
 
+2026-11-23进程组阶段：原LTP先越过setpgid后停pid_max ENOENT；接入真实allocator exclusive上界、监督者/组/会话后，最终六项五项主体TPASS/exit0，musl getpid01 worker内fork ENOMEM保留（不是表满EAGAIN）。2MiB堆与跨Family保留主/解释器ELF Vec是待验证假设，未断言根因。266host、四Clippy、组wait快照/SIGKILL/阻塞pipe清理、bootstrap/故障超时门通过；原发布盘原checker两组各28/4，新增getppid，非官网成绩。完整快照/原日志/限制见[本轮记录](stages/2026-11-23-job-control.md)。
+
+
 本阶段收口补充：run.eb8bdf32/c1189121…原盘66尝试、62exit0/4非零、无fault；adjudication-c413fb34匹配原checker，两组各27/5，mmap/munmap从失败转通过，剩五项明确保留。原盘不变、namespace heap完全回收；非官网分数。最终默认产物与源码注释变更的独立SHA对应见本阶段记录。
 
 

@@ -99,7 +99,10 @@ impl<'a> Files<'a> {
             match e {
                 UserError::NoFrames
                 | UserError::OutOfMemory
-                | UserError::Page(gensokyo::mm::paging::PageError::NoFrames) => -12,
+                | UserError::Page(
+                    gensokyo::mm::paging::PageError::NoFrames
+                    | gensokyo::mm::paging::PageError::OutOfMemory,
+                ) => -12,
                 UserError::AlreadyMapped => -17,
                 UserError::NotUser | UserError::DeviceMapping => -1,
                 UserError::NotMapped => -12,

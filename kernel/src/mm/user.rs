@@ -165,7 +165,9 @@ impl TableStore for OwnedTableStore<'_, '_> {
         // user program cannot make the kernel allocator run out of memory.
         // The list only grows with the page tables of the space, so the
         // reservation is bounded by the address space.
-        self.pages.try_reserve(1).map_err(|_| PageError::NoFrames)?;
+        self.pages
+            .try_reserve(1)
+            .map_err(|_| PageError::OutOfMemory)?;
         let pool = self.pool;
         let owned = pool.allocate().ok_or(PageError::NoFrames)?;
         let address = owned.address();
@@ -1050,5 +1052,10 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
     /// Number of user data pages owned by this space.
     pub fn user_pages(&self) -> usize {
         self.pages.len()
+    }
+
+    /// Free physical frames currently remaining in this space's backing pool.
+    pub fn pool_free_frames(&self) -> usize {
+        self.store.pool.free_frames()
     }
 }

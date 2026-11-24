@@ -30,6 +30,7 @@ pub enum Format {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PageError {
     NoFrames,
+    OutOfMemory,
     Capacity,
     InvalidAddress,
     InvalidPermissions,
@@ -405,6 +406,29 @@ mod tests {
                 Err(PageError::NoFrames)
             );
             assert_eq!(tables.translate(&store, va), Err(PageError::NotMapped));
+            // Distinguish kernel metadata heap OOM from physical frame pool exhaustion.
+            struct OomStore;
+            impl TableStore for OomStore {
+                fn allocate_table(&mut self) -> Result<PhysAddr, PageError> {
+                    Err(PageError::OutOfMemory)
+                }
+                fn read(&self, _table: PhysAddr, _index: usize) -> Result<u64, PageError> {
+                    Err(PageError::InvalidTable)
+                }
+                fn write(
+                    &mut self,
+                    _table: PhysAddr,
+                    _index: usize,
+                    _value: u64,
+                ) -> Result<(), PageError> {
+                    Err(PageError::InvalidTable)
+                }
+            }
+            let mut oom_store = OomStore;
+            assert!(matches!(
+                PageTables::new(format, &mut oom_store),
+                Err(PageError::OutOfMemory)
+            ));
             // Empty intermediate tables remain owned, and can be reused later.
             store.limit = 32;
             tables

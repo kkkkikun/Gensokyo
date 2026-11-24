@@ -175,6 +175,7 @@ pub fn run(
         );
         return LoadOutcome::Rejected("initrd too large");
     }
+    crate::heap::reset_peak();
     let mut bytes = alloc::vec![0u8; length];
     // SAFETY: the region was just checked to be reserved RAM of this boot, so
     // it is mapped, it is not handed to the frame allocator and the firmware
@@ -191,181 +192,162 @@ pub fn run(
         pool,
         ram,
         kernel,
-        &bytes,
+        bytes,
         RunOptions::named(program_name),
         tasks,
         None,
     )
 }
 
-/// Load a user program from bytes and run it.
+/// Load a user program from owned bytes and run it.
 ///
-/// This is the one loader of the kernel: the adapter of the initrd and the
-/// adapter of the disk both hand their bytes to this function, so that the
-/// validation of the image, the address space, the arguments, the process
-/// identity and the release of the frames are the same in both cases.
-///
-/// The bytes are borrowed for the call only. The function keeps no pointer to
-/// them and stores nothing of them outside of the frames of the program, so
-/// the caller may drop its buffer as soon as the call returns.
+/// Both adapters hand owned [`Vec<u8>`] buffers by value so [`prepare_image`]
+/// drops the main ELF buffer immediately after copying its loadable segments
+/// and drops any dynamic interpreter buffer immediately after copying its own,
+/// before entering the process family runner.
 pub fn run_bytes(
     pool: &FramePool<'_>,
     ram: &IdentityRam,
     kernel: &crate::paging::KernelPaging<'_, '_>,
-    bytes: &[u8],
+    bytes: Vec<u8>,
     options: RunOptions<'_>,
     tasks: &mut gensokyo::task::TaskTable,
-    mut filesystem: Option<&mut dyn crate::file::FileSystem>,
+    filesystem: Option<&mut dyn crate::file::FileSystem>,
 ) -> LoadOutcome {
+    run_image(pool, ram, kernel, bytes, options, tasks, filesystem)
+}
+
+struct PreparedImage<'pool, 'storage> {
+    space: UserAddressSpace<'pool, 'storage>,
+    entry: usize,
+    stack: usize,
+    free_before: usize,
+}
+
+fn prepare_image<'pool, 'storage>(
+    pool: &'pool FramePool<'storage>,
+    ram: &'pool IdentityRam,
+    kernel: &crate::paging::KernelPaging<'_, '_>,
+    bytes: Vec<u8>,
+    options: &RunOptions<'_>,
+    filesystem: &mut Option<&mut dyn crate::file::FileSystem>,
+) -> Result<PreparedImage<'pool, 'storage>, &'static str> {
     if bytes.len() > MAX_PROGRAM_BYTES {
         crate::println!(
             "Gensokyo: user elf: the image is too large: {} bytes",
             bytes.len()
         );
-        return LoadOutcome::Rejected("image too large");
+        return Err("image too large");
     }
     let limits = Limits::kernel_user_elf();
-    let program = match gensokyo::elf::parse_image(
-        bytes,
+    let program = gensokyo::elf::parse_image(
+        &bytes,
         &limits,
         ImageRole::Main {
             pie_bias: MAIN_PIE_BIAS,
         },
-    ) {
-        Ok(program) => program,
-        Err(error) => {
-            crate::println!("Gensokyo: user elf: the image was rejected: {:?}", error);
-            return LoadOutcome::Rejected("validator rejected the image");
-        }
-    };
-    let interpreter = if let Some(path) = program.interpreter.as_ref() {
-        let image = match read_interpreter(&mut filesystem, path) {
-            Ok(image) => image,
-            Err(reason) => {
-                crate::println!("Gensokyo: user elf: interpreter refused: {}", reason);
-                return LoadOutcome::Rejected(reason);
-            }
-        };
-        let parsed = match gensokyo::elf::parse_image(
-            &image,
-            &limits,
-            ImageRole::Interpreter {
-                pie_bias: INTERPRETER_BIAS,
-            },
-        ) {
-            Ok(parsed) => parsed,
-            Err(error) => {
-                crate::println!("Gensokyo: user elf: interpreter ELF refused: {:?}", error);
-                return LoadOutcome::Rejected("invalid interpreter ELF");
-            }
-        };
-        Some((image, parsed))
-    } else {
-        None
-    };
-    crate::println!(
-        "Gensokyo: user elf: the image is valid, entry={:#x}, {} loadable segments",
-        program.entry,
-        program.loads().count()
-    );
-
+    )
+    .map_err(|error| {
+        crate::println!("Gensokyo: user elf: the image was rejected: {:?}", error);
+        "validator rejected the image"
+    })?;
     if let Err(reason) = reject_shared_pages(&program) {
         crate::println!("Gensokyo: user elf: the image is not supported: {}", reason);
-        return LoadOutcome::Rejected("unsupported segment layout");
+        return Err("unsupported segment layout");
     }
-    let mut pages = match count_pages(&program) {
-        Ok(pages) => pages,
-        Err(reason) => {
-            crate::println!("Gensokyo: user elf: the image is too large: {}", reason);
-            return LoadOutcome::Rejected("image too large");
-        }
-    };
-    if let Some((_, other)) = &interpreter {
-        if reject_shared_pages(other).is_err() {
-            return LoadOutcome::Rejected("interpreter shares segment pages");
-        }
-        let other_pages = match count_pages(other) {
-            Ok(count) => count,
-            Err(reason) => return LoadOutcome::Rejected(reason),
-        };
-        pages = match pages.checked_add(other_pages) {
-            Some(total) => total,
-            None => return LoadOutcome::Rejected("page count overflow"),
-        };
-        for a in program.loads() {
-            for b in other.loads() {
-                let (al, ah) = segment_page_range(a).expect("validated image range");
-                let (bl, bh) = segment_page_range(b).expect("validated interpreter range");
-                if al < bh && bl < ah {
-                    return LoadOutcome::Rejected("image and interpreter overlap");
-                }
-            }
-        }
-    }
-    if pages + (USER_STACK_BYTES / PAGE_SIZE) as usize > MAX_USER_PAGES {
+    let main_pages = count_pages(&program).map_err(|reason| {
+        crate::println!("Gensokyo: user elf: the image is too large: {}", reason);
+        "image too large"
+    })?;
+    let stack_pages = (USER_STACK_BYTES / PAGE_SIZE) as usize;
+    if main_pages + stack_pages > MAX_USER_PAGES {
         crate::println!(
             "Gensokyo: user elf: the image needs {} pages, the limit is {}",
-            pages,
+            main_pages,
             MAX_USER_PAGES
         );
-        return LoadOutcome::Rejected("too many pages");
+        return Err("too many pages");
     }
+    let heap_start = heap_start(&program).ok_or_else(|| {
+        crate::println!("Gensokyo: user elf: the image has no room for a heap");
+        "no room for a heap"
+    })?;
+    let mut heap_limit = gensokyo::mm::user::heap_limit(heap_start)
+        .ok_or_else(|| {
+            crate::println!("Gensokyo: user elf: the heap has no room");
+            "no room for a heap"
+        })?
+        .min(USER_VA_END - USER_STACK_BYTES as usize);
 
     let (tables, store) = kernel.kernel_half();
-    // The count is taken before the space exists, so the difference afterwards
-    // is exactly what the program cost.
     let free_before = pool.free_frames();
-    let mut space = match UserAddressSpace::new(crate::arch::paging::FORMAT, pool, ram) {
-        Ok(space) => space,
-        Err(error) => {
+    let mut space =
+        UserAddressSpace::new(crate::arch::paging::FORMAT, pool, ram).map_err(|error| {
             crate::println!("Gensokyo: user elf: no user address space: {:?}", error);
-            return LoadOutcome::Rejected("no user address space");
-        }
-    };
-    if let Err(error) = space.share_kernel_half(tables, store) {
+            "no user address space"
+        })?;
+    space.share_kernel_half(tables, store).map_err(|error| {
         crate::println!("Gensokyo: user elf: no kernel half: {:?}", error);
-        return LoadOutcome::Rejected("no kernel half");
-    }
-
+        "no kernel half"
+    })?;
     for segment in program.loads() {
-        if let Err(error) = map_segment(&mut space, ram, bytes, segment) {
+        if let Err(error) = map_segment(&mut space, ram, &bytes, segment) {
             crate::println!(
                 "Gensokyo: user elf: the segment at {:#x} was not mapped: {}",
                 segment.vaddr,
                 error
             );
-            return LoadOutcome::Rejected("segment not mapped");
+            return Err("segment not mapped");
         }
     }
-    if let Some((image, parsed)) = &interpreter {
-        for segment in parsed.loads() {
-            if let Err(reason) = map_segment(&mut space, ram, image, segment) {
-                return LoadOutcome::Rejected(reason);
+    // Owned main ELF bytes are fully copied into physical frames above; drop
+    // them before reading any dynamic interpreter so both large buffers never
+    // have to stay resident in the fixed 2 MiB kernel heap together.
+    drop(bytes);
+
+    let (base, entry) = if let Some(path) = program.interpreter.as_deref() {
+        let image = read_interpreter(filesystem, path).inspect_err(|&reason| {
+            crate::println!("Gensokyo: user elf: interpreter refused: {}", reason);
+        })?;
+        let parsed = gensokyo::elf::parse_image(
+            &image,
+            &limits,
+            ImageRole::Interpreter {
+                pie_bias: INTERPRETER_BIAS,
+            },
+        )
+        .map_err(|error| {
+            crate::println!("Gensokyo: user elf: interpreter ELF refused: {:?}", error);
+            "invalid interpreter ELF"
+        })?;
+        if reject_shared_pages(&parsed).is_err() {
+            return Err("interpreter shares segment pages");
+        }
+        let other_pages = count_pages(&parsed)?;
+        let pages = main_pages
+            .checked_add(other_pages)
+            .ok_or("page count overflow")?;
+        if pages + stack_pages > MAX_USER_PAGES {
+            crate::println!(
+                "Gensokyo: user elf: the image needs {} pages, the limit is {}",
+                pages,
+                MAX_USER_PAGES
+            );
+            return Err("too many pages");
+        }
+        for a in program.loads() {
+            for b in parsed.loads() {
+                let (al, ah) = segment_page_range(a).expect("validated image range");
+                let (bl, bh) = segment_page_range(b).expect("validated interpreter range");
+                if al < bh && bl < ah {
+                    return Err("image and interpreter overlap");
+                }
             }
         }
-    }
-    crate::arch::paging::flush_instructions();
-
-    // The heap of the program starts behind the image, so the heap and the
-    // program never overlap. Its limit keeps it below the page of the user
-    // stack and bounds it to a finite number of bytes.
-    let heap_start = match heap_start(&program) {
-        Some(start) => start,
-        None => {
-            crate::println!("Gensokyo: user elf: the image has no room for a heap");
-            return LoadOutcome::Rejected("no room for a heap");
+        for segment in parsed.loads() {
+            map_segment(&mut space, ram, &image, segment)?;
         }
-    };
-    let mut heap_limit = match gensokyo::mm::user::heap_limit(heap_start) {
-        Some(limit) => limit,
-        None => {
-            crate::println!("Gensokyo: user elf: the heap has no room");
-            return LoadOutcome::Rejected("no room for a heap");
-        }
-    };
-    heap_limit = heap_limit.min(USER_VA_END - USER_STACK_BYTES as usize);
-    if let Some((_, image)) = &interpreter {
-        if let Some(low) = image
+        if let Some(low) = parsed
             .loads()
             .filter_map(|s| segment_page_range(s).map(|r| r.0 as usize))
             .filter(|&low| low >= heap_start)
@@ -373,29 +355,65 @@ pub fn run_bytes(
         {
             heap_limit = heap_limit.min(low);
         }
-    }
+        (parsed.load_bias, parsed.entry)
+    } else {
+        (0, program.entry)
+    };
+    crate::arch::paging::flush_instructions();
+    crate::println!(
+        "Gensokyo: user elf: the image is valid, entry={:#x}, {} loadable segments",
+        program.entry,
+        program.loads().count()
+    );
     if heap_limit <= heap_start {
-        return LoadOutcome::Rejected("no disjoint heap range");
+        return Err("no disjoint heap range");
     }
-    if let Err(error) = space.set_heap(heap_start, heap_limit) {
+    space.set_heap(heap_start, heap_limit).map_err(|error| {
         crate::println!("Gensokyo: user elf: no user heap: {:?}", error);
-        return LoadOutcome::Rejected("no user heap");
-    }
+        "no user heap"
+    })?;
     crate::println!(
         "Gensokyo: user elf: the heap starts at {:#x} and ends before {:#x}",
         heap_start,
         heap_limit
     );
-
-    let base = interpreter.as_ref().map_or(0, |(_, p)| p.load_bias);
-    let entry = interpreter.as_ref().map_or(program.entry, |(_, p)| p.entry);
-    crate::println!("Gensokyo: user elf: main-entry={:#x} main-bias={:#x} interpreter-base={:#x} initial-entry={:#x}", program.entry, program.load_bias, base, entry);
-    let stack = match build_stack(&mut space, options.program_name, &program, base) {
-        Ok(stack) => stack,
-        Err(reason) => {
+    crate::println!(
+        "Gensokyo: user elf: main-entry={:#x} main-bias={:#x} interpreter-base={:#x} initial-entry={:#x}",
+        program.entry,
+        program.load_bias,
+        base,
+        entry
+    );
+    let stack =
+        build_stack(&mut space, options.program_name, &program, base).inspect_err(|&reason| {
             crate::println!("Gensokyo: user elf: no user stack: {}", reason);
-            return LoadOutcome::Rejected("no user stack");
-        }
+        })?;
+    drop(program);
+    Ok(PreparedImage {
+        space,
+        entry: entry as usize,
+        stack,
+        free_before,
+    })
+}
+
+fn run_image(
+    pool: &FramePool<'_>,
+    ram: &IdentityRam,
+    kernel: &crate::paging::KernelPaging<'_, '_>,
+    bytes: Vec<u8>,
+    options: RunOptions<'_>,
+    tasks: &mut gensokyo::task::TaskTable,
+    mut filesystem: Option<&mut dyn crate::file::FileSystem>,
+) -> LoadOutcome {
+    let PreparedImage {
+        space,
+        entry,
+        stack,
+        free_before,
+    } = match prepare_image(pool, ram, kernel, bytes, &options, &mut filesystem) {
+        Ok(prepared) => prepared,
+        Err(reason) => return LoadOutcome::Rejected(reason),
     };
 
     // The program gets a real process identity before it starts, so the system
@@ -445,13 +463,14 @@ pub fn run_bytes(
     let filesystem = proc_fs
         .as_mut()
         .map(|proc_fs| proc_fs as &mut dyn crate::file::FileSystem);
+    let heap_before_family = crate::heap::stats();
     let family = match crate::process::run(
         space,
         identity.pid(),
         tasks,
         kernel,
         crate::process::Entry {
-            pc: entry as usize,
+            pc: entry,
             stack,
             cwd: options.directory,
         },
@@ -460,6 +479,8 @@ pub fn run_bytes(
         Ok(family) => family,
         Err(reason) => return LoadOutcome::Rejected(reason),
     };
+    let heap_after_family = crate::heap::stats();
+    let heap_peak_used = crate::heap::peak_used();
     let outcome = family.end;
     #[cfg(feature = "disk-suite")]
     drop(budget);
@@ -488,6 +509,39 @@ pub fn run_bytes(
         "Gensokyo: user elf: refused heap requests: {}",
         family.refused_breaks
     );
+    crate::println!(
+        "Gensokyo: user elf: heap peak-used={} before-family-free={} before-family-largest={} after-family-free={}",
+        heap_peak_used,
+        heap_before_family.free,
+        heap_before_family.largest_free,
+        heap_after_family.free
+    );
+    let ff = family.fork_failures;
+    if ff.signal
+        + ff.files
+        + ff.data_frames
+        + ff.table_frames
+        + ff.vm_metadata
+        + ff.table_metadata
+        + ff.capacity
+        + ff.tid_fault
+        > 0
+    {
+        crate::println!(
+            "Gensokyo: user elf: fork failures signal={} files={} data-frames={} table-frames={} vm-metadata={} table-metadata={} capacity={} tid-fault={} fail-free={} fail-largest={} fail-frames={}",
+            ff.signal,
+            ff.files,
+            ff.data_frames,
+            ff.table_frames,
+            ff.vm_metadata,
+            ff.table_metadata,
+            ff.capacity,
+            ff.tid_fault,
+            ff.last_fail_free,
+            ff.last_fail_largest,
+            ff.last_fail_frames,
+        );
+    }
     // The family runner already dropped every owned space on the kernel root,
     // including live descendants aborted by the absolute execution budget.
     let free_after = pool.free_frames();

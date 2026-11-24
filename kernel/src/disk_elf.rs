@@ -194,6 +194,7 @@ pub fn run_path(
         size
     );
 
+    crate::heap::reset_peak();
     let mut bytes: Vec<u8> = Vec::new();
     if bytes.try_reserve(size as usize).is_err() {
         crate::println!("Gensokyo: disk elf: no memory for the program");
@@ -258,7 +259,7 @@ pub fn run_path(
                 pool,
                 ram,
                 kernel,
-                &bytes,
+                bytes,
                 options,
                 tasks,
                 Some(&mut overlay),
@@ -268,7 +269,7 @@ pub fn run_path(
             pool,
             ram,
             kernel,
-            &bytes,
+            bytes,
             options,
             tasks,
             Some(&mut namespace),
@@ -278,14 +279,6 @@ pub fn run_path(
     {
         let _ = policy.additions;
         // The development mount is scoped to the family, unlike root state.
-        user_elf::run_bytes(
-            pool,
-            ram,
-            kernel,
-            &bytes,
-            options,
-            tasks,
-            Some(&mut mounted),
-        )
+        user_elf::run_bytes(pool, ram, kernel, bytes, options, tasks, Some(&mut mounted))
     }
 }

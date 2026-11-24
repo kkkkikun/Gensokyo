@@ -1,6 +1,6 @@
 # 跨工具交接检查点
 
-最后更新：2026-11-23，Codex本轮进行中。进程组/会话、真实kernel supervisor、组wait与sig0/SIGKILL首轮已通过；原LTP停点推进至pid_max，现补齐只读真实上界与杀死阻塞pipe的反例。run.d6b60f8a最终门已通过并收齐。当前服务器任务run.9c0f06be（六项LTP），本聊天exec session7277尚待收齐；只观察该任务，不启动替代。详见stages/2026-11-23-job-control.md。下列“当前动态检查点”的共享阶段是上一安全边界，待本轮全部结果收齐后整体更新。
+最后更新：2026-11-23，Codex。进程组/会话、真实kernel supervisor/收养、组wait、sig0/SIGKILL和真实只读pid_max阶段已完成；最终门、六项原LTP、原basic盘及原checker都已收齐。无运行中服务器任务/本地进程/定时器，停在安全检查点。下一轮优先诊断musl getpid01的fork ENOMEM与装载缓冲生命周期。
 
 ## 接手与交回协议
 
@@ -15,54 +15,58 @@
 
 ### 代码、权限与贡献
 
-- main，HEAD仍0b3a76ab3c44ed50772bc764e69a880fef6eaae8，暂存区为空，大量既有修改/未跟踪成果及本轮代码都尚未提交。没有新的commit/push或官网提交授权，不自动暂存、改写历史或发布。不要只clone远程、reset/stash/清理未知文件。
-- 先前RAMFS/VFS/root/pipe、Antigravity FP/ABI/proc/信号登记和Codex上一轮ownership-fd均保留。前序复审证据见stages/2026-11-23-ownership-fd.md；本阶段由Codex独立实现/审查/验证/文档，不将AI贡献改写为开发者独立掌握。
-- 本轮修改mm/user.rs、user_vm.rs、mod.rs，新mm/shared.rs；RAMFS FileData/page lease；file.rs共享mmap分支；user_probe.rs的OOM反例；新shared-vm.c/shared-probe.sh/check-shared-probe.py和两个固定运行器任务；设计/过程/来源/AI/索引/本检查点。已有未跟踪vendor/config隐藏备份等仍须保留。
+- main，HEAD仍0b3a76ab3c44ed50772bc764e69a880fef6eaae8，暂存区为空。大量既有和本轮修改/未跟踪成果未提交。没有新commit/push/平台提交授权，不自动暂存/改写历史/发布；不要只clone远程、reset/stash/清理未知文件。
+- 自主实现/服务器验证已获用户授权，不依赖MiniMax，不恢复旧AgentHub/heartbeat。单一工具写工作树；原分页/堆、RAMFS/root/pipe、Antigravity FP/ABI/信号与Codex ownership-fd/shared-vm成果均保留，不能改写贡献归属。
+- 本阶段Codex修改task/mod.rs和current.rs（PID/parent/group/session/监督者）、process.rs/syscall.rs/user.rs/RV trap（Process事件/组wait/kill）、user_elf.rs（监督者root与proc创建失败回滚）、fs/procfs.rs/vfs.rs（真实pid_max层级），新增job-control.c/job-probe.sh/check-job-probe.py，修订process孤儿反例、bootstrap父身份checkers、两个固定运行器任务与全部文档。没有更换工具执行者或内核架构。
 
-### 已验收机制与架构边界
+### 本轮已验收机制
 
-- 新增真实RAM文件MAP_SHARED：首个共享请求将可搬迁Vec转换为独立size=align=4096的canonical堆页，fd读写、同文件别名与fork继承使用同一payload。堆是启动时预留identity RAM，不擦除FramePool生命周期、不共享含allocator元数据的Vec页、不把shared复制成private。Rc/NonNull/UnsafeCell与唯一hart/SIE0/无user borrow约定支撑安全性；详见design/shared-vm.md。
-- UserFrame区分private pool owner/shared inode lease，private仍eager copy；候选页表事务失败保留旧root/bytes/permissions。共享权限上限来自原fd O_RDWR与VFS可写，read-only映射不能mprotect升级写。
-- 共享lease保留旧inode，close/unlink不撤销映射，同名新建不同；PROT_NONE/整页EOF保留记录和fork克隆都保留lease。整页EOF无leaf并SIGBUS，尾页零初始化、fd以逻辑EOF为界。
-- 本阶段没有reverse mapping，因此任何存续lease下改变EOF（truncate/扩展write）明确EBUSY，不静默留下旧PTE；同长度允许，最后lease后可截断扩展并清零。无shared-anonymous、lower/proc shared cache、磁盘写回、msync、完整mapped-write时间戳、多hart并发。原未知flags拒绝也非完整Linux行为。
-- shared canonical缓存按inode持续计payload quota，额外allocator/Rc开销纳入最终完整heap审核；FramePool逐程序守恒保留，namespace最终Drop必须恢复完整HeapStats。
-- 前序仍有：immutable root credentials，真实RAM chown/chmod及基本fcntl；SIGPIPE pending纠正但无完整caught handler/rt_sigreturn；完整FP f0–f31/fcsr保存与fork；无CLONE_VM/futex/exec/真实初始父进程。LA仅构建公共库，无LA用户/PCI，known NX XFAIL保留。
+- 真实setpgid/getpgid/getsid/setsid与fork继承、父/子/非子/跨session/首领错误，更新前全部验证。PID分配同时保留仍被成员引用的PGID/SID，首领reap后不会错误复用其数字，最后成员消失才释放。
+- TaskTable单列真实kernel supervisor身份，代表已有启动/收养/reap continuation，持有初始会话，分配器分配PID且与表同寿命；用户root是其被启动子进程，孤儿真实收养并由Family回收。没有用户init ELF或假常量父PID。监督者无U VM/FD/context，不占64用户执行/身份槽、不能被user exit/SIGKILL/改组；live_count/日志live0明确只计用户reservation，非所有系统身份均消失。
+- 组wait支持pid0调用时捕获的PGID、负group selector及原正pid/-1，保留WNOHANG、EFAULT消费zombie等旧规则。反例在等待期间让父为等待者改组，仍正确等待原组grandchild。
+- kill129支持sig0存在性与真实不可屏蔽SIGKILL9，正pid/0/负group/-1选择；目标集合先固定，kernel root上清VM/FD/thread/signals，zombie等reap。自杀不重装保存的Context；杀死阻塞pipe reader后最后端点真实释放。其他有效非零kill信号EOPNOTSUPP且无状态变化，不伪造handler/SIGTERM/stop/continue。
+- /proc/sys/kernel/pid_max真实来自inclusive MAX_PROCESS_ID+1的exclusive上界（当前32769），不是Linux默认值或测例常量；新增sys/kernel目录、稳定inode、正确类型/..及只读stat/read/offset/EOF。meminfo仍为原FramePool快照。
+- 原MAP_SHARED canonical RAM页、lease/fork/FD一致性与显式EOF长度锁EBUSY保持；无shared-anonymous/动态EOF撤销/磁盘写回。原immutable root身份、chown/chmod/fcntl、完整FP保存及有限SIGPIPE pending保持。无CLONE_VM/futex/exec/完整信号/tty。LA仅构建/公共算法，无用户/PCI；known NX XFAIL不变。
 
-### 最新实际结果
+### 最新实际结果与未解决失败
 
-- 原始pre-20250615 RV盘匹配原checker：musl/glibc现在各27通过/5失败，较前序各25/6/1新增mmap、munmap通过，无用户fault；剩execve/getppid/mount/times/umount。不是官网成绩。旧源适配夹具本阶段未重跑，不混用它的24/7/1。
-- 新shared用户探针、原VM、user/nested、process及双默认构建通过；261宿主及默认/contest双架构Clippy通过。父子/别名/fd实际共享，private隔离；权限拒绝、EOF SIGBUS、unlink/close/重建/部分unmap、map/unmap tableOOM回滚与最终回收均观察到。
-- 六项原始LTP（exit01/getpid01/getppid01×musl/glibc）：两exit01仍TPASS/exit0；四getpid/getppid均越过MAP_SHARED，现tst_test.c:1650 TBROK setpgid(0,0) ENOSYS，未进入主体。glibc278 getrandom fallback保留；其他unknown与cleanup227不掩盖。观察器not_adjudicated/ltp_pass_count=null，六项资源平衡、integrity[]。
-- 没有重跑全LTP/全smoke或LA用户态。全部任务已经结束，无待恢复/进行中ID。
+- 原始pre-20250615 RV盘匹配原checker：musl/glibc各28通过/4失败，较上一阶段27/5新增getppid（真实supervisor父身份）；剩execve/mount/times/umount。不是官网分数；旧源适配全basic记录未重跑，不混用旧24/7/1。
+- 最终266宿主、默认/contest双架构Clippy、加强job/ABI、contest双组入口、disk-suite坏ELF/真实fault/三超时后恢复、默认双构建通过。前一门process（含63子容量/孤儿实际执行超时）、shared、FP均通过，版本与门分开记录。
+- 最终六项原LTP：exit01×两libc、getppid01×两libc、glibc getpid01共五项实际TPASS并exit0；glibc getpid01 Summary passed100/failed0/broken0/children101/reaped102。musl getpid01已进主体，但getpid01.c:28 fork ENOMEM12，Summary broken1/children1/reaped2，资源全部回收。不能称六项全通过。
+- 现代框架保留setitimer103/cleanup227等unknown，glibc另有getrandom278。观察器仍not_adjudicated、ltp_pass_count=null、platform_score_confirmed=false；主体TPASS不等于完整ABI/平台成绩。
+- musl ENOMEM尚未确诊：静态看到disk_elf主ELF Vec与user_elf解释器Some((image,parsed))跨Family执行保留；791880B主ELF+musl解释器可能挤压固定2MiB堆。PageTable元数据reserve也映为NoFrames再折叠ENOMEM，当前日志不能区分kernel heap/物理frame/FD或signal clone路径。不能把假设写成已确认根因；不调大常量或按case名绕过。
 
-### 关键证据（dirty源码归档，非commit）
+### 关键证据（dirty源码归档，不是commit）
 
-详见stages/2026-11-23-shared-vm.md。完整命令、输入与原日志均在忽略logs/remote下，不清理。
+详见design/job-control.md与stages/2026-11-23-job-control.md。全部run、原日志/产物保留忽略logs/remote，不清理。
 
-| run | 归档SHA256 | 结果 |
+| run | 源码归档SHA256 | 结果 |
 |---|---|---|
-| run.f147ed90 | 6f47f19a09172cecfaa44196e39e123a21d1d3a0824d41bcdf0039f9b3865f36 | 261宿主/四Clippy通过，探针误用未实现pread64(67)失败；后续未执行，失败保留 |
-| run.45c98070 | de13c4ac8e7c9df25e7edf1f635a47d7af16dee5f84f82fa03fbeedbbcffa68f | 修正为既有seek/read/write后shared、VM、user/nested、process、双构建通过，task/fetch0 |
-| run.ef719c25 | aa116985c728144ee46da5c4bed31a59afcfc0ec785d7e3e9a4ebb807768c68c | logs/ltp-probe.I3OAUpBB，六项原ELF；四项新停点setpgid，task/fetch0不是LTP主体通过 |
-| run.eb8bdf32 | c1189121b7d5a1b0a434cc4da959753e7586d54666557fb73a8ea9984982d900 | logs/platform-probe.mfI763UK，66尝试62exit0/4非零，整盘不变；adjudication-c413fb34原checker各27/5，判定器exit1保留失败 |
+| run.07cc3914 | 2e71fb76ce0a1ad7669acc8035e71c9db512f872a644ab8c236195ac19eee175 | 首轮265host、四Clippy、job/process/shared/ABI/FP、双构建，task/fetch0 |
+| run.a8a3daac | 158ca5ec6dd75df02d78b4487389175a18345775480a59b312e0ab72389f7c89 | 原六LTP越过setpgid，四项pid_max ENOENT，保留该框架失败 |
+| run.d6b60f8a | 77eaaa4d7c14e546d8739c7222f7cb19c051713996e9ec2fda0f141e64b04d2b | 最终266/四Clippy，加强job/ABI/bootstrap/disk故障超时门，task/fetch0 |
+| run.9c0f06be | 5a42314427445213225655433494746af5e3d8584abdca83fe81db7faadf0146 | logs/ltp-probe.JHLquveH五项TPASS/一项ENOMEM，integrity[]，六项平衡，task/fetch0只是收集成功 |
+| run.3bbb216e | 4cd0c3a3125bb742a5a5da724807904ca1e3add7611d0102a9ece94725614688 | logs/platform-probe.6hxx5SQR，66尝试62exit0/4非零；adjudication-900301db原checker各28/4，判定器exit1保留失败，task/fetch0 |
 
-- 最后默认RV SHA ad1ae7c548d3b6e040cec1df50b90fc3931894bc97ce9836b3e631cabeb28d74；LA55cd3c11ec2fd9d196d3cf1e576eb17035fb66c252c7d759a6f3d329f85eb470。前机制/LTP恢复默认RV56cf4c548a15b95d38018cfa1c1506e05303abc6cbb14841dc18e1b959450498，与最后run仅源码注释/文档差异，debug行信息变化，分别登记。
-- LTP真正被测probe SHA87fce9c19208f95dfc43f32536edaba53fb7d700114acf16075a650148ea2f64，subset盘前后7dc8e33b6e2129a69589de8733b08a135960de66b7299b9187e7e654eb0b7c5a，临时probe计划/lib原字节别名保持前阶段方式，非官网全环境。
-- 原压缩资产2b59aee4d26681b2d78a8faa615ac216f723a8ea157544e7867bbc8c77aac087，原4GiB盘95973543db6b84a9a5e70f30da466ce292867aff5b689fb14c88dc9406e378b8。原source/checker HEAD4b40ee92e8b594fb20e3957ebc2f79ad43aca538。
-- 旧logs/officer是早期19基线导出，原kernel/image hash不全，不能当当前27分或当前官网结果。
+- 最终默认RV SHA131f065b3c8033512104bfc3ceccbd66a2141f0126e6690352cc42a4befa6574，LA1fab58e113d1780a1c0a779784dfee979073a82a022e9f4b3061807b49fb02f7；job-boot/最终LTP恢复产物/原盘三run独立计算SHA完全相同。之后仅更新文档。
+- 最终LTP真正被测probe SHA1d507e0a15e9e2ee9eac575982d531da28d1f9dfc5b8ea2909bfcb5877d355c8；subset盘前后7f5c0aaa4399d6b4eee35b671ebdb8e8bdd541d80571613dea4f23a594b26291。临时probe计划/原库字节别名保持前阶段方式，非官网全环境。
+- 原压缩资产2b59aee4d26681b2d78a8faa615ac216f723a8ea157544e7867bbc8c77aac087，原4GiB盘95973543db6b84a9a5e70f30da466ce292867aff5b689fb14c88dc9406e378b8，运行前后不变；原source/checker HEAD4b40ee92e8b594fb20e3957ebc2f79ad43aca538。
+- job-probe.BO2hCvg7：children7/reaped8、unknown0、blocked pipe calls2，frames260931→260931/user-live0、逐程序完整HeapStats与namespace最终相等；关键marker/原日志已亲自核对。
+- 旧logs/officer是更早19基线导出且hash不全，不能当当前28分或当前官网结果。前共享阶段/FP/ownership证据仍在原阶段文档，不覆盖。
 
-### 下一聚焦阶段
+### 下一聚焦阶段与验收条件
 
-1. 先读design/shared-vm.md与阶段记录，核对本轮源码及dirty状态；当前共享实现已验收，不要重新开始MAP_SHARED或重复同一服务器任务。
-2. 实现真实进程组ID/setpgid/getpgid等及必要的进程生命周期语义，不能对setpgid(0,0)空返成功。重点核对fork继承、pid/group存在性、退出/孤儿、错误条件，以及kill/group信号尚缺时的明确边界。四项原LTP停在此处，cleanup msync227未知与其他unknown单列，不能只按last-call猜根因。
-3. 用自有反例验证同族组归属/错误/回收，然后重跑同六项LTP。后续pid_max/getrandom/初始父进程/exec按新日志推进；LA用户/PCI仍须单独主线，勿无限只补框架。
-4. 每阶段同步设计/debug/AI/来源/索引/本文件，保留源码快照/原日志和失败。未授权commit不阻断实现，保留Conventional Commit草案；本轮草案见阶段文档，不捆绑既有分页/堆及其他工具全部改动。
+1. 先读本阶段设计/实证并核对当前diff及交接后的新修改；没有在途任务，不能重复启动已结束run或重新从MAP_SHARED/setpgid开始。
+2. 定位musl getpid01主体的fork ENOMEM。先区分signal/FD clone、用户data frame、page-table frame和元数据heap分配失败，记录有界heap峰值/源快照；不在trap里分配/格式化，不把PageError::NoFrames一概当物理RAM耗尽。
+3. 优先审查ELF/解释器已复制到UserAddressSpace后的输入buffer生命周期；当前run_bytes借用主Vec、解释器Vec跨整个Family，可能需分离prepare/run或显式拥有型输入以安全提前释放。必须证明地址/auxv/解释器/入口/用户copy不再借用原字节，不能unsafe擦生命周期或仅增加2MiB常量。COW不是未经测量的默认补丁。
+4. 用小反例验证并复跑失败的musl getpid01及同六项，相关fork/ELF/FP/资源门按实际变更选择，不每次全LTP。框架unknown103/227、glibc278另立明确阶段；之后扩展有分组/失败选择的LTP覆盖，而不是只反复这六项。LA用户/PCI仍须单独主线。
+5. 每阶段同步设计/debug/AI/来源/索引/本检查点，保留失败。无commit授权不阻断实现；本轮Conventional Commit草案在阶段记录，具体提交范围待用户逐次确认，不捆绑既有全部dirty成果。
 
 ### 运行器与服务器约束
 
-固定学校镜像docker.educg.net/cg/os-contest@sha256:8d501be54f4d8391d53037ef4d0dba7463115d1ea796c8f157d5d07a87af8d58；容器8CPU/16GiB/offline/非特权，nightly2025-05-20、QEMU10.0.2；guest1GiB/smp1，RV MMIO/LA PCI。用既有私有config/remote.env和WSL SSH，不打印凭据、另提取Xshell认证、安装/拉镜像/改全局环境或清理证据。
+固定学校镜像docker.educg.net/cg/os-contest@sha256:8d501be54f4d8391d53037ef4d0dba7463115d1ea796c8f157d5d07a87af8d58，8CPU/16GiB/offline/非特权，nightly2025-05-20/QEMU10.0.2；guest1GiB/smp1、RV MMIO/LA PCI。既有config/remote.env和WSL SSH复用，不打印凭据或Xshell认证，不安装/拉镜像/改全局环境/清理证据。
 
-scripts/remote-native.ps1/remote.sh登记shared-check/shared-probe；LTP/原盘仍native入口，-AssetRun run.adadeec1仅复用已核验资产，-RecoverRun只观察/取回原结果。原任务不确定时禁止新启替代。临时runner在本机临时目录执行完删除，不修改原SSH权限。只改文档不重跑无关内核回归。
+remote-native.ps1/remote.sh已登记job-check/job-boot；LTP/原盘仍native固定入口，-AssetRun run.adadeec1只复用已核验原资产，-RecoverRun只观察/取回原结果。临时私有runner lease均清除。所有任务结束，无恢复门槛或待人工输入；只有新Git/平台发布仍需具体范围授权。
 
 ## 下一次交回时必须更新的字段
 

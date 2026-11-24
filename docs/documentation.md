@@ -1,6 +1,9 @@
 # 文档资产维护指南
 
-2026-11-24 提交整理 8/13（用户已明确授权commit，未授权push）：功能代码取自历史dirty归档 run.3bbb216e / SHA256 4cd0c3a3125bb742a5a5da724807904ca1e3add7611d0102a9ece94725614688；提交不倒填历史日期。本次实际验证：make check (266 host tests, default RV/LA Clippy), contest RV/LA Clippy and make all；日志 logs/commit-split/validation/08.log。 AI范围：原功能实际贡献按原AI/来源/阶段文档保留；本次提取、审查、验证与提交说明由Codex完成。下文dirty/未授权/旧HEAD均是功能开发当时的历史记录，不描述本次发布状态。
+2026-11-24 提交整理 9/13（用户已明确授权commit，未授权push）：功能代码取自历史dirty归档 run.d5102f17 / SHA256 ba063d065deb8dc0313549722f46da8527f405b5ca82d039e03e9ec8bd51424d；提交不倒填历史日期。本次实际验证：make check (266 host tests, default RV/LA Clippy), contest RV/LA Clippy and make all；日志 logs/commit-split/validation/09.log。 AI范围：原功能实际贡献按原AI/来源/阶段文档保留；本次提取、审查、验证与提交说明由Codex完成。下文dirty/未授权/旧HEAD均是功能开发当时的历史记录，不描述本次发布状态。
+
+本轮收口：run.d6b60f8a最终266host/四Clippy及相关门；run.9c0f06be六原LTP五项TPASS/一项fork ENOMEM，unknown仍保留；run.3bbb216e原盘匹配checker各28/4（非官网），新增getppid。具体归档与产物对应、失败及下一步见[进程组阶段](stages/2026-11-23-job-control.md)。
+
 
 2026-11-23：新增[进程组设计](design/job-control.md)与[阶段记录](stages/2026-11-23-job-control.md)，记录监督者/会话、PID引用保留、收养与组wait快照、SIGKILL的Context/阻塞FD清理、真实pid_max及原LTP新停点；不以框架推进或exit0冒充官网分数。
 

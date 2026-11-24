@@ -32,6 +32,7 @@ pub struct Heap<'arena> {
     start: usize,
     end: usize,
     free: usize,
+    min_free: usize,
     allocations: usize,
     _arena: PhantomData<&'arena mut [MaybeUninit<u8>]>,
 }
@@ -80,6 +81,7 @@ impl<'arena> Heap<'arena> {
             start,
             end,
             free: end - start,
+            min_free: end - start,
             allocations: 0,
             _arena: PhantomData,
         })
@@ -131,6 +133,7 @@ impl<'arena> Heap<'arena> {
                     *link = next;
                 }
                 self.free -= size;
+                self.min_free = self.min_free.min(self.free);
                 self.allocations += 1;
                 return start as *mut u8;
             }
@@ -206,6 +209,14 @@ impl<'arena> Heap<'arena> {
             largest_free,
         }
     }
+
+    pub fn peak_used(&self) -> usize {
+        (self.end - self.start).saturating_sub(self.min_free)
+    }
+
+    pub fn reset_peak(&mut self) {
+        self.min_free = self.free;
+    }
 }
 
 #[cfg(test)]
@@ -252,6 +263,9 @@ mod tests {
         assert_eq!(heap.stats().free, 0);
         unsafe { heap.deallocate(pointer, layout).unwrap() };
         assert_eq!(heap.stats(), initial);
+        assert_eq!(heap.peak_used(), initial.capacity);
+        heap.reset_peak();
+        assert_eq!(heap.peak_used(), 0);
     }
 
     #[test]

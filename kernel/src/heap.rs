@@ -118,10 +118,33 @@ pub unsafe fn initialize(pool: &FramePool<'_>) {
 #[cfg(any(
     feature = "ramfs-probe",
     feature = "block-timeout",
-    all(target_arch = "riscv64", feature = "disk-suite")
+    all(
+        target_arch = "riscv64",
+        any(feature = "disk-suite", feature = "user-elf", feature = "disk-elf")
+    )
 ))]
 pub fn stats() -> HeapStats {
     ALLOCATOR.stats()
+}
+
+#[cfg(all(
+    target_arch = "riscv64",
+    any(feature = "user-elf", feature = "disk-elf")
+))]
+pub fn peak_used() -> usize {
+    ALLOCATOR.with(|heap| {
+        heap.as_ref()
+            .map(Heap::peak_used)
+            .expect("heap not initialized")
+    })
+}
+
+#[cfg(all(
+    target_arch = "riscv64",
+    any(feature = "user-elf", feature = "disk-elf")
+))]
+pub fn reset_peak() {
+    ALLOCATOR.with(|heap| heap.as_mut().expect("heap not initialized").reset_peak());
 }
 
 pub fn check() {

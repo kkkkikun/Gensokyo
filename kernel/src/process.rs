@@ -57,6 +57,21 @@ impl Task<'_, '_, '_> {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ForkFailures {
+    pub signal: usize,
+    pub files: usize,
+    pub data_frames: usize,
+    pub table_frames: usize,
+    pub vm_metadata: usize,
+    pub table_metadata: usize,
+    pub capacity: usize,
+    pub tid_fault: usize,
+    pub last_fail_free: usize,
+    pub last_fail_largest: usize,
+    pub last_fail_frames: usize,
+}
+
 pub struct FamilyResult {
     pub end: UserEnd,
     pub resumptions: usize,
@@ -64,6 +79,7 @@ pub struct FamilyResult {
     pub children: usize,
     pub reaped: usize,
     pub file_blocks: usize,
+    pub fork_failures: ForkFailures,
 }
 
 struct Family<'pool, 'storage, 'table, 'files> {
@@ -76,6 +92,7 @@ struct Family<'pool, 'storage, 'table, 'files> {
     children: usize,
     reaped: usize,
     file_blocks: usize,
+    fork_failures: ForkFailures,
 }
 
 impl Drop for Family<'_, '_, '_, '_> {
@@ -101,7 +118,35 @@ fn user_identity_clear() {
     gensokyo::task::current::clear();
 }
 
+#[derive(Clone, Copy)]
+enum ForkFailKind {
+    Signal,
+    Files,
+    DataFrames,
+    TableFrames,
+    VmMetadata,
+    TableMetadata,
+    Capacity,
+    TidFault,
+}
+
 impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
+    fn record_fork_failure(&mut self, kind: ForkFailKind, free_frames: usize) {
+        match kind {
+            ForkFailKind::Signal => self.fork_failures.signal += 1,
+            ForkFailKind::Files => self.fork_failures.files += 1,
+            ForkFailKind::DataFrames => self.fork_failures.data_frames += 1,
+            ForkFailKind::TableFrames => self.fork_failures.table_frames += 1,
+            ForkFailKind::VmMetadata => self.fork_failures.vm_metadata += 1,
+            ForkFailKind::TableMetadata => self.fork_failures.table_metadata += 1,
+            ForkFailKind::Capacity => self.fork_failures.capacity += 1,
+            ForkFailKind::TidFault => self.fork_failures.tid_fault += 1,
+        }
+        let stats = crate::heap::stats();
+        self.fork_failures.last_fail_free = stats.free;
+        self.fork_failures.last_fail_largest = stats.largest_free;
+        self.fork_failures.last_fail_frames = free_frames;
+    }
     fn result(&self, end: UserEnd) -> FamilyResult {
         // Remaining tasks are synchronously reclaimed by Drop before this
         // result reaches the loader, including budget-aborted descendants.
@@ -121,6 +166,7 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
             children: self.children,
             reaped: self.reaped.saturating_add(pending),
             file_blocks: self.file_blocks,
+            fork_failures: self.fork_failures,
         }
     }
     fn reap(&mut self, index: usize) {
@@ -341,7 +387,11 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
         kernel: &KernelPaging<'_, '_>,
     ) {
         let free = self.slots.iter().position(Option::is_none);
-        let result = if let Some(index) = free {
+        let parent_frames = self.slots[parent_index]
+            .as_ref()
+            .and_then(|t| t.space.as_ref())
+            .map_or(0, UserAddressSpace::pool_free_frames);
+        let (result, fail) = if let Some(index) = free {
             let parent = self.slots[parent_index].as_ref().expect("forking parent");
             if flags & crate::syscall::CLONE_PARENT_SETTID != 0
                 && parent
@@ -351,13 +401,13 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
                     .check_writable(parent_tid, 4)
                     .is_err()
             {
-                -14
+                (-14, Some(ForkFailKind::TidFault))
             } else {
                 let (tables, store) = kernel.kernel_half();
                 match parent.signals.fork_copy() {
-                    Err(error) => error,
+                    Err(error) => (error, Some(ForkFailKind::Signal)),
                     Ok(signals) => match parent.files.as_ref().expect("live files").fork_copy() {
-                        Err(error) => error,
+                        Err(error) => (error, Some(ForkFailKind::Files)),
                         Ok(files) => match parent
                             .space
                             .as_ref()
@@ -386,7 +436,7 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
                                         drop(space);
                                         drop(files);
                                         drop(signals);
-                                        -14
+                                        (-14, Some(ForkFailKind::TidFault))
                                     } else {
                                         let mut context =
                                             parent.context.expect("saved fork continuation");
@@ -410,22 +460,27 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
                                             signals,
                                         });
                                         self.children += 1;
-                                        identity.pid().get() as i64
+                                        (identity.pid().get() as i64, None)
                                     }
                                 }
                                 Err(
                                     gensokyo::task::SpawnError::TableFull
                                     | gensokyo::task::SpawnError::NoFreeProcessId,
-                                ) => -11,
+                                ) => (-11, Some(ForkFailKind::Capacity)),
                                 Err(error) => panic!("fork lost its live parent: {:?}", error),
                             },
-                            Err(
-                                gensokyo::mm::user::UserError::NoFrames
-                                | gensokyo::mm::user::UserError::OutOfMemory
-                                | gensokyo::mm::user::UserError::Page(
-                                    gensokyo::mm::paging::PageError::NoFrames,
-                                ),
-                            ) => -12,
+                            Err(gensokyo::mm::user::UserError::NoFrames) => {
+                                (-12, Some(ForkFailKind::DataFrames))
+                            }
+                            Err(gensokyo::mm::user::UserError::OutOfMemory) => {
+                                (-12, Some(ForkFailKind::VmMetadata))
+                            }
+                            Err(gensokyo::mm::user::UserError::Page(
+                                gensokyo::mm::paging::PageError::NoFrames,
+                            )) => (-12, Some(ForkFailKind::TableFrames)),
+                            Err(gensokyo::mm::user::UserError::Page(
+                                gensokyo::mm::paging::PageError::OutOfMemory,
+                            )) => (-12, Some(ForkFailKind::TableMetadata)),
                             Err(error) => panic!(
                                 "fork encountered an address-space invariant failure: {:?}",
                                 error
@@ -435,8 +490,11 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
                 }
             }
         } else {
-            -11
+            (-11, Some(ForkFailKind::Capacity))
         };
+        if let Some(kind) = fail {
+            self.record_fork_failure(kind, parent_frames);
+        }
         let parent = self.slots[parent_index].as_mut().expect("forking parent");
         parent
             .context
@@ -532,6 +590,7 @@ pub fn run<'pool, 'storage>(
         children: 0,
         reaped: 0,
         file_blocks: 0,
+        fork_failures: ForkFailures::default(),
     };
     family
         .slots
