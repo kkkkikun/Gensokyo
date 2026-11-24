@@ -757,7 +757,7 @@ fn build_stack(
         (12, 0),
         (13, 0),
         (14, 0),
-        (17, 100),
+        (17, gensokyo::task::accounting::USER_HZ),
         (23, 0),
     ]);
     // Reserve the AT_EXECFN pair before layout computation, then fill its

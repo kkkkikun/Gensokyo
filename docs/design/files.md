@@ -1,5 +1,8 @@
 # 描述符、共享打开描述与只读路径
 
+2026-11-23后续增量：[execve事务](exec.md)保留原Task与独立FD表/共享描述引用，成功关闭CLOEXEC、重置捕获信号/thread及新上下文，失败保留旧程序；PID/组/会话/NOFILE延续，父对已exec子setpgid返回EACCES。下文早期未实现边界是历史阶段记录，不替代最新设计。
+
+
 2026-11-22后续：[统一节点与有界RAMFS](bounded-ramfs.md)、[可写文件syscall](writable-files.md)已经实现并验证开发feature的真实用户链。本页的只读/未实现说明保留为原阶段历史；默认contest仍为只读，不能据新增开发feature声称root或跨程序持久可写。
 
 2026-11-20后续：[真实元数据/目录](file-metadata.md)已接fstat/newfstatat/getdents64及不透明共享cookie；本页“stat/getdents未实现”保留为FD阶段历史边界。当前新增验证以该模块实际结果为准，不把历史17/32或新宿主通过提前改为官方新计数。

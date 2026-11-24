@@ -1,5 +1,8 @@
 # 内核分阶段设计
 
+2026-11-24新增[CPU记账/times](design/cpu-accounting.md)：Task原始tick、USER_HZ读取时换算、单hart U/S边界采样、fork零/exec保留与wait单次累计。纯等待不计入进程，现有S态轮询sleep实际耗CPU计S；Rust边界误差与SBI/QEMU限制明确记录。证据见[times阶段](stages/2026-11-24-times.md)。
+
+
 2026-11-23新增[execve事务设计](design/exec.md)：同PID/限额/组会话的映像替换、有界argv/env、复用ELF/PT_INTERP候选准备与失败RAII，成功后CLOEXEC/捕获信号/旧thread注册和上下文重置。boot诊断不进入用户exec输出；原盘/原checker收口以[阶段证据](stages/2026-11-23-exec.md)为准。
 
 

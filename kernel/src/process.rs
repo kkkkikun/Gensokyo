@@ -46,6 +46,7 @@ struct Task<'pool, 'storage, 'files> {
     thread: gensokyo::task::thread::ThreadState,
     signals: gensokyo::task::signal::SignalState,
     nofile: gensokyo::task::resource::NoFile,
+    usage: gensokyo::task::accounting::Usage,
 }
 
 impl Task<'_, '_, '_> {
@@ -446,6 +447,7 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
     }
 
     fn complete_wait(&mut self, parent_index: usize, request: Wait) {
+        let started = crate::arch::time::ticks();
         let parent_pid = self.slots[parent_index]
             .as_ref()
             .expect("waiting parent")
@@ -477,7 +479,13 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
         let result = if let Some((index, pid, status)) = zombie {
             // Linux wait4 consumes the zombie in do_wait before put_user can
             // fail. An EFAULT on status does not make the child waitable again.
+            let child_usage = self.slots[index].as_ref().expect("waited zombie").usage;
             self.reap(index);
+            self.slots[parent_index]
+                .as_mut()
+                .expect("waiting parent")
+                .usage
+                .waited(child_usage);
             let parent = self.slots[parent_index].as_ref().expect("waiting parent");
             let copied = request.status == 0
                 || parent
@@ -506,6 +514,10 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
                 .expect("saved wait continuation")
                 .registers[10] = result as usize;
             parent.state = State::Ready;
+            parent.usage.own.add(gensokyo::task::accounting::Cpu {
+                user: 0,
+                system: crate::arch::time::ticks().saturating_sub(started),
+            });
         }
     }
 
@@ -605,6 +617,7 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
                                             thread,
                                             signals,
                                             nofile: parent.nofile,
+                                            usage: Default::default(),
                                         });
                                         self.children += 1;
                                         (identity.pid().get() as i64, None)
@@ -759,6 +772,7 @@ pub fn run<'pool, 'storage>(
         thread: gensokyo::task::thread::ThreadState::new(),
         signals: gensokyo::task::signal::SignalState::new(),
         nofile: Default::default(),
+        usage: Default::default(),
     });
     let mut cursor = 0usize;
     // A syscall event is an ownership boundary, not necessarily a voluntary
@@ -802,7 +816,21 @@ pub fn run<'pool, 'storage>(
                     _ => None,
                 });
             if let Some(request) = request {
+                let started = crate::arch::time::ticks();
                 family.service_file(index, &open_files, &mut filesystem, request, None);
+                if family.slots[index].as_ref().is_some_and(|t| {
+                    !matches!(t.state, State::FileWaiting(_) | State::RandomWaiting(_))
+                }) {
+                    family.slots[index]
+                        .as_mut()
+                        .expect("file retry task")
+                        .usage
+                        .own
+                        .add(gensokyo::task::accounting::Cpu {
+                            user: 0,
+                            system: crate::arch::time::ticks().saturating_sub(started),
+                        });
+                }
             }
         }
         // An unseeded ordinary read waits with only an owned continuation,
@@ -813,7 +841,21 @@ pub fn run<'pool, 'storage>(
                 _ => None,
             });
             if let Some(request) = request {
+                let started = crate::arch::time::ticks();
                 family.service_random(index, request, None);
+                if family.slots[index].as_ref().is_some_and(|t| {
+                    !matches!(t.state, State::FileWaiting(_) | State::RandomWaiting(_))
+                }) {
+                    family.slots[index]
+                        .as_mut()
+                        .expect("random retry task")
+                        .usage
+                        .own
+                        .add(gensokyo::task::accounting::Cpu {
+                            user: 0,
+                            system: crate::arch::time::ticks().saturating_sub(started),
+                        });
+                }
             }
         }
         if family.slots.iter().all(Option::is_none) {
@@ -850,6 +892,7 @@ pub fn run<'pool, 'storage>(
         // SAFETY: slots do not mutate while U runs, space/context stay live,
         // the single hart is in non-interruptible S mode, and the slice APIs
         // clear all active borrows and restore kernel roots before return.
+        crate::cpu::begin();
         let event = if let Some(context) = context {
             family.resumptions = family.resumptions.saturating_add(1);
             unsafe { user::resume_user(space_pointer, kernel.kernel_half().0.roots(), &context) }
@@ -977,6 +1020,23 @@ pub fn run<'pool, 'storage>(
             } => {
                 let a = request.args;
                 let value = match request.number {
+                    153 => {
+                        let task = family.slots[index].as_ref().expect("times caller");
+                        let result = (|| {
+                            let (frequency, elapsed) = crate::arch::time::CLOCK
+                                .accounting_time()
+                                .map_err(|_| -5i64)?;
+                            let value = gensokyo::task::accounting::abi_ticks(elapsed, frequency)?;
+                            if a[0] != 0 {
+                                let raw = task.usage.tms(crate::cpu::snapshot(), frequency)?;
+                                let space = task.space.as_ref().expect("times space");
+                                space.check_writable(a[0], raw.len()).map_err(|_| -14i64)?;
+                                space.copy_to_user(a[0], &raw).map_err(|_| -14i64)?;
+                            }
+                            Ok(value)
+                        })();
+                        result.unwrap_or_else(|e| e)
+                    }
                     96 => {
                         let task = family.slots[index].as_mut().expect("thread caller");
                         task.thread.set_tid_address(a[0]);
@@ -1126,6 +1186,12 @@ pub fn run<'pool, 'storage>(
             UserEvent::Stopped(end) => {
                 #[cfg(feature = "disk-suite")]
                 if matches!(end, UserEnd::TimedOut { .. }) {
+                    family.slots[index]
+                        .as_mut()
+                        .expect("timed caller")
+                        .usage
+                        .own
+                        .add(crate::cpu::finish());
                     return Ok(family.result(end));
                 }
                 family.stop(index, end);
@@ -1176,6 +1242,12 @@ pub fn run<'pool, 'storage>(
                 });
             }
         }
+        family.slots[index]
+            .as_mut()
+            .expect("accounted caller")
+            .usage
+            .own
+            .add(crate::cpu::finish());
         if matches!(
             event,
             UserEvent::File { .. }

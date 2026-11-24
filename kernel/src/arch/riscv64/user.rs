@@ -118,6 +118,7 @@ pub unsafe fn enter_user(entry: usize, stack: usize, argument: usize) -> UserEve
     // SAFETY: the caller guarantees the mappings above. The assembly never
     // returns through a normal call; the unwind path restores the kernel
     // context and continues after this call.
+    crate::cpu::user();
     unsafe { riscv64_enter_user(entry, stack, argument) };
     crate::user::take_outcome()
 }
@@ -133,6 +134,7 @@ pub unsafe fn enter_user(entry: usize, stack: usize, argument: usize) -> UserEve
 pub unsafe fn resume_user(context: &UserContext) -> UserEvent {
     // SAFETY: context is aligned, initialized and live, and the caller keeps
     // the user/kernel mappings and trusted trap stack intact until return.
+    crate::cpu::user();
     unsafe { riscv64_resume_user(context) };
     crate::user::take_outcome()
 }

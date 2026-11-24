@@ -1,6 +1,9 @@
 # 参考来源
 
-2026-11-24 提交整理 12/13（用户已明确授权commit，未授权push）：功能代码取自历史dirty归档 run.96b53ba3 / SHA256 800e5822e17b5011a3404df48a52bbf3cb1c3feb24267399876f8976350eafba；提交不倒填历史日期。本次实际验证：make check (279 host tests, default RV/LA Clippy), contest RV/LA Clippy and make all；日志 logs/commit-split/validation/12.log。 AI范围：原功能实际贡献按原AI/来源/阶段文档保留；本次提取、审查、验证与提交说明由Codex完成。下文dirty/未授权/旧HEAD均是功能开发当时的历史记录，不描述本次发布状态。
+2026-11-24 提交整理 13/13（用户已明确授权commit，未授权push）：功能代码取自历史dirty归档 run.062bb344 / SHA256 651707faa7dd0a00de6aca2fa97f4878080b080731534ea6c2209f05b2a272d4；提交不倒填历史日期。本次实际验证：make check (282 host tests, default RV/LA Clippy), contest RV/LA Clippy and make all；日志 logs/commit-split/validation/13.log。 AI范围：原功能实际贡献按原AI/来源/阶段文档保留；本次提取、审查、验证与提交说明由Codex完成。下文dirty/未授权/旧HEAD均是功能开发当时的历史记录，不描述本次发布状态。
+
+2026-11-24 times/CPU记账：网页工具连接失败后curl取得维护者[times(2)](https://man7.org/linux/man-pages/man2/times.2.html)，忽略副本logs/times-man7.html SHA256 59c25c75027313a30b187caa90c1e612a60c6340a8298371181db75b0ca32153；核对tms四字段、wait过的子/孙累计、USER_HZ、任意过去的返回原点、NULL与EFAULT。直接读已存[Linux v6.12 sys.c](https://github.com/torvalds/linux/blob/v6.12/kernel/sys.c)的do_sys_times/SYSCALL_DEFINE1(times)（源码SHA e43eb875410d607ccf91ca00d88433052b58fdae4e4ccdd12c53c458f1ce1d69），确认自身/子时间分别换算、可NULL、copy_to_user错误不阻止未来查询；不复制Linux实现。采样/账本独立使用本项目已有Frame/Task/Clock/事件机制，无新依赖。原basic源/checker来源沿固定pre-20250615，自己的times.c另列，不替代官方ELF。
+
 
 2026-11-23 execve：网页工具连接失败后curl读取维护者[execve(2)](https://man7.org/linux/man-pages/man2/execve.2.html)，忽略副本logs/execve-man7.html SHA256 ea744b044227c50f852b8cd6165b5e48ed5c8afecf2258710b5e74b06defd309；核对映像替换、PID保留、FD_CLOEXEC、caught/ignored disposition与FP默认环境。对Linux v6.12 fs/exec.c额外获取返回HTTP429，未作为已读源码或实现依据。实际机制独立复用本仓库ELF/用户页/FD/signal/thread模块，未移植Linux源码、未新增依赖。原basic execve/test_echo源与checker沿用固定pre-20250615来源；自有exec.c及PT_INTERP失败合成夹具明确另列，不冒充官方ELF。
 

@@ -1,5 +1,8 @@
 # 分层构建、测试与修复循环
 
+2026-11-24 times入口：`times-probe`只构建/执行有界CPU/等待/exec反例并恢复双产物；`times-check`阶段门为282 host/默认与contest双架构Clippy、times/exec/job/ABI生命周期/FP；阶段收口再串行原盘+匹配checker与core六原LTP。本轮一次阶段门已过，无新代码修改后不重复无关检查；等待扫描和忙算阈值不是性能基准。
+
+
 2026-11-23 execve增量入口：`exec-probe`只构建/运行自有exec正反例并恢复默认双产物，供夹具/局部修复闭环；`exec-check`为279 host、默认/contest双架构Clippy及exec/NOFILE/ABI生命周期/job/FP阶段门；`exec-accept`在同一归档串行追加原basic盘与core六原LTP，用于机制收口，不用于每次小改动。后两种不是全LTP。原盘必须再运行匹配原checker，CLI0或打印execve success均不能代替判定。首次真实原盘已发现装载诊断污染用户输出，必须修内核输出边界，不能让适配器过滤后冒充通过。详见[exec阶段](stages/2026-11-23-exec.md)。
 
 

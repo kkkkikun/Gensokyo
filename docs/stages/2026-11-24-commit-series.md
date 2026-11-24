@@ -2,11 +2,11 @@
 
 用户已授权按commit-plan执行提交，未授权push或平台提交。未改写既有历史，不倒填提交时间；源码工作区已保存，13个逻辑单元沿真实测试归档整理。
 
-当前单元：12/13，`feat(task): replace process images transactionally on execve`。
+当前单元：13/13，`feat(task): account user and system CPU time for times`。
 
-功能代码取自历史dirty归档 run.96b53ba3 / SHA256 800e5822e17b5011a3404df48a52bbf3cb1c3feb24267399876f8976350eafba；提交不倒填历史日期。
+功能代码取自历史dirty归档 run.062bb344 / SHA256 651707faa7dd0a00de6aca2fa97f4878080b080731534ea6c2209f05b2a272d4；提交不倒填历史日期。
 
-本次实际验证：make check (279 host tests, default RV/LA Clippy), contest RV/LA Clippy and make all；日志 logs/commit-split/validation/12.log。
+本次实际验证：make check (282 host tests, default RV/LA Clippy), contest RV/LA Clippy and make all；日志 logs/commit-split/validation/13.log。
 
 历史服务器运行证据只证明对应dirty归档；本次验证结果单列，不能冒充中间提交的官方评分。仅文档补充后不重复无关内核测试。所有阶段仍保留LA用户/PCI与已知NX XFAIL、剩余basic/LTP限制。
 
@@ -29,6 +29,7 @@
 | 10 | make check (271 host tests, default RV/LA Clippy), contest RV/LA Clippy and make all | 21360bf0ce708503e20890e061d6c0a69f7583497914676ab586114705810843 |
 | 11 | make check (275 host tests, default RV/LA Clippy), contest RV/LA Clippy and make all | 4d113c574304468198720555421a85d357843a875f10fe500a87d8b2a9406ee5 |
 | 12 | make check (279 host tests, default RV/LA Clippy), contest RV/LA Clippy and make all | d2297ccd07f40efd2f44947ad565b0c01c8673d1dfc6184617866c374cc56ed2 |
+| 13 | make check (282 host tests, default RV/LA Clippy), contest RV/LA Clippy and make all | 2b02abfec101d566dfe84f5af8caf7b13d64ed98b7a594905ced5e83d09c6449 |
 
 已提交hash（下列为当前单元之前的真实父提交）：
 
@@ -43,3 +44,6 @@
 9. `1aa2f4076931` fix(elf): release image buffers before running process families
 10. `5a9422d36d53` feat(random): implement bounded getrandom requests
 11. `cc1588c73ed1` feat(task): enforce inherited NOFILE limits on descriptor allocation
+12. `50158ceb5e9e` feat(task): replace process images transactionally on execve
+
+本记录所在HEAD为第13个提交（用git rev-parse HEAD查看），不把自身hash写入自身内容。全部13个中间树已各自完成宿主/双架构门与构建；工作区源代码保持原最终版本，补充包输入为上游原始Cargo.lock。未推送或提交平台。

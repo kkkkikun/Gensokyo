@@ -1,6 +1,9 @@
 # 验证与调试记录
 
-2026-11-23 execve：先实现候选空间事务、有界argv/env、同PID资源保留与成功CLOEXEC/信号/上下文重置。首次自有夹具0644导致预期ENOEXEC实际EACCES、辅助目标误放/basic被独立扫描，修夹具后279 host/四Clippy及相关门通过。原盘run.d3997e66虽两libc执行test_echo成功，直接原execve checker仍passed1/all3：prepare_image三行boot诊断污染START/END用户输出。修内核为仅boot打印、exec静默，未改checker/过滤输入，并增加自有输出边界反例。另区分ELF元数据OOM与格式错误、移除重叠验证临时分配，最终收口以[阶段证据](stages/2026-11-23-exec.md)为准；失败记录保留，不以CLI0冒充basic通过。
+2026-11-24 times：原basic raw153为ENOSYS，两libc失败。新增原始tick的Task own/children账本与单hartU/S Rust边界采样，时间仅在实际运行/完成服务期间累计；源审排除了失败等待poll不断计S的问题。wait-EFAULT沿先消费顺序转移一次，fork/exec/等待过的孙进程由真实用户反例验证；跨页输出先检查保证不部分写。run.8d468175通过282 host/四Clippy与times/exec/job/ABI生命周期/FP门，run.6fd90edc原盘adjudication-cd91456f两组各30/2，times新增通过；原basic自身很短字段0不表示常数实现，自有忙算和S轮询反例均要求非零增长。未实现精确vtime/SMP/线程/getrusage，CPU精度限制见[阶段记录](stages/2026-11-24-times.md)，非官网成绩。
+
+
+2026-11-23 execve：先实现候选空间事务、有界argv/env、同PID资源保留与成功CLOEXEC/信号/上下文重置。首次自有夹具0644导致预期ENOEXEC实际EACCES、辅助目标误放/basic被独立扫描，修夹具后279 host/四Clippy及相关门通过。原盘run.d3997e66虽两libc执行test_echo成功，直接原execve checker仍passed1/all3：prepare_image三行boot诊断污染START/END用户输出。修内核为仅boot打印、exec静默，未改checker/过滤输入，并增加自有输出边界反例。另区分ELF元数据OOM与格式错误、移除重叠验证临时分配，最终run.96b53ba3同归档完成279 host/四Clippy/相关门、core六原LTP主体TPASS/exit0，原盘adjudication-f4126edb各29/3，execve实际通过；mount/times/umount保留。完整SHA与日志见[阶段证据](stages/2026-11-23-exec.md)；不以CLI0冒充basic通过，也不作官网成绩。
 
 
 2026-11-23 NOFILE：原getrandom04两libc的setup EPERM实证缺口已用Task独有soft/hard与所有用户FD分配约束修复。核对Linux v6.12纠正“所有错误回滚”：prlimit新值成功提交后旧值copyout EFAULT仍保留新值；自有反例实测该顺序、同地址old/new、zombie查询与reap ESRCH、既有高FD、open创建/截断与pipe失败无副作用。run.c8cd86e0通过275 host/四Clippy及相关探针；先run.c8600d8a两原失败项主体TPASS，再random十项run.c7eef248/core六项run.5386a6b3均主体TPASS/exit0且资源平衡。原盘run.57bae3e7/adjudication-d609fed8两组各28/4无回退；103/227 unknown、四basic失败与LA缺口保留。完整源码/产物/输入SHA及原日志见[NOFILE阶段](stages/2026-11-23-nofile.md)。无新提交授权。

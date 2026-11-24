@@ -1,6 +1,6 @@
 # Gensokyo
 
-2026-11-23当前未提交检查点：真实NOFILE软/硬限制、fork继承、跨进程查询与FD分配数字边界已验证；原始core/random共16个不同LTP ELF均主体TPASS/exit0，原getrandom04两libc setup阻塞已消除。原basic匹配checker两组各28/32，剩execve/mount/times/umount；均非官网成绩。275 host、四Clippy及相关探针、Linux Python29项通过。下一候选优先评估execve；LA用户/PCI仍缺。见[NOFILE阶段](docs/stages/2026-11-23-nofile.md)、[交接](docs/handoff.md)。
+2026-11-24当前提交检查点：真实times/单hart CPU记账已验收，原basic匹配checker两组29/32→30/32，剩mount/umount，非官网成绩。282 host、四Clippy、times/exec/job/ABI生命周期/FP、双构建通过；core六原LTP主体TPASS/exit0保持，random十项本轮未重跑。本次按授权整理为13个本地提交（未推送），详见[提交盘点](docs/commit-plan.md)、[本轮证据](docs/stages/2026-11-24-times.md)、[交接](docs/handoff.md)。下方旧状态按历史run解释。
 
 
 2026-11-23接手增量（Antigravity，未提交）：承接 Codex `job-control` 阶段后，先通过 `PageError::OutOfMemory`、`Heap::peak_used` 与 `ForkFailures` 遥测实证定位 `musl/getpid01` 的 `fork ENOMEM` 为主/解释器 ELF 缓冲滞留 `2 MiB` 堆引发的 `vm-metadata` 耗尽，随后将 `user_elf`/`disk_elf` 改为按值移交并提前释放主/解释器缓冲，新增 `elf-lifetime` 大型 ELF 并发 fork 反例。同态树通过 `abi-check`/`elf-chain`/`job-check`/`smoke` 全部门禁，首批六项原 LTP（`exit01`/`getpid01`/`getppid01` musl+glibc）全部 `exited=0` 且主体 `TPASS`（未替代官方裁定），原始 `basic` 盘离线 checker 判定保持两组各 `28/32` 无回退。见[ELF 生命周期阶段](docs/stages/2026-11-23-elf-lifetime.md)与[实时交接](docs/handoff.md)。

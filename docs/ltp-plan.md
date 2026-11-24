@@ -1,5 +1,11 @@
 # LTP 早期接入与定向修复
 
+2026-11-24 times收口：run.062bb344 core六原ELF保持主体TPASS/exit0，103/227 unknown保留；本轮未扩大完整LTP。原盘adjudication-cd91456f各30/32，不能据此称LTP计分结果。后续按真实机制扩少量原LTP再定方向，LA链单列；[本轮记录](stages/2026-11-24-times.md)。
+
+
+2026-11-23 execve收口run.96b53ba3：本轮core六原ELF保持主体TPASS/exit0、资源平衡，unknown103/227保留；random十项上轮通过，本轮未重跑。原basic原checker各29/32，不是LTP或官网分数；[阶段证据](stages/2026-11-23-exec.md)。下一扩批按真实新阻塞选择，不重复全LTP。
+
+
 2026-11-23增加nofile profile（仅getrandom04×两libc）与native ltp-nofile，先单失败再random相关十项，避免每次全套。Task实际限制与FD分配约束已接通；原04两项由setup EPERM推进至主体TPASS/返回100。其余unknown仍保留，详见[阶段](stages/2026-11-23-nofile.md)。
 
 

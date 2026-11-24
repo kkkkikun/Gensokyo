@@ -102,6 +102,16 @@ impl Clock {
             .ok_or(SleepError::Overflow)
     }
 
+    /// Platform frequency and elapsed ticks from the chosen times(2) epoch.
+    #[cfg(any(feature = "user-elf", feature = "disk-elf"))]
+    pub fn accounting_time(&self) -> Result<(u64, u64), ClockError> {
+        let t = self.timebase()?;
+        let elapsed = ticks()
+            .checked_sub(t.origin_ticks())
+            .ok_or(ClockError::CounterWentBackwards)?;
+        Ok((t.frequency(), elapsed))
+    }
+
     /// The clock of the kernel with its frequency and its origin.
     fn timebase(&self) -> Result<Timebase, ClockError> {
         let frequency = self.frequency.load(Ordering::Acquire);

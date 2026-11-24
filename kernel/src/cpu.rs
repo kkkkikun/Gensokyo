@@ -1,0 +1,74 @@
+//! Sole-hart CPU interval sampling. SIE stays off, no nested supervisor
+//! handler touches this state, and all functions finish before U reentry.
+//! Atomics avoid references/unsafe; they do not make this an SMP accountant.
+//! U/S boundaries are sampled at Rust entry/return, including small assembly
+//! prologue/epilogue attribution error. Firmware/host scheduling is not split.
+use core::sync::atomic::{AtomicU64, AtomicU8, Ordering::Relaxed};
+use gensokyo::task::accounting::Cpu;
+use gensokyo::task::accounting::{Phase, Session};
+static PHASE: AtomicU8 = AtomicU8::new(0);
+static STAMP: AtomicU64 = AtomicU64::new(0);
+static USER: AtomicU64 = AtomicU64::new(0);
+static SYSTEM: AtomicU64 = AtomicU64::new(0);
+fn load() -> Session {
+    Session {
+        phase: match PHASE.load(Relaxed) {
+            0 => Phase::Off,
+            1 => Phase::User,
+            _ => Phase::Kernel,
+        },
+        stamp: STAMP.load(Relaxed),
+        used: Cpu {
+            user: USER.load(Relaxed),
+            system: SYSTEM.load(Relaxed),
+        },
+    }
+}
+fn store(s: Session) {
+    STAMP.store(s.stamp, Relaxed);
+    USER.store(s.used.user, Relaxed);
+    SYSTEM.store(s.used.system, Relaxed);
+    PHASE.store(
+        match s.phase {
+            Phase::Off => 0,
+            Phase::User => 1,
+            Phase::Kernel => 2,
+        },
+        Relaxed,
+    );
+}
+#[cfg(any(feature = "user-elf", feature = "disk-elf"))]
+pub fn begin() {
+    assert_eq!(PHASE.load(Relaxed), 0);
+    store(Session {
+        phase: Phase::Kernel,
+        stamp: crate::arch::time::ticks(),
+        used: Cpu::default(),
+    });
+}
+pub fn user() {
+    switch(Phase::User);
+}
+pub fn kernel() {
+    switch(Phase::Kernel);
+}
+fn switch(to: Phase) {
+    let mut s = load();
+    if s.phase != Phase::Off {
+        s.transition(to, crate::arch::time::ticks());
+        store(s);
+    }
+}
+#[cfg(any(feature = "user-elf", feature = "disk-elf"))]
+pub fn snapshot() -> Cpu {
+    let mut s = load();
+    s.transition(s.phase, crate::arch::time::ticks());
+    s.used
+}
+#[cfg(any(feature = "user-elf", feature = "disk-elf"))]
+pub fn finish() -> Cpu {
+    let mut s = load();
+    s.transition(Phase::Off, crate::arch::time::ticks());
+    store(s);
+    s.used
+}

@@ -1,5 +1,11 @@
 # RV 独立地址空间的进程族
 
+2026-11-24新增[CPU记账](cpu-accounting.md)：Task原始tick账本，fork子零/exec留/zombie存/wait消费一次转移（含copyout EFAULT），阻塞与其他任务执行不计入该任务。Rust U/S切换边界采样精度有限，不意味着线程组或完整vtime支持。
+
+
+2026-11-23后续增量：[execve事务](exec.md)保留原Task与独立FD表/共享描述引用，成功关闭CLOEXEC、重置捕获信号/thread及新上下文，失败保留旧程序；PID/组/会话/NOFILE延续，父对已exec子setpgid返回EACCES。下文早期未实现边界是历史阶段记录，不替代最新设计。
+
+
 2026-11-23扩展：旧文的无监督者/根和孤儿parent0/无进程组/只支持正pid或-1是历史边界。当前新增[进程组设计](job-control.md)：kernel run/reap continuation拥有真实身份与初始会话，初始用户根及孤儿由它监督；支持组wait和真实sig0/SIGKILL。64用户容量保留，kernel身份单列。既有MAP_SHARED见shared-vm.md，不能再把所有用户页描述成永远private。
 
 

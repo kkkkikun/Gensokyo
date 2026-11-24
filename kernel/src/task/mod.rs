@@ -22,6 +22,7 @@
 //! allocates. That matters for the exception path: a faulting user program must
 //! be able to end without touching the heap.
 
+pub mod accounting;
 pub mod current;
 pub mod resource;
 pub mod signal;

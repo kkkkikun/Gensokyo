@@ -4,6 +4,8 @@
 
 extern crate alloc;
 #[cfg(target_arch = "riscv64")]
+mod cpu;
+#[cfg(target_arch = "riscv64")]
 mod entropy;
 
 mod arch;

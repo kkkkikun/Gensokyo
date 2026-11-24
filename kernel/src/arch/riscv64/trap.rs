@@ -358,7 +358,12 @@ fn handle_user_trap(frame: &mut TrapFrame) -> usize {
 extern "C" fn riscv64_trap_handler(frame: &mut TrapFrame) -> usize {
     // sstatus.SPP records the privilege level the trap came from.
     if frame.sstatus & (1 << 8) == 0 {
-        return handle_user_trap(frame);
+        crate::cpu::kernel();
+        let result = handle_user_trap(frame);
+        if result == RESUME {
+            crate::cpu::user();
+        }
+        return result;
     }
     #[cfg(feature = "trap-nested")]
     nested_probe(frame);

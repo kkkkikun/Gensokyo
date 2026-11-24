@@ -1,8 +1,11 @@
 # 文档资产维护指南
 
-2026-11-24 提交整理 12/13（用户已明确授权commit，未授权push）：功能代码取自历史dirty归档 run.96b53ba3 / SHA256 800e5822e17b5011a3404df48a52bbf3cb1c3feb24267399876f8976350eafba；提交不倒填历史日期。本次实际验证：make check (279 host tests, default RV/LA Clippy), contest RV/LA Clippy and make all；日志 logs/commit-split/validation/12.log。 AI范围：原功能实际贡献按原AI/来源/阶段文档保留；本次提取、审查、验证与提交说明由Codex完成。下文dirty/未授权/旧HEAD均是功能开发当时的历史记录，不描述本次发布状态。
+2026-11-24 提交整理 13/13（用户已明确授权commit，未授权push）：功能代码取自历史dirty归档 run.062bb344 / SHA256 651707faa7dd0a00de6aca2fa97f4878080b080731534ea6c2209f05b2a272d4；提交不倒填历史日期。本次实际验证：make check (282 host tests, default RV/LA Clippy), contest RV/LA Clippy and make all；日志 logs/commit-split/validation/13.log。 AI范围：原功能实际贡献按原AI/来源/阶段文档保留；本次提取、审查、验证与提交说明由Codex完成。下文dirty/未授权/旧HEAD均是功能开发当时的历史记录，不描述本次发布状态。
 
-2026-11-23新增[execve设计](design/exec.md)与[阶段记录](stages/2026-11-23-exec.md)：候选映像生命周期/失败RAII、argv/env/aux与完整新上下文、CLOEXEC/信号/thread重置及exec后setpgid权限；保留夹具失败和原checker揭示的内核日志污染、修正与回归。最终观察以阶段收口与handoff为准，非官网分数。
+2026-11-24新增[times设计](design/cpu-accounting.md)/[阶段证据](stages/2026-11-24-times.md)及[提交拆分盘点](commit-plan.md)。原basic原checker各30/32，times新增；提交盘点约13个逻辑单元但index仍空，未执行Git发布操作。core六原LTP主体TPASS/exit0保持，日志/归档/精度限制见阶段收口，非官网分数。
+
+
+2026-11-23新增[execve设计](design/exec.md)与[阶段记录](stages/2026-11-23-exec.md)：候选映像生命周期/失败RAII、argv/env/aux与完整新上下文、CLOEXEC/信号/thread重置及exec后setpgid权限；保留夹具失败和原checker揭示的内核日志污染、修正与回归。最终run.96b53ba3及原checker adjudication-f4126edb两组各29/32（execve新增通过），core六原LTP保持主体TPASS/exit0；非官网分数。
 
 
 2026-11-23新增[NOFILE设计](design/nofile.md)、[阶段证据](stages/2026-11-23-nofile.md)：状态所属Task/zombie、数字边界、非统一回滚的copyout错误、文件/pair失败无副作用、真实原getrandom04单失败验证及相关批回归。最终275 host/四Clippy、16个不同原LTP主体TPASS/exit0，原basic各28/32，详见阶段归档与最新handoff；不是官网分数。
