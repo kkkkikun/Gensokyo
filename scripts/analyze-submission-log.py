@@ -39,7 +39,7 @@ def inspect(text):
         if len(terminal) == 1:
             value = terminal[0]
             state = ('exited_zero_unjudged' if value == 'exited=0' else 'faulted' if value.startswith('Faulted(')
-                     else 'timed_out' if value.startswith('timed-out') else 'rejected' if value.startswith('rejected=') else 'failed_exit')
+                     else 'signaled' if value.startswith('Signaled(') else 'timed_out' if value.startswith('timed-out') else 'rejected' if value.startswith('rejected=') else 'failed_exit')
         rows.append({'path': start[1], 'observation': state, 'kernel_results': terminal,
                      'unsupported_calls': [list(map(int, x)) for x in unknown],
                      'balanced_resources': balanced, 'heap_scope': 'namespace' if namespace else 'program', 'payload': payload})

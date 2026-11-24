@@ -8,6 +8,10 @@ spec.loader.exec_module(module)
 
 
 class ExternalTranscriptTests(unittest.TestCase):
+    def test_default_signal_is_not_reported_as_normal_exit(self):
+        data = module.inspect('Gensokyo: disk suite begin: /musl/basic/pipe\nGensokyo: disk suite result: /musl/basic/pipe: Signaled(13)\n')
+        self.assertEqual(data['cases'][0]['observation'], 'signaled')
+
     def test_retained_heap_requires_complete_namespace_audit(self):
         active = 'Gensokyo: root namespace active: additive RAM, lower files readonly\n'
         case = ('Gensokyo: disk suite begin: /musl/basic/write\n'

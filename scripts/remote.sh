@@ -17,6 +17,8 @@ image=docker.educg.net/cg/os-contest@sha256:8d501be54f4d8391d53037ef4d0dba746311
     echo 'Remote root must be a simple relative path without dot components' >&2; exit 2;
 }
 case "${1:-smoke}" in
+    fp-check) task='make check && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target riscv64imac-unknown-none-elf --features contest -- -D warnings && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target loongarch64-unknown-none-softfloat --features contest -- -D warnings && bash scripts/fp-probe.sh && bash scripts/process-probe.sh && bash scripts/resume-probe.sh && bash scripts/pipe-probe.sh && bash scripts/probe-user.sh && make all' ;;
+    fp-probe) task='bash scripts/fp-probe.sh && make all' ;;
     pipe-check) task='make check && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target riscv64imac-unknown-none-elf --features contest -- -D warnings && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target loongarch64-unknown-none-softfloat --features contest -- -D warnings && bash scripts/pipe-probe.sh && bash scripts/process-probe.sh && bash scripts/resume-probe.sh && bash scripts/thread-probe.sh && bash scripts/fd-probe.sh && make all' ;;
     pipe-probe) task='bash scripts/pipe-probe.sh && make all' ;;
     root-accept) task='bash scripts/root-accept.sh' ;;

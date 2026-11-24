@@ -1,5 +1,7 @@
 # 官方参考资源与加速路线
 
+最新公共机制：pipe与真实阻塞恢复已完成，原盘RV两组各25/32；小批原始LTP揭示FS-off导致的浮点启动异常，见stages/2026-11-22-pipes.md。下一FP现场设计优先核对RISC-V规范与现有trap约定；不可只打开FS位、整体拷贝旧内核或忽略fork/双任务隔离。exec/LA链仍为后续主要工作。
+
 最新默认增量层已跨程序持有新增RAM对象，真实原盘RV两组各24/32，见design/root-namespace.md与对应阶段。原文件仍只读，不承担journal/FFI/copy-up范围；下一公共机制优先exec/pipe、早期LTP与LA链，不把复用探针数量当得分。
 
 用户链进展：创建/写入/截断/删除、fork共享挂载/open-unlink与错误回滚已实际运行，见design/writable-files.md。当前/tmp仅显式开发配置、作用域为程序族；下一步是跨程序通用命名空间，不将该临时策略直接设为默认或增加官方计数。

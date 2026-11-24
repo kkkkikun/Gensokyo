@@ -1,5 +1,7 @@
 # 内核分阶段设计
 
+最新：[pipe与阻塞恢复/完成事件配额](design/pipes.md)、[原盘25/32及LTP早期证据](stages/2026-11-22-pipes.md)。6个LTP ELF已经推进到U态浮点启动异常；下一独立架构阶段需FP寄存器/fcsr初始化、保存恢复、fork与隔离，不能只打开FS位。下面24/32等“最新”仅为对应历史快照。
+
 最新默认配置：[跨程序增量命名空间](design/root-namespace.md)、[原始盘24/32验收](stages/2026-11-22-root-namespace.md)。原盘不改，新增RAM文件跨程序/组保留，目录身份/别名保持；每程序检查页/任务，heap在namespace Drop后完整检查，不伪称每程序heap相等。下方可写/tmp等“当前”表述属于此前阶段。
 
 当前用户链：[可写文件 syscall](design/writable-files.md)、[验收快照](stages/2026-11-22-writable-files.md)。真实RV程序已使用创建/写入/截断/删除、fork共享挂载与open-unlink；显式开发feature每程序族持有/tmp，默认比赛仍只读，不把临时策略冒充跨程序持久或root可写。

@@ -1,5 +1,9 @@
 # LTP 早期接入与定向修复
 
+2026-11-22进展：已执行首批原始发布盘LTP ELF的小批启动探针（exit01/getpid01/getppid01×musl/glibc），没有重新编译测试。运行在明确记录的子集FS/运行库路径适配和probe boot-plan下，**不是平台完整环境**。先保留解释器/64页预算拒绝，再调整通用有界resident预算到256页；最终run.28c3c370六项均进入U态并cause2启动fault，trap编码独立解码为c.fsdsp/c.fsd，符合现有FS-off整数现场。无测试主体结果、无LTP通过数。完整SHA/argv/cwd/消息与已知环境差异见[pipe/LTP阶段](stages/2026-11-22-pipes.md)。
+
+当前下一门槛：独立实现FP初始状态/保存恢复/fcsr、fork继承与双任务隔离，再只重跑这6项和相关核心；后续根据真实harness输出决定共享映射、信号、proc/exec缺口，不因名字简单就补常量。以下“未运行”是11/19历史计划，不覆盖上述实际启动尝试。新版观察器保留loader_rejected/user_fault/timeout/not_run和原始消息，ltp_pass_count=null；task0仅表示观测完整，不能把进入U态或TPASS字面量当平台计分。
+
 2026-11-19。当前 **LTP 未构建、未运行，无通过数**。basic 的分层运行器不能直接称作 LTP 运行器。先固定实际来源和启动阻塞，随后从少量真实 LTP 开始；不等赛末才运行，也不在每次修复后重跑完整集合。
 
 ## 已直接读取的来源

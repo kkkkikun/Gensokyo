@@ -59,6 +59,88 @@ riscv64_trap_entry:
     sd t0, {scause}(sp)
     csrr t0, stval
     sd t0, {stval}(sp)
+    # Save floating-point state only when sstatus.FS != Off (user traps).
+    # Kernel S-mode traps run with FS=Off; executing fsd/csrr fcsr with FS=Off
+    # would recurse with an illegal-instruction fault.
+    ld t0, {sstatus}(sp)
+    li t1, {sstatus_fs_mask}
+    and t2, t0, t1
+    beqz t2, .Lskip_fp_save
+    .option push
+    .option arch, +f, +d
+    fsd f0, {fregisters}+0*8(sp)
+    fsd f1, {fregisters}+1*8(sp)
+    fsd f2, {fregisters}+2*8(sp)
+    fsd f3, {fregisters}+3*8(sp)
+    fsd f4, {fregisters}+4*8(sp)
+    fsd f5, {fregisters}+5*8(sp)
+    fsd f6, {fregisters}+6*8(sp)
+    fsd f7, {fregisters}+7*8(sp)
+    fsd f8, {fregisters}+8*8(sp)
+    fsd f9, {fregisters}+9*8(sp)
+    fsd f10, {fregisters}+10*8(sp)
+    fsd f11, {fregisters}+11*8(sp)
+    fsd f12, {fregisters}+12*8(sp)
+    fsd f13, {fregisters}+13*8(sp)
+    fsd f14, {fregisters}+14*8(sp)
+    fsd f15, {fregisters}+15*8(sp)
+    fsd f16, {fregisters}+16*8(sp)
+    fsd f17, {fregisters}+17*8(sp)
+    fsd f18, {fregisters}+18*8(sp)
+    fsd f19, {fregisters}+19*8(sp)
+    fsd f20, {fregisters}+20*8(sp)
+    fsd f21, {fregisters}+21*8(sp)
+    fsd f22, {fregisters}+22*8(sp)
+    fsd f23, {fregisters}+23*8(sp)
+    fsd f24, {fregisters}+24*8(sp)
+    fsd f25, {fregisters}+25*8(sp)
+    fsd f26, {fregisters}+26*8(sp)
+    fsd f27, {fregisters}+27*8(sp)
+    fsd f28, {fregisters}+28*8(sp)
+    fsd f29, {fregisters}+29*8(sp)
+    fsd f30, {fregisters}+30*8(sp)
+    fsd f31, {fregisters}+31*8(sp)
+    csrr t2, fcsr
+    sd t2, {fcsr}(sp)
+    .option pop
+    # Disable FS in S-mode so kernel Rust stays strictly integer-only.
+    csrc sstatus, t1
+    j .Lfp_save_done
+.Lskip_fp_save:
+    sd zero, {fregisters}+0*8(sp)
+    sd zero, {fregisters}+1*8(sp)
+    sd zero, {fregisters}+2*8(sp)
+    sd zero, {fregisters}+3*8(sp)
+    sd zero, {fregisters}+4*8(sp)
+    sd zero, {fregisters}+5*8(sp)
+    sd zero, {fregisters}+6*8(sp)
+    sd zero, {fregisters}+7*8(sp)
+    sd zero, {fregisters}+8*8(sp)
+    sd zero, {fregisters}+9*8(sp)
+    sd zero, {fregisters}+10*8(sp)
+    sd zero, {fregisters}+11*8(sp)
+    sd zero, {fregisters}+12*8(sp)
+    sd zero, {fregisters}+13*8(sp)
+    sd zero, {fregisters}+14*8(sp)
+    sd zero, {fregisters}+15*8(sp)
+    sd zero, {fregisters}+16*8(sp)
+    sd zero, {fregisters}+17*8(sp)
+    sd zero, {fregisters}+18*8(sp)
+    sd zero, {fregisters}+19*8(sp)
+    sd zero, {fregisters}+20*8(sp)
+    sd zero, {fregisters}+21*8(sp)
+    sd zero, {fregisters}+22*8(sp)
+    sd zero, {fregisters}+23*8(sp)
+    sd zero, {fregisters}+24*8(sp)
+    sd zero, {fregisters}+25*8(sp)
+    sd zero, {fregisters}+26*8(sp)
+    sd zero, {fregisters}+27*8(sp)
+    sd zero, {fregisters}+28*8(sp)
+    sd zero, {fregisters}+29*8(sp)
+    sd zero, {fregisters}+30*8(sp)
+    sd zero, {fregisters}+31*8(sp)
+    sd zero, {fcsr}(sp)
+.Lfp_save_done:
     # The origin of the trap is the privilege level in the saved status.
     ld t0, {sstatus}(sp)
     andi t0, t0, 0x100
@@ -93,8 +175,56 @@ riscv64_trap_entry:
     # Resume: restore the interrupted context and return to user mode.
     ld t1, {sepc}(sp)
     csrw sepc, t1
+    # Ensure FS != Off before fld/csrw fcsr; saved sstatus already carries the
+    # fixed U-mode policy (SPP=0, UXL=2, SIE/SPIE/SUM=0).
     ld t1, {sstatus}(sp)
+    li t2, {sstatus_fs_mask}
+    and t3, t1, t2
+    bnez t3, 1f
+    li t3, {sstatus_fs_initial}
+    or t1, t1, t3
+1:
     csrw sstatus, t1
+    .option push
+    .option arch, +f, +d
+    fld f0, {fregisters}+0*8(sp)
+    fld f1, {fregisters}+1*8(sp)
+    fld f2, {fregisters}+2*8(sp)
+    fld f3, {fregisters}+3*8(sp)
+    fld f4, {fregisters}+4*8(sp)
+    fld f5, {fregisters}+5*8(sp)
+    fld f6, {fregisters}+6*8(sp)
+    fld f7, {fregisters}+7*8(sp)
+    fld f8, {fregisters}+8*8(sp)
+    fld f9, {fregisters}+9*8(sp)
+    fld f10, {fregisters}+10*8(sp)
+    fld f11, {fregisters}+11*8(sp)
+    fld f12, {fregisters}+12*8(sp)
+    fld f13, {fregisters}+13*8(sp)
+    fld f14, {fregisters}+14*8(sp)
+    fld f15, {fregisters}+15*8(sp)
+    fld f16, {fregisters}+16*8(sp)
+    fld f17, {fregisters}+17*8(sp)
+    fld f18, {fregisters}+18*8(sp)
+    fld f19, {fregisters}+19*8(sp)
+    fld f20, {fregisters}+20*8(sp)
+    fld f21, {fregisters}+21*8(sp)
+    fld f22, {fregisters}+22*8(sp)
+    fld f23, {fregisters}+23*8(sp)
+    fld f24, {fregisters}+24*8(sp)
+    fld f25, {fregisters}+25*8(sp)
+    fld f26, {fregisters}+26*8(sp)
+    fld f27, {fregisters}+27*8(sp)
+    fld f28, {fregisters}+28*8(sp)
+    fld f29, {fregisters}+29*8(sp)
+    fld f30, {fregisters}+30*8(sp)
+    fld f31, {fregisters}+31*8(sp)
+    ld t0, {fcsr}(sp)
+    csrw fcsr, t0
+    .option pop
+    # fld/csrw fcsr put hardware FS in Dirty (11); clear bit 13 to return Clean (10).
+    li t3, {sstatus_fs_initial}
+    csrc sstatus, t3
     # Arm the user trap stack again before returning to user mode.
     la t2, RISCV64_TRAP_STACK
     li t3, {trap_stack_size}

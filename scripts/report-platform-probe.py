@@ -34,7 +34,7 @@ for index,start in enumerate(starts):
         state=('exited_zero_unjudged' if reason=='exited=0' else
                'rejected' if reason.startswith('rejected=') else
                'timed_out' if reason.startswith('timed-out') else
-               'faulted' if reason.startswith('Faulted(') else 'failed_exit')
+               'faulted' if reason.startswith('Faulted(') else 'signaled' if reason.startswith('Signaled(') else 'failed_exit')
     balanced=False
     if len(accounts)==1:
         a,b,live,heap_a,heap_b=accounts[0]

@@ -1,5 +1,5 @@
 param(
-    [ValidateSet('ltp-probe','pipe-check','pipe-probe','root-accept','persistent-check','root-basic','writable-check','writable-probe','vfs-check','ramfs-delivery','ramfs-check','smp-probe','candidate-check','contest-boot','thread-core','thread-probe','thread-check','format','resume-check','resume-probe','process-check','process-probe','fd-probe','fd-check','fd-baseline','interpreter-analysis','vm-core','vm-check','vm-probe','elf-chain','elf-check','metadata-probe','metadata-check','metadata-accept','platform-probe','platform-inspect','basic-baseline','delivery-check','check','build')]
+    [ValidateSet('ltp-probe','fp-check','fp-probe','pipe-check','pipe-probe','root-accept','persistent-check','root-basic','writable-check','writable-probe','vfs-check','ramfs-delivery','ramfs-check','smp-probe','candidate-check','contest-boot','thread-core','thread-probe','thread-check','format','resume-check','resume-probe','process-check','process-probe','fd-probe','fd-check','fd-baseline','interpreter-analysis','vm-core','vm-check','vm-probe','elf-chain','elf-check','metadata-probe','metadata-check','metadata-accept','platform-probe','platform-inspect','basic-baseline','delivery-check','check','build')]
     [string]$Task = 'resume-check',
     [ValidatePattern('^run\.[a-f0-9]{8}$')]
     [string]$RecoverRun,
@@ -17,6 +17,8 @@ $projectPhysical = (Resolve-Path -LiteralPath '.').ProviderPath
 if (!(Test-Path AGENTS.md) -or !(Test-Path scripts/remote.sh)) { throw 'Not the authorized project root' }
 $taskMap = @{
     'ltp-probe' = 'bash scripts/ltp-probe.sh'
+    'fp-check' = 'make check && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target riscv64imac-unknown-none-elf --features contest -- -D warnings && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target loongarch64-unknown-none-softfloat --features contest -- -D warnings && bash scripts/fp-probe.sh && bash scripts/process-probe.sh && bash scripts/resume-probe.sh && bash scripts/pipe-probe.sh && bash scripts/probe-user.sh && make all'
+    'fp-probe' = 'bash scripts/fp-probe.sh && make all'
     'pipe-check' = 'make check && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target riscv64imac-unknown-none-elf --features contest -- -D warnings && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target loongarch64-unknown-none-softfloat --features contest -- -D warnings && bash scripts/pipe-probe.sh && bash scripts/process-probe.sh && bash scripts/resume-probe.sh && bash scripts/thread-probe.sh && bash scripts/fd-probe.sh && make all'
     'pipe-probe' = 'bash scripts/pipe-probe.sh && make all'
     'root-accept' = 'bash scripts/root-accept.sh'
@@ -114,7 +116,12 @@ try {
     foreach ($entry in $actual.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])) {
         if ($entry.IdentityReference.Value -ne $sid.Value) { throw 'Private lease grants another identity access' }
     }
-    & ssh.exe -G -F $profilePath -p $portValue $target 1> "$resultDir/ssh-config.private" 2> "$resultDir/client.private.err"
+    function Invoke-Native([scriptblock]$Action) {
+        $prev = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        try { & $Action } finally { $ErrorActionPreference = $prev }
+    }
+    Invoke-Native { & ssh.exe -G -o RequestTTY=no -F $profilePath -p $portValue $target 1> "$resultDir/ssh-config.private" 2> "$resultDir/client.private.err" }
     if ($LASTEXITCODE -ne 0) { throw 'Existing SSH profile resolution failed' }
     $identity = $null
     foreach ($line in Get-Content "$resultDir/ssh-config.private") {
@@ -132,11 +139,11 @@ try {
     if ($headerEnd -lt 1 -or $headerEnd -gt 80 -or ![Text.Encoding]::ASCII.GetString($keyBytes,0,$headerEnd).Contains('PRIVATE KEY-----')) { throw 'Configured identity is not a private key file' }
     [IO.File]::WriteAllBytes($leaseKey,$keyBytes)
     [Array]::Clear($keyBytes,0,$keyBytes.Length)
-    $common = @('-F',$profilePath,'-o',"UserKnownHostsFile=$knownPath",'-o','BatchMode=yes','-o','IdentitiesOnly=yes','-o','StrictHostKeyChecking=yes','-o','UpdateHostKeys=no','-o','ForwardAgent=no','-o','ClearAllForwardings=yes','-o','ControlMaster=no','-o','ControlPath=none','-o','ConnectTimeout=10','-i',$leaseKey)
-    $sshArgs = $common + @('-p',$portValue)
+    $common = @('-F',$profilePath,'-o',"UserKnownHostsFile=$knownPath",'-o','BatchMode=yes','-o','IdentitiesOnly=yes','-o','StrictHostKeyChecking=yes','-o','UpdateHostKeys=no','-o','ForwardAgent=no','-o','ClearAllForwardings=yes','-o','ControlMaster=no','-o','ControlPath=none','-o','ConnectTimeout=10','-o','RequestTTY=no','-i',$leaseKey)
+    $sshArgs = $common + @('-T','-p',$portValue)
     $scpArgs = $common + @('-P',$portValue,'-q')
     function Invoke-ProjectSsh([string]$Command,[string]$OutputPath) {
-        & ssh.exe @sshArgs $target $Command 1> $OutputPath 2>> "$resultDir/client.private.err"
+        Invoke-Native { & ssh.exe @sshArgs $target $Command 1> $OutputPath 2>> "$resultDir/client.private.err" }
         if ($LASTEXITCODE -ne 0) { throw 'Project SSH command failed; retained private diagnostics' }
     }
     Invoke-ProjectSsh "mkdir -p '$remoteRelative/runs' '$remoteRelative/cache/target' && cd '$remoteRelative' && pwd -P" "$resultDir/root.private"
@@ -177,7 +184,7 @@ docker run --rm --pull=never --network=none --cpus=8 --memory=16g --pids-limit=5
         if ($member -match '(^|/)\.git(/|$)|(^|/)logs(/|$)|(^|/)config/remote\.env$|(^|/)tests-artifacts/platform(/|$)|(^|/)kernel-(rv|la)$|\.img(\.gz|\.xz)?$') { throw 'Excluded data present in source archive' }
     }
     $archiveHash = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLower()
-    & scp.exe @scpArgs $archive ("{0}:{1}/source.tar.gz" -f $target,$remoteRun) 1> "$resultDir/upload.log" 2>> "$resultDir/client.private.err"
+    Invoke-Native { & scp.exe @scpArgs $archive ("{0}:{1}/source.tar.gz" -f $target,$remoteRun) 1> "$resultDir/upload.log" 2>> "$resultDir/client.private.err" }
     if ($LASTEXITCODE -ne 0) { throw 'Source upload failed; no task was launched' }
     Invoke-ProjectSsh "cd '$remoteRun' && printf '%s  source.tar.gz\n' '$archiveHash' | sha256sum -c - && tar -xzf source.tar.gz --touch" "$resultDir/extract.log"
     if ($Task -in @('ltp-probe','platform-probe','platform-inspect','candidate-check','smp-probe')) {
@@ -187,7 +194,7 @@ docker run --rm --pull=never --network=none --cpus=8 --memory=16g --pids-limit=5
             $originalAsset = "$remoteRoot/runs/$AssetRun/official-rv.img.xz"
             Invoke-ProjectSsh "test -f '$originalAsset' && test ! -L '$originalAsset' && printf '%s  %s\n' '$officialAssetHash' '$originalAsset' | sha256sum -c - && ln '$originalAsset' '$remoteRun/official-rv.img.xz'" "$resultDir/asset-upload.log"
         } else {
-            & scp.exe @scpArgs $officialAsset ("{0}:{1}/official-rv.img.xz" -f $target,$remoteRun) 1> "$resultDir/asset-upload.log" 2>> "$resultDir/client.private.err"
+            Invoke-Native { & scp.exe @scpArgs $officialAsset ("{0}:{1}/official-rv.img.xz" -f $target,$remoteRun) 1> "$resultDir/asset-upload.log" 2>> "$resultDir/client.private.err" }
             if ($LASTEXITCODE -ne 0) { throw 'Official asset upload failed; no task launched' }
         }
         Invoke-ProjectSsh "cd '$remoteRun' && printf '%s  official-rv.img.xz\n' '$officialAssetHash' | sha256sum -c -" "$resultDir/asset-verified.log"
@@ -208,12 +215,12 @@ find "${items[@]}" -type f -print0 | tar --null -T - -czf result.tar.gz || exit 
     # Upload a fixed driver; interpolate only validated snapshot paths.
     $driverPath = Join-Path $leaseFolder 'driver.sh'
     [IO.File]::WriteAllText($driverPath,($driver.Replace("`r`n","`n") + "`n"),[Text.UTF8Encoding]::new($false))
-    & scp.exe @scpArgs $driverPath ("{0}:{1}/driver.sh" -f $target,$remoteRun) 1> "$resultDir/driver-upload.log" 2>> "$resultDir/client.private.err"
+    Invoke-Native { & scp.exe @scpArgs $driverPath ("{0}:{1}/driver.sh" -f $target,$remoteRun) 1> "$resultDir/driver-upload.log" 2>> "$resultDir/client.private.err" }
     if ($LASTEXITCODE -ne 0) { throw 'Fixed driver upload failed; no task was launched' }
     Invoke-ProjectSsh "bash '$remoteRun/driver.sh'" "$resultDir/driver.log"
     }
     $resultArchive = if ($RepackEvidence) {'result.recovered.tar.gz'} else {'result.tar.gz'}
-    & scp.exe @scpArgs ("{0}:{1}/{2}" -f $target,$remoteRun,$resultArchive) $download 1> "$resultDir/download.log" 2>> "$resultDir/client.private.err"
+    Invoke-Native { & scp.exe @scpArgs ("{0}:{1}/{2}" -f $target,$remoteRun,$resultArchive) $download 1> "$resultDir/download.log" 2>> "$resultDir/client.private.err" }
     if ($LASTEXITCODE -ne 0) { throw 'Result fetch failed; original task must be inspected, not replayed' }
     & tar.exe -tzf $download 1> "$resultDir/result.list" 2>> "$resultDir/archive.log"
     if ($LASTEXITCODE -ne 0) { throw 'Result inventory failed' }

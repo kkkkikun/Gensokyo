@@ -1,6 +1,16 @@
 # AI 使用记录
 
-2026-11-24 提交整理 3/13（用户已明确授权commit，未授权push）：功能代码取自历史dirty归档 run.28c3c370 / SHA256 b44b2b71e27b12b32aacdc2028264918c71202c83f15c7a5b6ae0180c88bc12e；提交不倒填历史日期。本次实际验证：make check (254 host tests, default RV/LA Clippy), contest RV/LA Clippy and make all；日志 logs/commit-split/validation/03.log。 AI范围：原功能实际贡献按原AI/来源/阶段文档保留；本次提取、审查、验证与提交说明由Codex完成。下文dirty/未授权/旧HEAD均是功能开发当时的历史记录，不描述本次发布状态。
+2026-11-24 提交整理 4/13（用户已明确授权commit，未授权push）：功能代码取自历史dirty归档 run.e0228781 / SHA256 cc091955d25f0320133559d12c13218ca1d387233e4429394853bf24dc121ce2；提交不倒填历史日期。本次实际验证：make check (254 host tests, default RV/LA Clippy), contest RV/LA Clippy and make all；日志 logs/commit-split/validation/04.log。 AI范围：原功能实际贡献按原AI/来源/阶段文档保留；本次提取、审查、验证与提交说明由Codex完成。下文dirty/未授权/旧HEAD均是功能开发当时的历史记录，不描述本次发布状态。
+
+## 2026-11-22：改为持续跨工具交接
+
+用户选择Codex与Antigravity按需往返，使用同一WSL工作树与docs/handoff.md检查点，不导出或写入原生会话数据库。Codex核对当前HEAD/dirty状态、已完成阶段和实际证据后整理双向接续协议；未继续实现FP、未触发新服务器任务、未commit/push。后续每阶段由实际执行工具更新贡献与证据，不将先前AI工作归为接手工具或开发者独立成果。
+
+## 2026-11-22：pipe与真实LTP启动探针
+
+Codex自主实现有界FIFO、端点/共享打开描述生命周期、两FD事务、类型化阻塞事件与重试、默认SIGPIPE和wait状态，审查失活root/借用/栈/超时回收。原盘输出交错首次被checker拒绝后，修通用完成事件配额并补公平性反例，未改判定器/原ELF/输出文本；原盘两组各25项接受。Codex写并运行自有raw-ABI反例与进程/恢复/线程/FD回归，保留cfg构建失败。
+
+Codex从固定发布盘抽取6个原始LTP ELF和库，记录子集环境/路径别名/临时boot-plan与SHA，保留解释器/页数拒绝。按真实需求扩大通用resident cap而不取消隔离；最后6项进入U态均FP启动fault。独立解码trap指令值并核对FS-off/ELF flags，明确没有主体或得分、需要后续FP现场设计。测试原ELF受原许可约束，不移入Git或内核，不写成开发者独立原创或掌握；文档、证据和分逻辑提交草案由Codex整理，未暂存/commit/push。
 
 ## 2026-11-22：跨程序命名空间和默认24/32
 

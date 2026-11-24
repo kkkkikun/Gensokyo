@@ -2,8 +2,8 @@
 //!
 //! All queue, address-space copying and wait writes happen after a slice has
 //! restored kernel roots and cleared the active-space borrow. Each task owns
-//! its integer context and distinct user memory. Zombie PIDs remain reserved
-//! until reaped; user pages are dropped at exit, never while active.
+//! its full user register context and distinct user memory. Zombie PIDs remain
+//! reserved until reaped; user pages are dropped at exit, never while active.
 
 use alloc::vec::Vec;
 

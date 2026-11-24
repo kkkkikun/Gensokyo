@@ -1,5 +1,11 @@
 # 验证与调试记录
 
+## 2026-11-22：管道阻塞、输出交错与LTP启动
+
+首次pipe库254项宿主通过但默认Clippy因Signaled构造仅存在进程feature而失败，按真实RV/feature条件收窄variant和报告arm，不全局压警告。真实FIFO/阻塞/EOF/默认SIGPIPE成功后，初次原盘仍24项：原cpid的多write被每File事件轮转交错成“cpid: cpid: 026”，原checker拒绝。保留否定结果，改为通用16次已完成deferred调用配额，阻塞/yield等仍切换；新增64次fstat与Ready子进程ack公平性反例，原盘两组各25项。全阻塞管道另按族deadline超时并回收，不伪造EOF或panic。
+
+LTP六原始ELF先遭musl解释器路径/启动预算拒绝，明确探针libc路径适配后均到64页限制；按实测103–237 load页加16栈将通用cap设256，仍保留地址/权限/所有权检查。最终六项进入U态cause2，trap编码解码为浮点store，readelf double-float和用户FS-off源码相符。没有主体结果，也不以unknown0当ABI支持。来源/中间失败/完整日志与后续FP门见stages/2026-11-22-pipes.md。
+
 ## 2026-11-22：持有数据与逐程序heap判断
 
 可写FS跨程序保留后，逐程序heap相等不再是正确不变量。没有删除资源验收或把差额一概标作FS：保留每程序frames/live与原始HeapStats，额外记录语义节点/文件容量/shadow数量，最终Drop完整namespace后对比创建前的全HeapStats。跨musl→glibc用户探针特意保留文件和打开FD，核验字节/dev/inode、旧inode与最终回收；异常audit反例拒绝递延。默认原盘run.1abfef03各组24/7/1，原盘SHA不变。mmap的file len已为27而仍fault，结合-95地址与当前拒绝MAP_SHARED分支定位后续缺口，不再把所有mmap失败归因于文件创建；不伪造共享映射成功。见root-namespace设计与阶段。

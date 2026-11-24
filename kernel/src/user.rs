@@ -29,7 +29,7 @@ pub enum UserEnd {
 
 /// One entry-slice result. Keep the owned snapshot inline: no allocation in
 /// the trap handler and no global transfer-slot lifetime protocol. Terminal
-/// outcomes remain small even when this event carries a full integer state.
+/// outcomes remain small even when this event carries full GPR/FP state.
 #[allow(clippy::large_enum_variant)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UserEvent {
@@ -58,7 +58,8 @@ pub enum UserEvent {
         nohang: bool,
     },
 }
-const _: () = assert!(core::mem::size_of::<UserEvent>() <= 352);
+const _: () = assert!(core::mem::size_of::<UserEnd>() <= 32);
+const _: () = assert!(core::mem::size_of::<UserEvent>() <= 608);
 
 /// Details of a fault taken in user mode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -283,7 +284,7 @@ enum Entry<'a> {
     Saved(&'a crate::arch::user::UserContext),
 }
 
-/// Resume a saved integer context. No trap-frame reference survives the
+/// Resume a saved user context. No trap-frame reference survives the
 /// previous return; space is published only during this one resumed slice.
 ///
 /// # Safety

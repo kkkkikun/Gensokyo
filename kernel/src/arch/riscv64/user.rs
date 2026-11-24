@@ -3,25 +3,53 @@
 //! The mode switch itself lives in assembly; this module owns the private trap
 //! stack, the recorded outcome and the Rust-visible wrappers.
 
-use core::{arch::global_asm, mem::offset_of};
+use core::{
+    arch::global_asm,
+    mem::{offset_of, size_of},
+};
 
 use crate::user::UserEvent;
 
-/// Owned integer user context. No field borrows the live trap frame. S-mode
-/// CSRs are deliberately absent: resume reinstalls the fixed UXL64/FS-off,
-/// SUM-off, non-interruptible-S policy rather than accepting privilege bits.
+/// RISC-V Privileged Architecture v1.12 `sstatus.UXL = 2` (64-bit U-mode).
+const SSTATUS_UXL_64: usize = 2 << 32;
+/// Mask for `sstatus.FS` (bits 14:13, RISC-V Privileged Spec v1.12).
+pub(super) const SSTATUS_FS_MASK: usize = 0b11 << 13;
+/// `sstatus.FS = Initial` (`01`), enabling FPU from clean zero state.
+pub(super) const SSTATUS_FS_INITIAL: usize = 0b01 << 13;
+/// `sstatus.FS = Clean` (`10`), matching a restored user FP snapshot.
+pub(super) const SSTATUS_FS_CLEAN: usize = 0b10 << 13;
+/// `sstatus.FS = Dirty` (`11`), used to enable FPU before scrubbing registers.
+pub(super) const SSTATUS_FS_DIRTY: usize = 0b11 << 13;
+/// Fixed U-mode entry policy: UXL64, SPP=0, SIE/SPIE/SUM=0, FS=Initial.
+const USER_SSTATUS_INITIAL: usize = SSTATUS_UXL_64 | SSTATUS_FS_INITIAL;
+/// Fixed U-mode resume policy: UXL64, SPP=0, SIE/SPIE/SUM=0, FS=Clean.
+const USER_SSTATUS_CLEAN: usize = SSTATUS_UXL_64 | SSTATUS_FS_CLEAN;
+
+/// Owned user integer and floating-point context. No field borrows the live
+/// trap frame. S-mode CSRs are deliberately absent: resume reinstalls the fixed
+/// UXL64/FS-enabled, SUM-off, non-interruptible-S policy rather than accepting
+/// privilege bits.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct UserContext {
     pub(crate) registers: [usize; 32],
+    pub(crate) fregisters: [u64; 32],
     pub(crate) pc: usize,
+    pub(crate) fcsr: usize,
 }
+
+const _: () = assert!(offset_of!(UserContext, registers) == 0);
+const _: () = assert!(offset_of!(UserContext, fregisters) == 32 * 8);
+const _: () = assert!(offset_of!(UserContext, pc) == 64 * 8);
+const _: () = assert!(offset_of!(UserContext, fcsr) == 65 * 8);
+const _: () = assert!(size_of::<UserContext>() == 66 * 8);
 
 /// Size of the dedicated trap stack.
 ///
 /// A trap taken in user mode must not build its frame on the user stack, so the
-/// kernel keeps a private stack for it.
-pub const TRAP_STACK_SIZE: usize = 8192;
+/// kernel keeps a private stack for it. Sized at 16 KiB to cover the full
+/// integer/FP `TrapFrame` and unoptimized debug syscall/event frames.
+pub const TRAP_STACK_SIZE: usize = 16384;
 
 #[repr(align(16))]
 #[allow(dead_code)]
@@ -60,7 +88,12 @@ global_asm!(
     context_gp = const CONTEXT_GP_OFFSET,
     context_tp = const CONTEXT_TP_OFFSET,
     user_registers = const offset_of!(UserContext, registers),
+    user_fregisters = const offset_of!(UserContext, fregisters),
     user_pc = const offset_of!(UserContext, pc),
+    user_fcsr = const offset_of!(UserContext, fcsr),
+    user_sstatus_initial = const USER_SSTATUS_INITIAL,
+    user_sstatus_clean = const USER_SSTATUS_CLEAN,
+    sstatus_fs_dirty = const SSTATUS_FS_DIRTY,
 );
 
 // The user-mode entry path exists in every build, but only the user-probe
@@ -89,9 +122,9 @@ pub unsafe fn enter_user(entry: usize, stack: usize, argument: usize) -> UserEve
     crate::user::take_outcome()
 }
 
-/// Resume an owned snapshot with all integer registers, without repeating
-/// fresh-entry register initialization. The immutable context stays alive
-/// across the call and is not modified by trap handling.
+/// Resume an owned snapshot with all integer and floating-point registers,
+/// without repeating fresh-entry register initialization. The immutable context
+/// stays alive across the call and is not modified by trap handling.
 ///
 /// # Safety
 /// Same active-space/trap/kernel-mapping contract as enter_user. The context

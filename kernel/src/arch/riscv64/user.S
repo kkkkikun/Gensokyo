@@ -25,6 +25,48 @@
     sd sp, 0(t0)
 .endm
 
+.macro zero_user_fp
+    # Caller must have enabled sstatus.FS before executing FP/fcsr instructions.
+    # Kernel target stays integer-only (`riscv64imac`), so F/D encoding is
+    # scoped strictly inside `.option push` / `.option pop`.
+    .option push
+    .option arch, +f, +d
+    csrw fcsr, zero
+    fmv.d.x f0, zero
+    fmv.d.x f1, zero
+    fmv.d.x f2, zero
+    fmv.d.x f3, zero
+    fmv.d.x f4, zero
+    fmv.d.x f5, zero
+    fmv.d.x f6, zero
+    fmv.d.x f7, zero
+    fmv.d.x f8, zero
+    fmv.d.x f9, zero
+    fmv.d.x f10, zero
+    fmv.d.x f11, zero
+    fmv.d.x f12, zero
+    fmv.d.x f13, zero
+    fmv.d.x f14, zero
+    fmv.d.x f15, zero
+    fmv.d.x f16, zero
+    fmv.d.x f17, zero
+    fmv.d.x f18, zero
+    fmv.d.x f19, zero
+    fmv.d.x f20, zero
+    fmv.d.x f21, zero
+    fmv.d.x f22, zero
+    fmv.d.x f23, zero
+    fmv.d.x f24, zero
+    fmv.d.x f25, zero
+    fmv.d.x f26, zero
+    fmv.d.x f27, zero
+    fmv.d.x f28, zero
+    fmv.d.x f29, zero
+    fmv.d.x f30, zero
+    fmv.d.x f31, zero
+    .option pop
+.endm
+
 .balign 4
 .globl riscv64_enter_user
 .type riscv64_enter_user, @function
@@ -36,12 +78,14 @@ riscv64_enter_user:
     # SPP=0 selects user mode. SIE and SPIE stay cleared so S-mode Rust remains
     # non-interruptible. An enabled supervisor source can still interrupt U;
     # the optional watchdog owns STIE around a timed run. UXL=2 selects the
-    # 64-bit user ABI. FS stays off because this
-    # stage has no floating-point context. SUM stays cleared so the kernel
-    # cannot reach user pages through the supervisor window; user mode's
-    # inability to touch kernel pages comes from the U bit of the kernel
-    # mappings, not from SUM.
-    li t1, 0x200000000
+    # 64-bit user ABI. FS=Initial enables user FP/D instructions from clean
+    # zeroed registers/fcsr. SUM stays cleared so the kernel cannot reach user
+    # pages through the supervisor window; user mode's inability to touch
+    # kernel pages comes from the U bit of the kernel mappings, not from SUM.
+    li t1, {user_sstatus_initial}
+    csrw sstatus, t1
+    zero_user_fp
+    # Reset FS back to Initial after zero_user_fp dirtied it.
     csrw sstatus, t1
     # Arm the user trap stack: while the CPU is in user mode, sscratch holds
     # the top of the private kernel trap stack.
@@ -104,9 +148,49 @@ riscv64_resume_user:
     mv t6, a0
     ld t0, {user_pc}(t6)
     csrw sepc, t0
-    # Fixed user policy, identical to fresh entry. STIE remains owned by the
-    # optional outer budget; S-mode Rust remains globally non-interruptible.
-    li t0, 0x200000000
+    # Fixed user policy, identical to fresh entry except FS=Clean matches the
+    # restored UserContext snapshot. STIE remains owned by the optional outer
+    # budget; S-mode Rust remains globally non-interruptible.
+    li t0, {user_sstatus_clean}
+    csrw sstatus, t0
+    .option push
+    .option arch, +f, +d
+    ld t1, {user_fcsr}(t6)
+    csrw fcsr, t1
+    fld f0, {user_fregisters}+0*8(t6)
+    fld f1, {user_fregisters}+1*8(t6)
+    fld f2, {user_fregisters}+2*8(t6)
+    fld f3, {user_fregisters}+3*8(t6)
+    fld f4, {user_fregisters}+4*8(t6)
+    fld f5, {user_fregisters}+5*8(t6)
+    fld f6, {user_fregisters}+6*8(t6)
+    fld f7, {user_fregisters}+7*8(t6)
+    fld f8, {user_fregisters}+8*8(t6)
+    fld f9, {user_fregisters}+9*8(t6)
+    fld f10, {user_fregisters}+10*8(t6)
+    fld f11, {user_fregisters}+11*8(t6)
+    fld f12, {user_fregisters}+12*8(t6)
+    fld f13, {user_fregisters}+13*8(t6)
+    fld f14, {user_fregisters}+14*8(t6)
+    fld f15, {user_fregisters}+15*8(t6)
+    fld f16, {user_fregisters}+16*8(t6)
+    fld f17, {user_fregisters}+17*8(t6)
+    fld f18, {user_fregisters}+18*8(t6)
+    fld f19, {user_fregisters}+19*8(t6)
+    fld f20, {user_fregisters}+20*8(t6)
+    fld f21, {user_fregisters}+21*8(t6)
+    fld f22, {user_fregisters}+22*8(t6)
+    fld f23, {user_fregisters}+23*8(t6)
+    fld f24, {user_fregisters}+24*8(t6)
+    fld f25, {user_fregisters}+25*8(t6)
+    fld f26, {user_fregisters}+26*8(t6)
+    fld f27, {user_fregisters}+27*8(t6)
+    fld f28, {user_fregisters}+28*8(t6)
+    fld f29, {user_fregisters}+29*8(t6)
+    fld f30, {user_fregisters}+30*8(t6)
+    fld f31, {user_fregisters}+31*8(t6)
+    .option pop
+    # Reset FS back to Clean after restoring saved FP state.
     csrw sstatus, t0
     la t0, RISCV64_TRAP_STACK
     li t1, {trap_stack_size}
@@ -152,13 +236,18 @@ riscv64_resume_user:
 .globl riscv64_unwind_to_kernel
 .type riscv64_unwind_to_kernel, @function
 riscv64_unwind_to_kernel:
+    # Scrub hardware user FP state before returning to the integer-only kernel
+    # so no FP register or fcsr value survives a slice exit or termination.
+    li t0, {sstatus_fs_dirty}
+    csrs sstatus, t0
+    zero_user_fp
     # Restore the kernel context saved by riscv64_enter_user and return to the
     # kernel continuation point. The user root is still active here; the caller
     # restores the kernel root before it drops the user mappings.
     la t0, RISCV64_USER_ENTRY_CONTEXT
     ld sp, 0(t0)
-    # Restore the kernel status, gp and tp, so the continuation point is not
-    # left with the privilege level or the register state of the user program.
+    # Restore the kernel status (FS=Off), gp and tp, so the continuation point
+    # is not left with the privilege level or register state of the user task.
     ld t1, {context_status}(sp)
     csrw sstatus, t1
     ld t1, {context_gp}(sp)

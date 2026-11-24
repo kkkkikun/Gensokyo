@@ -1,5 +1,7 @@
 # 分层构建、测试与修复循环
 
+IPC循环：pipe-probe定向验证字节、PIPE_BUF/向量/错误回滚、阻塞reader/writer、EOF、默认SIGPIPE、配额公平性和全阻塞预算；pipe-check扩至254宿主、默认/contest双Clippy、进程/恢复/线程/FD与双构建。原盘在本轮调度策略收口后再跑，两个basic组各25/32。后续FP/harness修复只先跑固定6个原始LTP ELF的ltp-probe，不全跑；native runner固定资产SHA复用同一原包，保存临时boot-plan与实际probe kernel，恢复默认配置/产物。启动拒绝/用户fault与LTP判定分开，相关契约在WSL27项通过；未借本机脚本检查声称服务器内核又跑了一遍。
+
 跨程序FS循环：persistent-check/root-accept验证跨组程序身份与字节、namespace Drop的完整heap平衡；root-accept再加FD/metadata/VM门。默认heap不再按每程序相等判定，报告先确认唯一且完整的最终namespace audit，再标注heap_scope；缺失/颠倒/不平衡的audit拒绝放宽。23项Linux契约与249宿主、原始盘每组24/32见root-namespace阶段；后续导出日志兼容的增量脚本测试另在WSL通过24契约，未因此重复跑无关内核门。日常先单失败/相关机制，原始盘只在此类里程碑重跑。
 
 可写文件循环：`writable-probe` 只跑显式开发配置的真实RV用户探针并恢复默认产物；`writable-check` 加246宿主/双Clippy、FD/metadata/VM相关回归和默认双构建。文件边界修正先重跑probe，影响cwd/共享描述符时扩大到相关机制。默认basic在阶段收口单跑一次，19/12/1非零如实保留，不每次全量LTP。具体快照见stages/2026-11-22-writable-files.md。

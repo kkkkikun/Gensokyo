@@ -1,5 +1,7 @@
 # Gensokyo
 
+最新（2026-11-22，未提交）：[pipe与阻塞文件事件](docs/design/pipes.md)已完成真实父子传输、EOF、原子写、NONBLOCK、默认SIGPIPE与超时回收。固定原始发布盘RV两组现各 **25通过、6失败、1用户fault**，原checker接受；254宿主和相关进程/恢复/线程/FD回归通过。首批6个原始LTP ELF已进入U态，但全部在浮点指令启动阶段异常，未出现测试主体结果、无LTP通过数；[快照与完整失败记录](docs/stages/2026-11-22-pipes.md)。LA用户/PCI与exec等仍未完成，无本轮官网分数或Git发布。
+
 最新（2026-11-22，未提交）：默认比赛配置已使用[跨程序增量RAM命名空间](docs/design/root-namespace.md)，原盘保持只读。固定官方原始盘的RV musl/glibc两组各 **24通过、7失败、1用户fault**，匹配原checker，比上一版本各增加5项；源夹具同为24/32。249宿主、默认双Clippy/构建、跨组持有和FD/metadata/VM回归通过，最终namespace堆完整回收。没有新增官网分数，LA用户/LTP仍未运行；[快照与限制](docs/stages/2026-11-22-root-namespace.md)保留全部失败。
 
 上一轮（2026-11-22，未提交）：[可写用户文件链](docs/design/writable-files.md)通过真实RV程序，开发feature `contest,writable-tmp` 每程序族持有/tmp，当时默认仍只读、基础源夹具19/12/1；该阶段历史由上方最新命名空间阶段推进，不冒充新增官网分数。
@@ -14,7 +16,7 @@
 
 用于操作系统比赛与学习的 Rust 内核。默认 make all 生成 RISC-V 与 LoongArch 内核；RV可从固定比赛ext4盘串行运行有限的真实Linux ABI程序，LA目前限内核构建与启动。
 
-当前支持单核启动、内存发现、物理页分配/回收、分页、固定堆和异常诊断。RV支持受限用户态、静态ELF/PIE与真实解释器/有限auxv、独立地址空间fork/clone、协作调度、exit/wait、真实身份、uname、有界brk、gettimeofday/nanosleep，及FD/原盘只读文件、跨程序新增RAM文件与目录、真实stat/目录、私有匿名/文件mmap、munmap/mprotect事务和受信启动熵派生的AT_RANDOM。固定源夹具与原始发布盘RV每组均24通过/7失败/1用户fault，LA用户0。尚无共享/COW/按需VM、原文件复制写入/磁盘写回、exec/pipe、完整共享线程/futex、抢占调度或LA用户态；nanosleep仍轮询占CPU，ext4有界且元数据CRC未校验。LTP/本轮官网分数未验证，总目标继续。
+当前支持单核启动、内存发现、物理页分配/回收、分页、固定堆和异常诊断。RV支持受限整数用户态、静态ELF/PIE与真实解释器/有限auxv、独立地址空间fork/clone、协作调度、exit/wait、真实身份、uname、有界brk、gettimeofday/nanosleep，及FD/pipe、原盘只读文件、跨程序新增RAM文件与目录、真实stat/目录、私有匿名/文件mmap、munmap/mprotect事务和受信启动熵派生的AT_RANDOM。原始发布盘RV每组25/6/1，源夹具最近一次仍为此前24/7/1快照，LA用户0。尚无浮点用户现场、共享/COW/按需VM、原文件复制写入/磁盘写回、exec、完整共享线程/futex、抢占调度或LA用户态；等待仍占CPU，ext4有界且元数据CRC未校验。LTP主体通过与本轮官网分数未验证，总目标继续。
 
 **原盘有限子集已经实跑通过**：未改写的pre-20250615盘66个程序（含辅助）有50 exit0/14失败退出/2fault。匹配release tag的原checker两组各19/32通过，通过项同时满足exit0、unknown0、资源平衡；其余12失败/1fault明确保留。未提交平台，不能据此报告得分。见[原盘证据](docs/platform-image-audit.md)与[候选验收](docs/submission-readiness.md)。
 

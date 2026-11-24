@@ -1,6 +1,10 @@
 # 参考来源
 
-2026-11-24 提交整理 3/13（用户已明确授权commit，未授权push）：功能代码取自历史dirty归档 run.28c3c370 / SHA256 b44b2b71e27b12b32aacdc2028264918c71202c83f15c7a5b6ae0180c88bc12e；提交不倒填历史日期。本次实际验证：make check (254 host tests, default RV/LA Clippy), contest RV/LA Clippy and make all；日志 logs/commit-split/validation/03.log。 AI范围：原功能实际贡献按原AI/来源/阶段文档保留；本次提取、审查、验证与提交说明由Codex完成。下文dirty/未授权/旧HEAD均是功能开发当时的历史记录，不描述本次发布状态。
+2026-11-24 提交整理 4/13（用户已明确授权commit，未授权push）：功能代码取自历史dirty归档 run.e0228781 / SHA256 cc091955d25f0320133559d12c13218ca1d387233e4429394853bf24dc121ce2；提交不倒填历史日期。本次实际验证：make check (254 host tests, default RV/LA Clippy), contest RV/LA Clippy and make all；日志 logs/commit-split/validation/04.log。 AI范围：原功能实际贡献按原AI/来源/阶段文档保留；本次提取、审查、验证与提交说明由Codex完成。下文dirty/未授权/旧HEAD均是功能开发当时的历史记录，不描述本次发布状态。
+
+Pipe ring/阻塞队列接口由本项目AI独立实现，没有导入Linux pipe.c实现。实际核对WSL Linux UAPI `/usr/include/linux/limits.h` 的PIPE_BUF=4096与`/usr/include/asm-generic/signal.h`的SIGPIPE=13，pipe2号59沿用已取得的Linux v6.12 asm-generic/unistd.h；远程pipe.c/limits.h请求遇429未取得，不写成已审该版本实现。初始FIFO/FD/Context所有权沿用本项目已验证接口。
+
+早期LTP资产来自固定pre-20250615原始盘，源tag对应 `4b40ee92e8b594fb20e3957ebc2f79ad43aca538`，直接读取该ref的ltp-full-20240524/VERSION=20240524、exit01源及tst_res.c；这固定比赛快照，不冒称全部ELF编译参数可由源码推定。exit01源为IBM/Cyril Hrubis等作者的GPL-2.0-or-later，getpid/getppid与库保留各自上游声明；ELF/运行库只用于忽略目录验证资产，无代码复制入内核。原始ELF SHA三次探针独立对比全部相同，解释器文件名适配与派生子集FS明确记录，见stages/2026-11-22-pipes.md。trap值的objdump解码是独立指令编码实验，不冒充完整ELF PC关联反汇编。
 
 新增增量命名空间 `kernel/src/fs/overlay.rs` 与跨组用户探针由Codex在现有有界RamFs/Node接口上实现，没有复制Linux OverlayFS或其他内核实现；RAM文件字节行为的原ArceOS来源/许可继续适用，不能将增量层独立设计等同于全部文件系统独立原创。架构差异与未引入copy-up/whiteout边界见design/root-namespace.md。
 

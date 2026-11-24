@@ -9,13 +9,29 @@ use crate::user::{UserEnd, UserFault};
 #[repr(C, align(16))]
 struct TrapFrame {
     registers: [usize; 32],
+    fregisters: [u64; 32],
     sstatus: usize,
     sepc: usize,
     scause: usize,
     stval: usize,
+    fcsr: usize,
 }
 
 const _: () = assert!(offset_of!(TrapFrame, registers) == 0);
+const _: () = assert!(offset_of!(TrapFrame, fregisters) == 32 * 8);
+const _: () = assert!(size_of::<TrapFrame>().is_multiple_of(16));
+
+impl TrapFrame {
+    /// Snapshot the interrupted user registers, FP state and advanced PC.
+    const fn to_user_context(&self) -> super::user::UserContext {
+        super::user::UserContext {
+            registers: self.registers,
+            fregisters: self.fregisters,
+            pc: self.sepc,
+            fcsr: self.fcsr,
+        }
+    }
+}
 
 /// Resume the interrupted context after a trap.
 const RESUME: usize = 0;
@@ -25,10 +41,14 @@ const TERMINATE: usize = 1;
 global_asm!(
     include_str!("trap.S"),
     frame_size = const size_of::<TrapFrame>(),
+    fregisters = const offset_of!(TrapFrame, fregisters),
     sstatus = const offset_of!(TrapFrame, sstatus),
     sepc = const offset_of!(TrapFrame, sepc),
     scause = const offset_of!(TrapFrame, scause),
     stval = const offset_of!(TrapFrame, stval),
+    fcsr = const offset_of!(TrapFrame, fcsr),
+    sstatus_fs_mask = const super::user::SSTATUS_FS_MASK,
+    sstatus_fs_initial = const super::user::SSTATUS_FS_INITIAL,
     trap_stack_size = const super::user::TRAP_STACK_SIZE,
     kernel_gp = const super::user::CONTEXT_GP_OFFSET,
     kernel_tp = const super::user::CONTEXT_TP_OFFSET,
@@ -267,11 +287,7 @@ fn handle_user_trap(frame: &mut TrapFrame) -> usize {
             SyscallOutcome::Yield => {
                 frame.registers[10] = 0;
                 frame.sepc += 4;
-                let context = super::user::UserContext {
-                    registers: frame.registers,
-                    pc: frame.sepc,
-                };
-                crate::user::record_yield(context);
+                crate::user::record_yield(frame.to_user_context());
                 TERMINATE
             }
             request @ (SyscallOutcome::Fork { .. }
@@ -280,10 +296,7 @@ fn handle_user_trap(frame: &mut TrapFrame) -> usize {
             | SyscallOutcome::Memory(_)
             | SyscallOutcome::Thread(_)) => {
                 frame.sepc += 4;
-                let context = super::user::UserContext {
-                    registers: frame.registers,
-                    pc: frame.sepc,
-                };
+                let context = frame.to_user_context();
                 let event = match request {
                     SyscallOutcome::Thread(request) => {
                         crate::user::UserEvent::Thread { context, request }
