@@ -1,5 +1,8 @@
 # 内核分阶段设计
 
+2026-11-23新增[execve事务设计](design/exec.md)：同PID/限额/组会话的映像替换、有界argv/env、复用ELF/PT_INTERP候选准备与失败RAII，成功后CLOEXEC/捕获信号/旧thread注册和上下文重置。boot诊断不进入用户exec输出；原盘/原checker收口以[阶段证据](stages/2026-11-23-exec.md)为准。
+
+
 2026-11-23新增[每任务NOFILE](design/nofile.md)：真实soft/hard、fork/peer/zombie元数据、raw163/164/261，以及FD分配数字边界。验证错误不改限；old copyout EFAULT保留已提交值。阶段实证见[本轮记录](stages/2026-11-23-nofile.md)。
 
 

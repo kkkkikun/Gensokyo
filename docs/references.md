@@ -1,6 +1,9 @@
 # 参考来源
 
-2026-11-24 提交整理 11/13（用户已明确授权commit，未授权push）：功能代码取自历史dirty归档 run.57bae3e7 / SHA256 40cae0a2481aaa078f92185adeea2ceab606995a994fbf27b4825eda584ef79a；提交不倒填历史日期。本次实际验证：make check (275 host tests, default RV/LA Clippy), contest RV/LA Clippy and make all；日志 logs/commit-split/validation/11.log。 AI范围：原功能实际贡献按原AI/来源/阶段文档保留；本次提取、审查、验证与提交说明由Codex完成。下文dirty/未授权/旧HEAD均是功能开发当时的历史记录，不描述本次发布状态。
+2026-11-24 提交整理 12/13（用户已明确授权commit，未授权push）：功能代码取自历史dirty归档 run.96b53ba3 / SHA256 800e5822e17b5011a3404df48a52bbf3cb1c3feb24267399876f8976350eafba；提交不倒填历史日期。本次实际验证：make check (279 host tests, default RV/LA Clippy), contest RV/LA Clippy and make all；日志 logs/commit-split/validation/12.log。 AI范围：原功能实际贡献按原AI/来源/阶段文档保留；本次提取、审查、验证与提交说明由Codex完成。下文dirty/未授权/旧HEAD均是功能开发当时的历史记录，不描述本次发布状态。
+
+2026-11-23 execve：网页工具连接失败后curl读取维护者[execve(2)](https://man7.org/linux/man-pages/man2/execve.2.html)，忽略副本logs/execve-man7.html SHA256 ea744b044227c50f852b8cd6165b5e48ed5c8afecf2258710b5e74b06defd309；核对映像替换、PID保留、FD_CLOEXEC、caught/ignored disposition与FP默认环境。对Linux v6.12 fs/exec.c额外获取返回HTTP429，未作为已读源码或实现依据。实际机制独立复用本仓库ELF/用户页/FD/signal/thread模块，未移植Linux源码、未新增依赖。原basic execve/test_echo源与checker沿用固定pre-20250615来源；自有exec.c及PT_INTERP失败合成夹具明确另列，不冒充官方ELF。
+
 
 2026-11-23 NOFILE：网页工具失败后curl读取维护者[getrlimit(2)](https://man7.org/linux/man-pages/man2/getrlimit.2.html)（忽略副本SHA23a6b91999ed770f7260aeb763199512080d2b6daf55ebf42e3fb02635b14376），直接检查已保存[Linux v6.12 sys.c](https://github.com/torvalds/linux/blob/v6.12/kernel/sys.c)（e43eb875410d607ccf91ca00d88433052b58fdae4e4ccdd12c53c458f1ce1d69）的new copyin/目标解析/do_prlimit更新/old copyout顺序。取得[file.c](https://github.com/torvalds/linux/blob/v6.12/fs/file.c)（b7941baea1a17ce6bedc84fdf7096ecf4963ff0ee65929ed620a6b56401be99b）和[fcntl.c](https://github.com/torvalds/linux/blob/v6.12/fs/fcntl.c)（01474318202dfc2c099d43ae8d41be6037aaf9d26a35f4016e343e146fc5d144）核对FD数字边界、minimum类型/errno与原FD先解析；WSL asm-generic/unistd.h核对163/164/261。仅参考行为，独立在原Task/FD实现，不复制GPL实现或引入依赖。
 

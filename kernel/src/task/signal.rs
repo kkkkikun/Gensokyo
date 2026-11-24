@@ -115,6 +115,18 @@ impl SignalState {
         })
     }
 
+    /// Exec preserves mask/pending and ignored dispositions, resets caught ones.
+    /// No allocation or user memory access in the image commit path.
+    pub fn exec_reset(&mut self) {
+        if let Some(actions) = self.actions.as_mut() {
+            for action in actions.iter_mut() {
+                if action.handler != SIG_IGN {
+                    *action = SigAction::default();
+                }
+            }
+        }
+    }
+
     pub fn clear(&mut self) {
         self.mask = 0;
         self.pending = 0;
@@ -288,6 +300,30 @@ mod tests {
     use super::*;
     use alloc::vec;
 
+    #[test]
+    fn exec_resets_caught_but_preserves_ignored_mask_and_pending() {
+        let mut s = SignalState::new();
+        s.mask = 1 << (SIGPIPE - 1);
+        s.pending = s.mask;
+        let mut table = alloc_table().unwrap();
+        table[9] = SigAction {
+            handler: 0x1234,
+            flags: 4,
+            mask: 8,
+        };
+        table[11] = SigAction {
+            handler: SIG_IGN,
+            flags: 0,
+            mask: 0,
+        };
+        s.actions = Some(table);
+        s.exec_reset();
+        assert_eq!(s.mask, 1 << (SIGPIPE - 1));
+        assert_eq!(s.pending, s.mask);
+        let t = s.actions.unwrap();
+        assert_eq!(t[9], SigAction::default());
+        assert_eq!(t[11].handler, SIG_IGN);
+    }
     #[test]
     fn blocked_pipe_survives_until_unmask_but_not_fork_or_ignore() {
         let mut mem = VecMemory::new(256);

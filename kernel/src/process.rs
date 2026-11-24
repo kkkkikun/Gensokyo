@@ -710,9 +710,14 @@ pub fn run<'pool, 'storage>(
     root: ProcessId,
     table: &mut TaskTable,
     kernel: &KernelPaging<'_, '_>,
+    resources: (
+        &'pool gensokyo::mm::owned::FramePool<'storage>,
+        &'pool gensokyo::mm::phys::IdentityRam,
+    ),
     entry: Entry<'_>,
     mut filesystem: Option<&mut dyn crate::file::FileSystem>,
 ) -> Result<FamilyResult, &'static str> {
+    let (pool, ram) = resources;
     let open_files = match gensokyo::fd::OpenFiles::new() {
         Ok(pool) => pool,
         Err(_) => {
@@ -902,6 +907,65 @@ pub fn run<'pool, 'storage>(
                 let caller = family.slots[index].as_mut().expect("process caller");
                 if !matches!(caller.state, State::Zombie(_)) {
                     caller.context = Some(context);
+                }
+            }
+            UserEvent::Thread {
+                mut context,
+                request,
+            } if request.number == 221 => {
+                let task = family.slots[index].as_mut().expect("exec caller");
+                let replacement = (|| {
+                    let input = gensokyo::exec::Input::capture(
+                        task.space.as_ref().expect("old mm"),
+                        request.args[0],
+                        request.args[1],
+                        request.args[2],
+                    )?;
+                    let path = task.files.as_ref().expect("exec files").resolve_path(
+                        &mut filesystem,
+                        copy_exec_path(&input.path)?,
+                        -100,
+                    )?;
+                    let bytes = read_exec_image(&mut filesystem, &path)?;
+                    let options = crate::user_elf::RunOptions::named(&input.path);
+                    crate::user_elf::prepare_image(
+                        pool,
+                        ram,
+                        kernel,
+                        bytes,
+                        &options,
+                        &mut filesystem,
+                        Some(&input),
+                    )
+                    .map_err(exec_load_error)
+                })();
+                match replacement {
+                    Err(error) => {
+                        context.registers[10] = error as usize;
+                        task.context = Some(context);
+                    }
+                    Ok(image) => {
+                        // No fallible operations beyond this boundary. Old mm remains
+                        // owned until the complete candidate exists; roots/active borrow
+                        // were restored before this event. Never return to old PC.
+                        task.finish_thread();
+                        task.thread = gensokyo::task::thread::ThreadState::new();
+                        task.files.as_mut().expect("exec files").close_exec();
+                        task.signals.exec_reset();
+                        let old = task.space.replace(image.space).expect("old exec mm");
+                        family.refused_breaks =
+                            family.refused_breaks.saturating_add(old.refused_breaks());
+                        drop(old);
+                        let mut registers = [0; 32];
+                        registers[2] = image.stack;
+                        task.context = Some(UserContext {
+                            registers,
+                            fregisters: [0; 32],
+                            pc: image.entry,
+                            fcsr: 0,
+                        });
+                        family.table.mark_exec(task.pid);
+                    }
                 }
             }
             UserEvent::Thread { context, request } if request.number == 278 => {
@@ -1141,4 +1205,73 @@ pub fn run<'pool, 'storage>(
         "family leaked open files"
     );
     Ok(result)
+}
+
+fn copy_exec_path(path: &[u8]) -> Result<Vec<u8>, i64> {
+    let mut out = Vec::new();
+    out.try_reserve_exact(path.len()).map_err(|_| -12i64)?;
+    out.extend_from_slice(path);
+    Ok(out)
+}
+/// Read without allocating an FD (NOFILE does not prevent exec). Sole-hart,
+/// inactive old mm; owned inode handle pins RAM bytes throughout the read.
+fn read_exec_image(
+    fs: &mut Option<&mut dyn crate::file::FileSystem>,
+    path: &[u8],
+) -> Result<Vec<u8>, i64> {
+    let fs = fs.as_deref_mut().ok_or(-2i64)?;
+    let node = fs.lookup(path).map_err(crate::file::fs_error)?;
+    if !node.is_regular() {
+        return Err(-13);
+    }
+    let metadata = fs.metadata(&node).map_err(crate::file::fs_error)?.1;
+    if metadata.mode & 0o111 == 0 {
+        return Err(-13);
+    }
+    if metadata.mode & 0o6000 != 0 {
+        return Err(-95);
+    }
+    let size = usize::try_from(metadata.size).map_err(|_| -8i64)?;
+    if size == 0 || size > crate::user_elf::MAX_PROGRAM_BYTES {
+        return Err(-8);
+    }
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(size).map_err(|_| -12i64)?;
+    bytes.resize(size, 0);
+    for start in (0..size).step_by(gensokyo::fs::ext4_file::MAX_READ) {
+        let end = size.min(start + gensokyo::fs::ext4_file::MAX_READ);
+        let got = fs
+            .read_at(&node, start as u64, &mut bytes[start..end])
+            .map_err(crate::file::fs_error)?;
+        if got != end - start {
+            return Err(-5);
+        }
+    }
+    Ok(bytes)
+}
+fn exec_load_error(reason: &str) -> i64 {
+    match reason {
+        "interpreter path lookup failed" => -2,
+        "interpreter path not directory" => -20,
+        "interpreter path too long" => -36,
+        "unsupported interpreter filesystem" => -95,
+        "interpreter lookup I/O failed" => -5,
+        "interpreter is not a regular file" => -13,
+        "interpreter read failed" | "short interpreter read" | "interpreter metadata failed" => -5,
+        "interpreter permission denied" => -13,
+        "unsupported interpreter credentials" => -95,
+        "no startup entropy for interpreter" => -11,
+        // Explicit adapter for the existing bootstrap loader's stable reasons;
+        // no errno inferred from arbitrary diagnostic wording.
+        "no ELF metadata memory"
+        | "no interpreter memory"
+        | "no auxiliary vector memory"
+        | "no exec vector memory"
+        | "no user address space"
+        | "no kernel half"
+        | "segment not mapped"
+        | "the page could not be mapped"
+        | "stack page not mapped" => -12,
+        _ => -8,
+    }
 }

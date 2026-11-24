@@ -1,5 +1,8 @@
 # 动态链接与 POSIX 兼容增量设计
 
+2026-11-23后续增量：[execve](exec.md)接入RV单线程私有mm事务替换，保留PID/限额/组会话，重置成功所需FD/signal/thread/context。下文早期“execve未实现”是该阶段历史边界；新机制不代表CLONE_VM/全signal/LA用户或完整Linux exec。
+
+
 2026-11-23扩展：[NOFILE设计](nofile.md)取代下文原prlimit“所有配额变化均拒绝/排除Zombie”的旧边界。当前NOFILE为Task实际可变/继承元数据，支持163/164/261、旧输出EFAULT后的已提交状态与实际FD分配限制；其他资源仍固定查询/变化拒绝，不宣称完整rlimit。历史阶段记录保留。
 
 

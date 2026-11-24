@@ -68,5 +68,6 @@ pub fn identity() -> Option<ProcessIdentity> {
         parent,
         group,
         session,
+        executed: false, // Trap snapshot does not authorize parent setpgid.
     })
 }

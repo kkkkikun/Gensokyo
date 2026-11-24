@@ -1,5 +1,8 @@
 # 分层构建、测试与修复循环
 
+2026-11-23 execve增量入口：`exec-probe`只构建/运行自有exec正反例并恢复默认双产物，供夹具/局部修复闭环；`exec-check`为279 host、默认/contest双架构Clippy及exec/NOFILE/ABI生命周期/job/FP阶段门；`exec-accept`在同一归档串行追加原basic盘与core六原LTP，用于机制收口，不用于每次小改动。后两种不是全LTP。原盘必须再运行匹配原checker，CLI0或打印execve success均不能代替判定。首次真实原盘已发现装载诊断污染用户输出，必须修内核输出边界，不能让适配器过滤后冒充通过。详见[exec阶段](stages/2026-11-23-exec.md)。
+
+
 2026-11-23 ownership-check：make check/默认与contest双Clippy、真实owner/ABI/pipe/FD/FP、默认双构建；新metadata/signal语义先定向反例，再同六项LTP观察，再在组合阶段收口一次原始basic盘。最新258宿主/原盘两组25项及LTP MAP_SHARED阻塞见stages/2026-11-23-ownership-fd.md。不要每次小改跑完整smoke或全LTP；阶段中间失败保留，且不同run命令以其原run.txt为准。
 
 IPC循环：pipe-probe定向验证字节、PIPE_BUF/向量/错误回滚、阻塞reader/writer、EOF、默认SIGPIPE、配额公平性和全阻塞预算；pipe-check扩至254宿主、默认/contest双Clippy、进程/恢复/线程/FD与双构建。原盘在本轮调度策略收口后再跑，两个basic组各25/32。后续FP/harness修复只先跑固定6个原始LTP ELF的ltp-probe，不全跑；native runner固定资产SHA复用同一原包，保存临时boot-plan与实际probe kernel，恢复默认配置/产物。启动拒绝/用户fault与LTP判定分开，相关契约在WSL27项通过；未借本机脚本检查声称服务器内核又跑了一遍。

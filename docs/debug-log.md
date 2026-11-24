@@ -1,5 +1,11 @@
 # 验证与调试记录
 
+2026-11-23 execve：先实现候选空间事务、有界argv/env、同PID资源保留与成功CLOEXEC/信号/上下文重置。首次自有夹具0644导致预期ENOEXEC实际EACCES、辅助目标误放/basic被独立扫描，修夹具后279 host/四Clippy及相关门通过。原盘run.d3997e66虽两libc执行test_echo成功，直接原execve checker仍passed1/all3：prepare_image三行boot诊断污染START/END用户输出。修内核为仅boot打印、exec静默，未改checker/过滤输入，并增加自有输出边界反例。另区分ELF元数据OOM与格式错误、移除重叠验证临时分配，最终收口以[阶段证据](stages/2026-11-23-exec.md)为准；失败记录保留，不以CLI0冒充basic通过。
+
+
+2026-11-23 NOFILE：原getrandom04两libc的setup EPERM实证缺口已用Task独有soft/hard与所有用户FD分配约束修复。核对Linux v6.12纠正“所有错误回滚”：prlimit新值成功提交后旧值copyout EFAULT仍保留新值；自有反例实测该顺序、同地址old/new、zombie查询与reap ESRCH、既有高FD、open创建/截断与pipe失败无副作用。run.c8cd86e0通过275 host/四Clippy及相关探针；先run.c8600d8a两原失败项主体TPASS，再random十项run.c7eef248/core六项run.5386a6b3均主体TPASS/exit0且资源平衡。原盘run.57bae3e7/adjudication-d609fed8两组各28/4无回退；103/227 unknown、四basic失败与LA缺口保留。完整源码/产物/输入SHA及原日志见[NOFILE阶段](stages/2026-11-23-nofile.md)。无新提交授权。
+
+
 2026-11-23接手复审确认Antigravity ELF释放/ENOMEM元数据实证后，Codex推进getrandom。原十getrandom基线01–03 TCONF278、05 errno失败、04 NOFILE TBROK；修复后8项TPASS/exit0，04两libc保留同一setup失败。普通无seed请求真实等待、可SIGKILL/原预算清理；不以固定/时钟字节冒充随机。271host/四Clippy及ABI生命周期/job/FP通过、Linux Python29全过；核心六项保持、glibc278回退消失；原basic盘原checker各28/4。完整SHA、原日志、counter/copy边界及本地runner引号错误见[getrandom阶段](stages/2026-11-23-getrandom.md)。
 
 

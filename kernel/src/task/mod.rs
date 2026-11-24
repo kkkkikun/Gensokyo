@@ -99,6 +99,7 @@ pub struct ProcessIdentity {
     parent: Option<ProcessId>,
     group: ProcessId,
     session: ProcessId,
+    executed: bool,
 }
 
 impl ProcessIdentity {
@@ -112,6 +113,7 @@ impl ProcessIdentity {
             parent,
             group: pid,
             session: pid,
+            executed: false,
         }
     }
 
@@ -259,8 +261,16 @@ impl TaskTable {
     fn identities(&self) -> impl Iterator<Item = &ProcessIdentity> {
         self.live.iter().flatten().chain(self.supervisor.iter())
     }
+    /// Publish only after an infallible image commit; fork starts unexecuted.
+    pub fn mark_exec(&mut self, pid: ProcessId) {
+        self.live
+            .iter_mut()
+            .flatten()
+            .find(|p| p.pid == pid)
+            .expect("live exec identity")
+            .executed = true;
+    }
     /// Linux pid_t inputs have already been narrowed to i32 by the caller.
-    /// No exec transition exists yet, so child-after-exec EACCES is unreachable.
     /// All checks precede mutation; root credentials do not bypass session rules.
     pub fn setpgid(&mut self, caller: ProcessId, pid: i32, pgid: i32) -> Result<(), i64> {
         if pgid < 0 {
@@ -277,6 +287,9 @@ impl TaskTable {
         if target_id.parent == Some(caller) {
             if target_id.session != caller_id.session {
                 return Err(-1);
+            }
+            if target_id.executed {
+                return Err(-13);
             }
         } else if target_id.pid != caller {
             return Err(-3);
@@ -406,6 +419,20 @@ mod tests {
     use super::*;
     use std::vec::Vec;
 
+    #[test]
+    fn exec_blocks_parent_setpgid_but_not_self_or_a_forked_child() {
+        let mut t = TaskTable::new();
+        let p = t.spawn_supervised().unwrap().pid();
+        let c = t.spawn(Some(p)).unwrap().pid();
+        let before = *t.lookup(c).unwrap();
+        t.mark_exec(c);
+        assert_eq!(t.lookup(c).unwrap().pid(), before.pid());
+        assert_eq!(t.lookup(c).unwrap().group(), before.group());
+        assert_eq!(t.setpgid(p, c.get() as i32, 0), Err(-13));
+        assert_eq!(t.setpgid(c, 0, 0), Ok(()));
+        let grand = t.spawn(Some(c)).unwrap().pid();
+        assert_eq!(t.setpgid(c, grand.get() as i32, 0), Ok(()));
+    }
     #[test]
     fn supervised_roots_inherit_kernel_session_without_consuming_user_slots() {
         let mut t = TaskTable::new();

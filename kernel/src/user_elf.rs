@@ -103,15 +103,34 @@ fn read_interpreter(
         .ok_or("interpreter needs a filesystem")?;
     let node = filesystem
         .lookup(path)
-        .map_err(|_| "interpreter path lookup failed")?;
+        .map_err(|error| match crate::file::fs_error(error) {
+            -2 => "interpreter path lookup failed",
+            -12 => "no interpreter memory",
+            -20 => "interpreter path not directory",
+            -36 => "interpreter path too long",
+            -95 => "unsupported interpreter filesystem",
+            _ => "interpreter lookup I/O failed",
+        })?;
     if !node.is_regular() {
         return Err("interpreter is not a regular file");
     }
-    let file_size = filesystem
+    let metadata = filesystem
         .metadata(&node)
-        .map_err(|_| "interpreter metadata failed")?
-        .1
-        .size;
+        .map_err(|error| {
+            if crate::file::fs_error(error) == -12 {
+                "no interpreter memory"
+            } else {
+                "interpreter metadata failed"
+            }
+        })?
+        .1;
+    if metadata.mode & 0o111 == 0 {
+        return Err("interpreter permission denied");
+    }
+    if metadata.mode & 0o6000 != 0 {
+        return Err("unsupported interpreter credentials");
+    }
+    let file_size = metadata.size;
     let size = usize::try_from(file_size).map_err(|_| "interpreter size overflow")?;
     if size == 0 || size > MAX_PROGRAM_BYTES {
         return Err("interpreter size outside bound");
@@ -126,7 +145,13 @@ fn read_interpreter(
         let end = size.min(offset + gensokyo::fs::ext4_file::MAX_READ);
         let got = filesystem
             .read_at(&node, offset as u64, &mut bytes[offset..end])
-            .map_err(|_| "interpreter read failed")?;
+            .map_err(|error| {
+                if crate::file::fs_error(error) == -12 {
+                    "no interpreter memory"
+                } else {
+                    "interpreter read failed"
+                }
+            })?;
         if got != end - offset {
             return Err("short interpreter read");
         }
@@ -217,23 +242,29 @@ pub fn run_bytes(
     run_image(pool, ram, kernel, bytes, options, tasks, filesystem)
 }
 
-struct PreparedImage<'pool, 'storage> {
-    space: UserAddressSpace<'pool, 'storage>,
-    entry: usize,
-    stack: usize,
+pub(crate) struct PreparedImage<'pool, 'storage> {
+    pub(crate) space: UserAddressSpace<'pool, 'storage>,
+    pub(crate) entry: usize,
+    pub(crate) stack: usize,
     free_before: usize,
 }
 
-fn prepare_image<'pool, 'storage>(
+pub(crate) fn prepare_image<'pool, 'storage>(
     pool: &'pool FramePool<'storage>,
     ram: &'pool IdentityRam,
     kernel: &crate::paging::KernelPaging<'_, '_>,
     bytes: Vec<u8>,
     options: &RunOptions<'_>,
     filesystem: &mut Option<&mut dyn crate::file::FileSystem>,
+    exec: Option<&gensokyo::exec::Input>,
 ) -> Result<PreparedImage<'pool, 'storage>, &'static str> {
+    // exec runs between user output markers. Bootstrap diagnostics must never
+    // become user payload (or alter an upstream checker's input).
+    macro_rules! image_log {
+        ($($arg:tt)*) => { if exec.is_none() { crate::println!($($arg)*); } };
+    }
     if bytes.len() > MAX_PROGRAM_BYTES {
-        crate::println!(
+        image_log!(
             "Gensokyo: user elf: the image is too large: {} bytes",
             bytes.len()
         );
@@ -248,20 +279,24 @@ fn prepare_image<'pool, 'storage>(
         },
     )
     .map_err(|error| {
-        crate::println!("Gensokyo: user elf: the image was rejected: {:?}", error);
-        "validator rejected the image"
+        image_log!("Gensokyo: user elf: the image was rejected: {:?}", error);
+        if error == gensokyo::elf::ElfError::NoMemory {
+            "no ELF metadata memory"
+        } else {
+            "validator rejected the image"
+        }
     })?;
     if let Err(reason) = reject_shared_pages(&program) {
-        crate::println!("Gensokyo: user elf: the image is not supported: {}", reason);
+        image_log!("Gensokyo: user elf: the image is not supported: {}", reason);
         return Err("unsupported segment layout");
     }
     let main_pages = count_pages(&program).map_err(|reason| {
-        crate::println!("Gensokyo: user elf: the image is too large: {}", reason);
+        image_log!("Gensokyo: user elf: the image is too large: {}", reason);
         "image too large"
     })?;
     let stack_pages = (USER_STACK_BYTES / PAGE_SIZE) as usize;
     if main_pages + stack_pages > MAX_USER_PAGES {
-        crate::println!(
+        image_log!(
             "Gensokyo: user elf: the image needs {} pages, the limit is {}",
             main_pages,
             MAX_USER_PAGES
@@ -269,12 +304,12 @@ fn prepare_image<'pool, 'storage>(
         return Err("too many pages");
     }
     let heap_start = heap_start(&program).ok_or_else(|| {
-        crate::println!("Gensokyo: user elf: the image has no room for a heap");
+        image_log!("Gensokyo: user elf: the image has no room for a heap");
         "no room for a heap"
     })?;
     let mut heap_limit = gensokyo::mm::user::heap_limit(heap_start)
         .ok_or_else(|| {
-            crate::println!("Gensokyo: user elf: the heap has no room");
+            image_log!("Gensokyo: user elf: the heap has no room");
             "no room for a heap"
         })?
         .min(USER_VA_END - USER_STACK_BYTES as usize);
@@ -283,16 +318,16 @@ fn prepare_image<'pool, 'storage>(
     let free_before = pool.free_frames();
     let mut space =
         UserAddressSpace::new(crate::arch::paging::FORMAT, pool, ram).map_err(|error| {
-            crate::println!("Gensokyo: user elf: no user address space: {:?}", error);
+            image_log!("Gensokyo: user elf: no user address space: {:?}", error);
             "no user address space"
         })?;
     space.share_kernel_half(tables, store).map_err(|error| {
-        crate::println!("Gensokyo: user elf: no kernel half: {:?}", error);
+        image_log!("Gensokyo: user elf: no kernel half: {:?}", error);
         "no kernel half"
     })?;
     for segment in program.loads() {
         if let Err(error) = map_segment(&mut space, ram, &bytes, segment) {
-            crate::println!(
+            image_log!(
                 "Gensokyo: user elf: the segment at {:#x} was not mapped: {}",
                 segment.vaddr,
                 error
@@ -307,7 +342,7 @@ fn prepare_image<'pool, 'storage>(
 
     let (base, entry) = if let Some(path) = program.interpreter.as_deref() {
         let image = read_interpreter(filesystem, path).inspect_err(|&reason| {
-            crate::println!("Gensokyo: user elf: interpreter refused: {}", reason);
+            image_log!("Gensokyo: user elf: interpreter refused: {}", reason);
         })?;
         let parsed = gensokyo::elf::parse_image(
             &image,
@@ -317,8 +352,12 @@ fn prepare_image<'pool, 'storage>(
             },
         )
         .map_err(|error| {
-            crate::println!("Gensokyo: user elf: interpreter ELF refused: {:?}", error);
-            "invalid interpreter ELF"
+            image_log!("Gensokyo: user elf: interpreter ELF refused: {:?}", error);
+            if error == gensokyo::elf::ElfError::NoMemory {
+                "no ELF metadata memory"
+            } else {
+                "invalid interpreter ELF"
+            }
         })?;
         if reject_shared_pages(&parsed).is_err() {
             return Err("interpreter shares segment pages");
@@ -328,7 +367,7 @@ fn prepare_image<'pool, 'storage>(
             .checked_add(other_pages)
             .ok_or("page count overflow")?;
         if pages + stack_pages > MAX_USER_PAGES {
-            crate::println!(
+            image_log!(
                 "Gensokyo: user elf: the image needs {} pages, the limit is {}",
                 pages,
                 MAX_USER_PAGES
@@ -360,7 +399,7 @@ fn prepare_image<'pool, 'storage>(
         (0, program.entry)
     };
     crate::arch::paging::flush_instructions();
-    crate::println!(
+    image_log!(
         "Gensokyo: user elf: the image is valid, entry={:#x}, {} loadable segments",
         program.entry,
         program.loads().count()
@@ -369,25 +408,26 @@ fn prepare_image<'pool, 'storage>(
         return Err("no disjoint heap range");
     }
     space.set_heap(heap_start, heap_limit).map_err(|error| {
-        crate::println!("Gensokyo: user elf: no user heap: {:?}", error);
+        image_log!("Gensokyo: user elf: no user heap: {:?}", error);
         "no user heap"
     })?;
-    crate::println!(
+    image_log!(
         "Gensokyo: user elf: the heap starts at {:#x} and ends before {:#x}",
         heap_start,
         heap_limit
     );
-    crate::println!(
+    image_log!(
         "Gensokyo: user elf: main-entry={:#x} main-bias={:#x} interpreter-base={:#x} initial-entry={:#x}",
         program.entry,
         program.load_bias,
         base,
         entry
     );
-    let stack =
-        build_stack(&mut space, options.program_name, &program, base).inspect_err(|&reason| {
-            crate::println!("Gensokyo: user elf: no user stack: {}", reason);
-        })?;
+    let stack = build_stack(&mut space, options.program_name, &program, base, exec).inspect_err(
+        |&reason| {
+            image_log!("Gensokyo: user elf: no user stack: {}", reason);
+        },
+    )?;
     drop(program);
     Ok(PreparedImage {
         space,
@@ -411,7 +451,7 @@ fn run_image(
         entry,
         stack,
         free_before,
-    } = match prepare_image(pool, ram, kernel, bytes, &options, &mut filesystem) {
+    } = match prepare_image(pool, ram, kernel, bytes, &options, &mut filesystem, None) {
         Ok(prepared) => prepared,
         Err(reason) => return LoadOutcome::Rejected(reason),
     };
@@ -469,6 +509,7 @@ fn run_image(
         identity.pid(),
         tasks,
         kernel,
+        (pool, ram),
         crate::process::Entry {
             pc: entry,
             stack,
@@ -580,15 +621,17 @@ fn is_reserved_ram(boot: &BootInfo, region: Region) -> bool {
 /// exactly once, so it does not implement that rule and refuses such an
 /// image instead of mapping it partially.
 fn reject_shared_pages(program: &Program) -> Result<(), &'static str> {
-    let mut ranges: Vec<(u64, u64)> = Vec::new();
-    for segment in program.loads() {
+    // Header count is bounded by the validator. A quadratic scan avoids a
+    // fallible allocation solely for overlap checks during exec preparation.
+    for (index, segment) in program.loads().enumerate() {
         let (first, last) = segment_page_range(segment).ok_or("the segment range overflowed")?;
-        for (other_first, other_last) in ranges.iter() {
-            if first < *other_last && *other_first < last {
+        for other in program.loads().take(index) {
+            let (other_first, other_last) =
+                segment_page_range(other).ok_or("the segment range overflowed")?;
+            if first < other_last && other_first < last {
                 return Err("two loadable segments share a page");
             }
         }
-        ranges.push((first, last));
     }
     Ok(())
 }
@@ -678,6 +721,7 @@ fn build_stack(
     program_name: &[u8],
     program: &Program,
     interpreter_base: u64,
+    exec: Option<&gensokyo::exec::Input>,
 ) -> Result<usize, &'static str> {
     let stack_low = USER_VA_END - USER_STACK_BYTES as usize;
     for address in (stack_low..USER_VA_END).step_by(PAGE_SIZE as usize) {
@@ -722,6 +766,9 @@ fn build_stack(
         auxiliary.push((25, 0));
     }
     auxiliary.push((31, 0));
+    if let Some(input) = exec {
+        return build_exec_stack(space, input, auxiliary, random);
+    }
     let layout = startup_layout_aux_data(
         stack_low,
         USER_STACK_BYTES as usize,
@@ -840,4 +887,77 @@ fn verify_startup_block(
         return Err("the stack pointer is not aligned");
     }
     Ok(())
+}
+
+/// Private inactive space, mapped zeroed 64KiB stack. All addresses below are
+/// checked before copy; owned Input has no user aliases to the old mm.
+fn build_exec_stack(
+    space: &mut UserAddressSpace<'_, '_>,
+    input: &gensokyo::exec::Input,
+    mut aux: Vec<(u64, u64)>,
+    random: Option<[u8; 16]>,
+) -> Result<usize, &'static str> {
+    let low = USER_VA_END - USER_STACK_BYTES as usize;
+    let mut cursor = USER_VA_END;
+    let mut push = |bytes: &[u8], nul: bool| -> Result<usize, &'static str> {
+        cursor = cursor
+            .checked_sub(bytes.len() + usize::from(nul))
+            .filter(|&a| a >= low)
+            .ok_or("exec stack too large")?;
+        space
+            .copy_to_user(cursor, bytes)
+            .map_err(|_| "exec stack copy failed")?;
+        if nul {
+            space
+                .copy_to_user(cursor + bytes.len(), &[0])
+                .map_err(|_| "exec string NUL failed")?;
+        }
+        Ok(cursor)
+    };
+    let execfn = push(&input.path, true)?;
+    aux.last_mut().expect("execfn").1 = execfn as u64;
+    if let Some(random) = random {
+        let a = push(&random, false)?;
+        aux.iter_mut()
+            .find(|(k, _)| *k == 25)
+            .expect("random aux")
+            .1 = a as u64;
+    }
+    let mut pointers = Vec::new();
+    pointers
+        .try_reserve_exact(input.argv.len() + input.env.len())
+        .map_err(|_| "no exec vector memory")?;
+    for s in input.argv.iter().chain(input.env.iter()) {
+        pointers.push(push(s, true)? as u64);
+    }
+    let word_count = 1 + input.argv.len() + 1 + input.env.len() + 1 + 2 * (aux.len() + 1);
+    let block = cursor
+        .checked_sub(word_count * 8)
+        .map(|a| a & !15)
+        .filter(|&a| a >= low)
+        .ok_or("exec stack too large")?;
+    let mut words = Vec::new();
+    words
+        .try_reserve_exact(word_count * 8)
+        .map_err(|_| "no exec vector memory")?;
+    let mut word = |v: u64| words.extend_from_slice(&v.to_le_bytes());
+    word(input.argv.len() as u64);
+    for &p in &pointers[..input.argv.len()] {
+        word(p);
+    }
+    word(0);
+    for &p in &pointers[input.argv.len()..] {
+        word(p);
+    }
+    word(0);
+    for (k, v) in aux {
+        word(k);
+        word(v);
+    }
+    word(0);
+    word(0);
+    space
+        .copy_to_user(block, &words)
+        .map_err(|_| "exec vectors copy failed")?;
+    Ok(block)
 }

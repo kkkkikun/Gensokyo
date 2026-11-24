@@ -56,7 +56,7 @@ fn fd_error(error: fd::Error) -> i64 {
     }
 }
 
-fn fs_error(error: FsError) -> i64 {
+pub(crate) fn fs_error(error: FsError) -> i64 {
     match error {
         FsError::ReadOnly => -30,
         FsError::AlreadyExists => -17,
@@ -280,6 +280,11 @@ impl<'a> Files<'a> {
         })
     }
 
+    /// Infallible commit step, called only after the replacement image is ready.
+    pub fn close_exec(&mut self) {
+        self.table.close_exec();
+    }
+
     pub fn fork_copy(&self) -> Result<Self, i64> {
         let cwd = copy_bytes(&self.cwd)?;
         let table = self.table.fork_copy().map_err(fd_error)?;
@@ -311,7 +316,7 @@ impl<'a> Files<'a> {
         Err(-36)
     }
 
-    fn resolve_path(
+    pub(crate) fn resolve_path(
         &self,
         fs: &mut Option<&mut dyn FileSystem>,
         raw: Vec<u8>,

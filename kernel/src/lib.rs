@@ -14,6 +14,7 @@ pub mod boot;
 pub mod boot_plan;
 pub mod boot_programs;
 pub mod elf;
+pub mod exec;
 pub mod fd;
 pub mod fs;
 pub mod mm;

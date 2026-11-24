@@ -1,8 +1,11 @@
 # 文档资产维护指南
 
-2026-11-24 提交整理 11/13（用户已明确授权commit，未授权push）：功能代码取自历史dirty归档 run.57bae3e7 / SHA256 40cae0a2481aaa078f92185adeea2ceab606995a994fbf27b4825eda584ef79a；提交不倒填历史日期。本次实际验证：make check (275 host tests, default RV/LA Clippy), contest RV/LA Clippy and make all；日志 logs/commit-split/validation/11.log。 AI范围：原功能实际贡献按原AI/来源/阶段文档保留；本次提取、审查、验证与提交说明由Codex完成。下文dirty/未授权/旧HEAD均是功能开发当时的历史记录，不描述本次发布状态。
+2026-11-24 提交整理 12/13（用户已明确授权commit，未授权push）：功能代码取自历史dirty归档 run.96b53ba3 / SHA256 800e5822e17b5011a3404df48a52bbf3cb1c3feb24267399876f8976350eafba；提交不倒填历史日期。本次实际验证：make check (279 host tests, default RV/LA Clippy), contest RV/LA Clippy and make all；日志 logs/commit-split/validation/12.log。 AI范围：原功能实际贡献按原AI/来源/阶段文档保留；本次提取、审查、验证与提交说明由Codex完成。下文dirty/未授权/旧HEAD均是功能开发当时的历史记录，不描述本次发布状态。
 
-2026-11-23新增[NOFILE设计](design/nofile.md)、[阶段证据](stages/2026-11-23-nofile.md)：状态所属Task/zombie、数字边界、非统一回滚的copyout错误、文件/pair失败无副作用、真实原getrandom04单失败验证及相关批回归。
+2026-11-23新增[execve设计](design/exec.md)与[阶段记录](stages/2026-11-23-exec.md)：候选映像生命周期/失败RAII、argv/env/aux与完整新上下文、CLOEXEC/信号/thread重置及exec后setpgid权限；保留夹具失败和原checker揭示的内核日志污染、修正与回归。最终观察以阶段收口与handoff为准，非官网分数。
+
+
+2026-11-23新增[NOFILE设计](design/nofile.md)、[阶段证据](stages/2026-11-23-nofile.md)：状态所属Task/zombie、数字边界、非统一回滚的copyout错误、文件/pair失败无副作用、真实原getrandom04单失败验证及相关批回归。最终275 host/四Clippy、16个不同原LTP主体TPASS/exit0，原basic各28/32，详见阶段归档与最新handoff；不是官网分数。
 
 
 2026-11-23新增[getrandom设计](design/getrandom.md)与[阶段记录](stages/2026-11-23-getrandom.md)：ELF接手实证、原getrandom01–05两libc前后对照、无seed等待/预算/SIGKILL和资源回收、有限随机流边界。LTP profile保留NOT_RUN/duplicate/未选项审计，不把exit0/TPASS观察变为官网分数。

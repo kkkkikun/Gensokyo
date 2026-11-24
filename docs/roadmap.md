@@ -1,6 +1,6 @@
 # Gensokyo 比赛内核开发路线（初稿）
 
-2026-11-23当前getrandom阶段已验收：core六项+random十项共16原ELF观察，14项主体TPASS/exit0，random04两libc仍NOFILE setup EPERM；basic原checker保持各28/32，非官网成绩。下一聚焦候选为真实per-process NOFILE软/硬限制（fork继承与FD分配约束）以进入04主体，不空返setrlimit成功。basic execve等四项、LA用户/PCI、全信号仍为独立缺口。下文旧“最新/当前”按各历史run解释，不能代替本轮状态；见[getrandom记录](stages/2026-11-23-getrandom.md)。
+2026-11-23当前未提交检查点：真实NOFILE软/硬限制、fork继承、跨进程查询与FD分配数字边界已验证；原始core/random共16个不同LTP ELF均主体TPASS/exit0，原getrandom04两libc setup阻塞已消除。原basic匹配checker两组各28/32，剩execve/mount/times/umount；均非官网成绩。275 host、四Clippy及相关探针、Linux Python29项通过。下一候选优先评估execve；LA用户/PCI仍缺。见[NOFILE阶段](stages/2026-11-23-nofile.md)、[交接](handoff.md)。下方旧状态按历史run解释。
 
 
 2026-11-23 ELF 生命周期阶段后：已在 `shared-vm`、`job-control` 与 `elf-lifetime` 依次打通共享映射、进程组/会话/监督者与 ELF 启动缓冲回收，首批六项原 LTP 全部 `exited=0` 且主体 `TPASS`（未构成正式 LTP 评分），原始 `basic` 盘保持两组各 `28/32`。后续建议按真实新失败驱动推进：扩展更多原始 LTP 测例观察（含 `103` `setitimer`、`227`、`278` `getrandom` 等实际调用栈），或推进 `basic` 剩余四项（`execve`/`mount`/`times`/`umount`）及 LoongArch 64 用户态接入。
