@@ -46,4 +46,21 @@
 11. `cc1588c73ed1` feat(task): enforce inherited NOFILE limits on descriptor allocation
 12. `50158ceb5e9e` feat(task): replace process images transactionally on execve
 
-本记录所在HEAD为第13个提交（用git rev-parse HEAD查看），不把自身hash写入自身内容。全部13个中间树已各自完成宿主/双架构门与构建；工作区源代码保持原最终版本，补充包输入为上游原始Cargo.lock。未推送或提交平台。
+第13个功能提交为`dbcc04eea6e55c6aae5a46e80be9c6bce389a0b1`；最终HEAD还包括下述权限收口提交（用git rev-parse HEAD查看），不把自身hash写入自身内容。全部13个中间树已各自完成宿主/双架构门与构建；工作区源代码保持原最终版本，补充包输入为上游原始Cargo.lock。未推送或提交平台。
+
+## Linux执行位收口（第14个本地提交）
+
+13个机制/依赖提交完成后，WSL Git最终核对发现8个已有Linux可执行位未被Windows内容快照/索引模式提取覆盖。保留这些现有模式，追加一个模式与记录提交，未修改脚本/内核内容，未amend或改写任何已完成历史。
+
+- `scripts/abi-probe.sh`：100644 → 100755，blob内容不变。
+- `scripts/check-nested-trap.py`：100644 → 100755，blob内容不变。
+- `scripts/focused-user.sh`：100644 → 100755，blob内容不变。
+- `scripts/official-check.py`：100644 → 100755，blob内容不变。
+- `scripts/official-run.sh`：100644 → 100755，blob内容不变。
+- `scripts/probe-user.sh`：100644 → 100755，blob内容不变。
+- `vendor/zerocopy/cargo.sh`：100644 → 100755，blob内容不变。
+- `vendor/zerocopy/generate-readme.sh`：100644 → 100755，blob内容不变。
+
+本次校验：8个blob与父提交逐字节（Git文本规范化后）相同、实际文件执行位存在；6个shell入口bash -n、2个Python入口AST解析通过。权限/文档变更未重复无关内核测例；13个独立树的宿主/双架构门和历史服务器证据仍按上表区分。另以明确路径git add刷新纯换行规范化后的文档stat缓存，未把无内容变化制造成提交差异。
+
+总计14个本地提交，原功能树与源码字节保持，额外纳入原始上游Cargo.lock及已有执行位。未push或提交平台。

@@ -2,14 +2,14 @@
 
 2026-11-24 发布整理更新：用户随后已明确授权按建议执行commit。当前HEAD为本提交序列末端（见git log），暂存/提交控制状态以[提交整理记录](stages/2026-11-24-commit-series.md)为准；下方“未提交/未授权/旧HEAD”保留为功能开发及最初盘点时的历史上下文。未推送，也未提交比赛平台。
 
-最后更新：2026-11-24，Codex times/CPU记账阶段已验收，现按授权整理为13个本地提交。无在途本地/远程任务、无待恢复/人工输入。原basic匹配checker两组各30/32（上轮29），times新增通过，剩mount/umount。282 host/四Clippy与times/exec/job/ABI生命周期/FP、core六原LTP主体TPASS/exit0保持；非官网成绩。提交清单与本次验证见[提交整理记录](stages/2026-11-24-commit-series.md)；未推送。
+最后更新：2026-11-24，Codex times/CPU记账阶段已验收，现按授权整理为13个机制/依赖提交及1个权限收口提交。无在途本地/远程任务、无待恢复/人工输入。原basic匹配checker两组各30/32（上轮29），times新增通过，剩mount/umount。282 host/四Clippy与times/exec/job/ABI生命周期/FP、core六原LTP主体TPASS/exit0保持；非官网成绩。提交清单与本次验证见[提交整理记录](stages/2026-11-24-commit-series.md)；未推送。
 
 ## 接手规则与权限
 
 - 同一工作树WSL /home/kikun/Competition/core/Gensokyo（Windows \wsl.localhost\Ubuntu-22.04\home\kikun\Competition\core\Gensokyo）。先读AGENTS、本文件、最新阶段及相关设计，核对HEAD、git status和实际diff（含未跟踪文件）及交接后的新变动；不要只clone远程。
-- main，HEAD为本记录所属的第13个提交，完整hash用git rev-parse HEAD核对；原功能开发基线为0b3a76ab3c44ed50772bc764e69a880fef6eaae8，阶段日志的dirty状态属于当时。禁止reset/stash/clean/覆盖未知文件，保留vendor/隐藏输入备份/分页堆/FP与其他工具成果。
+- main，HEAD为提交整理记录中的最终第14个收口提交，完整hash用git rev-parse HEAD核对；原功能开发基线为0b3a76ab3c44ed50772bc764e69a880fef6eaae8，阶段日志的dirty状态属于当时。禁止reset/stash/clean/覆盖未知文件，保留vendor/隐藏输入备份/分页堆/FP与其他工具成果。
 - 用户授权自主实现、定位、修复、服务器验证与文档；不依赖MiniMax，不恢复旧AgentHub/heartbeat或新建委派目标。一次只有一个工具写工作树，服务器任务串行；本轮无需重新请求已有实现授权。
-- 本次13个逻辑单元已获commit授权，执行完成后即耗尽该范围；后续新工作与push/改写历史/平台提交仍需相应授权。旧发布许可不自动延伸。未提交不阻断实现，保留可审阅diff和Conventional Commit草案，不git add .。
+- 本次13个逻辑单元及其发布闭包/权限收口已获commit授权，执行完成后即耗尽该范围；后续新工作与push/改写历史/平台提交仍需相应授权。旧发布许可不自动延伸。未提交不阻断实现，保留可审阅diff和Conventional Commit草案，不git add .。
 - 每阶段维护设计、debug、AI使用、来源、索引及本文件。失败/unknown/XFAIL保留，不把dirty归档或旧HEAD当已提交被测版本，不把源码自测/TPASS/exit0当官网分数，不改写AI贡献为开发者独立掌握。
 - 切出前收齐运行任务。若必须带任务切出，记原run/session与只观察方法，不重复启动或因结果不确定新发替代。无在途时明确写无，文档改动不重复无关内核检查。
 

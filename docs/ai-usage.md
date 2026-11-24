@@ -1,5 +1,7 @@
 # AI 使用记录
 
+2026-11-24提交收口：Codex在13个已独立验证的机制/依赖提交后，使用WSL核对并补录8个现有脚本执行位；脚本内容不变，通过语法/AST及blob比较，未重复声称新的内核运行。保留上游辅助脚本许可和既有实现贡献，未amend历史/未push。完整清单见提交整理记录。
+
 2026-11-24 提交整理 13/13（用户已明确授权commit，未授权push）：功能代码取自历史dirty归档 run.062bb344 / SHA256 651707faa7dd0a00de6aca2fa97f4878080b080731534ea6c2209f05b2a272d4；提交不倒填历史日期。本次实际验证：make check (282 host tests, default RV/LA Clippy), contest RV/LA Clippy and make all；日志 logs/commit-split/validation/13.log。 AI范围：原功能实际贡献按原AI/来源/阶段文档保留；本次提取、审查、验证与提交说明由Codex完成。下文dirty/未授权/旧HEAD均是功能开发当时的历史记录，不描述本次发布状态。
 
 2026-11-24 Codex按“继续下一轮，并检查是否需要多次commit”自主审查/实现真实times/单hart区间CPU记账，覆盖用户/内核分流、fork零/exec保留/zombie与wait所有权；编写host/RV反例、固定探针/阶段门并串行使用既有服务器原盘/core入口，直接核对日志/源码与checker。另独立盘点实际index/diff、编写约13个逻辑单元的commit-plan，仅草案未暂存或提交，不伪造历史验证/其他工具贡献。设计/验证边界与最终证据见[times阶段](stages/2026-11-24-times.md)，没有把AI完成内容写成开发者独立掌握。
