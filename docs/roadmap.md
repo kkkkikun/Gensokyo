@@ -1,6 +1,8 @@
 # Gensokyo 比赛内核开发路线（初稿）
 
-11/22当前：pipe与阻塞恢复/有界调用配额验收完成，固定原盘RV两组各25/32。早期6个LTP ELF已进入U态但全部在压缩浮点store启动处fault，具体证据见stages/2026-11-22-pipes.md；不能记LTP通过。下一阶段优先补有独立隔离/fork验证的浮点现场，重跑这小批暴露后续harness缺口，再推进exec；LA用户/PCI仍为主要缺口，不承诺剩余工期或成绩。
+11/22最新（未提交）：[RISC-V 用户浮点现场](design/fp-context.md) 已完成并经服务器验收（`run.UALpfQw1` `fp-check`、`run.5BoagOGv` `smoke` 46+2 XFAIL），固定原始发布盘 RV `musl`/`glibc` 两组稳定保持 **25/32**（`run.e0228781`）。重跑同批 6 个 LTP ELF（`run.364395ce`）全部越过原 `cause=2` 启动浮点 fault：`musl exit01` 已输出 `TPASS`（因 `rt_sigaction=135` `ENOSYS` `TWARN` 返回 `Exited(4)`），`musl getpid01`/`getppid01` 阻塞于 `/proc/meminfo` `ENOENT`，`glibc` 3 项推进到 `ld.so` 报错 `libc.so.6: cannot stat shared object: Invalid argument`（`Exited(127)`，且 `unsupported=0`）；当前仍无平台级 LTP 通过数（`ltp_pass_count=null`）。接下来优先排查 `glibc libc.so.6` stat `EINVAL` 根因，并围绕真实阻塞按需推进 `rt_sigaction`、最小 `/proc/meminfo`、共享映射/`mmap` 及 `execve`；`loongarch64` 用户态与 PCI/FPU 仍为主要架构缺口，不承诺剩余工期或最终分数。
+
+历史节点（11/22 早些时候）：pipe与阻塞恢复/有界调用配额验收完成，固定原盘RV两组各25/32。早期6个LTP ELF已进入U态但全部在压缩浮点store启动处fault，具体证据见stages/2026-11-22-pipes.md；不能记LTP通过。下一阶段优先补有独立隔离/fork验证的浮点现场，重跑这小批暴露后续harness缺口，再推进exec；LA用户/PCI仍为主要缺口，不承诺剩余工期或成绩。
 
 11/22最新：跨程序/跨组增量RAM命名空间已默认启用，原盘两个basic组与源夹具均24/32，原盘不改、最终完整heap回收；见stages/2026-11-22-root-namespace.md。接下来聚焦exec/pipe与尽早少量原始LTP，同时推进LA用户/PCI；共享文件映射、父进程/时间/真实mount保留缺口，不因新增5项承诺赛果。
 

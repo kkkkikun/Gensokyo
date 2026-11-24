@@ -1,0 +1,373 @@
+//! Per-task Linux signal mask and action registration (RV64 kernel ABI).
+//!
+//! Each single-threaded process owns its `sigmask` and lazy-allocated
+//! `[SigAction; 64]` table, inherited across `fork()` and released on stop.
+//! Asynchronous handler delivery / `rt_sigreturn` trampolines are not yet
+//! implemented: user-installed handlers are stored and returned accurately,
+//! `SIGPIPE` honors `SIG_IGN` or blocked mask by returning `-EPIPE`, and
+//! non-ignored/non-blocked fatal signals terminate cleanly as `Signaled`.
+
+use alloc::{boxed::Box, vec::Vec};
+
+pub const MAX_SIGNALS: usize = 64;
+pub const SIGSET_BYTES: usize = 8;
+pub const SIGACTION_BYTES: usize = 24;
+
+pub const SIG_DFL: u64 = 0;
+pub const SIG_IGN: u64 = 1;
+pub const SIGKILL: u8 = 9;
+pub const SIGPIPE: u8 = 13;
+pub const SIGSTOP: u8 = 19;
+
+pub const SIG_BLOCK: i32 = 0;
+pub const SIG_UNBLOCK: i32 = 1;
+pub const SIG_SETMASK: i32 = 2;
+
+const UNMASKABLE_MASK: u64 = (1u64 << (SIGKILL - 1)) | (1u64 << (SIGSTOP - 1));
+
+pub trait SignalMemory {
+    fn check_writable(&self, address: usize, length: usize) -> bool;
+    fn read_slice(&self, address: usize, out: &mut [u8]) -> bool;
+    fn write_slice(&mut self, address: usize, data: &[u8]) -> bool;
+}
+
+impl SignalMemory for crate::mm::user::UserAddressSpace<'_, '_> {
+    fn check_writable(&self, address: usize, length: usize) -> bool {
+        self.check_writable(address, length).is_ok()
+    }
+    fn read_slice(&self, address: usize, out: &mut [u8]) -> bool {
+        self.copy_from_user(address, out).is_ok()
+    }
+    fn write_slice(&mut self, address: usize, data: &[u8]) -> bool {
+        self.copy_to_user(address, data).is_ok()
+    }
+}
+
+/// Kernel `struct sigaction` on 64-bit asm-generic / RV64 Linux (`24` bytes,
+/// no `sa_restorer` field). Verified against RV64 glibc `__libc_sigaction`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SigAction {
+    pub handler: u64,
+    pub flags: u64,
+    pub mask: u64,
+}
+
+impl SigAction {
+    fn from_bytes(bytes: &[u8; SIGACTION_BYTES]) -> Self {
+        Self {
+            handler: u64::from_le_bytes(bytes[0..8].try_into().expect("handler")),
+            flags: u64::from_le_bytes(bytes[8..16].try_into().expect("flags")),
+            mask: u64::from_le_bytes(bytes[16..24].try_into().expect("mask")) & !UNMASKABLE_MASK,
+        }
+    }
+
+    fn to_bytes(self) -> [u8; SIGACTION_BYTES] {
+        let mut out = [0u8; SIGACTION_BYTES];
+        out[0..8].copy_from_slice(&self.handler.to_le_bytes());
+        out[8..16].copy_from_slice(&self.flags.to_le_bytes());
+        out[16..24].copy_from_slice(&self.mask.to_le_bytes());
+        out
+    }
+
+    fn is_default(self) -> bool {
+        self.handler == SIG_DFL && self.flags == 0 && self.mask == 0
+    }
+}
+
+fn alloc_table() -> Result<Box<[SigAction; MAX_SIGNALS]>, i64> {
+    let mut vec = Vec::new();
+    vec.try_reserve_exact(MAX_SIGNALS).map_err(|_| -12i64)?;
+    vec.resize(MAX_SIGNALS, SigAction::default());
+    let boxed: Box<[SigAction]> = vec.into_boxed_slice();
+    boxed.try_into().map_err(|_| -12i64)
+}
+
+#[derive(Debug, Default)]
+pub struct SignalState {
+    mask: u64,
+    actions: Option<Box<[SigAction; MAX_SIGNALS]>>,
+}
+
+impl SignalState {
+    pub const fn new() -> Self {
+        Self {
+            mask: 0,
+            actions: None,
+        }
+    }
+
+    pub fn fork_copy(&self) -> Result<Self, i64> {
+        let actions = match &self.actions {
+            Some(table) => {
+                let mut cloned = alloc_table()?;
+                *cloned = **table;
+                Some(cloned)
+            }
+            None => None,
+        };
+        Ok(Self {
+            mask: self.mask,
+            actions,
+        })
+    }
+
+    pub fn clear(&mut self) {
+        self.mask = 0;
+        self.actions = None;
+    }
+
+    pub fn mask(&self) -> u64 {
+        self.mask
+    }
+
+    pub fn action(&self, signum: u8) -> SigAction {
+        if (1..=MAX_SIGNALS as u8).contains(&signum) {
+            self.actions
+                .as_ref()
+                .map_or_else(SigAction::default, |table| table[usize::from(signum - 1)])
+        } else {
+            SigAction::default()
+        }
+    }
+
+    pub fn is_ignored(&self, signum: u8) -> bool {
+        (1..=MAX_SIGNALS as u8).contains(&signum) && self.action(signum).handler == SIG_IGN
+    }
+
+    pub fn is_blocked(&self, signum: u8) -> bool {
+        (1..=MAX_SIGNALS as u8).contains(&signum) && (self.mask & (1u64 << (signum - 1))) != 0
+    }
+
+    pub fn rt_sigprocmask(
+        &mut self,
+        memory: &mut impl SignalMemory,
+        how: i32,
+        set: usize,
+        oldset: usize,
+        sigsetsize: usize,
+    ) -> i64 {
+        if sigsetsize != SIGSET_BYTES {
+            return -22;
+        }
+        if set != 0 && !matches!(how, SIG_BLOCK | SIG_UNBLOCK | SIG_SETMASK) {
+            return -22;
+        }
+        if oldset != 0 && !memory.check_writable(oldset, SIGSET_BYTES) {
+            return -14;
+        }
+        let next_mask = if set != 0 {
+            let mut bytes = [0u8; SIGSET_BYTES];
+            if !memory.read_slice(set, &mut bytes) {
+                return -14;
+            }
+            let incoming = u64::from_le_bytes(bytes) & !UNMASKABLE_MASK;
+            Some(match how {
+                SIG_BLOCK => self.mask | incoming,
+                SIG_UNBLOCK => self.mask & !incoming,
+                SIG_SETMASK => incoming,
+                _ => unreachable!(),
+            })
+        } else {
+            None
+        };
+        if oldset != 0 && !memory.write_slice(oldset, &self.mask.to_le_bytes()) {
+            return -14;
+        }
+        if let Some(updated) = next_mask {
+            self.mask = updated;
+        }
+        0
+    }
+
+    pub fn rt_sigaction(
+        &mut self,
+        memory: &mut impl SignalMemory,
+        signum: i32,
+        act: usize,
+        oldact: usize,
+        sigsetsize: usize,
+    ) -> i64 {
+        if sigsetsize != SIGSET_BYTES || !(1..=MAX_SIGNALS as i32).contains(&signum) {
+            return -22;
+        }
+        let sig = signum as u8;
+        let parsed = if act != 0 {
+            let mut bytes = [0u8; SIGACTION_BYTES];
+            if !memory.read_slice(act, &mut bytes) {
+                return -14;
+            }
+            Some(SigAction::from_bytes(&bytes))
+        } else {
+            None
+        };
+        if oldact != 0 && !memory.check_writable(oldact, SIGACTION_BYTES) {
+            return -14;
+        }
+        if parsed.is_some() && matches!(sig, SIGKILL | SIGSTOP) {
+            return -22;
+        }
+        if let Some(action) = parsed {
+            if !action.is_default() && self.actions.is_none() {
+                let Ok(table) = alloc_table() else {
+                    return -12;
+                };
+                self.actions = Some(table);
+            }
+        }
+        let previous = self.action(sig);
+        if oldact != 0 && !memory.write_slice(oldact, &previous.to_bytes()) {
+            return -14;
+        }
+        if let Some(action) = parsed {
+            if let Some(table) = self.actions.as_mut() {
+                table[usize::from(sig - 1)] = action;
+            }
+        }
+        0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::vec;
+
+    struct VecMemory {
+        data: Vec<u8>,
+        read_only_from: usize,
+    }
+
+    impl VecMemory {
+        fn new(size: usize) -> Self {
+            Self {
+                data: vec![0; size],
+                read_only_from: size,
+            }
+        }
+        fn check_range(&self, address: usize, length: usize) -> bool {
+            address
+                .checked_add(length)
+                .is_some_and(|end| address >= 8 && end <= self.data.len())
+        }
+    }
+
+    impl SignalMemory for VecMemory {
+        fn check_writable(&self, address: usize, length: usize) -> bool {
+            self.check_range(address, length) && address + length <= self.read_only_from
+        }
+        fn read_slice(&self, address: usize, out: &mut [u8]) -> bool {
+            if !self.check_range(address, out.len()) {
+                return false;
+            }
+            out.copy_from_slice(&self.data[address..address + out.len()]);
+            true
+        }
+        fn write_slice(&mut self, address: usize, data: &[u8]) -> bool {
+            if !self.check_writable(address, data.len()) {
+                return false;
+            }
+            self.data[address..address + data.len()].copy_from_slice(data);
+            true
+        }
+    }
+
+    #[test]
+    fn sigprocmask_updates_retrieves_strips_unmaskables_and_rolls_back_errors() {
+        let mut mem = VecMemory::new(256);
+        mem.read_only_from = 200;
+        let mut state = SignalState::new();
+
+        assert_eq!(state.rt_sigprocmask(&mut mem, SIG_BLOCK, 16, 32, 4), -22);
+        assert_eq!(state.rt_sigprocmask(&mut mem, 99, 16, 32, 8), -22);
+        assert_eq!(state.rt_sigprocmask(&mut mem, SIG_BLOCK, 1, 32, 8), -14);
+        assert_eq!(state.rt_sigprocmask(&mut mem, SIG_BLOCK, 16, 200, 8), -14);
+
+        let want = (1u64 << (SIGPIPE - 1)) | UNMASKABLE_MASK | (1u64 << 63);
+        mem.data[16..24].copy_from_slice(&want.to_le_bytes());
+        assert_eq!(state.rt_sigprocmask(&mut mem, SIG_BLOCK, 16, 32, 8), 0);
+        assert_eq!(u64::from_le_bytes(mem.data[32..40].try_into().unwrap()), 0);
+        assert_eq!(state.mask(), (1u64 << (SIGPIPE - 1)) | (1u64 << 63));
+        assert!(state.is_blocked(SIGPIPE));
+        assert!(!state.is_blocked(SIGKILL));
+        assert!(!state.is_blocked(SIGSTOP));
+
+        // When set == 0, `how` is ignored and current mask is returned in oldset.
+        assert_eq!(state.rt_sigprocmask(&mut mem, 999, 0, 48, 8), 0);
+        assert_eq!(
+            u64::from_le_bytes(mem.data[48..56].try_into().unwrap()),
+            state.mask()
+        );
+
+        let unblock = 1u64 << (SIGPIPE - 1);
+        mem.data[64..72].copy_from_slice(&unblock.to_le_bytes());
+        assert_eq!(state.rt_sigprocmask(&mut mem, SIG_UNBLOCK, 64, 80, 8), 0);
+        assert_eq!(state.mask(), 1u64 << 63);
+        assert!(!state.is_blocked(SIGPIPE));
+
+        mem.data[96..104].copy_from_slice(&u64::MAX.to_le_bytes());
+        assert_eq!(state.rt_sigprocmask(&mut mem, SIG_SETMASK, 96, 0, 8), 0);
+        assert_eq!(state.mask(), u64::MAX & !UNMASKABLE_MASK);
+    }
+
+    #[test]
+    fn sigaction_enforces_abi_unmaskables_and_fork_isolation() {
+        let mut mem = VecMemory::new(256);
+        mem.read_only_from = 200;
+        let mut parent = SignalState::new();
+
+        assert_eq!(parent.rt_sigaction(&mut mem, 0, 16, 48, 8), -22);
+        assert_eq!(parent.rt_sigaction(&mut mem, 65, 16, 48, 8), -22);
+        assert_eq!(parent.rt_sigaction(&mut mem, 15, 16, 48, 16), -22);
+        assert_eq!(parent.rt_sigaction(&mut mem, 15, 16, 200, 8), -14);
+        assert_eq!(parent.rt_sigaction(&mut mem, 15, 1, 48, 8), -14);
+
+        // Querying SIGKILL/SIGSTOP with act == 0 succeeds; setting act != 0 fails EINVAL.
+        assert_eq!(
+            parent.rt_sigaction(&mut mem, i32::from(SIGKILL), 0, 48, 8),
+            0
+        );
+        assert_eq!(
+            parent.rt_sigaction(&mut mem, i32::from(SIGKILL), 16, 48, 8),
+            -22
+        );
+        assert_eq!(
+            parent.rt_sigaction(&mut mem, i32::from(SIGSTOP), 16, 0, 8),
+            -22
+        );
+
+        let act = SigAction {
+            handler: SIG_IGN,
+            flags: 0x1000_0000,
+            mask: (1u64 << 1) | UNMASKABLE_MASK,
+        };
+        mem.data[16..40].copy_from_slice(&act.to_bytes());
+        assert_eq!(
+            parent.rt_sigaction(&mut mem, i32::from(SIGPIPE), 16, 48, 8),
+            0
+        );
+        assert_eq!(&mem.data[48..72], &SigAction::default().to_bytes());
+        assert!(parent.is_ignored(SIGPIPE));
+        assert_eq!(
+            parent.action(SIGPIPE),
+            SigAction {
+                handler: SIG_IGN,
+                flags: 0x1000_0000,
+                mask: 1u64 << 1,
+            }
+        );
+
+        let mut child = parent.fork_copy().unwrap();
+        assert!(child.is_ignored(SIGPIPE));
+        mem.data[16..40].copy_from_slice(&SigAction::default().to_bytes());
+        assert_eq!(
+            child.rt_sigaction(&mut mem, i32::from(SIGPIPE), 16, 80, 8),
+            0
+        );
+        assert!(!child.is_ignored(SIGPIPE));
+        assert!(parent.is_ignored(SIGPIPE));
+
+        parent.clear();
+        assert!(!parent.is_ignored(SIGPIPE));
+        assert_eq!(parent.mask(), 0);
+    }
+}

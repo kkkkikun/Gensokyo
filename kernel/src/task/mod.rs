@@ -23,6 +23,7 @@
 //! be able to end without touching the heap.
 
 pub mod current;
+pub mod signal;
 pub mod thread;
 
 use core::fmt;

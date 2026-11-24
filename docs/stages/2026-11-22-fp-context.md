@@ -38,7 +38,7 @@
 
 | 原始 ELF | 上一轮（`run.28c3c370`） | 本轮实际观测（`run.364395ce`） |
 | --- | --- | --- |
-| `/musl/ltp/testcases/bin/exit01` | U 态启动 `cause=2`（`c.fsdsp`） | 完成 `fork`/`wait`（`children=1 reaped=2`），输出 `exit01 1 TPASS : exit() test PASSED`；因调用 36 次 syscall `135`（原误记为 `rt_sigaction`，2026-11-23 已纠偏实为 `rt_sigprocmask`）返回 `ENOSYS` 报 `TWARN`，以 `Exited(4)` 结束。 |
+| `/musl/ltp/testcases/bin/exit01` | U 态启动 `cause=2`（`c.fsdsp`） | 完成 `fork`/`wait`（`children=1 reaped=2`），输出 `exit01 1 TPASS : exit() test PASSED`；因 `tst_sig.c:215` 调用 36 次 syscall `135`（`rt_sigaction`）返回 `ENOSYS` 报 `TWARN`，以 `Exited(4)` 结束。 |
 | `/musl/ltp/testcases/bin/getpid01` | U 态启动 `cause=2`（`c.fsdsp`） | 进入测试框架，`tst_memutils.c:91: TBROK: Failed to open FILE '/proc/meminfo' for reading: ENOENT (2)`，`Exited(2)`（`unsupported=2, first=123, last=29`）。 |
 | `/musl/ltp/testcases/bin/getppid01` | U 态启动 `cause=2`（`c.fsdsp`） | 同上，`TBROK: Failed to open FILE '/proc/meminfo' for reading: ENOENT (2)`，`Exited(2)`（`unsupported=2, first=123, last=29`）。 |
 | `/glibc/ltp/testcases/bin/exit01` | 解释器 `cause=2`（`c.fsd`） | 越过 `c.fsd` 并执行 17 次恢复（`unsupported=0`），停在 `error while loading shared libraries: libc.so.6: cannot stat shared object: Invalid argument`，`Exited(127)`。 |

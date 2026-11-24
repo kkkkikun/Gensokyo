@@ -46,6 +46,8 @@ pub const SYS_BRK: usize = 214;
 pub const SYS_GETTIMEOFDAY: usize = 169;
 /// `nanosleep(2)`.
 pub const SYS_NANOSLEEP: usize = 101;
+/// `clock_gettime(2)`.
+pub const SYS_CLOCK_GETTIME: usize = 113;
 /// `exit(2)`; the official basic user library terminates with this number.
 pub const SYS_EXIT: usize = 93;
 /// A process has one thread in the current CLONE_VM-free model.
@@ -96,15 +98,30 @@ pub struct MemoryRequest {
     pub args: [usize; 6],
 }
 
+/// Non-shared TID clone flags accepted alongside SIGCHLD for separate-mm fork.
+pub const CLONE_SIGCHLD: usize = 17;
+pub const CLONE_PARENT_SETTID: usize = 0x0010_0000;
+pub const CLONE_CHILD_CLEARTID: usize = 0x0020_0000;
+pub const CLONE_CHILD_SETTID: usize = 0x0100_0000;
+const ALLOWED_FORK_TID_FLAGS: usize =
+    CLONE_PARENT_SETTID | CLONE_CHILD_CLEARTID | CLONE_CHILD_SETTID;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ThreadRequest {
     pub number: usize,
-    pub args: [usize; 3],
+    pub args: [usize; 4],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SignalRequest {
+    pub number: usize,
+    pub args: [usize; 4],
 }
 
 /// What the kernel does with a system call.
 pub enum SyscallOutcome {
     Thread(ThreadRequest),
+    Signal(SignalRequest),
     Memory(MemoryRequest),
     File(FileRequest),
     /// Resume the user program with this return value.
@@ -115,6 +132,9 @@ pub enum SyscallOutcome {
     Yield,
     Fork {
         stack: usize,
+        flags: usize,
+        parent_tid: usize,
+        child_tid: usize,
     },
     Wait {
         pid: isize,
@@ -149,17 +169,31 @@ const VERSION: &str = concat!("Gensokyo ", env!("CARGO_PKG_VERSION"));
 /// successful result for a call it does not implement.
 pub fn dispatch(request: &SyscallRequest, user: &mut UserAddressSpace<'_, '_>) -> SyscallOutcome {
     match request.number {
-        96 | 99 | 100 => SyscallOutcome::Thread(ThreadRequest {
+        96 | 99 | 100 | 123 | 261 => SyscallOutcome::Thread(ThreadRequest {
             number: request.number,
-            args: [request.args[0], request.args[1], request.args[2]],
+            args: [
+                request.args[0],
+                request.args[1],
+                request.args[2],
+                request.args[3],
+            ],
+        }),
+        134 | 135 => SyscallOutcome::Signal(SignalRequest {
+            number: request.number,
+            args: [
+                request.args[0],
+                request.args[1],
+                request.args[2],
+                request.args[3],
+            ],
         }),
         178 => SyscallOutcome::Return(getpid()), // one thread per supported process.
         215 | 222 | 226 => SyscallOutcome::Memory(MemoryRequest {
             number: request.number,
             args: request.args,
         }),
-        17 | 23 | 24 | 34 | 35 | 46 | 48 | 49 | 56 | 57 | 59 | 61 | 62 | 63 | 79 | 80 | 166
-        | SYS_WRITE | SYS_WRITEV => SyscallOutcome::File(FileRequest {
+        17 | 23 | 24 | 29 | 34 | 35 | 46 | 48 | 49 | 56 | 57 | 59 | 61 | 62 | 63 | 79 | 80
+        | 166 | SYS_WRITE | SYS_WRITEV => SyscallOutcome::File(FileRequest {
             number: request.number,
             args: [
                 request.args[0],
@@ -178,16 +212,21 @@ pub fn dispatch(request: &SyscallRequest, user: &mut UserAddressSpace<'_, '_>) -
         SYS_BRK => SyscallOutcome::Return(brk(request, user)),
         SYS_GETTIMEOFDAY => SyscallOutcome::Return(gettimeofday(request, user)),
         SYS_NANOSLEEP => SyscallOutcome::Return(nanosleep(request, user)),
+        SYS_CLOCK_GETTIME => SyscallOutcome::Return(clock_gettime(request, user)),
         SYS_EXIT | SYS_EXIT_GROUP => SyscallOutcome::Exit(request.args[0] as i32),
         SYS_SCHED_YIELD => SyscallOutcome::Yield,
         SYS_CLONE => {
-            // Only separate-address-space SIGCHLD children. Arguments whose
-            // flags are absent are ignored, as in the raw clone ABI.
-            if request.args[0] != 17 {
+            // Only separate-address-space SIGCHLD children, optionally with
+            // non-shared TID write/clear flags used by glibc/musl fork().
+            let flags = request.args[0];
+            if (flags & !ALLOWED_FORK_TID_FLAGS) != CLONE_SIGCHLD {
                 return SyscallOutcome::Return(ERRNO_EINVAL);
             }
             SyscallOutcome::Fork {
                 stack: request.args[1],
+                flags,
+                parent_tid: request.args[2],
+                child_tid: request.args[4],
             }
         }
         SYS_WAIT4 => {
@@ -468,6 +507,38 @@ fn uname(request: &SyscallRequest, user: &mut UserAddressSpace<'_, '_>) -> i64 {
         return ERRNO_EFAULT;
     }
     if user.copy_to_user(address, structure.as_bytes()).is_err() {
+        return ERRNO_EFAULT;
+    }
+    0
+}
+
+fn clock_error(error: gensokyo::time::ClockError) -> i64 {
+    match error {
+        gensokyo::time::ClockError::NoTimebase => ERRNO_ENOSYS,
+        gensokyo::time::ClockError::Overflow => ERRNO_EOVERFLOW,
+        gensokyo::time::ClockError::CounterWentBackwards => ERRNO_EIO,
+    }
+}
+
+/// `clock_gettime(2)`: read monotonic or epoch-relative kernel timebase.
+fn clock_gettime(request: &SyscallRequest, user: &mut UserAddressSpace<'_, '_>) -> i64 {
+    let clock_id = request.args[0] as u32 as i32;
+    if !matches!(clock_id, 0 | 1 | 4 | 5 | 6 | 7) {
+        return ERRNO_EINVAL;
+    }
+    let tp = request.args[1];
+    let (seconds, nanoseconds) = match crate::arch::time::CLOCK.now_timespec_signed() {
+        Ok(time) => time,
+        Err(error) => return clock_error(error),
+    };
+    let mut structure = [0u8; gensokyo::time::TIMESPEC_SIZE];
+    structure[..8].copy_from_slice(&seconds.to_le_bytes());
+    structure[8..].copy_from_slice(&nanoseconds.to_le_bytes());
+    if user
+        .check_writable(tp, gensokyo::time::TIMESPEC_SIZE)
+        .is_err()
+        || user.copy_to_user(tp, &structure).is_err()
+    {
         return ERRNO_EFAULT;
     }
     0

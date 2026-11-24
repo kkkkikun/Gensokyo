@@ -191,11 +191,9 @@ impl Timebase {
         self.origin_ticks
     }
 
-    /// The seconds and the microseconds since the Unix epoch.
-    ///
-    /// The whole computation uses a wide integer, so a counter that runs fast
-    /// and a long time cannot overflow the multiplication.
-    pub fn now(&self, ticks: u64) -> Result<(u64, u64), ClockError> {
+    /// Convert counter ticks to `(seconds, subsecond_units)` using `unit_per_second`
+    /// (`MICROSECONDS_PER_SECOND` or `NANOSECONDS_PER_SECOND`).
+    fn elapsed(&self, ticks: u64, unit_per_second: u128) -> Result<(u64, u64), ClockError> {
         let elapsed = ticks
             .checked_sub(self.origin_ticks)
             .ok_or(ClockError::CounterWentBackwards)?;
@@ -203,10 +201,18 @@ impl Timebase {
         let elapsed = u128::from(elapsed);
         let seconds = elapsed / frequency;
         let rest = elapsed % frequency;
-        let microseconds = rest * MICROSECONDS_PER_SECOND / frequency;
+        let subsecond = rest * unit_per_second / frequency;
         let seconds = u64::try_from(seconds).map_err(|_| ClockError::Overflow)?;
-        let microseconds = u64::try_from(microseconds).map_err(|_| ClockError::Overflow)?;
-        Ok((seconds, microseconds))
+        let subsecond = u64::try_from(subsecond).map_err(|_| ClockError::Overflow)?;
+        Ok((seconds, subsecond))
+    }
+
+    /// The seconds and the microseconds since the Unix epoch.
+    ///
+    /// The whole computation uses a wide integer, so a counter that runs fast
+    /// and a long time cannot overflow the multiplication.
+    pub fn now(&self, ticks: u64) -> Result<(u64, u64), ClockError> {
+        self.elapsed(ticks, MICROSECONDS_PER_SECOND)
     }
 
     /// The seconds and the microseconds since the Unix epoch, in the signed
@@ -219,6 +225,14 @@ impl Timebase {
         let (seconds, microseconds) = self.now(ticks)?;
         let seconds = i64::try_from(seconds).map_err(|_| ClockError::Overflow)?;
         Ok((seconds, microseconds))
+    }
+
+    /// The seconds and the nanoseconds since boot, in signed `timespec` form.
+    pub fn now_timespec_signed(&self, ticks: u64) -> Result<(i64, i64), ClockError> {
+        let (seconds, nanoseconds) = self.elapsed(ticks, NANOSECONDS_PER_SECOND)?;
+        let seconds = i64::try_from(seconds).map_err(|_| ClockError::Overflow)?;
+        let nanoseconds = i64::try_from(nanoseconds).map_err(|_| ClockError::Overflow)?;
+        Ok((seconds, nanoseconds))
     }
 }
 
@@ -235,6 +249,10 @@ mod tests {
     fn the_clock_starts_at_the_epoch() {
         let clock = Timebase::new(10_000_000, 1_000).expect("a usable clock");
         assert_eq!(clock.now(1_000).expect("the origin"), (0, 0));
+        assert_eq!(
+            clock.now_timespec_signed(1_000 + 1_234_567).expect("ns"),
+            (0, 123_456_700)
+        );
     }
 
     #[test]

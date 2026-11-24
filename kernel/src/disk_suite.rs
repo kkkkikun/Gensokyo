@@ -127,7 +127,22 @@ pub fn run_plan(
     )) {
         crate::println!("Gensokyo: root namespace active: additive RAM, lower files readonly");
         match gensokyo::fs::overlay::RootState::new() {
-            Ok(state) => Some(state),
+            Ok(mut state) => {
+                if let Ok(mut ns) =
+                    gensokyo::fs::namespace::ReadOnlyNamespace::new(&mut volume, plan.bindings())
+                {
+                    use gensokyo::fs::vfs::FileSystem as _;
+                    let mut overlay = gensokyo::fs::overlay::RootOverlay::new(&mut ns, &mut state);
+                    if matches!(
+                        overlay.lookup(b"/tmp"),
+                        Err(gensokyo::fs::ext4_ro::FsError::NotFound)
+                    ) {
+                        let _ =
+                            overlay.create(b"/tmp", gensokyo::fs::ramfs::Kind::Directory, 0o1777);
+                    }
+                }
+                Some(state)
+            }
             Err(_) => {
                 crate::println!("Gensokyo: root namespace allocation failed");
                 return;

@@ -10,6 +10,7 @@ use super::{
     ext4_ro::{BlockRead, DirEntry, FsError},
     metadata::{Metadata, Timestamp},
     namespace::ReadOnlyNamespace,
+    procfs::ProcKind,
     ramfs::{self, Kind, Limits, RamFs},
 };
 use alloc::vec::Vec;
@@ -19,24 +20,29 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 pub enum Node {
     Disk(DiskNode),
     Memory(ramfs::Handle),
+    Proc(ProcKind),
 }
 impl Node {
     pub fn is_directory(&self) -> bool {
         match self {
             Self::Disk(n) => n.is_directory(),
             Self::Memory(n) => n.kind() == Kind::Directory,
+            Self::Proc(k) => matches!(k, ProcKind::Root),
         }
     }
     pub fn is_regular(&self) -> bool {
         match self {
             Self::Disk(n) => n.is_regular(),
             Self::Memory(n) => n.kind() == Kind::File,
+            Self::Proc(k) => matches!(k, ProcKind::Meminfo),
         }
     }
     pub fn mode(&self) -> u16 {
         match self {
             Self::Disk(n) => n.mode(),
             Self::Memory(n) => n.mode() as u16,
+            Self::Proc(ProcKind::Root) => 0o040555,
+            Self::Proc(ProcKind::Meminfo) => 0o100444,
         }
     }
 }
@@ -198,6 +204,7 @@ fn canonical_validated(path: &[u8]) -> Result<Vec<u8>, FsError> {
 }
 
 static MEMORY_MINOR: AtomicUsize = AtomicUsize::new(1 << 19);
+pub const PROC_DEVICE_MINOR: u64 = (1 << 20) - 1;
 pub struct MemoryVolume {
     pub(super) fs: RamFs,
     device: u64,
@@ -207,7 +214,7 @@ impl MemoryVolume {
         let fs = RamFs::new(limits, now).map_err(ram_error)?;
         let minor = MEMORY_MINOR
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
-                (n < (1 << 20)).then_some(n + 1)
+                (n < PROC_DEVICE_MINOR as usize).then_some(n + 1)
             })
             .map_err(|_| FsError::Exhausted)?;
         Ok(Self {

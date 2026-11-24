@@ -9,6 +9,7 @@ pub mod ext4_ro;
 pub mod metadata;
 pub mod namespace;
 pub mod overlay;
+pub mod procfs;
 pub mod ramfs;
 #[cfg(feature = "ramfs-probe")]
 pub mod ramfs_probe;

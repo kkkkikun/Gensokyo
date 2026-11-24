@@ -37,6 +37,10 @@ pub enum UserEvent {
         context: crate::arch::user::UserContext,
         request: crate::syscall::ThreadRequest,
     },
+    Signal {
+        context: crate::arch::user::UserContext,
+        request: crate::syscall::SignalRequest,
+    },
     Memory {
         context: crate::arch::user::UserContext,
         request: crate::syscall::MemoryRequest,
@@ -50,6 +54,9 @@ pub enum UserEvent {
     Fork {
         context: crate::arch::user::UserContext,
         stack: usize,
+        flags: usize,
+        parent_tid: usize,
+        child_tid: usize,
     },
     Wait {
         context: crate::arch::user::UserContext,
@@ -235,6 +242,7 @@ pub unsafe fn run_user(
             UserEvent::Fork { mut context, .. }
             | UserEvent::Wait { mut context, .. }
             | UserEvent::Memory { mut context, .. }
+            | UserEvent::Signal { mut context, .. }
             | UserEvent::Thread { mut context, .. } => {
                 // This convenience owns no process table/queue. Production
                 // ELF runs use the family dispatcher; standalone probes

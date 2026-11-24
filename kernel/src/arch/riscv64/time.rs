@@ -76,6 +76,12 @@ impl Clock {
         timebase.now_signed(ticks())
     }
 
+    /// Seconds and nanoseconds since boot for `clock_gettime`.
+    pub fn now_timespec_signed(&self) -> Result<(i64, i64), ClockError> {
+        let timebase = self.timebase()?;
+        timebase.now_timespec_signed(ticks())
+    }
+
     /// The tick at which a duration ends.
     ///
     /// The deadline is the value of the counter at this moment plus the

@@ -1,8 +1,15 @@
 # LTP 早期接入与定向修复
 
-2026-11-22进展：已执行首批原始发布盘LTP ELF的小批启动探针（exit01/getpid01/getppid01×musl/glibc），没有重新编译测试。运行在明确记录的子集FS/运行库路径适配和probe boot-plan下，**不是平台完整环境**。先保留解释器/64页预算拒绝，再调整通用有界resident预算到256页；最终run.28c3c370六项均进入U态并cause2启动fault，trap编码独立解码为c.fsdsp/c.fsd，符合现有FS-off整数现场。无测试主体结果、无LTP通过数。完整SHA/argv/cwd/消息与已知环境差异见[pipe/LTP阶段](stages/2026-11-22-pipes.md)。
+2026-11-22进展（最新 `run.364395ce`，RV64 FP 现场接入后重跑）：同批 6 个原始发布盘 LTP ELF（`exit01`/`getpid01`/`getppid01` × `musl`/`glibc`，仍在记录在案的子集 FS/运行库适配与 probe boot-plan 下运行）**全部越过原 `cause=2` 启动浮点 fault**，首次暴露后续真实运行库/harness 缺口（`ltp_verdict=not_adjudicated`, `ltp_pass_count=null`，不计作平台 LTP 通过）：
+- `/musl/ltp/testcases/bin/exit01`：`Exited(4)`，`context resumptions: 10`，`children=1 reaped=2`，打印 `exit01 1 TPASS : exit() test PASSED`；因 `unsupported syscalls count=36 first=135 last=135`（`rt_sigaction` 返回 `ENOSYS`）触发 36 条 `tst_sig.c:215 TWARN` 导致退出码 4。
+- `/musl/ltp/testcases/bin/getpid01` 与 `getppid01`：`Exited(2)`，`context resumptions: 4`，`unsupported=2 first=123 last=29`，阻塞在 `tst_memutils.c:91: TBROK: Failed to open FILE '/proc/meminfo' for reading: ENOENT (2)`。
+- `/glibc/ltp/testcases/bin/{exit01,getpid01,getppid01}`：`Exited(127)`，`context resumptions: 17`，`unsupported syscalls=0`，在动态链接阶段报 `error while loading shared libraries: libc.so.6: cannot stat shared object: Invalid argument`。
 
-当前下一门槛：独立实现FP初始状态/保存恢复/fcsr、fork继承与双任务隔离，再只重跑这6项和相关核心；后续根据真实harness输出决定共享映射、信号、proc/exec缺口，不因名字简单就补常量。以下“未运行”是11/19历史计划，不覆盖上述实际启动尝试。新版观察器保留loader_rejected/user_fault/timeout/not_run和原始消息，ltp_pass_count=null；task0仅表示观测完整，不能把进入U态或TPASS字面量当平台计分。
+当前下一门槛：优先排查并定位 `glibc` 动态链接器对 `libc.so.6` stat 返回 `EINVAL` 的具体系统调用路径（`unsupported=0` 说明不是缺失 syscall，重点查 `file.rs` 的 `fstat`/`fstatat`/symlink 或路径解析分支），随后结合真实输出决定最小 `rt_sigaction`、`/proc/meminfo`、共享映射/`mmap` 与 `execve` 推进顺序；不因测试名简单而伪造常量或跳过真实缺口。
+
+以下保留早期 `run.28c3c370` 与 11/19 历史记录（不可覆盖上述最新观测）：已执行首批原始发布盘LTP ELF的小批启动探针（exit01/getpid01/getppid01×musl/glibc），没有重新编译测试。运行在明确记录的子集FS/运行库路径适配和probe boot-plan下，**不是平台完整环境**。先保留解释器/64页预算拒绝，再调整通用有界resident预算到256页；最终run.28c3c370六项均进入U态并cause2启动fault，trap编码独立解码为c.fsdsp/c.fsd，符合现有FS-off整数现场。无测试主体结果、无LTP通过数。完整SHA/argv/cwd/消息与已知环境差异见[pipe/LTP阶段](stages/2026-11-22-pipes.md)。
+
+以下“未运行”是11/19历史计划，不覆盖上述实际启动尝试。新版观察器保留loader_rejected/user_fault/timeout/not_run和原始消息，ltp_pass_count=null；task0仅表示观测完整，不能把进入U态或TPASS字面量当平台计分。
 
 2026-11-19。当前 **LTP 未构建、未运行，无通过数**。basic 的分层运行器不能直接称作 LTP 运行器。先固定实际来源和启动阻塞，随后从少量真实 LTP 开始；不等赛末才运行，也不在每次修复后重跑完整集合。
 

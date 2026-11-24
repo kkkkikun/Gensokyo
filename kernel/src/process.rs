@@ -37,6 +37,7 @@ struct Task<'pool, 'storage, 'files> {
     state: State,
     files: Option<crate::file::Files<'files>>,
     thread: gensokyo::task::thread::ThreadState,
+    signals: gensokyo::task::signal::SignalState,
 }
 
 impl Task<'_, '_, '_> {
@@ -159,7 +160,20 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
                 }
                 task.state = State::FileWaiting(request);
             }
-            crate::file::FileOutcome::Signal(signal) => self.stop(index, UserEnd::Signaled(signal)),
+            crate::file::FileOutcome::Signal(signal) => {
+                let task = self.slots[index].as_mut().unwrap();
+                if signal == gensokyo::task::signal::SIGPIPE
+                    && (task.signals.is_ignored(signal) || task.signals.is_blocked(signal))
+                {
+                    task.context
+                        .as_mut()
+                        .expect("saved signal continuation")
+                        .registers[10] = (-32i64) as usize;
+                    task.state = State::Ready;
+                } else {
+                    self.stop(index, UserEnd::Signaled(signal));
+                }
+            }
         }
     }
 
@@ -249,57 +263,108 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
         }
     }
 
-    fn fork(&mut self, parent_index: usize, stack: usize, kernel: &KernelPaging<'_, '_>) {
+    fn fork(
+        &mut self,
+        parent_index: usize,
+        stack: usize,
+        flags: usize,
+        parent_tid: usize,
+        child_tid: usize,
+        kernel: &KernelPaging<'_, '_>,
+    ) {
         let free = self.slots.iter().position(Option::is_none);
         let result = if let Some(index) = free {
             let parent = self.slots[parent_index].as_ref().expect("forking parent");
-            let (tables, store) = kernel.kernel_half();
-            match parent.files.as_ref().expect("live files").fork_copy() {
-                Err(error) => error,
-                Ok(files) => match parent
+            if flags & crate::syscall::CLONE_PARENT_SETTID != 0
+                && parent
                     .space
                     .as_ref()
                     .expect("live parent space")
-                    .fork_copy(tables, store)
-                {
-                    Ok(space) => match self.table.spawn(Some(parent.pid)) {
-                        Ok(identity) => {
-                            let mut context = parent.context.expect("saved fork continuation");
-                            context.registers[10] = 0;
-                            if stack != 0 {
-                                context.registers[2] = stack;
-                            }
-                            crate::arch::paging::flush_instructions();
-                            self.slots[index] = Some(Task {
-                                pid: identity.pid(),
-                                space: Some(space),
-                                context: Some(context),
-                                started: true,
-                                state: State::Ready,
-                                files: Some(files),
-                                thread: gensokyo::task::thread::ThreadState::new(),
-                            });
-                            self.children += 1;
-                            identity.pid().get() as i64
-                        }
-                        Err(
-                            gensokyo::task::SpawnError::TableFull
-                            | gensokyo::task::SpawnError::NoFreeProcessId,
-                        ) => -11,
-                        Err(error) => panic!("fork lost its live parent: {:?}", error),
+                    .check_writable(parent_tid, 4)
+                    .is_err()
+            {
+                -14
+            } else {
+                let (tables, store) = kernel.kernel_half();
+                match parent.signals.fork_copy() {
+                    Err(error) => error,
+                    Ok(signals) => match parent.files.as_ref().expect("live files").fork_copy() {
+                        Err(error) => error,
+                        Ok(files) => match parent
+                            .space
+                            .as_ref()
+                            .expect("live parent space")
+                            .fork_copy(tables, store)
+                        {
+                            Ok(space) => match self.table.spawn(Some(parent.pid)) {
+                                Ok(identity) => {
+                                    let pid_bytes = identity.pid().get().to_le_bytes();
+                                    let child_tid_ok = flags & crate::syscall::CLONE_CHILD_SETTID
+                                        == 0
+                                        || (space.check_writable(child_tid, 4).is_ok()
+                                            && space.copy_to_user(child_tid, &pid_bytes).is_ok());
+                                    let parent_tid_ok = child_tid_ok
+                                        && (flags & crate::syscall::CLONE_PARENT_SETTID == 0
+                                            || parent
+                                                .space
+                                                .as_ref()
+                                                .expect("live parent space")
+                                                .copy_to_user(parent_tid, &pid_bytes)
+                                                .is_ok());
+                                    if !parent_tid_ok {
+                                        self.table
+                                            .exit(identity.pid())
+                                            .expect("roll back failed tid spawn");
+                                        drop(space);
+                                        drop(files);
+                                        drop(signals);
+                                        -14
+                                    } else {
+                                        let mut context =
+                                            parent.context.expect("saved fork continuation");
+                                        context.registers[10] = 0;
+                                        if stack != 0 {
+                                            context.registers[2] = stack;
+                                        }
+                                        let mut thread = gensokyo::task::thread::ThreadState::new();
+                                        if flags & crate::syscall::CLONE_CHILD_CLEARTID != 0 {
+                                            thread.set_tid_address(child_tid);
+                                        }
+                                        crate::arch::paging::flush_instructions();
+                                        self.slots[index] = Some(Task {
+                                            pid: identity.pid(),
+                                            space: Some(space),
+                                            context: Some(context),
+                                            started: true,
+                                            state: State::Ready,
+                                            files: Some(files),
+                                            thread,
+                                            signals,
+                                        });
+                                        self.children += 1;
+                                        identity.pid().get() as i64
+                                    }
+                                }
+                                Err(
+                                    gensokyo::task::SpawnError::TableFull
+                                    | gensokyo::task::SpawnError::NoFreeProcessId,
+                                ) => -11,
+                                Err(error) => panic!("fork lost its live parent: {:?}", error),
+                            },
+                            Err(
+                                gensokyo::mm::user::UserError::NoFrames
+                                | gensokyo::mm::user::UserError::OutOfMemory
+                                | gensokyo::mm::user::UserError::Page(
+                                    gensokyo::mm::paging::PageError::NoFrames,
+                                ),
+                            ) => -12,
+                            Err(error) => panic!(
+                                "fork encountered an address-space invariant failure: {:?}",
+                                error
+                            ),
+                        },
                     },
-                    Err(
-                        gensokyo::mm::user::UserError::NoFrames
-                        | gensokyo::mm::user::UserError::OutOfMemory
-                        | gensokyo::mm::user::UserError::Page(
-                            gensokyo::mm::paging::PageError::NoFrames,
-                        ),
-                    ) => -12,
-                    Err(error) => panic!(
-                        "fork encountered an address-space invariant failure: {:?}",
-                        error
-                    ),
-                },
+                }
             }
         } else {
             -11
@@ -335,6 +400,7 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
             drop(space);
         }
         task.context = None;
+        task.signals.clear();
         drop(task.files.take());
         task.state = State::Zombie(status);
         // Parent exit and PID reaping are distinct transitions.
@@ -412,6 +478,7 @@ pub fn run<'pool, 'storage>(
         state: State::Ready,
         files: Some(files),
         thread: gensokyo::task::thread::ThreadState::new(),
+        signals: gensokyo::task::signal::SignalState::new(),
     });
     let mut cursor = 0usize;
     // A syscall event is an ownership boundary, not necessarily a voluntary
@@ -564,6 +631,124 @@ pub fn run<'pool, 'storage>(
                             }
                         }
                     }
+                    123 => {
+                        let pid = a[0] as u32 as i32;
+                        let caller_pid = family.slots[index]
+                            .as_ref()
+                            .expect("affinity caller")
+                            .pid
+                            .get();
+                        let valid_pid = if pid == 0 || pid as u32 == caller_pid {
+                            true
+                        } else if pid > 0 {
+                            family.slots.iter().flatten().any(|t| {
+                                t.pid.get() == pid as u32 && !matches!(t.state, State::Zombie(_))
+                            })
+                        } else {
+                            false
+                        };
+                        if !valid_pid {
+                            -3
+                        } else if a[1] < 8 || !a[1].is_multiple_of(8) {
+                            -22
+                        } else {
+                            let space = family.slots[index]
+                                .as_ref()
+                                .expect("affinity caller")
+                                .space
+                                .as_ref()
+                                .expect("live space");
+                            let mask = 1u64.to_le_bytes();
+                            if space.check_writable(a[2], 8).is_err()
+                                || space.copy_to_user(a[2], &mask).is_err()
+                            {
+                                -14
+                            } else {
+                                8
+                            }
+                        }
+                    }
+                    261 => {
+                        let pid = a[0] as u32 as i32;
+                        let caller_pid = family.slots[index]
+                            .as_ref()
+                            .expect("rlimit caller")
+                            .pid
+                            .get();
+                        let valid_pid = if pid == 0 || pid as u32 == caller_pid {
+                            true
+                        } else if pid > 0 {
+                            family.slots.iter().flatten().any(|t| {
+                                t.pid.get() == pid as u32 && !matches!(t.state, State::Zombie(_))
+                            })
+                        } else {
+                            false
+                        };
+                        let resource = a[1] as u32;
+                        let limit = match resource {
+                            2 => Some((
+                                gensokyo::mm::user::MAX_HEAP_BYTES as u64,
+                                gensokyo::mm::user::MAX_HEAP_BYTES as u64,
+                            )),
+                            3 => Some((
+                                gensokyo::elf::USER_STACK_BYTES,
+                                gensokyo::elf::USER_STACK_BYTES,
+                            )),
+                            4 | 8 => Some((0, 0)),
+                            6 => Some((MAX_LIVE_PROCESSES as u64, MAX_LIVE_PROCESSES as u64)),
+                            7 => Some((gensokyo::fd::MAX_FDS as u64, gensokyo::fd::MAX_FDS as u64)),
+                            9 => Some((
+                                (gensokyo::mm::user::USER_VA_END
+                                    - gensokyo::mm::user::USER_VA_START)
+                                    as u64,
+                                (gensokyo::mm::user::USER_VA_END
+                                    - gensokyo::mm::user::USER_VA_START)
+                                    as u64,
+                            )),
+                            0 | 1 | 5 | 10..=15 => Some((u64::MAX, u64::MAX)),
+                            _ => None,
+                        };
+                        if !valid_pid {
+                            -3
+                        } else if let Some((cur, max)) = limit {
+                            let space = family.slots[index]
+                                .as_ref()
+                                .expect("rlimit caller")
+                                .space
+                                .as_ref()
+                                .expect("live space");
+                            let new_ptr = a[2];
+                            let old_ptr = a[3];
+                            let mut err = 0i64;
+                            if new_ptr != 0 {
+                                let mut raw = [0u8; 16];
+                                if space.copy_from_user(new_ptr, &mut raw).is_err() {
+                                    err = -14;
+                                } else {
+                                    let new_cur = u64::from_le_bytes(raw[..8].try_into().unwrap());
+                                    let new_max = u64::from_le_bytes(raw[8..].try_into().unwrap());
+                                    if new_cur > new_max {
+                                        err = -22;
+                                    } else if new_cur != cur || new_max != max {
+                                        err = -1;
+                                    }
+                                }
+                            }
+                            if err == 0 && old_ptr != 0 {
+                                let mut out = [0u8; 16];
+                                out[..8].copy_from_slice(&cur.to_le_bytes());
+                                out[8..].copy_from_slice(&max.to_le_bytes());
+                                if space.check_writable(old_ptr, 16).is_err()
+                                    || space.copy_to_user(old_ptr, &out).is_err()
+                                {
+                                    err = -14;
+                                }
+                            }
+                            err
+                        } else {
+                            -22
+                        }
+                    }
                     _ => unreachable!("decoded thread request"),
                 };
                 context.registers[10] = value as usize;
@@ -571,6 +756,25 @@ pub fn run<'pool, 'storage>(
                     .as_mut()
                     .expect("thread continuation")
                     .context = Some(context);
+            }
+            UserEvent::Signal {
+                mut context,
+                request,
+            } => {
+                let task = family.slots[index].as_mut().expect("signal caller");
+                let space = task.space.as_mut().expect("live space");
+                let a = request.args;
+                let value = match request.number {
+                    134 => task
+                        .signals
+                        .rt_sigaction(space, a[0] as u32 as i32, a[1], a[2], a[3]),
+                    135 => task
+                        .signals
+                        .rt_sigprocmask(space, a[0] as u32 as i32, a[1], a[2], a[3]),
+                    _ => unreachable!("decoded signal request"),
+                };
+                context.registers[10] = value as usize;
+                task.context = Some(context);
             }
             UserEvent::Memory {
                 mut context,
@@ -598,9 +802,15 @@ pub fn run<'pool, 'storage>(
             UserEvent::Yielded(context) => {
                 family.slots[index].as_mut().expect("yielding task").context = Some(context);
             }
-            UserEvent::Fork { context, stack } => {
+            UserEvent::Fork {
+                context,
+                stack,
+                flags,
+                parent_tid,
+                child_tid,
+            } => {
                 family.slots[index].as_mut().expect("forking task").context = Some(context);
-                family.fork(index, stack, kernel);
+                family.fork(index, stack, flags, parent_tid, child_tid, kernel);
             }
             UserEvent::Wait {
                 context,
@@ -619,7 +829,10 @@ pub fn run<'pool, 'storage>(
         }
         if matches!(
             event,
-            UserEvent::File { .. } | UserEvent::Thread { .. } | UserEvent::Memory { .. }
+            UserEvent::File { .. }
+                | UserEvent::Thread { .. }
+                | UserEvent::Signal { .. }
+                | UserEvent::Memory { .. }
         ) && family.slots[index]
             .as_ref()
             .is_some_and(|task| matches!(task.state, State::Ready))

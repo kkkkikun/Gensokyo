@@ -294,6 +294,7 @@ fn handle_user_trap(frame: &mut TrapFrame) -> usize {
             | SyscallOutcome::Wait { .. }
             | SyscallOutcome::File(_)
             | SyscallOutcome::Memory(_)
+            | SyscallOutcome::Signal(_)
             | SyscallOutcome::Thread(_)) => {
                 frame.sepc += 4;
                 let context = frame.to_user_context();
@@ -301,15 +302,27 @@ fn handle_user_trap(frame: &mut TrapFrame) -> usize {
                     SyscallOutcome::Thread(request) => {
                         crate::user::UserEvent::Thread { context, request }
                     }
+                    SyscallOutcome::Signal(request) => {
+                        crate::user::UserEvent::Signal { context, request }
+                    }
                     SyscallOutcome::Memory(request) => {
                         crate::user::UserEvent::Memory { context, request }
                     }
                     SyscallOutcome::File(request) => {
                         crate::user::UserEvent::File { context, request }
                     }
-                    SyscallOutcome::Fork { stack } => {
-                        crate::user::UserEvent::Fork { context, stack }
-                    }
+                    SyscallOutcome::Fork {
+                        stack,
+                        flags,
+                        parent_tid,
+                        child_tid,
+                    } => crate::user::UserEvent::Fork {
+                        context,
+                        stack,
+                        flags,
+                        parent_tid,
+                        child_tid,
+                    },
                     SyscallOutcome::Wait {
                         pid,
                         status,

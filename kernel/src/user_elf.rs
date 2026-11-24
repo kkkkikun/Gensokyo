@@ -426,6 +426,20 @@ pub fn run_bytes(
         identity.parent().map_or(0, gensokyo::task::ProcessId::get)
     );
     crate::syscall::reset_audit();
+    let meminfo = gensokyo::fs::procfs::MemInfo {
+        total_kib: (pool.total_frames() as u64).saturating_mul(4),
+        available_kib: (pool.free_frames() as u64).saturating_mul(4),
+    };
+    let mut proc_fs = match filesystem {
+        Some(lower) => match gensokyo::fs::procfs::ReadOnlyProc::new(lower, meminfo) {
+            Ok(proc_fs) => Some(proc_fs),
+            Err(_) => return LoadOutcome::Rejected("proc namespace allocation failed"),
+        },
+        None => None,
+    };
+    let filesystem = proc_fs
+        .as_mut()
+        .map(|proc_fs| proc_fs as &mut dyn crate::file::FileSystem);
     let family = match crate::process::run(
         space,
         identity.pid(),

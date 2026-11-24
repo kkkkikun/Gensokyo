@@ -14,6 +14,11 @@ use gensokyo::fs::ramfs::Kind;
 pub use gensokyo::fs::vfs::{FileSystem, Node};
 use gensokyo::mm::user::UserAddressSpace;
 
+const AT_FDCWD: i32 = -100;
+const AT_SYMLINK_NOFOLLOW: u32 = 0x100;
+const AT_NO_AUTOMOUNT: u32 = 0x800;
+const AT_EMPTY_PATH: u32 = 0x1000;
+
 pub enum Target {
     Input,
     Output,
@@ -246,12 +251,10 @@ impl<'a> Files<'a> {
         })
     }
 
-    fn path(
+    fn read_user_path(
         &self,
-        fs: &mut Option<&mut dyn FileSystem>,
         space: &UserAddressSpace<'_, '_>,
         address: usize,
-        dirfd: i32,
     ) -> Result<Vec<u8>, i64> {
         let mut raw = Vec::new();
         raw.try_reserve_exact(4096).map_err(|_| -12)?;
@@ -261,41 +264,108 @@ impl<'a> Files<'a> {
                 .copy_from_user(address.checked_add(offset).ok_or(-14)?, &mut byte)
                 .map_err(|_| -14)?;
             if byte[0] == 0 {
-                if raw.is_empty() {
-                    return Err(-2);
-                }
-                if raw[0] == b'/' {
-                    return Ok(raw);
-                }
-                let description;
-                let (base, base_node) = if dirfd == -100 {
-                    (&self.cwd[..], self.cwd_node.as_ref())
-                } else {
-                    description = self.table.description(dirfd as usize).map_err(fd_error)?;
-                    match &description.object {
-                        Target::Node { node, path } if node.is_directory() => {
-                            (&path[..], Some(node))
-                        }
-                        _ => return Err(-20),
-                    }
-                };
-                Self::validate_directory(fs, base, base_node)?;
-                let joined_length = base.len() + usize::from(!base.ends_with(b"/")) + raw.len();
-                if joined_length >= 4096 {
-                    return Err(-36);
-                }
-                let mut joined = Vec::new();
-                joined.try_reserve_exact(joined_length).map_err(|_| -12)?;
-                joined.extend_from_slice(base);
-                if !joined.ends_with(b"/") {
-                    joined.push(b'/');
-                }
-                joined.extend_from_slice(&raw);
-                return Ok(joined);
+                return Ok(raw);
             }
             raw.push(byte[0]);
         }
         Err(-36)
+    }
+
+    fn resolve_path(
+        &self,
+        fs: &mut Option<&mut dyn FileSystem>,
+        raw: Vec<u8>,
+        dirfd: i32,
+    ) -> Result<Vec<u8>, i64> {
+        if raw.is_empty() {
+            return Err(-2);
+        }
+        if raw[0] == b'/' {
+            return Ok(raw);
+        }
+        let description;
+        let (base, base_node) = if dirfd == AT_FDCWD {
+            (&self.cwd[..], self.cwd_node.as_ref())
+        } else {
+            description = self.table.description(dirfd as usize).map_err(fd_error)?;
+            match &description.object {
+                Target::Node { node, path } if node.is_directory() => (&path[..], Some(node)),
+                _ => return Err(-20),
+            }
+        };
+        Self::validate_directory(fs, base, base_node)?;
+        let joined_length = base.len() + usize::from(!base.ends_with(b"/")) + raw.len();
+        if joined_length >= 4096 {
+            return Err(-36);
+        }
+        let mut joined = Vec::new();
+        joined.try_reserve_exact(joined_length).map_err(|_| -12)?;
+        joined.extend_from_slice(base);
+        if !joined.ends_with(b"/") {
+            joined.push(b'/');
+        }
+        joined.extend_from_slice(&raw);
+        Ok(joined)
+    }
+
+    fn path(
+        &self,
+        fs: &mut Option<&mut dyn FileSystem>,
+        space: &UserAddressSpace<'_, '_>,
+        address: usize,
+        dirfd: i32,
+    ) -> Result<Vec<u8>, i64> {
+        let raw = self.read_user_path(space, address)?;
+        self.resolve_path(fs, raw, dirfd)
+    }
+
+    fn stat_target(
+        &self,
+        fs: &mut Option<&mut dyn FileSystem>,
+        target: &Target,
+    ) -> Result<(u64, Metadata), i64> {
+        match target {
+            Target::Node { node, .. } => fs
+                .as_deref_mut()
+                .ok_or(-19)?
+                .metadata(node)
+                .map_err(fs_error),
+            // This kernel's console is an anonymous character object,
+            // not a claim to be Linux ttyS0 or a disk inode. Its state
+            // begins at the software boot epoch and owns no data blocks.
+            Target::Input | Target::Output => Ok((
+                0,
+                Metadata {
+                    inode: 1,
+                    mode: 0o020666,
+                    links: 1,
+                    block_size: 4096,
+                    ..Metadata::default()
+                },
+            )),
+            Target::Pipe(pipe) => Ok((
+                0,
+                Metadata {
+                    inode: pipe.inode(),
+                    mode: 0o010600,
+                    links: 1,
+                    block_size: 4096,
+                    ..Metadata::default()
+                },
+            )),
+        }
+    }
+
+    fn write_stat(
+        space: &UserAddressSpace<'_, '_>,
+        address: usize,
+        device: u64,
+        data: &Metadata,
+    ) -> Result<i64, i64> {
+        let out = metadata::stat_bytes(data, device, 0).ok_or(-75)?;
+        space.check_writable(address, out.len()).map_err(|_| -14)?;
+        space.copy_to_user(address, &out).map_err(|_| -14)?;
+        Ok(0)
     }
 
     /// This path-based frontend deliberately rejects detached/replaced cwd or
@@ -726,55 +796,44 @@ impl<'a> Files<'a> {
                 }
                 Ok(0)
             }
+            29 => {
+                let _description = self.table.description(descriptor).map_err(fd_error)?;
+                // No terminal or device-specific ioctls exist for pipes, files, or console.
+                Err(-25)
+            }
             80 => {
                 let description = self.table.description(descriptor).map_err(fd_error)?;
-                let (device, data) = match &description.object {
-                    Target::Node { node, .. } => fs
-                        .as_deref_mut()
-                        .ok_or(-19)?
-                        .metadata(node)
-                        .map_err(fs_error)?,
-                    // This kernel's console is an anonymous character object,
-                    // not a claim to be Linux ttyS0 or a disk inode. Its state
-                    // begins at the software boot epoch and owns no data blocks.
-                    Target::Input | Target::Output => (
-                        0,
-                        Metadata {
-                            inode: 1,
-                            mode: 0o020666,
-                            links: 1,
-                            block_size: 4096,
-                            ..Metadata::default()
-                        },
-                    ),
-                    Target::Pipe(pipe) => (
-                        0,
-                        Metadata {
-                            inode: pipe.inode(),
-                            mode: 0o010600,
-                            links: 1,
-                            block_size: 4096,
-                            ..Metadata::default()
-                        },
-                    ),
-                };
-                let out = metadata::stat_bytes(&data, device, 0).ok_or(-75)?;
-                space.check_writable(a[1], out.len()).map_err(|_| -14)?;
-                space.copy_to_user(a[1], &out).map_err(|_| -14)?;
-                Ok(0)
+                let (device, data) = self.stat_target(fs, &description.object)?;
+                Self::write_stat(space, a[1], device, &data)
             }
             79 => {
-                if a[3] as u32 & !(0x100 | 0x800) != 0 {
+                let flags = a[3] as u32;
+                if flags & !(AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT | AT_EMPTY_PATH) != 0 {
                     return Err(-22);
                 }
-                let path = self.path(fs, space, a[1], a[0] as u32 as i32)?;
-                let filesystem = fs.as_deref_mut().ok_or(-19)?;
-                let node = filesystem.lookup(&path).map_err(fs_error)?;
-                let (device, data) = filesystem.metadata(&node).map_err(fs_error)?;
-                let out = metadata::stat_bytes(&data, device, 0).ok_or(-75)?;
-                space.check_writable(a[2], out.len()).map_err(|_| -14)?;
-                space.copy_to_user(a[2], &out).map_err(|_| -14)?;
-                Ok(0)
+                let raw = self.read_user_path(space, a[1])?;
+                let dirfd = a[0] as u32 as i32;
+                let (device, data) = if raw.is_empty() {
+                    if flags & AT_EMPTY_PATH == 0 {
+                        return Err(-2);
+                    }
+                    if dirfd == AT_FDCWD {
+                        Self::validate_directory(fs, &self.cwd, self.cwd_node.as_ref())?;
+                        let filesystem = fs.as_deref_mut().ok_or(-19)?;
+                        let node = filesystem.lookup(&self.cwd).map_err(fs_error)?;
+                        filesystem.metadata(&node).map_err(fs_error)?
+                    } else {
+                        let description =
+                            self.table.description(dirfd as usize).map_err(fd_error)?;
+                        self.stat_target(fs, &description.object)?
+                    }
+                } else {
+                    let path = self.resolve_path(fs, raw, dirfd)?;
+                    let filesystem = fs.as_deref_mut().ok_or(-19)?;
+                    let node = filesystem.lookup(&path).map_err(fs_error)?;
+                    filesystem.metadata(&node).map_err(fs_error)?
+                };
+                Self::write_stat(space, a[2], device, &data)
             }
             61 => {
                 let mut description = self.table.description(descriptor).map_err(fd_error)?;

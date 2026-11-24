@@ -1,6 +1,6 @@
 # Gensokyo
 
-最新（2026-11-22，未提交）：[pipe与阻塞文件事件](docs/design/pipes.md)已完成真实父子传输、EOF、原子写、NONBLOCK、默认SIGPIPE与超时回收。固定原始发布盘RV两组现各 **25通过、6失败、1用户fault**，原checker接受；254宿主和相关进程/恢复/线程/FD回归通过。首批6个原始LTP ELF已进入U态，但全部在浮点指令启动阶段异常，未出现测试主体结果、无LTP通过数；[快照与完整失败记录](docs/stages/2026-11-22-pipes.md)。LA用户/PCI与exec等仍未完成，无本轮官网分数或Git发布。
+最新（2026-11-22，未提交）：[RISC-V 用户浮点现场](docs/design/fp-context.md)已完成并接入完整 `f0`–`f31` / `fcsr` 初始化、陷入保存/恢复、内核退出清理与 `fork` 继承隔离（内核 S 态保持软浮点 `FS=Off`）。254 项宿主测试、双架构 Clippy、`fp-probe`/`process`/`resume`/`pipe`/`probe-user` 与 46+2 `smoke` 回归全部通过；固定原始发布盘 RV `musl`/`glibc` 两组仍各 **25 通过、6 失败、1 用户 fault**（原 checker 接受）。首批 6 个原始 LTP ELF 已全部越过原 `cause=2` 启动浮点故障，`musl exit01` 输出 `TPASS` 并因 `rt_sigaction=135` `TWARN` 以 `Exited(4)` 退出，`musl getpid01/getppid01` 阻塞于 `/proc/meminfo` `ENOENT`，`glibc` 3 项推进到 `libc.so.6: cannot stat shared object: Invalid argument`；尚无平台级 LTP 通过数，详细记录见 [阶段快照](docs/stages/2026-11-22-fp-context.md) 与 [pipes 前置记录](docs/stages/2026-11-22-pipes.md)。LA 用户/PCI 与 `exec` 等仍未完成，无本轮官网分数或 Git 发布。
 
 最新（2026-11-22，未提交）：默认比赛配置已使用[跨程序增量RAM命名空间](docs/design/root-namespace.md)，原盘保持只读。固定官方原始盘的RV musl/glibc两组各 **24通过、7失败、1用户fault**，匹配原checker，比上一版本各增加5项；源夹具同为24/32。249宿主、默认双Clippy/构建、跨组持有和FD/metadata/VM回归通过，最终namespace堆完整回收。没有新增官网分数，LA用户/LTP仍未运行；[快照与限制](docs/stages/2026-11-22-root-namespace.md)保留全部失败。
 
@@ -16,7 +16,7 @@
 
 用于操作系统比赛与学习的 Rust 内核。默认 make all 生成 RISC-V 与 LoongArch 内核；RV可从固定比赛ext4盘串行运行有限的真实Linux ABI程序，LA目前限内核构建与启动。
 
-当前支持单核启动、内存发现、物理页分配/回收、分页、固定堆和异常诊断。RV支持受限整数用户态、静态ELF/PIE与真实解释器/有限auxv、独立地址空间fork/clone、协作调度、exit/wait、真实身份、uname、有界brk、gettimeofday/nanosleep，及FD/pipe、原盘只读文件、跨程序新增RAM文件与目录、真实stat/目录、私有匿名/文件mmap、munmap/mprotect事务和受信启动熵派生的AT_RANDOM。原始发布盘RV每组25/6/1，源夹具最近一次仍为此前24/7/1快照，LA用户0。尚无浮点用户现场、共享/COW/按需VM、原文件复制写入/磁盘写回、exec、完整共享线程/futex、抢占调度或LA用户态；等待仍占CPU，ext4有界且元数据CRC未校验。LTP主体通过与本轮官网分数未验证，总目标继续。
+当前支持单核启动、内存发现、物理页分配/回收、分页、固定堆和异常诊断。RV 支持用户态完整 `f0`–`f31`/`fcsr` 浮点现场（按 `sstatus.FS` 隔离，S 态保持 `FS=Off`）、静态 ELF/PIE 与真实解释器/有限 `auxv`、独立地址空间 `fork`/`clone`、协作调度、`exit`/`wait`、真实身份、`uname`、有界 `brk`、`gettimeofday`/`nanosleep`，及 FD/pipe、原盘只读文件、跨程序新增 RAM 文件与目录、真实 `stat`/目录、私有匿名/文件 `mmap`、`munmap`/`mprotect` 事务和受信启动熵派生的 `AT_RANDOM`。原始发布盘 RV 每组 25/6/1，源夹具最近一次仍为此前 24/7/1 快照，LA 用户 0。尚无共享/COW/按需 VM、原文件复制写入/磁盘写回、`exec`、完整信号/procfs、完整共享线程/futex、抢占调度或 LA 用户态/FPU；等待仍占 CPU，ext4 有界且元数据 CRC 未校验。LTP 主体通过与本轮官网分数未验证，总目标继续。
 
 **原盘有限子集已经实跑通过**：未改写的pre-20250615盘66个程序（含辅助）有50 exit0/14失败退出/2fault。匹配release tag的原checker两组各19/32通过，通过项同时满足exit0、unknown0、资源平衡；其余12失败/1fault明确保留。未提交平台，不能据此报告得分。见[原盘证据](docs/platform-image-audit.md)与[候选验收](docs/submission-readiness.md)。
 
@@ -69,7 +69,7 @@ make run ARCH=riscv64 GDB=1       # 暂停启动，等待容器内 1234 端口�
 
 `make all` 使用离线且锁定依赖的构建，VirtIO的11包可选依赖源码与许可证在vendor。Cargo配置放在非隐藏目录config，不依赖.cargo。默认启动不挂盘；DISK仅为RV可选只读raw后端，仍不是完整比赛磁盘/网络启动配置。GDB的跨服务器端口转发尚未封装。
 
-内核使用镜像已有的 `nightly-2025-05-20`，目标为 `riscv64imac-unknown-none-elf` 和 `loongarch64-unknown-none-softfloat`，当前保持 FPU 关闭。内核不生成浮点代码；用户程序以后使用硬浮点 ABI 时，需另行实现浮点权限和上下文管理。不同内存大小可通过 `MEMORY=512M make run ARCH=loongarch64` 等方式验证。
+内核自身使用镜像已有的 `nightly-2025-05-20`，目标保持 `riscv64imac-unknown-none-elf` 和 `loongarch64-unknown-none-softfloat`，S 态保持 FPU 关闭（不生成内核浮点代码）；RV64 仅在用户态与汇编 trap/context 边界开启 `sstatus.FS` 并全量保存/恢复 `f0`–`f31` 与 `fcsr`（LA 用户态与 FPU 仍未实现）。不同内存大小可通过 `MEMORY=512M make run ARCH=loongarch64` 等方式验证。
 
 ## 从哪里开始读
 

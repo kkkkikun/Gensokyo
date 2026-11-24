@@ -1,6 +1,8 @@
 # 内核分阶段设计
 
-最新：[pipe与阻塞恢复/完成事件配额](design/pipes.md)、[原盘25/32及LTP早期证据](stages/2026-11-22-pipes.md)。6个LTP ELF已经推进到U态浮点启动异常；下一独立架构阶段需FP寄存器/fcsr初始化、保存恢复、fork与隔离，不能只打开FS位。下面24/32等“最新”仅为对应历史快照。
+最新（2026-11-22，未提交）：[RISC-V 用户浮点现场](design/fp-context.md)、[阶段验收与 LTP 再探针](stages/2026-11-22-fp-context.md)。RV64 已支持完整用户 `f0`–`f31` / `fcsr` 初始化、保存恢复、`fork` 继承与进程/S 态 trap 隔离；6 个 LTP ELF 均已越过 `cause=2` 浮点启动异常（`musl exit01` 输出 `TPASS` 并因未实现 `rt_sigaction=135` 以 `Exited(4)` 退出，`getpid01`/`getppid01` 缺 `/proc/meminfo` `TBROK`，`glibc` 3 项推进到动态链接器 `libc.so.6: cannot stat shared object: Invalid argument` `Exited(127)`），固定原始盘保持 RV 两组各 **25/6/1**。下方历史条目的“最新”均为当时快照。
+
+历史快照：[pipe与阻塞恢复/完成事件配额](design/pipes.md)、[原盘25/32及LTP早期证据](stages/2026-11-22-pipes.md)。彼时 6 个 LTP ELF 止步于 U 态 `FS-off` 浮点启动异常（现已解决）。下面24/32等“最新”仅为对应历史快照。
 
 最新默认配置：[跨程序增量命名空间](design/root-namespace.md)、[原始盘24/32验收](stages/2026-11-22-root-namespace.md)。原盘不改，新增RAM文件跨程序/组保留，目录身份/别名保持；每程序检查页/任务，heap在namespace Drop后完整检查，不伪称每程序heap相等。下方可写/tmp等“当前”表述属于此前阶段。
 

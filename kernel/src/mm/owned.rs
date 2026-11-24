@@ -22,6 +22,9 @@ impl<'storage> FramePool<'storage> {
             allocator: RefCell::new(allocator),
         }
     }
+    pub fn total_frames(&self) -> usize {
+        self.allocator.borrow().total_frames()
+    }
     pub fn free_frames(&self) -> usize {
         self.allocator.borrow().free_frames()
     }
@@ -94,6 +97,7 @@ mod tests {
             .unwrap();
         let mut bitmap = [0; 1];
         let pool = FramePool::new(FrameAllocator::new(regions, &mut bitmap).unwrap());
+        assert_eq!(pool.total_frames(), 16);
         let first = pool.allocate().unwrap();
         let range = pool.allocate_contiguous(4, 4).unwrap();
         assert_eq!(range.address().0 % (4 * FRAME_SIZE), 0);

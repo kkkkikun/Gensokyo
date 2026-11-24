@@ -1,6 +1,15 @@
 # AI 使用记录
 
-2026-11-24 提交整理 4/13（用户已明确授权commit，未授权push）：功能代码取自历史dirty归档 run.e0228781 / SHA256 cc091955d25f0320133559d12c13218ca1d387233e4429394853bf24dc121ce2；提交不倒填历史日期。本次实际验证：make check (254 host tests, default RV/LA Clippy), contest RV/LA Clippy and make all；日志 logs/commit-split/validation/04.log。 AI范围：原功能实际贡献按原AI/来源/阶段文档保留；本次提取、审查、验证与提交说明由Codex完成。下文dirty/未授权/旧HEAD均是功能开发当时的历史记录，不描述本次发布状态。
+2026-11-24 提交整理 5/13（用户已明确授权commit，未授权push）：功能代码取自历史dirty归档 run.88259493 / SHA256 00ce3241a2fe8b07f9d0d12ace2d2f5d1a8ba92fe787d56df812288d4bc4bc15；提交不倒填历史日期。本次实际验证：make check (257 host tests, default RV/LA Clippy), contest RV/LA Clippy and make all；日志 logs/commit-split/validation/05.log。 AI范围：原功能实际贡献按原AI/来源/阶段文档保留；本次提取、审查、验证与提交说明由Codex完成。下文dirty/未授权/旧HEAD均是功能开发当时的历史记录，不描述本次发布状态。
+
+## 2026-11-22：RISC-V 用户浮点现场（Antigravity / Gemini 4 Hydrogen）
+
+- **工具与角色**：本阶段由用户切换至 Antigravity（底层模型报告为 `Gemini 4 Hydrogen`）在共享工作树中接手 `docs/handoff.md` 定义的首要下一阶段。先前 `HEAD`、pipe/VFS/RAMFS/LTP 探针及跨工具交接结构仍归属于对应历史阶段的开发者、MiniMax 与 Codex，不混算为本阶段成果。
+- **AI 实际完成范围**：
+  - 审查 RISC-V `UserContext` / `TrapFrame` / `user.S` / `trap.S` / `UserEvent` 布局与 S 态 `FS=Off` trap 共用风险，自主实现 `f0`–`f31` / `fcsr` / `sstatus.FS` 状态布局、U/S 态入口分流保存与清零、`.Lresume` 与 `riscv64_unwind_to_kernel` FPU 擦除、`fork` 按值继承与跨进程隔离，`TRAP_STACK_SIZE` 增至 `16384` 及对应编译期布局断言与注释。
+  - 编写并验证 RV64 浮点探针（`tests/user/fp-{dirty,state,helpers,fork,clean-after}`、`scripts/fp-probe.sh`、`scripts/check-fp-probe.py`），并将 `fp-check`/`fp-probe` 接入 `scripts/remote.sh` 与 `scripts/remote-native.ps1`；定位并修复 Windows PowerShell 5.1 非 TTY 环境下 `remote-native.ps1` 对 OpenSSH stderr 误报 `NativeCommandError` 的问题（`Invoke-Native` + `-T`/`RequestTTY=no`）。
+  - 执行并核验服务器任务 `run.UALpfQw1`（`fp-check`）、`run.5BoagOGv`（`smoke`）、`run.364395ce`（`ltp-probe`）与 `run.e0228781`（`platform-probe` ＋ 本地 pinned checker 裁决），保留失败尝试 `run.8e0812a9`/`run.abe9eb04` 并在证据基础上补充设计、阶段报告、调试记录与交接文件。
+  - 未执行 `git commit`、`git push` 或历史改写，未触发后台定时任务。
 
 ## 2026-11-22：改为持续跨工具交接
 

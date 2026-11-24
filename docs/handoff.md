@@ -1,6 +1,6 @@
 # 跨工具交接检查点
 
-最后更新：2026-11-22，Codex。用户决定在 Codex 与 Antigravity 之间持续切换，采用共享工作树＋本文件，不做原生会话迁移。当前没有运行中的构建、测试或远程命令；Codex停在本检查点，等待用户指定的下一工具接手。尚未开始浮点现场实现。
+最后更新：2026-11-22，Antigravity（Gemini 4 Hydrogen）。用户决定在 Codex 与 Antigravity 之间持续切换，采用共享工作树＋本文件，不做原生会话迁移。当前没有运行中的构建、测试、定时器或远程命令；RV64 用户浮点现场已实现并通过服务器核心/LTP再探针/原盘对照验证，交由 Codex 接手后续阶段。
 
 ## 接手与交回协议
 
@@ -15,39 +15,55 @@
 
 ### 代码与发布
 
-- 分支main，HEAD：`0b3a76ab3c44ed50772bc764e69a880fef6eaae8`，此前初步候选已发布。当前工作树有大量修改与未跟踪文件，暂存区为空；没有新commit/push。
-- 最新源代码包括RAMFS组件原包/许可与隐藏文件备份、有界RAM后端、统一VFS/增量root、可写文件syscall、pipe/阻塞恢复、LTP小批工具。不要遗漏未跟踪的 `vendor/{axerrno,axfs_ramfs,axfs_vfs,lock_api,scopeguard,spin}`、`config/vendor-hidden` 对应内容、fs模块、pipe、测试脚本与文档。
-- 仓库身份/remote只允许本仓库配置；不要设置global Git身份或远程。原GitLab认证由用户完成，禁止读取/复制/打印凭据。
-- 本轮交接仅更新本文档、索引与AI记录，无功能代码修改；最后完整功能验收见下面快照。根AGENTS.md是项目规范，本文的状态记录不是提交授权，也不能覆盖用户后续新指示。
+- 分支 `main`，HEAD：`0b3a76ab3c44ed50772bc764e69a880fef6eaae8`，此前初步候选已发布。当前工作树有大量修改与未跟踪文件，暂存区为空；无任何新 `commit`/`push`。
+- 工作树包含之前跨阶段的 `vendor/{axerrno,axfs_ramfs,axfs_vfs,lock_api,scopeguard,spin}`、`config/vendor-hidden`、`fs`、pipe 与 LTP 探针工具，以及本阶段 `fp-context` 新增/修改内容：
+  - 内核：`kernel/src/arch/riscv64/{user.rs,user.S,trap.rs,trap.S}`、`kernel/src/{user.rs,process.rs}`
+  - 测试与远程脚本：`tests/user/{fp-dirty.S,fp-state.S,fp-helpers.S,fp-fork.c,fp-clean-after.S}`、`scripts/{fp-probe.sh,check-fp-probe.py,remote.sh,remote-native.ps1}`
+  - 文档：`docs/design/fp-context.md`、`docs/stages/2026-11-22-fp-context.md`，以及同步更新的 `docs/{design.md,design/user-context.md,debug-log.md,ai-usage.md,references.md,documentation.md,roadmap.md,ltp-plan.md,handoff.md}` 与 `README.md`。
+- 仓库身份/remote 只允许本仓库配置；不要设置 global Git 身份或远程。原 GitLab 认证由用户完成，禁止读取/复制/打印凭据。
+- 根 `AGENTS.md` 是项目规范，本文状态记录不是 commit 授权，也不能覆盖用户后续新指示。
+
+### 进行中的进程或远程任务
+
+- **无**。所有构建、本地 regression、服务器任务（`run.UALpfQw1`、`run.5BoagOGv`、`run.364395ce`、`run.e0228781`）均已结束并取回产物与日志，没有挂起的后台进程或定时器。
 
 ### 真实进度
 
-- 默认 `contest`：单hart，RV整数用户态、静态ELF/PIE/真实解释器、私有fork/协作调度/exit/wait、FD/共享偏移、增量RAM新文件跨程序与组持有、stat/getdents、私有mmap/munmap/mprotect、线程登记/有限robust清理、pipe2/read/write/writev阻塞/EOF/NONBLOCK/默认SIGPIPE。
-- 原始固定发布盘RV musl/glibc两个basic组均 **25通过、6失败、1用户fault**，不是官网分数。失败execve/getppid/mount/munmap/times/umount，mmap fault；源夹具最近一次仍是此前24/7/1，本轮没有重跑源夹具，不能称其已25。
-- 最新254项宿主测试、默认/contest双架构Clippy与构建、真实pipe/进程/恢复/线程/FD回归通过；额外配额公平性反例通过。脚本契约WSL27项通过，不能混写为服务器内核测试。
-- 首批LTP：原始发布盘exit01/getpid01/getppid01 × musl/glibc六个未改ELF，经明确记录的子集FS/运行库适配尝试。已由解释器/页预算拒绝推进到U态启动；最终六项均cause2非法指令，未出现测试主体结果，无LTP通过数。
-- LA仅内核/公共模块构建与既有内核回归，没有用户/PCI执行链；known LA NX XFAIL保留。不要把RV或共同库结果算作LA basic。
+- **默认 `contest`（RV64）**：单 hart，除既有整数现场、ELF/PIE/动态解释器、私有 `fork`/`clone`/协作调度/`exit`/`wait`、VFS/RAMFS/FD/`pipe2`/阻塞恢复、私有 `mmap`/`munmap`/`mprotect` 与 `AT_RANDOM` 外，现已完整实现 **RV64 用户浮点现场**（`UserContext` `528B` / `TrapFrame` `560B` / `TRAP_STACK_SIZE` `16384B` / `UserEvent` `<= 608B`）：
+  - `riscv64_enter_user` 与 `riscv64_unwind_to_kernel` 显式擦除硬件 `f0`–`f31`/`fcsr`；`riscv64_resume_user` 恢复完整 64 位 FP 与 `fcsr` 后以 `FS=Clean` 返回。
+  - `riscv64_trap_entry` 按 `sstatus.FS` 分流：U 态进入保存 `f0`–`f31`/`fcsr` 并清 `FS=Off`，保证 Rust S 态严格无浮点权限；S 态 trap（`FS == Off`）跳至 `.Lskip_fp_save` 用 `sd zero` 清零 `TrapFrame` FP 槽位而不执行浮点指令，消除递归 `cause=2`。
+  - `fork()` 按值复制 `parent.context`（含 `f0`–`f31` 与 `fcsr`），子进程与父进程跨调度/pipe 同步/子进程故障完全隔离。
+- **回归与核心验收（全部通过）**：
+  - `run.UALpfQw1`（`bash scripts/remote.sh fp-check`）：`fmt --all --check`、254 项宿主测试、默认与 `contest` 双架构 Clippy（`-D warnings`）、`fp-probe.sh`（故障/超时清零、首进 33 槽全零、跨 `RESUME`/`SP=0 yield`/`File` 99 个非零 slot、`-march=rv64gc -mabi=lp64d` C/汇编双任务 `frm`/`fflags`/`fork` 继承与隔离、`fp-clean-after`）、`process-probe`、`resume-probe`、`pipe-probe`、`probe-user`（含 `trap-nested` `frame-size=560`）与 `make all` 全部通过。
+  - `run.5BoagOGv`（`bash scripts/remote.sh smoke`，同源码归档）：46 项通过、2 项已知 `loongarch64/paging-noexec` XFAIL、`release`+`debug` `user-probe`、`trap-nested` 与 `check-elf.py`（核验 `kernel-rv` 为 soft-float ABI）全部通过。
+  - WSL 本地 Python 回归（`python3 -m unittest discover -s tests/regression -v`）：27 项通过（脚本/日志契约，不充当内核测试）。
+  - 另修正 `scripts/remote-native.ps1` 在非 TTY Windows PowerShell 5.1 下被 OpenSSH stderr 提示误中止的 bug（新增 `Invoke-Native` ＋ `-T`/`RequestTTY=no`；保留原失败 `run.8e0812a9`/`run.abe9eb04`）。
+- **固定原始发布盘 `platform-probe`（`run.e0228781`＋本地 pinned `4b40ee92` checker）**：66 程序观察 `58 exited_zero_unjudged / 6 failed_exit / 2 faulted`，RV `musl`/`glibc` 两组仍各 **25 通过、6 失败、1 用户 fault**（`execve`/`getppid`/`mount`/`munmap`/`times`/`umount` 失败，`mmap` fault），原盘 SHA `95973543...` 前后不变，无回归。
+- **首批 6 项未改写 LTP 再探针（`run.364395ce`，子集 FS/运行库适配＋probe boot-plan，非官网完整环境）**：**6 项全部消除 `cause=2` 启动浮点异常**（`ltp_verdict=not_adjudicated`, `ltp_pass_count=null`，仍不计为平台通过）：
+  - `/musl/ltp/testcases/bin/exit01`：完成 `fork`/`wait`（`children=1 reaped=2`），输出 `exit01 1 TPASS : exit() test PASSED`；因 syscall `135`（`rt_sigaction`）36 次 `ENOSYS` 触发 `tst_sig.c:215 TWARN`，`Exited(4)`。
+  - `/musl/ltp/testcases/bin/{getpid01,getppid01}`：`TBROK: Failed to open FILE '/proc/meminfo' for reading: ENOENT (2)`，`Exited(2)`（`unsupported=2 first=123 last=29`）。
+  - `/glibc/ltp/testcases/bin/{exit01,getpid01,getppid01}`：`context resumptions: 17`、`unsupported=0`，停在动态链接器 `libc.so.6: cannot stat shared object: Invalid argument`，`Exited(127)`。
+- **LA 与其他未实现项**：LA 仍仅有内核/公共模块构建与既有内核回归，没有用户态、FPU 或 PCI 执行链；已知 `loongarch64/paging-noexec` XFAIL 保留。RV 尚无共享/COW/按需 VM、`exec`、信号（`rt_sigaction`）、`/proc/meminfo` 或完整多线程/`futex`。
 
-### 首要下一阶段：完整浮点用户现场
+### 建议下一阶段（Codex 接手方向）
 
-入口先读：`docs/stages/2026-11-22-pipes.md`、`docs/design/pipes.md`、`kernel/src/arch/riscv64/user.rs`、相邻user汇编与trap、`kernel/src/user.rs`、`kernel/src/process.rs`、`kernel/src/user_probe.rs`。
-
-现有UserContext只保存32个整数寄存器/PC，返回固定FS-off；**没有浮点实现进行中**。LTP readelf为double-float ABI，trap记录bc22/aca2/b920解码为c.fsdsp/c.fsd，符合FS-off阻塞。解码只针对trap值，尚未做完整原ELF PC对应反汇编，不将这一点写得更强。
-
-下一工具应先审查状态布局、汇编栈/偏移、trap入口/返回、fork复制与异常清理，再设计f0–f31/fcsr初始化、保存恢复与双进程隔离；不能只打开FS位或给测试名特例。选定有理由的当前工程方案，不声称未经论证的全局最优。增大Context后要核对UserEvent大小断言、汇编偏移、内核栈、克隆和资源回收，LA差异如实记录。先做真实定向FP/fork/隔离与异常探针，相关核心通过后重跑同六项LTP，再按真实harness阻塞推进exec/共享映射/信号/proc等。
-
-本轮通用resident启动预算已从64页改为256页（1MiB，main+interpreter+stack），仍做总量/地址/权限检查；测得LTP load页103–237，另加16页栈。不要重复诊断为旧64页预算，亦不要取消上限。
+1. **优先定位并修复 `glibc` 动态链接器 `libc.so.6: cannot stat shared object: Invalid argument`**：`run.364395ce` 显示 `glibc` 3 项 `unsupported syscalls=0`，说明不是缺失系统调用号，而是已实现的文件路径/符号链接/`fstatat`/`fstat`/`statx` 分支返回了 `EINVAL`。建议先查 `logs/remote/run.364395ce/logs/ltp-probe.vTG3rSnm/serial.log` 与 `kernel/src/file.rs`、`kernel/src/fs/{vfs.rs,ramfs.rs,overlay.rs}`，定位后以定向文件回归＋6 项 `ltp-probe` 验证。
+2. **围绕真实阻塞按收益排序推进系统调用**：
+   - `musl exit01` 仅差 `rt_sigaction`（135）即可清除 `TWARN`；
+   - `musl getpid01/getppid01` 需最小 `/proc/meminfo`（或对应 `tst_memutils` 依赖）；
+   - 原盘 `basic` 尚余 7 项缺口（`execve`/`getppid`/`mount`/`munmap`/`times`/`umount` 与 `mmap` fault），可结合得分与 LTP 通用度评估先后。
+3. **验证纪律**：若修改内核代码，服务器跑核心/smoke（`bash scripts/remote.sh ...`）并用 `scripts/remote-native.ps1 -Task ltp-probe -AssetRun run.adadeec1` / `platform-probe` 对照；始终保持内核 `S` 态 `FS=Off` 与默认/probe 工件隔离，不伪造未执行的通过结论。
 
 ### 关键证据入口
 
-完整源归档SHA、命令、产物与失败矩阵在 `docs/stages/2026-11-22-pipes.md`，先读该文件再看原始日志；下列不是已提交版本。
+完整归档 SHA256、命令、被测产物哈希与 6 项 LTP 对照表见 `docs/stages/2026-11-22-fp-context.md`（以及前置 `docs/stages/2026-11-22-pipes.md`）：
 
-- `run.3d00958e`：最终254门、双Clippy/构建、pipe/process/resume/thread/FD；归档 `c1d1417b81393c512ed2634c4119ca8cd85122941b37f9d68c42f4261b7a124f`。
-- `run.9fc9edde`：额外公平性真实probe，normal children4/reaped5、pipe阻塞3次，另一个程序全阻塞后TimedOut并回收；归档 `9b26679d7fd20860b042a7a325709b0cf38d3d62b103b04be61e60c29d42d407`。
-- `logs/remote/run.07feaadf/logs/platform-probe.wZ1hcR5X/`：原始盘完整66程序；`adjudication-414e638b/summary.json` 为匹配tag原checker的两组25/6/1。原始58个exit0不是58项通过，原盘SHA前后不变。归档 `4418c4ada103766c72b5eb9d6805a02f4f65c9941f54f439291f804b583fc4b6`。
-- `logs/remote/run.28c3c370/logs/ltp-probe.3fHXSESH/`：最新六项LTP的summary/case串口/readelf/ELF与库SHA、实际boot-plan、实际`kernel-rv.probe`；归档 `b44b2b71e27b12b32aacdc2028264918c71202c83f15c7a5b6ae0180c88bc12e`。真实probe内核SHA `938819c067b6f1a25747a4f71482219e59cf21044d068725d0e0d3df93b2a3c0`，不是目录外恢复后的默认内核。
-- 早期构建cfg失败、pipe输出交错被checker拒绝、LTP路径/64页预算拒绝全部保留；不要以最后成功覆盖旧实验。
-- `logs/officer/` 是用户此前官网导出，属于较旧19项候选，缺少平台产物摘要，不能当本轮25项官网成绩。
+- `docs/design/fp-context.md`、`docs/stages/2026-11-22-fp-context.md`：RV64 FP 设计依据与本阶段完整验算表。
+- `logs/remote/run.UALpfQw1/`：归档 `dfe1fe08830a33d36f42ceb8a04cfbd7a68298548122c678782c44ab80a7bbd7`，`fp-check` 全套（含 `logs/fp-probe.UJ5BVFzX/` 与 `logs/probe-trap-nested.log`）。
+- `logs/remote/run.5BoagOGv/`：归档 `dfe1fe08...`，`smoke`（46+2 XFAIL、`release`+`debug` `user-probe`、`trap-nested`、`check-elf.py`）。
+- `logs/remote/run.364395ce/`：归档 `f99f3c407e2e2e412b02b2746fa7328e7d233d681fa65eb3f723f65709f226d2`，`ltp-probe`（`logs/ltp-probe.vTG3rSnm/{summary.json,inputs.sha256,serial.log}`；`kernel-rv.probe` SHA `ce3b50016d6a8df36b115a149dfef5cd388cca2662f660b2f0a422973f76c31c`）。
+- `logs/remote/run.e0228781/`：归档 `cc091955d25f0320133559d12c13218ca1d387233e4429394853bf24dc121ce2`，`platform-probe`＋`logs/platform-probe.z0GJi43w/adjudication-70bc040b/summary.json`（RV 两组各 25/6/1）。
+- 保留失败记录：`logs/remote/run.8e0812a9/` 与 `logs/remote/run.abe9eb04/`（PS5.1 非 TTY stderr 问题，已修复并回归通过）；前置记录 `run.07feaadf`、`run.28c3c370`；`logs/officer/` 为较旧 19 项官网导出。
 
 ### 运行器与服务器约束
 

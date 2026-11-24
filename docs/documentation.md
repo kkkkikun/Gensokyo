@@ -1,10 +1,12 @@
 # 文档资产维护指南
 
-2026-11-24 提交整理 4/13（用户已明确授权commit，未授权push）：功能代码取自历史dirty归档 run.e0228781 / SHA256 cc091955d25f0320133559d12c13218ca1d387233e4429394853bf24dc121ce2；提交不倒填历史日期。本次实际验证：make check (254 host tests, default RV/LA Clippy), contest RV/LA Clippy and make all；日志 logs/commit-split/validation/04.log。 AI范围：原功能实际贡献按原AI/来源/阶段文档保留；本次提取、审查、验证与提交说明由Codex完成。下文dirty/未授权/旧HEAD均是功能开发当时的历史记录，不描述本次发布状态。
+2026-11-24 提交整理 5/13（用户已明确授权commit，未授权push）：功能代码取自历史dirty归档 run.88259493 / SHA256 00ce3241a2fe8b07f9d0d12ace2d2f5d1a8ba92fe787d56df812288d4bc4bc15；提交不倒填历史日期。本次实际验证：make check (257 host tests, default RV/LA Clippy), contest RV/LA Clippy and make all；日志 logs/commit-split/validation/05.log。 AI范围：原功能实际贡献按原AI/来源/阶段文档保留；本次提取、审查、验证与提交说明由Codex完成。下文dirty/未授权/旧HEAD均是功能开发当时的历史记录，不描述本次发布状态。
 
 跨工具协作入口：[实时交接检查点](handoff.md)。用户选择Codex与Antigravity共用工作树、每阶段更新交接，不做原生会话迁移；接手前核对实际diff/未跟踪文件，逐次Git授权与证据规范保持。
 
-最新：[pipe设计](design/pipes.md)、[25/32与小批LTP阶段](stages/2026-11-22-pipes.md)。保留cfg构建失败、原pipe输出交错被checker拒绝、预算/运行库适配和6项FP启动fault；来源、AI、提交拆分草案同步，不把task0或LTP进入U态记成主体通过。
+最新（2026-11-22，未提交）：[fp-context设计](design/fp-context.md)、[RISC-V用户浮点现场阶段](stages/2026-11-22-fp-context.md)。覆盖 `UserContext`/`TrapFrame` 扩展、S 态 `FS=Off` 与 `.Lskip_fp_save` 隔离、RV 浮点/fork/clean-after 探针、`remote-native.ps1` PS5.1 TTY 修复、`run.UALpfQw1`/`run.5BoagOGv`/`run.364395ce`（LTP 全部越过 `cause=2` 并暴露新阻塞层）及 `run.e0228781`（原盘保持 25/6/1）；不把 `musl exit01` 的 `TPASS` 文本记为 LTP 通过（`ltp_pass_count=null`）。
+
+历史索引：[pipe设计](design/pipes.md)、[25/32与小批LTP阶段](stages/2026-11-22-pipes.md)。保留cfg构建失败、原pipe输出交错被checker拒绝、预算/运行库适配和6项FP启动fault；来源、AI、提交拆分草案同步，不把task0或LTP进入U态记成主体通过。
 
 最新：[跨程序命名空间设计](design/root-namespace.md)、[24/32阶段证据与提交草案](stages/2026-11-22-root-namespace.md)。区分24项checker接受、58次exit0与尚无本轮官网成绩；完整失败、原始盘SHA、scope变更和最终heap回收均保留。
 

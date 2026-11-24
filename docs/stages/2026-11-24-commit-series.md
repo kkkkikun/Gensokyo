@@ -2,11 +2,11 @@
 
 用户已授权按commit-plan执行提交，未授权push或平台提交。未改写既有历史，不倒填提交时间；源码工作区已保存，13个逻辑单元沿真实测试归档整理。
 
-当前单元：4/13，`feat(riscv64): preserve user floating-point contexts`。
+当前单元：5/13，`feat(abi): support dynamic libc process bootstrap`。
 
-功能代码取自历史dirty归档 run.e0228781 / SHA256 cc091955d25f0320133559d12c13218ca1d387233e4429394853bf24dc121ce2；提交不倒填历史日期。
+功能代码取自历史dirty归档 run.88259493 / SHA256 00ce3241a2fe8b07f9d0d12ace2d2f5d1a8ba92fe787d56df812288d4bc4bc15；提交不倒填历史日期。
 
-本次实际验证：make check (254 host tests, default RV/LA Clippy), contest RV/LA Clippy and make all；日志 logs/commit-split/validation/04.log。
+本次实际验证：make check (257 host tests, default RV/LA Clippy), contest RV/LA Clippy and make all；日志 logs/commit-split/validation/05.log。
 
 历史服务器运行证据只证明对应dirty归档；本次验证结果单列，不能冒充中间提交的官方评分。仅文档补充后不重复无关内核测试。所有阶段仍保留LA用户/PCI与已知NX XFAIL、剩余basic/LTP限制。
 
@@ -21,9 +21,11 @@
 | 2 | make check (249 host tests, default RV/LA Clippy), contest RV/LA Clippy and make all | 7b9c2d66660a97d465d6caf283c3a0f70d56eb3e9c7327669554474693fdf1e5 |
 | 3 | make check (254 host tests, default RV/LA Clippy), contest RV/LA Clippy and make all | 95293c929655505156fa38f12ff55441a322f48ff7ef4a7b8d951f414d49e68a |
 | 4 | make check (254 host tests, default RV/LA Clippy), contest RV/LA Clippy and make all | 787a00d2f519e05b1a73d1d384395c62766f48a96ba64964e8cc5f92609bdedf |
+| 5 | make check (257 host tests, default RV/LA Clippy), contest RV/LA Clippy and make all | 6a1f35658dbf33c61f9ca7f48fa95c5da3e9c005102160e01de44c2401174382 |
 
 已提交hash（下列为当前单元之前的真实父提交）：
 
 1. `ff7cae40877b` build(fs): vendor RAM filesystem reference components
 2. `fc178dccba2b` feat(fs): add a bounded writable root namespace
 3. `5199ba2f2357` feat(ipc): support pipes and resumable file waits
+4. `eaff7fb16df4` feat(riscv64): preserve user floating-point contexts
