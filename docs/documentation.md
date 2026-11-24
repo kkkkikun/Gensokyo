@@ -1,6 +1,11 @@
 # 文档资产维护指南
 
-2026-11-24 提交整理 9/13（用户已明确授权commit，未授权push）：功能代码取自历史dirty归档 run.d5102f17 / SHA256 ba063d065deb8dc0313549722f46da8527f405b5ca82d039e03e9ec8bd51424d；提交不倒填历史日期。本次实际验证：make check (266 host tests, default RV/LA Clippy), contest RV/LA Clippy and make all；日志 logs/commit-split/validation/09.log。 AI范围：原功能实际贡献按原AI/来源/阶段文档保留；本次提取、审查、验证与提交说明由Codex完成。下文dirty/未授权/旧HEAD均是功能开发当时的历史记录，不描述本次发布状态。
+2026-11-24 提交整理 10/13（用户已明确授权commit，未授权push）：功能代码取自历史dirty归档 run.e0befe20 / SHA256 0e16187a3a6101444e68e92c1f3638483d2a9b803cd3a3b5cdc0bf689abea838；提交不倒填历史日期。本次实际验证：make check (271 host tests, default RV/LA Clippy), contest RV/LA Clippy and make all；日志 logs/commit-split/validation/10.log。 AI范围：原功能实际贡献按原AI/来源/阶段文档保留；本次提取、审查、验证与提交说明由Codex完成。下文dirty/未授权/旧HEAD均是功能开发当时的历史记录，不描述本次发布状态。
+
+2026-11-23新增[getrandom设计](design/getrandom.md)与[阶段记录](stages/2026-11-23-getrandom.md)：ELF接手实证、原getrandom01–05两libc前后对照、无seed等待/预算/SIGKILL和资源回收、有限随机流边界。LTP profile保留NOT_RUN/duplicate/未选项审计，不把exit0/TPASS观察变为官网分数。
+
+
+2026-11-23 ELF 生命周期收口（Antigravity）：以 `run.dbecaa2c` 遥测实证定位 `musl/getpid01` 的 `vm-metadata=1` OOM 源，重构 `user_elf`/`disk_elf` 提前释放主 ELF 与动态解释器缓冲，补齐 `elf-lifetime` 反例；`run.BXyROK3s`/`run.kFbpuZ8A`/`run.Yi3oFlh7`/`run.mrsb8Lju` 通过，同态产物恢复 `run.f3886909` 六项原 LTP 全员 `exited=0` 且主体 `TPASS`（未替代官方裁定），`run.d5102f17` 原始 `basic` 盘离线判定保持两组各 `28/4` 无回退。具体归档与失败留痕见[ELF 生命周期阶段](stages/2026-11-23-elf-lifetime.md)。
 
 本轮收口：run.d6b60f8a最终266host/四Clippy及相关门；run.9c0f06be六原LTP五项TPASS/一项fork ENOMEM，unknown仍保留；run.3bbb216e原盘匹配checker各28/4（非官网），新增getppid。具体归档与产物对应、失败及下一步见[进程组阶段](stages/2026-11-23-job-control.md)。
 

@@ -1,5 +1,5 @@
-//! Per-boot private stream for ELF startup random bytes. Firmware seed is
-//! never logged or exposed directly. No insecure fallback or getrandom API.
+//! Per-boot stream for ELF startup and getrandom. Firmware seed/key are never
+//! logged or exposed. One source shared across forks, without a weak fallback.
 
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -45,11 +45,25 @@ pub fn initialize(seed: Option<Seed>) -> bool {
     true
 }
 #[cfg(any(feature = "user-elf", feature = "disk-elf"))]
+pub struct Stream;
+#[cfg(any(feature = "user-elf", feature = "disk-elf"))]
+impl gensokyo::random_io::Source for Stream {
+    fn fill(&mut self, out: &mut [u8]) -> Result<(), gensokyo::random_io::SourceError> {
+        use gensokyo::random_io::SourceError;
+        let _guard = lock().ok_or(SourceError::Busy)?;
+        // SAFETY: exclusive guard, no reference escapes into a user slice.
+        let state = unsafe { &mut *SOURCE.state.get() };
+        state
+            .as_mut()
+            .ok_or(SourceError::Unseeded)?
+            .fill(out)
+            .map_err(|_| SourceError::Exhausted)
+    }
+}
+#[cfg(any(feature = "user-elf", feature = "disk-elf"))]
 pub fn startup_bytes() -> Option<[u8; 16]> {
-    let _guard = lock()?;
-    // SAFETY: exclusive guard, same contract as initialize.
-    let state = unsafe { &mut *SOURCE.state.get() };
-    let mut bytes = [0u8; 16];
-    state.as_mut()?.fill(&mut bytes).ok()?;
+    use gensokyo::random_io::Source;
+    let mut bytes = [0; 16];
+    Stream.fill(&mut bytes).ok()?;
     Some(bytes)
 }

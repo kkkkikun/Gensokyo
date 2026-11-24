@@ -7,6 +7,9 @@ mkdir -p logs tests-artifacts
 directory=$(mktemp -d logs/ltp-probe.XXXXXXXX)
 runtime=$(mktemp -d tests-artifacts/ltp-runtime.XXXXXXXX)
 chmod 755 "$directory" "$runtime"
+profile=${1:-core}
+python3 scripts/ltp-profile.py "$profile" "$directory/selection.json" >"$directory/programs.txt"
+mapfile -t programs <"$directory/programs.txt"
 asset=${GENSOKYO_PLATFORM_ASSET:-official-rv.img.xz}
 printf '%s  %s\n' 2b59aee4d26681b2d78a8faa615ac216f723a8ea157544e7867bbc8c77aac087 "$asset" | sha256sum -c - >"$directory/asset-check.log"
 original="$PWD/$runtime/original.img"
@@ -21,7 +24,7 @@ for flavor in musl glibc; do
     debugfs -R "ls -l /$flavor/ltp/testcases/bin" "$original" >"$directory/$flavor-cases.log" 2>&1
     # Preserve actual runtime library bytes/symlinks without rebuilding them.
     debugfs -R "rdump /$flavor/lib $tree/$flavor" "$original" >"$directory/$flavor-libraries.log" 2>&1
-    for name in exit01 getpid01 getppid01; do
+    for name in "${programs[@]}"; do
         origin="/$flavor/ltp/testcases/bin/$name"
         destination="$tree$origin"
         debugfs -R "dump -p $origin $destination" "$original" >"$directory/$flavor-$name.dump.log" 2>&1
@@ -57,7 +60,7 @@ cp kernel-rv "$directory/kernel-rv.probe"
 sha256sum kernel-rv "$image" "$directory/boot-plan.probe" "$directory/boot-plan.original" >"$directory/inputs.sha256"
 before=$(sha256sum "$image" | cut -d' ' -f1)
 status=0
-env DISK="$image" INITRD= timeout --foreground --kill-after=2s 60s bash scripts/run.sh riscv64 >"$directory/serial.log" 2>&1 || status=$?
+env DISK="$image" INITRD= timeout --foreground --kill-after=2s 120s bash scripts/run.sh riscv64 >"$directory/serial.log" 2>&1 || status=$?
 after=$(sha256sum "$image" | cut -d' ' -f1)
 python3 scripts/report-ltp-probe.py "$directory" "$status" "$before" "$after"
 restore_plan

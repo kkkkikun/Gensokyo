@@ -1,5 +1,7 @@
 # Gensokyo 比赛内核开发路线（初稿）
 
+2026-11-23 ELF 生命周期阶段后：已在 `shared-vm`、`job-control` 与 `elf-lifetime` 依次打通共享映射、进程组/会话/监督者与 ELF 启动缓冲回收，首批六项原 LTP 全部 `exited=0` 且主体 `TPASS`（未构成正式 LTP 评分），原始 `basic` 盘保持两组各 `28/32`。后续建议按真实新失败驱动推进：扩展更多原始 LTP 测例观察（含 `103` `setitimer`、`227`、`278` `getrandom` 等实际调用栈），或推进 `basic` 剩余四项（`execve`/`mount`/`times`/`umount`）及 LoongArch 64 用户态接入。
+
 11/23接手后：258门与相关回归、原盘两组25/32保持；LTP四项由chown/chmod推进到共享结果区。优先下一阶段以真实MAP_SHARED公共机制解锁框架，先设计页/backing所有权、fork共享与释放/截断边界，再定向验证/重跑同六项。后续pid_max、getrandom、exec、LA链依据真实新阻塞继续，不把小批观测当平台分数。
 
 11/23最新（未提交）：[动态链接与 POSIX 兼容设计](design/abi-compat.md) 已完成并经服务器验收（`run.CLVMSN8o` `abi-check`、`run.UAh9cp91` `persistent-check`、`run.rLFWu9JD` `smoke` 46+2 XFAIL），固定原始发布盘 RV `musl`/`glibc` 两组稳定保持 **25/32**（`run.88259493` + `adjudication-0b059318`）。重跑同批 6 个 LTP ELF（`run.587c3586`，非官网完整环境）全部穿过 `ld.so` 与 `/proc/meminfo` 与 `/tmp`：`musl exit01` 与 **`glibc exit01` 均已 `exited=0`**（打印 `TPASS`，`ltp_pass_count=null` 不计平台分），4 个 `getpid01`/`getppid01` 越过 `/tmp` 与 `clock_gettime(113)`，停在 `tst_tmpdir.c:287: TBROK: chown(/tmp/LTP_...,-1,-38): ENOSYS`（`176=getgid`/`54=fchownat`/`25=fcntl`/`278=getrandom`）。另纠正上一阶段把 syscall `135` 误记为 `rt_sigaction`（实为 `134=rt_sigaction`、`135=rt_sigprocmask`）。接下来优先评估 `getgid`/`fchownat`/`fcntl`/`getrandom` 以推进 `getpid01`/`getppid01`，并对照 `basic` 剩余 7 项缺口与 `loongarch64` 用户态/PCI/FPU 主线，不承诺剩余工期或最终分数。

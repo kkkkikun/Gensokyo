@@ -20,6 +20,11 @@ case "${QEMU_CONTEST_DEVICES:-0}" in
         ;;
     *) echo 'QEMU_CONTEST_DEVICES must be 0 or 1' >&2; exit 2 ;;
 esac
+dtb_args=()
+if [[ -n "${QEMU_DTB:-}" ]]; then
+    [[ -f "$QEMU_DTB" ]] || { echo 'Custom probe DTB missing' >&2; exit 2; }
+    dtb_args=(-dtb "$QEMU_DTB")
+fi
 initrd_args=()
 if [[ -n "${INITRD:-}" ]]; then initrd_args=(-initrd "$INITRD"); fi
 debug_args=()
@@ -64,7 +69,7 @@ if [[ -n "${DISK:-}" ]]; then
 fi
 args=(-machine virt -kernel "$kernel" -m "$memory" -smp "$smp"
       -nographic -no-reboot
-      "${firmware[@]}" "${debug_args[@]}" "${initrd_args[@]}" "${trace_args[@]}"
+      "${firmware[@]}" "${dtb_args[@]}" "${debug_args[@]}" "${initrd_args[@]}" "${trace_args[@]}"
       "${disk_args[@]}" "${network_args[@]}")
 # The command is printed, so that a run can be repeated by hand.
 printf 'QEMU command: %s' "$qemu" >&2

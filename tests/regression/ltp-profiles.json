@@ -1,0 +1,17 @@
+{
+  "schema": 1,
+  "profiles": {
+    "core": [
+      "exit01",
+      "getpid01",
+      "getppid01"
+    ],
+    "random": [
+      "getrandom01",
+      "getrandom02",
+      "getrandom03",
+      "getrandom04",
+      "getrandom05"
+    ]
+  }
+}

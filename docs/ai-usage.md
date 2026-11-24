@@ -1,6 +1,11 @@
 # AI 使用记录
 
-2026-11-24 提交整理 9/13（用户已明确授权commit，未授权push）：功能代码取自历史dirty归档 run.d5102f17 / SHA256 ba063d065deb8dc0313549722f46da8527f405b5ca82d039e03e9ec8bd51424d；提交不倒填历史日期。本次实际验证：make check (266 host tests, default RV/LA Clippy), contest RV/LA Clippy and make all；日志 logs/commit-split/validation/09.log。 AI范围：原功能实际贡献按原AI/来源/阶段文档保留；本次提取、审查、验证与提交说明由Codex完成。下文dirty/未授权/旧HEAD均是功能开发当时的历史记录，不描述本次发布状态。
+2026-11-24 提交整理 10/13（用户已明确授权commit，未授权push）：功能代码取自历史dirty归档 run.e0befe20 / SHA256 0e16187a3a6101444e68e92c1f3638483d2a9b803cd3a3b5cdc0bf689abea838；提交不倒填历史日期。本次实际验证：make check (271 host tests, default RV/LA Clippy), contest RV/LA Clippy and make all；日志 logs/commit-split/validation/10.log。 AI范围：原功能实际贡献按原AI/来源/阶段文档保留；本次提取、审查、验证与提交说明由Codex完成。下文dirty/未授权/旧HEAD均是功能开发当时的历史记录，不描述本次发布状态。
+
+2026-11-23 Codex接回复审Antigravity ELF生命周期：直接核对Owned Vec释放/Program无借用/PreparedImage入口、OOM分型和六run产物SHA及原LTP/失败峰值。保留其贡献与证据，不重写成自己或开发者独立完成。随后独立实现getrandom policy、单源/等待/用户copy、ChaCha耗尽原子性及原LTP profile，编写自有host/RV/no-seed反例与文档；无MiniMax委派。原算法沿既有RFC实现，没有复制Linux/LTP源码入内核；详见[getrandom阶段](stages/2026-11-23-getrandom.md)。
+
+
+2026-11-23（Antigravity / Gemini 4 Hydrogen）接手 Codex 后自主完成：Stage A 精确 `OutOfMemory`/堆峰值/`ForkFailures` 遥测与 `run.dbecaa2c` 根因定性；Stage B `user_elf` / `disk_elf` 所有权转移与分段释放；新增 `elf-lifetime` 大型 ELF 并发 fork 反例并收紧 `check-abi-probe.py` 门槛；完成 `abi-check`、`elf-chain`、`job-check`、`smoke`、六项原 LTP 探针及原始 `basic` 盘离线 checker 判定，全程独立核对二进制 SHA256 与串口日志，不把 AI 工作描述为开发者已独立掌握。保留 Codex 与更早阶段的 AI 使用记录及全部失败快照；仍无 Git 暂存/提交/推送授权，未使用 MiniMax 或旧 AgentHub。详见[ELF 生命周期阶段](stages/2026-11-23-elf-lifetime.md)。
 
 2026-11-23 Codex自主实现与审查进程组、会话、kernel supervisor、PID保留/收养、组wait快照和真实sig0/SIGKILL；补齐真实allocator上界的只读proc pid_max。编写自有用户/宿主反例及运行器门、直接检查服务器原日志；没有MiniMax委派，不把AI工作写成开发者独立掌握。前阶段共享页/FP/信号成果保留，见[本轮阶段](stages/2026-11-23-job-control.md)。无Git发布授权与提交。
 

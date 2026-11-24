@@ -1,5 +1,7 @@
 # 验证与调试记录
 
+2026-11-23 ELF 生命周期阶段（Antigravity）：先接入 `PageError::OutOfMemory`、`Heap::peak_used` 与 `ForkFailures` 遥测，在 `run.dbecaa2c` 实测确认 `musl/getpid01` 的 `fork()` 失败源为 `vm-metadata=1`（失败点 `fail-frames=260408`、`fail-free=19936`、`before-family-free=334448`、`peak-used=2091504`），证伪物理页框或 FD/signal 表耗尽猜测，并定位到主 ELF（`791880 B`）与 `/lib/ld-musl-riscv64.so.1` 缓冲跨 `Family::run` 并存占用 `2 MiB` 堆。重构 `user_elf::run_bytes` 为按值移交所有权与 `prepare_image` 两段释放后，新增 `953896 B` ELF 并发 `36` 子进程反例 `elf_lifetime` 并保持原有 `abi_compat` `tid-fault=1` 断言；最终树完成 `abi-check`（`run.BXyROK3s`）、`elf-chain`（`run.kFbpuZ8A`）、`job-check`（`run.Yi3oFlh7`）、`smoke`（`run.mrsb8Lju`，46+2 XFAIL+2 user-probe+1 nested-trap）、六项原 LTP 全部退出 `0` 且主体 `TPASS`（`run.f3886909`，`musl/getpid01` `peak-used` 降至 `956480`、`before-family-free` 升至 `2062384`，`ltp_verdict=not_adjudicated`），及原始 `basic` 盘回归 `run.d5102f17` 离线判定两组各 `28/4` 无回退。完整失败留痕与哈希见[ELF 生命周期阶段](stages/2026-11-23-elf-lifetime.md)。
+
 2026-11-23进程组阶段：原LTP先越过setpgid后停pid_max ENOENT；接入真实allocator exclusive上界、监督者/组/会话后，最终六项五项主体TPASS/exit0，musl getpid01 worker内fork ENOMEM保留（不是表满EAGAIN）。2MiB堆与跨Family保留主/解释器ELF Vec是待验证假设，未断言根因。266host、四Clippy、组wait快照/SIGKILL/阻塞pipe清理、bootstrap/故障超时门通过；原发布盘原checker两组各28/4，新增getppid，非官网成绩。完整快照/原日志/限制见[本轮记录](stages/2026-11-23-job-control.md)。
 
 

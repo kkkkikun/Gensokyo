@@ -17,10 +17,12 @@ END = "Gensokyo: boot ok\nGensokyo: shutdown\n"
 
 
 class LtpObservationTests(unittest.TestCase):
-    def run_report(self, text):
+    def run_report(self, text, programs=None):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / "serial.log").write_text(text, encoding="utf-8")
+            if programs is not None:
+                (root / "selection.json").write_text(json.dumps({"profile":"test", "programs":programs}), encoding="utf-8")
             result = subprocess.run([sys.executable, str(SCRIPT), directory, "0", "same", "same"], capture_output=True, text=True)
             return result.returncode, json.loads((root / "summary.json").read_text(encoding="utf-8")), (root / "case-00.serial.log").read_text(encoding="utf-8")
 
@@ -38,3 +40,17 @@ class LtpObservationTests(unittest.TestCase):
         self.assertTrue(summary["integrity_problems"])
         self.assertFalse(summary["cases"][0]["balanced_resources"])
         self.assertIn("TPASS", raw)
+
+    def test_random_profile_retains_missing_cases_without_inventing_core_runs(self):
+        text = (ACTIVE + CASE + AUDIT + END).replace("exit01", "getrandom01")
+        status, summary, _ = self.run_report(text, ["getrandom01", "getrandom02"])
+        self.assertEqual(status, 0)
+        self.assertEqual(len(summary["cases"]), 4)
+        self.assertEqual(sum(c["observation"] == "not_run" for c in summary["cases"]), 3)
+        self.assertTrue(all("getrandom" in c["argv"][0] for c in summary["cases"]))
+
+    def test_unselected_and_duplicate_attempts_are_integrity_errors(self):
+        for text in (ACTIVE + CASE + AUDIT + END, ACTIVE + CASE + CASE + AUDIT + END):
+            status, summary, _ = self.run_report(text, ["getrandom01"])
+            self.assertEqual(status, 1)
+            self.assertTrue(summary["integrity_problems"])

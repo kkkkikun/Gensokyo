@@ -11,6 +11,9 @@ directory = Path(sys.argv[1])
 qemu_status = int(sys.argv[2])
 before, after = sys.argv[3:5]
 text = (directory / "serial.log").read_text(encoding="utf-8", errors="replace")
+selection_path = directory / "selection.json"
+selection = json.loads(selection_path.read_text(encoding="utf-8")) if selection_path.exists() else {"profile": "core", "programs": ["exit01", "getpid01", "getppid01"]}
+selected = selection["programs"]
 problems = []
 try:
     namespace_ok = namespace_heap_verified(text)
@@ -37,8 +40,11 @@ for index, start in enumerate(starts):
                  "unsupported_calls": re.findall(r"unsupported syscalls count=(\d+) first=(\d+) last=(\d+)", payload),
                  "balanced_resources": balanced, "heap_scope": "namespace", "serial_log": name, "ltp_verdict": "not_adjudicated"})
 observed = {row["argv"][0] for row in rows}
+expected = {f"/{flavor}/ltp/testcases/bin/{name}" for flavor in ("musl", "glibc") for name in selected}
+if len(observed) != len(rows): problems.append("duplicate ELF attempt")
+if observed - expected: problems.append("unselected ELF attempt")
 for flavor in ("musl", "glibc"):
-    for name in ("exit01", "getpid01", "getppid01"):
+    for name in selected:
         path = f"/{flavor}/ltp/testcases/bin/{name}"
         if path not in observed:
             rows.append({"argv": [path], "cwd": str(Path(path).parent), "observation": "not_run", "reason": "not_discovered; inspect dump/inventory logs", "kernel_result": None, "raw_message_lines": [], "ltp_verdict": "not_adjudicated"})
@@ -46,7 +52,7 @@ if qemu_status or before != after: problems.append("QEMU status/subset image int
 if not starts: problems.append("no actual ELF attempt")
 if any(s in text for s in ("Gensokyo: PANIC:", "Gensokyo: TRAP ")): problems.append("fatal kernel diagnostic")
 if "Gensokyo: boot ok" not in text or "Gensokyo: shutdown" not in text: problems.append("incomplete boot/shutdown")
-summary = {"schema": 1, "scope": "selected original release LTP ELFs on subset filesystem; not platform environment", "cases": rows,
+summary = {"schema": 1, "selection": selection, "scope": "selected original release LTP ELFs on subset filesystem; not platform environment", "cases": rows,
            "runtime_adaptation": (directory / "runtime-adaptation.txt").read_text(encoding="utf-8") if (directory / "runtime-adaptation.txt").exists() else None,
            "qemu_status": qemu_status, "subset_image_sha256_before": before, "subset_image_sha256_after": after,
            "release": "pre-20250615", "release_source_ref": "4b40ee92e8b594fb20e3957ebc2f79ad43aca538",

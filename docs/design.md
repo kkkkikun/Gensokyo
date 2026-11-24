@@ -1,5 +1,10 @@
 # 内核分阶段设计
 
+2026-11-23新增[有界getrandom](design/getrandom.md)：复用trusted boot流，任意长度与AT_RANDOM混读的耗尽原子性，256B短读、真实无seed等待/清理；新增LTP core/random固定profile。实际证据见[阶段记录](stages/2026-11-23-getrandom.md)。
+
+
+2026-11-23（Antigravity）：新增[ELF 生命周期收口与 fork ENOMEM 定位](design/elf-lifetime.md)，接入 `PageError::OutOfMemory`、`Heap::peak_used` 与 `ForkFailures` 遥测实证定位堆元数据瓶颈，并将主 ELF / `PT_INTERP` 解释器原始缓冲改在映射后、进 `Family::run` 前按阶段释放；未调大 `2 MiB` 堆常数。实证与全量对照见[ELF 生命周期阶段](stages/2026-11-23-elf-lifetime.md)。
+
 2026-11-23：新增[进程组/会话与内核监督者](design/job-control.md)，统一PID/PGID/SID保留、收养与组wait、sig0/SIGKILL以及只读真实pid_max。其他信号仍明确拒绝，非完整job control。阶段实证见[本轮记录](stages/2026-11-23-job-control.md)。
 
 

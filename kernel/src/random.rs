@@ -89,10 +89,19 @@ impl ChaCha20 {
             exhausted: false,
         }
     }
-    /// A caller needing atomic output must bound requests to remaining stream
-    /// length; exhaustion can follow a written prefix. Startup requests are
-    /// fixed16B, aligned within64B blocks, so they cannot cross that boundary.
+    /// Fill atomically with respect to counter exhaustion: a refused request
+    /// changes neither the caller's buffer nor stream state. Startup16 and
+    /// arbitrary syscall sizes can share this stream without alignment assumptions.
     pub fn fill(&mut self, out: &mut [u8]) -> Result<(), RandomError> {
+        let future = if self.exhausted {
+            0
+        } else {
+            (u64::from(u32::MAX) - u64::from(self.counter) + 1) * 64
+        };
+        let remaining = future + (64 - self.used) as u64;
+        if out.len() as u64 > remaining {
+            return Err(RandomError::Exhausted);
+        }
         let mut done = 0;
         while done < out.len() {
             if self.used == 64 {
@@ -137,6 +146,23 @@ impl Drop for ChaCha20 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn mixed_sizes_and_exhaustion_never_expose_a_partial_startup_buffer() {
+        let mut rng = ChaCha20::new(Seed::from_bytes([11; 32]));
+        rng.counter = u32::MAX;
+        rng.used = 64;
+        rng.fill(&mut [0; 49]).unwrap();
+        let mut refused = [0xa5; 16];
+        assert_eq!(rng.fill(&mut refused), Err(RandomError::Exhausted));
+        assert_eq!(refused, [0xa5; 16]);
+        assert_eq!(rng.used, 49);
+        let mut tail = [0; 15];
+        rng.fill(&mut tail).unwrap();
+        assert_eq!(rng.used, 64);
+        assert_eq!(rng.fill(&mut [0; 1]), Err(RandomError::Exhausted));
+        assert_eq!(rng.fill(&mut []), Ok(()));
+    }
+
     #[test]
     fn rfc8439_block_vector() {
         let key = core::array::from_fn(|i| {

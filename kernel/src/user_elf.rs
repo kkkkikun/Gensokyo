@@ -418,8 +418,8 @@ fn run_image(
 
     // The program gets a real process identity before it starts, so the system
     // calls it makes answer with the identity of this run. The identity is
-    // created without a parent: no other user program created this one, so the
-    // kernel does not invent a parent for it.
+    // created as a child of the real kernel supervisor that runs/reaps it;
+    // no additional user-mode init program is assumed.
     // The guard is armed only after all fallible image/stack setup. It stays
     // alive until run_user restores the kernel root, and also cancels on an
     // identity-allocation refusal. No user-space borrow is held by the guard.

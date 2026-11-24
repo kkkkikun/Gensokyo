@@ -32,6 +32,7 @@ enum State {
     Ready,
     Waiting(Wait),
     FileWaiting(crate::syscall::FileRequest),
+    RandomWaiting(crate::syscall::ThreadRequest),
     Zombie(i32),
 }
 
@@ -283,6 +284,35 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
             }
         }
         0
+    }
+
+    fn service_random(
+        &mut self,
+        index: usize,
+        request: crate::syscall::ThreadRequest,
+        context: Option<UserContext>,
+    ) {
+        let task = self.slots[index].as_mut().expect("random caller");
+        if let Some(context) = context {
+            task.context = Some(context);
+        }
+        let a = request.args;
+        match gensokyo::random_io::getrandom(
+            task.space.as_mut().expect("random space"),
+            &mut crate::entropy::Stream,
+            a[0],
+            a[1],
+            a[2] as u32,
+        ) {
+            gensokyo::random_io::Read::Complete(value) => {
+                task.context
+                    .as_mut()
+                    .expect("random continuation")
+                    .registers[10] = value as usize;
+                task.state = State::Ready;
+            }
+            gensokyo::random_io::Read::Wait => task.state = State::RandomWaiting(request),
+        }
     }
 
     fn reap_orphans(&mut self) {
@@ -652,6 +682,17 @@ pub fn run<'pool, 'storage>(
                 family.service_file(index, &open_files, &mut filesystem, request, None);
             }
         }
+        // An unseeded ordinary read waits with only an owned continuation,
+        // never a source/user borrow. Existing family budget/SIGKILL can stop it.
+        for index in 0..family.slots.len() {
+            let request = family.slots[index].as_ref().and_then(|t| match t.state {
+                State::RandomWaiting(r) => Some(r),
+                _ => None,
+            });
+            if let Some(request) = request {
+                family.service_random(index, request, None);
+            }
+        }
         if family.slots.iter().all(Option::is_none) {
             break;
         }
@@ -744,6 +785,9 @@ pub fn run<'pool, 'storage>(
                 if !matches!(caller.state, State::Zombie(_)) {
                     caller.context = Some(context);
                 }
+            }
+            UserEvent::Thread { context, request } if request.number == 278 => {
+                family.service_random(index, request, Some(context));
             }
             UserEvent::Thread {
                 mut context,

@@ -1,5 +1,8 @@
 # 受信启动熵与 AT_RANDOM
 
+2026-11-23扩展见[getrandom](getrandom.md)：startup与syscall同流，原“无getrandom接口/16B永远对齐”的边界已更新；fill现在先检查总剩余容量。没有新增弱熵fallback或复制进程随机状态。原启动阶段实证保留。
+
+
 2026-11-20。匿名mmap让真实解释器越过初始TLS分配后，原盘66项在PC0x2001330a/stval1发生用户load fault；未知96/99不能直接当根因。直接反汇编原始137216B解释器，故障指令从a5+1读取字节，前面从其全局状态取a5；结合GLIBC2.35的Linux dl-osinfo.h可见stack/pointer guard无条件读取dl_random的16字节。旧实现故意不提供AT_RANDOM，实际不满足此Linux解释器ABI，须补真实数据来源，不能删解释器或用固定/时间戳填充绕过。
 
 ## 平台输入与私有派生

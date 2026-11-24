@@ -1,5 +1,10 @@
 # LTP 早期接入与定向修复
 
+2026-11-23新增tests/regression/ltp-profiles.json（core三项/random五项），scripts/ltp-profile.py先校验固定有界选择并记录manifest SHA；native -Task ltp-random复用原资产。report按selection.json列出实际/缺失，旧记录仍默认core，重复/未选ELF为integrity error；原ELF/库未改。随机profile的04先被NOFILE EPERM挡住，应实现真实可继承软限制和FD分配约束后再验，不空返成功。参见[当前阶段](stages/2026-11-23-getrandom.md)。
+
+
+2026-11-23 ELF 生命周期收口（Antigravity）：在完成 `shared-vm` 与 `job-control` 后，先以 `run.dbecaa2c` 证实 `musl/getpid01` 的 `fork ENOMEM` 源自 `vm-metadata=1`（主/解释器 ELF 缓冲滞留 `2 MiB` 堆），修复 `user_elf`/`disk_elf` 生命周期并在 `run.f3886909` 验证同六项原始 LTP 全部 `exited=0` 且主体输出 `TPASS`（`musl/getpid01` 峰值由 `2091504` 降至 `956480`、`children=101 reaped=102`，`unsupported=[3, 103, 227]` / glibc `[4, 278, 227]`；仍保持 `ltp_verdict=not_adjudicated`、`ltp_pass_count=null`、`platform_score_confirmed=false`，不外推全量 LTP 通过）。详情见[ELF 生命周期阶段](stages/2026-11-23-elf-lifetime.md)。
+
 2026-11-23当前：FP/ABI由Antigravity推进后，Codex复审并修blocked SIGPIPE，接入实际getuid/gid、chown/chmod、基础fcntl。同六项最终run.54275bc0：两exit01仍TPASS/exit0，四getpid/getppid已越过临时目录所有权/权限，停在框架4096B、fd3、MAP_SHARED结果区EOPNOTSUPP。下一机制为真正共享页/backing/fork/回收，不用私有副本假成功；getrandom278回退仍保留。详见ownership-fd阶段，未宣称正式LTP得分。
 
 2026-11-23进展（最新 `run.587c3586`，完成 `AT_EMPTY_PATH`/只读 `/proc/meminfo`/`SignalState`/`sched_getaffinity`/`ioctl`/`clock_gettime`/`prlimit64`/`writable-root` `/tmp` 与 `_Fork` `clone` TID 标志后重跑）：同批 6 个原始发布盘 LTP ELF（仍在记录在案的子集 FS/运行库适配与 probe boot-plan 下运行，非官网完整环境，不计作平台 LTP 通过：`ltp_verdict=not_adjudicated`, `ltp_pass_count=null`）：
