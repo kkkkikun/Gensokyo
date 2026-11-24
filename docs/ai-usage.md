@@ -1,5 +1,7 @@
 # AI 使用记录
 
+2026-11-24 提交整理 1/13（用户已明确授权commit，未授权push）：可选依赖导入层，功能集保持父提交；依赖/来源取自保存的工作区快照。本次实际验证：make check (234 host tests, default RV/LA Clippy), contest RV/LA Clippy and make all, optional ramfs-probe dependency checks on both targets；日志 logs/commit-split/validation/01.log。 AI范围：原功能实际贡献按原AI/来源/阶段文档保留；本次提取、审查、验证与提交说明由Codex完成。下文dirty/未授权/旧HEAD均是功能开发当时的历史记录，不描述本次发布状态。
+
 ## 2026-11-22：授权后的逻辑提交与首次发布
 
 用户授权将已验收候选按逻辑拆分commit/push并试测，指定身份和remote仅本仓库设置。Codex整理离线闭包、内核集成、测试交付三组；不伪造逐阶段历史或将最终组合测试当中间commit测试。提交前核对文件、Git索引实际字节与vendor校验，保留AI/来源/失败；原有MiniMax参与的分页/堆不写成Codex或开发者独立原创。官网实际SMP未知，截图占位命令只作输入，等待平台实际日志；不据此宣称多核支持。

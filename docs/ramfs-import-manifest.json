@@ -1,0 +1,86 @@
+[
+  {
+    "name": "axfs_ramfs",
+    "version": "0.1.2",
+    "archive_sha256": "9f50c26614485d837a3fc09a92f24a226caddc25a30df7e6aaf4bd19b304c399",
+    "license": "GPL-3.0-or-later OR Apache-2.0 OR MulanPSL-2.0",
+    "repository": "https://github.com/arceos-org/axfs_crates",
+    "file_count": 9,
+    "vcs": {
+      "git": {
+        "sha1": "2841e2dd7ef131cc98d465863f7b3badeb72907e"
+      },
+      "path_in_vcs": "axfs_ramfs"
+    }
+  },
+  {
+    "name": "axfs_vfs",
+    "version": "0.1.2",
+    "archive_sha256": "dcba2006898d7879d456a9c34b9c9460cb536f5bf69d1d5d7d0e0f19f073368d",
+    "license": "GPL-3.0-or-later OR Apache-2.0 OR MulanPSL-2.0",
+    "repository": "https://github.com/arceos-org/axfs_crates",
+    "file_count": 9,
+    "vcs": {
+      "git": {
+        "sha1": "2841e2dd7ef131cc98d465863f7b3badeb72907e"
+      },
+      "path_in_vcs": "axfs_vfs"
+    }
+  },
+  {
+    "name": "axerrno",
+    "version": "0.1.0",
+    "archive_sha256": "66ccd41dd4ef364e2385901a5c2a3adea974a41eccb2529c1f24e4c8bc93d834",
+    "license": "GPL-3.0-or-later OR Apache-2.0 OR MulanPSL-2.0",
+    "repository": "https://github.com/arceos-org/axerrno",
+    "file_count": 9,
+    "vcs": {
+      "git": {
+        "sha1": "fc9676b267e9dddd89d65720403e24d420928cc9"
+      },
+      "path_in_vcs": ""
+    }
+  },
+  {
+    "name": "spin",
+    "version": "0.9.8",
+    "archive_sha256": "6980e8d7511241f8acf4aebddbb1ff938df5eebe98691418c4468d0b72a96a67",
+    "license": "MIT",
+    "repository": "https://github.com/mvdnes/spin-rs.git",
+    "file_count": 23,
+    "vcs": {
+      "git": {
+        "sha1": "502c9dca17c99762184095c9d64c0aedd1db97ff"
+      },
+      "path_in_vcs": ""
+    }
+  },
+  {
+    "name": "lock_api",
+    "version": "0.4.14",
+    "archive_sha256": "224399e74b87b5f3557511d98dff8b14089b3dadafcab6bb93eab67d3aace965",
+    "license": "MIT OR Apache-2.0",
+    "repository": "https://github.com/Amanieu/parking_lot",
+    "file_count": 10,
+    "vcs": {
+      "git": {
+        "sha1": "d7828fff7b5d6327ae608e82db45f888b344449a"
+      },
+      "path_in_vcs": "lock_api"
+    }
+  },
+  {
+    "name": "scopeguard",
+    "version": "1.2.0",
+    "archive_sha256": "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49",
+    "license": "MIT OR Apache-2.0",
+    "repository": "https://github.com/bluss/scopeguard",
+    "file_count": 11,
+    "vcs": {
+      "git": {
+        "sha1": "bb988222848d39b0b9037b29da3a3a1eb05ebf4b"
+      },
+      "path_in_vcs": ""
+    }
+  }
+]

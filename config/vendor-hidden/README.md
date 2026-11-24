@@ -4,8 +4,8 @@ The submission service may filter every hidden path component. Each crate's
 original `vendor/<crate>/cargo-checksum.json` still lists such inputs; Cargo
 must verify the complete list, not a manifest with entries removed.
 
-These text files preserve the exact original bytes of 22 registered hidden
-inputs from the eleven vendored packages. A backup is stored at
+These files preserve the exact original bytes of 35 registered hidden
+inputs from 17 vendored packages (including the optional RAMFS component). A backup is stored at
 `config/vendor-hidden/<crate>/<SHA256>`; its original path and expected hash
 are in that crate's unmodified checksum manifest. `scripts/prepare-vendor.py`
 restores missing files and `.cargo-checksum.json`, rejecting conflicts,

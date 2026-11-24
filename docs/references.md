@@ -1,5 +1,7 @@
 # 参考来源
 
+2026-11-24 提交整理 1/13（用户已明确授权commit，未授权push）：可选依赖导入层，功能集保持父提交；依赖/来源取自保存的工作区快照。本次实际验证：make check (234 host tests, default RV/LA Clippy), contest RV/LA Clippy and make all, optional ramfs-probe dependency checks on both targets；日志 logs/commit-split/validation/01.log。 AI范围：原功能实际贡献按原AI/来源/阶段文档保留；本次提取、审查、验证与提交说明由Codex完成。下文dirty/未授权/旧HEAD均是功能开发当时的历史记录，不描述本次发布状态。
+
 ## 2026-11-22：线程登记 ABI
 
 核对Linux v6.12原始源码：[futex/core.c](https://github.com/torvalds/linux/blob/v6.12/kernel/futex/core.c)（robust/owner-death/pending/2048上限，SHA256 cf4b088c8b18e5d3cc9d33d52cd38326f5ff7ca1d23a979c6a0e3b5261b8e40e）；[futex/syscalls.c](https://github.com/torvalds/linux/blob/v6.12/kernel/futex/syscalls.c)（登记/查询/长度先写，e06a96ec7d945a2afbbc2d71af0c39ca27a84030f9d1377b4f33aec3af2c36b9）；[fork.c](https://github.com/torvalds/linux/blob/v6.12/kernel/fork.c)（set_tid_address和mm_release仅mm_users>1存零，90342b5b1d7708052564b95a8855a19b3925fe0d1c3f018b472dc66045328433）。下载原文在忽略logs目录；独立Rust实现核对行为，未复制C代码，未支持共享futex或PI同步。
