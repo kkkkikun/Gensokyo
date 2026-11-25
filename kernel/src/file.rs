@@ -76,6 +76,35 @@ pub(crate) fn fs_error(error: FsError) -> i64 {
     }
 }
 
+const FAST_IOV: usize = 8;
+
+/// Bounded snapshot of user `iovec` descriptors taken at the inactive-root
+/// boundary before scatter copyout so output writes aliasing the table cannot
+/// corrupt later vector entries. Common small calls avoid heap allocation.
+enum IovSnapshot {
+    Inline {
+        len: usize,
+        items: [(usize, usize); FAST_IOV],
+    },
+    Heap(Vec<(usize, usize)>),
+}
+
+impl IovSnapshot {
+    fn empty() -> Self {
+        Self::Inline {
+            len: 0,
+            items: [(0, 0); FAST_IOV],
+        }
+    }
+
+    fn as_slice(&self) -> &[(usize, usize)] {
+        match self {
+            Self::Inline { len, items } => &items[..*len],
+            Self::Heap(vectors) => vectors.as_slice(),
+        }
+    }
+}
+
 impl<'a> Files<'a> {
     /// Memory requests arrive only after the family restored kernel roots,
     /// invalidated old user translations and ended active-space borrows.
@@ -532,7 +561,7 @@ impl<'a> Files<'a> {
     ) -> Option<FileOutcome> {
         use gensokyo::pipe::{Error, CAPACITY, PIPE_BUF};
         let a = request.args;
-        if !matches!(request.number, 63 | 64 | 66) {
+        if !matches!(request.number, 63..=66) {
             return None;
         }
         let description = self.table.description(a[0] as u32 as i32 as usize).ok()?;
@@ -564,6 +593,59 @@ impl<'a> Files<'a> {
                 pipe.discard(count)
                     .expect("inactive-root read cannot race pipe");
                 return Ok(count);
+            }
+            if request.number == 65 {
+                if !pipe.is_reader() {
+                    return Err(-9);
+                }
+                // Validate iovec table/count/total before blocking on an empty
+                // pipe so blocking retries allocate nothing on the kernel heap.
+                let total = Self::validate_iovecs(space, a[1], a[2])?;
+                if total == 0 {
+                    return Ok(0);
+                }
+                let mut buffer = [0; CAPACITY];
+                let available = pipe.peek(&mut buffer[..total.min(CAPACITY)]).map_err(|e| {
+                    if e == Error::WouldBlock {
+                        -11
+                    } else {
+                        -9
+                    }
+                })?;
+                if available == 0 {
+                    return Ok(0);
+                }
+                let (vectors, _) = Self::snapshot_iovecs(space, a[1], a[2])?;
+                let mut copied = 0;
+                for &(address, length) in vectors.as_slice() {
+                    let want = length.min(available - copied);
+                    if want == 0 {
+                        if length == 0 {
+                            continue;
+                        }
+                        break;
+                    }
+                    // Preflight each vector; a first-vector fault discards 0
+                    // bytes so pipe contents stay intact, whereas a later fault
+                    // consumes only the prefix already copied to user memory.
+                    if space.check_writable(address, want).is_err()
+                        || space
+                            .copy_to_user(address, &buffer[copied..copied + want])
+                            .is_err()
+                    {
+                        if copied == 0 {
+                            return Err(-14);
+                        }
+                        break;
+                    }
+                    copied += want;
+                    if copied == available {
+                        break;
+                    }
+                }
+                pipe.discard(copied)
+                    .expect("inactive-root readv cannot race pipe");
+                return Ok(copied);
             }
             if pipe.is_reader() {
                 return Err(-9);
@@ -646,6 +728,301 @@ impl<'a> Files<'a> {
         })
     }
 
+    /// Explicit-position IO never changes the shared open description offset:
+    /// no temporary seek/restore and no new descriptor. The caller is on the
+    /// inactive kernel root, sole hart, and releases FD pool borrows before
+    /// another handle operation. Backend callbacks never reenter the FD table.
+    fn positioned_io(
+        &mut self,
+        fs: &mut Option<&mut dyn FileSystem>,
+        space: &UserAddressSpace<'_, '_>,
+        request: crate::syscall::FileRequest,
+    ) -> Result<i64, i64> {
+        let a = request.args;
+        // Linux ksys_pread64/pwrite64 check negative pos before fd lookup.
+        let offset = a[3] as i64;
+        if offset < 0 {
+            return Err(-22);
+        }
+        let write = request.number == 68;
+        let node = {
+            let d = self
+                .table
+                .description(a[0] as u32 as i32 as usize)
+                .map_err(fd_error)?;
+            match &d.object {
+                Target::Node { node, .. } => {
+                    if (write && d.status_flags & 3 == 0) || (!write && d.status_flags & 3 == 1) {
+                        return Err(-9);
+                    }
+                    node.clone()
+                }
+                _ => return Err(-29), // Linux checks positioned capability before access mode on streams.
+            }
+        };
+        if node.is_directory() {
+            return Err(-21);
+        }
+        // Validate the requested range before the bounded transfer/EOF path,
+        // matching Linux rw_verify_area's signed offset overflow refusal.
+        if a[2] > isize::MAX as usize
+            || (offset as u64)
+                .checked_add(a[2] as u64)
+                .is_none_or(|end| end > i64::MAX as u64)
+        {
+            return Err(-22);
+        }
+        if write {
+            return self.write_file(fs, space, request, Some(offset as u64));
+        }
+        let filesystem = fs.as_deref_mut().ok_or(-19)?;
+        let size = filesystem.metadata(&node).map_err(fs_error)?.1.size;
+        let want = a[2]
+            .min(4096)
+            .min(size.saturating_sub(offset as u64) as usize);
+        if want == 0 {
+            return Ok(0);
+        }
+        space.check_writable(a[1], want).map_err(|_| -14)?;
+        let mut bytes = [0; 4096];
+        let got = filesystem
+            .read_at(&node, offset as u64, &mut bytes[..want])
+            .map_err(fs_error)?;
+        if got > want {
+            return Err(-5);
+        }
+        space.copy_to_user(a[1], &bytes[..got]).map_err(|_| -14)?;
+        Ok(got as i64)
+    }
+
+    fn for_each_iov(
+        space: &UserAddressSpace<'_, '_>,
+        table: usize,
+        count: usize,
+        mut on_entry: impl FnMut(usize, usize) -> Result<(), i64>,
+    ) -> Result<usize, i64> {
+        if count > 1024 {
+            return Err(-22);
+        }
+        if count == 0 {
+            return Ok(0);
+        }
+        space.check_readable(table, count * 16).map_err(|_| -14)?;
+        let mut total = 0usize;
+        for index in 0..count {
+            let mut record = [0; 16];
+            space
+                .copy_from_user(table + index * 16, &mut record)
+                .map_err(|_| -14)?;
+            let address = u64::from_le_bytes(record[..8].try_into().unwrap()) as usize;
+            let length = usize::try_from(u64::from_le_bytes(record[8..].try_into().unwrap()))
+                .map_err(|_| -22)?;
+            total = total
+                .checked_add(length)
+                .filter(|&n| n <= isize::MAX as usize)
+                .ok_or(-22)?;
+            on_entry(address, length)?;
+        }
+        Ok(total)
+    }
+
+    fn validate_iovecs(
+        space: &UserAddressSpace<'_, '_>,
+        table: usize,
+        count: usize,
+    ) -> Result<usize, i64> {
+        Self::for_each_iov(space, table, count, |_, _| Ok(()))
+    }
+
+    fn snapshot_iovecs(
+        space: &UserAddressSpace<'_, '_>,
+        table: usize,
+        count: usize,
+    ) -> Result<(IovSnapshot, usize), i64> {
+        if count > 1024 {
+            return Err(-22);
+        }
+        if count == 0 {
+            return Ok((IovSnapshot::empty(), 0));
+        }
+        if count <= FAST_IOV {
+            let mut items = [(0, 0); FAST_IOV];
+            let mut next = 0;
+            let total = Self::for_each_iov(space, table, count, |address, length| {
+                items[next] = (address, length);
+                next += 1;
+                Ok(())
+            })?;
+            Ok((IovSnapshot::Inline { len: next, items }, total))
+        } else {
+            // Check table readability before allocating so EFAULT keeps priority.
+            space.check_readable(table, count * 16).map_err(|_| -14)?;
+            let mut vectors = Vec::new();
+            vectors.try_reserve_exact(count).map_err(|_| -12)?;
+            let total = Self::for_each_iov(space, table, count, |address, length| {
+                vectors.push((address, length));
+                Ok(())
+            })?;
+            Ok((IovSnapshot::Heap(vectors), total))
+        }
+    }
+
+    fn read_node_vectors(
+        fs: &mut Option<&mut dyn FileSystem>,
+        space: &UserAddressSpace<'_, '_>,
+        node: &Node,
+        start_offset: u64,
+        vectors: &[(usize, usize)],
+    ) -> Result<usize, i64> {
+        let filesystem = fs.as_deref_mut().ok_or(-19)?;
+        let size = filesystem.metadata(node).map_err(fs_error)?.1.size;
+        let mut position = start_offset;
+        let mut copied = 0usize;
+        let mut bytes = [0; 4096];
+        for &(address, length) in vectors {
+            let want = length
+                .min(4096 - copied)
+                .min(size.saturating_sub(position) as usize);
+            if want == 0 {
+                if length == 0 {
+                    continue;
+                }
+                break;
+            }
+            let result = (|| {
+                // Preflight one whole bounded vector before any copyout. Later
+                // faults return the prior complete prefix cleanly.
+                space.check_writable(address, want).map_err(|_| -14)?;
+                let got = filesystem
+                    .read_at(node, position, &mut bytes[..want])
+                    .map_err(fs_error)?;
+                if got > want {
+                    return Err(-5);
+                }
+                space
+                    .copy_to_user(address, &bytes[..got])
+                    .map_err(|_| -14)?;
+                Ok(got)
+            })();
+            match result {
+                Ok(got) => {
+                    copied += got;
+                    position += got as u64;
+                    if got < length || copied == 4096 {
+                        break;
+                    }
+                }
+                Err(error) => return if copied == 0 { Err(error) } else { Ok(copied) },
+            }
+        }
+        Ok(copied)
+    }
+
+    /// Scatter read on regular/virtual nodes sharing the open description's
+    /// `f_pos`. Consumed prefix advances the cursor even on a later fault;
+    /// first-vector faults and zero-length reads leave the cursor untouched.
+    fn read_vector_file(
+        &mut self,
+        fs: &mut Option<&mut dyn FileSystem>,
+        space: &UserAddressSpace<'_, '_>,
+        request: crate::syscall::FileRequest,
+    ) -> Result<i64, i64> {
+        let a = request.args;
+        let descriptor = a[0] as u32 as i32 as usize;
+        let (node, start_offset) = {
+            let description = self.table.description(descriptor).map_err(fd_error)?;
+            if description.status_flags & 3 == 1 {
+                return Err(-9);
+            }
+            match &description.object {
+                Target::Pipe(_) => unreachable!("pipe IO is intercepted before file dispatch"),
+                Target::Input => return Err(-95),
+                Target::Output => return Err(-9),
+                Target::Node { node, .. } => (node.clone(), description.offset),
+            }
+        };
+        if node.is_directory() {
+            return Err(-21);
+        }
+        let (vectors, total) = Self::snapshot_iovecs(space, a[1], a[2])?;
+        if total == 0 {
+            return Ok(0);
+        }
+        let copied = Self::read_node_vectors(fs, space, &node, start_offset, vectors.as_slice())?;
+        if copied != 0 {
+            self.table
+                .description(descriptor)
+                .expect("live readv descriptor")
+                .offset = start_offset + copied as u64;
+        }
+        Ok(copied as i64)
+    }
+
+    /// RV64 preadv/pwritev use a full-width pos_l (a3); pos_h (a4) has no
+    /// remaining bits at 64-bit word size. See Linux v6.12 fs/read_write.c
+    /// pos_from_hilo/do_preadv/do_pwritev for ABI/error ordering (no code copied).
+    /// Snapshot read iovecs: destinations may alias the table. Writes only
+    /// validate it, since no output can mutate the frozen table before reuse.
+    /// All allocations/borrows die before U resumes; no new FD or shared cursor.
+    fn positioned_vector_io(
+        &mut self,
+        fs: &mut Option<&mut dyn FileSystem>,
+        space: &UserAddressSpace<'_, '_>,
+        request: crate::syscall::FileRequest,
+    ) -> Result<i64, i64> {
+        let a = request.args;
+        let offset = a[3] as i64;
+        if offset < 0 {
+            return Err(-22);
+        }
+        let write = request.number == 70;
+        let node = {
+            let d = self
+                .table
+                .description(a[0] as u32 as i32 as usize)
+                .map_err(fd_error)?;
+            match &d.object {
+                Target::Node { node, .. } => {
+                    if (write && d.status_flags & 3 == 0) || (!write && d.status_flags & 3 == 1) {
+                        return Err(-9);
+                    }
+                    node.clone()
+                }
+                _ => return Err(-29),
+            }
+        };
+        if node.is_directory() {
+            return Err(-21);
+        }
+        if write {
+            let total = Self::validate_iovecs(space, a[1], a[2])?;
+            if total == 0 {
+                return Ok(0);
+            }
+            if (offset as u64)
+                .checked_add(total as u64)
+                .is_none_or(|end| end > i64::MAX as u64)
+            {
+                return Err(-22);
+            }
+            // Write cannot mutate user memory/table while U is frozen. Reuse
+            // the existing bounded writev path, including append and prefix errors.
+            return self.write_file(fs, space, request, Some(offset as u64));
+        }
+        let (vectors, total) = Self::snapshot_iovecs(space, a[1], a[2])?;
+        if total == 0 {
+            return Ok(0);
+        }
+        if (offset as u64)
+            .checked_add(total as u64)
+            .is_none_or(|end| end > i64::MAX as u64)
+        {
+            return Err(-22);
+        }
+        Self::read_node_vectors(fs, space, &node, offset as u64, vectors.as_slice())
+            .map(|n| n as i64)
+    }
+
     /// User buffers are copied into bounded kernel storage before each write.
     /// The iovec table cannot change: U is inactive, no shared mm or other hart
     /// runs, and the backend never writes user memory. Validate every descriptor
@@ -656,9 +1033,10 @@ impl<'a> Files<'a> {
         fs: &mut Option<&mut dyn FileSystem>,
         space: &UserAddressSpace<'_, '_>,
         request: crate::syscall::FileRequest,
+        explicit_offset: Option<u64>,
     ) -> Result<i64, i64> {
         let a = request.args;
-        let vector = request.number == 66;
+        let vector = matches!(request.number, 66 | 70);
         let count = if vector { a[2] } else { 1 };
         if vector && count > 1024 {
             return Err(-22);
@@ -667,20 +1045,7 @@ impl<'a> Files<'a> {
             return Ok(0);
         }
         if vector {
-            space.check_readable(a[1], count * 16).map_err(|_| -14)?;
-            let mut total = 0usize;
-            for index in 0..count {
-                let mut record = [0; 16];
-                space
-                    .copy_from_user(a[1] + index * 16, &mut record)
-                    .map_err(|_| -14)?;
-                let length = u64::from_le_bytes(record[8..].try_into().unwrap());
-                let length = usize::try_from(length).map_err(|_| -22)?;
-                total = total
-                    .checked_add(length)
-                    .filter(|&n| n <= isize::MAX as usize)
-                    .ok_or(-22)?;
-            }
+            Self::validate_iovecs(space, a[1], a[2])?;
         } else if a[2] > isize::MAX as usize {
             return Err(-22);
         }
@@ -699,8 +1064,10 @@ impl<'a> Files<'a> {
         let mut position = if description.status_flags & 0x400 != 0 {
             filesystem.metadata(&node).map_err(fs_error)?.1.size
         } else {
-            description.offset
+            explicit_offset.unwrap_or(description.offset)
         };
+        // Linux pwrite with O_APPEND appends despite its explicit offset,
+        // but still leaves f_pos unchanged (documented Linux/POSIX difference).
         let mut written = 0;
         for index in 0..count {
             if written == 4096 {
@@ -743,7 +1110,7 @@ impl<'a> Files<'a> {
             match result {
                 Ok(got) => {
                     written += got;
-                    if got != 0 {
+                    if got != 0 && explicit_offset.is_none() {
                         description.offset = position;
                     }
                     if got < length {
@@ -773,6 +1140,9 @@ impl<'a> Files<'a> {
         let a = request.args;
         let descriptor = a[0] as u32 as i32 as usize;
         match request.number {
+            65 => self.read_vector_file(fs, space, request),
+            67 | 68 => self.positioned_io(fs, space, request),
+            69 | 70 => self.positioned_vector_io(fs, space, request),
             52 | 53 => {
                 let (node, mode) = if request.number == 52 {
                     let description = self.table.description(descriptor).map_err(fd_error)?;
@@ -1255,7 +1625,7 @@ impl<'a> Files<'a> {
                             return Err(-9);
                         }
                         drop(description);
-                        self.write_file(fs, space, request)
+                        self.write_file(fs, space, request, None)
                     }
                     Target::Output => {
                         drop(description);

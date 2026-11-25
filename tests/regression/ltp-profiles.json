@@ -15,6 +15,22 @@
     ],
     "nofile": [
       "getrandom04"
+    ],
+    "positioned": [
+      "pread01",
+      "pread02",
+      "pwrite01",
+      "pwrite02"
+    ],
+    "positioned-vector": [
+      "preadv01",
+      "preadv02",
+      "pwritev01",
+      "pwritev02"
+    ],
+    "readv": [
+      "readv01",
+      "readv02"
     ]
   }
 }

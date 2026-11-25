@@ -34,6 +34,7 @@ pub fn report_audit() {
 
 /// `write(2)`.
 pub const SYS_WRITE: usize = 64;
+pub const SYS_READV: usize = 65;
 pub const SYS_WRITEV: usize = 66;
 /// `getpid(2)`.
 pub const SYS_GETPID: usize = 172;
@@ -207,10 +208,12 @@ pub fn dispatch(request: &SyscallRequest, user: &mut UserAddressSpace<'_, '_>) -
             args: request.args,
         }),
         17 | 23 | 24 | 25 | 29 | 34 | 35 | 46 | 48 | 49 | 52 | 53 | 54 | 55 | 56 | 57 | 59 | 61
-        | 62 | 63 | 79 | 80 | 166 | SYS_WRITE | SYS_WRITEV => SyscallOutcome::File(FileRequest {
-            number: request.number,
-            args: request.args,
-        }),
+        | 62 | 63 | 67 | 68 | 69 | 70 | 79 | 80 | 166 | SYS_WRITE | SYS_READV | SYS_WRITEV => {
+            SyscallOutcome::File(FileRequest {
+                number: request.number,
+                args: request.args,
+            })
+        }
         174 | 175 => SyscallOutcome::Return(
             gensokyo::task::current::identity()
                 .map_or(ERRNO_ESRCH, |_| i64::from(gensokyo::task::ROOT_UID)),

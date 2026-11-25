@@ -181,6 +181,26 @@ mod tests {
         assert_eq!(write.write(b"", true), Ok(0));
     }
     #[test]
+    fn partial_discard_after_peek_preserves_remaining_bytes_across_wrap() {
+        let (read, write) = pair().unwrap();
+        assert_eq!(write.write(&[b'x'; CAPACITY - 4], true), Ok(CAPACITY - 4));
+        let mut scratch = [0; CAPACITY];
+        assert_eq!(read.peek(&mut scratch[..CAPACITY - 4]), Ok(CAPACITY - 4));
+        read.discard(CAPACITY - 4).unwrap();
+        assert_eq!(write.write(b"ABCDEF", true), Ok(6));
+        let mut out = [0; 6];
+        assert_eq!(read.peek(&mut out), Ok(6));
+        assert_eq!(&out, b"ABCDEF");
+        // Simulate a later vector fault after committing a 2-byte prefix.
+        read.discard(2).unwrap();
+        let mut rest = [0; 6];
+        assert_eq!(read.peek(&mut rest), Ok(4));
+        assert_eq!(&rest[..4], b"CDEF");
+        read.discard(4).unwrap();
+        drop(write);
+        assert_eq!(read.peek(&mut rest), Ok(0));
+    }
+    #[test]
     fn endpoints_have_one_identity_and_enforce_direction() {
         let (read, write) = pair().unwrap();
         assert_eq!(read.inode(), write.inode());

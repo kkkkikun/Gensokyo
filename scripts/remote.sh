@@ -17,6 +17,13 @@ image=docker.educg.net/cg/os-contest@sha256:8d501be54f4d8391d53037ef4d0dba746311
     echo 'Remote root must be a simple relative path without dot components' >&2; exit 2;
 }
 case "${1:-smoke}" in
+    readv-check) task='make check && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target riscv64imac-unknown-none-elf --features contest -- -D warnings && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target loongarch64-unknown-none-softfloat --features contest -- -D warnings && bash scripts/readv-probe.sh && bash scripts/pipe-probe.sh && bash scripts/positioned-vector-probe.sh && bash scripts/fd-probe.sh && make all' ;;
+    ltp-readv) task='bash scripts/ltp-probe.sh readv' ;;
+    positioned-vector-check) task='make check && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target riscv64imac-unknown-none-elf --features contest -- -D warnings && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target loongarch64-unknown-none-softfloat --features contest -- -D warnings && bash scripts/positioned-vector-probe.sh && bash scripts/positioned-probe.sh && bash scripts/writable-probe.sh && make all' ;;
+    positioned-probe) task='bash scripts/positioned-probe.sh && make all' ;;
+    positioned-check) task='make check && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target riscv64imac-unknown-none-elf --features contest -- -D warnings && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target loongarch64-unknown-none-softfloat --features contest -- -D warnings && bash scripts/positioned-probe.sh && bash scripts/writable-probe.sh && bash scripts/shared-probe.sh && bash scripts/fd-probe.sh && bash scripts/pipe-probe.sh && make all' ;;
+    ltp-positioned-vector) task='bash scripts/ltp-probe.sh positioned-vector' ;;
+    ltp-positioned) task='bash scripts/ltp-probe.sh positioned' ;;
     ltp-nofile) task='bash scripts/ltp-probe.sh nofile' ;;
     times-probe) task='bash scripts/times-probe.sh && make all' ;;
     times-check) task='make check && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target riscv64imac-unknown-none-elf --features contest -- -D warnings && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target loongarch64-unknown-none-softfloat --features contest -- -D warnings && bash scripts/times-probe.sh && bash scripts/exec-probe.sh && bash scripts/job-probe.sh && bash scripts/abi-probe.sh && bash scripts/fp-probe.sh && make all' ;;
@@ -103,7 +110,7 @@ case "${1:-smoke}" in
     # Build the official basic programs and run them from the initrd with the
     # upstream checkers, without the other gates.
     official-exec) task='make all && bash scripts/official-basic.sh && bash scripts/official-run.sh' ;;
-    # The same, with the three programs of this stage, followed by the user
+    # The same, with the three programs of this stage, followed by the use
     # mode probes.
     official-three) task='make all && bash scripts/official-basic.sh write getpid uname && bash scripts/official-run.sh write getpid uname && bash scripts/probe-user.sh' ;;
     # The four programs of the earlier stage, with the user mode probes.
