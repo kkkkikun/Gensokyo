@@ -17,9 +17,11 @@ use virtio_drivers::device::blk::SECTOR_SIZE;
 
 use gensokyo::boot::BootInfo;
 use gensokyo::fs::ext4_ro::{BlockRead, FsError, BLOCK_SIZE, SECTORS_PER_BLOCK};
+#[cfg(target_arch = "riscv64")]
 use gensokyo::mm::paging::PageError;
 
 use crate::arch::block::{BlockDevice, BlockError};
+#[cfg(target_arch = "riscv64")]
 use crate::arch::virtio;
 use crate::paging::KernelPaging;
 
@@ -27,21 +29,24 @@ use crate::paging::KernelPaging;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DeviceFailure {
     /// The window of a slot could not be mapped.
+    #[cfg(target_arch = "riscv64")]
     MappingFailed {
         /// The address of the slot.
         address: usize,
     },
     /// A slot answered with a magic value that is not the magic value of the
     /// transport.
+    #[cfg(target_arch = "riscv64")]
     UnexpectedMagic {
         /// The address of the slot.
         address: usize,
         /// The value that the slot answered with.
         magic: u32,
     },
-    /// More than one slot holds a block device.
+    /// More than one slot or function holds a block device.
     MoreThanOneBlock,
     /// A slot holds a device of a transport that this kernel does not drive.
+    #[cfg(target_arch = "riscv64")]
     UnsupportedTransport {
         /// The address of the slot.
         address: usize,
@@ -53,7 +58,7 @@ pub enum DeviceFailure {
         /// The reason of the failure.
         error: BlockError,
     },
-    /// There is no block device behind a slot of the platform.
+    /// There is no block device on the platform.
     NoDevice,
     /// The format of the file system could not be read.
     Format(FsError),
@@ -62,20 +67,23 @@ pub enum DeviceFailure {
 impl fmt::Display for DeviceFailure {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            #[cfg(target_arch = "riscv64")]
             Self::MappingFailed { address } => {
                 write!(
                     formatter,
                     "the window of the slot at {address:#x} could not be mapped"
                 )
             }
+            #[cfg(target_arch = "riscv64")]
             Self::UnexpectedMagic { address, magic } => write!(
                 formatter,
                 "the slot at {address:#x} answered with the magic value {magic:#x}"
             ),
             Self::MoreThanOneBlock => write!(
                 formatter,
-                "more than one slot of the platform holds a block device"
+                "more than one block device was found on the platform"
             ),
+            #[cfg(target_arch = "riscv64")]
             Self::UnsupportedTransport { address, version } => write!(
                 formatter,
                 "the slot at {address:#x} holds a device of the transport version {version}"
@@ -84,7 +92,7 @@ impl fmt::Display for DeviceFailure {
                 write!(formatter, "the device could not be taken over: {error:?}")
             }
             Self::NoDevice => {
-                write!(formatter, "no block device behind a slot of the platform")
+                write!(formatter, "no block device found on the platform")
             }
             Self::Format(error) => write!(formatter, "the format could not be read: {error}"),
         }
@@ -129,6 +137,7 @@ impl BlockRead for SectorDevice {
 }
 
 /// Find the block device behind a slot of the platform.
+#[cfg(target_arch = "riscv64")]
 pub fn find_device(
     kernel: &mut KernelPaging<'_, '_>,
     info: &BootInfo,
@@ -172,4 +181,35 @@ pub fn find_device(
         address = Some(candidate.address);
     }
     address.ok_or(DeviceFailure::NoDevice)
+}
+
+/// Discover and claim the platform block device via MMIO slots (`riscv64`) or
+/// PCIe ECAM modern virtio-blk (`loongarch64`).
+pub fn open_block_device(
+    kernel: &mut KernelPaging<'_, '_>,
+    info: &BootInfo,
+    label: &str,
+) -> Result<BlockDevice, DeviceFailure> {
+    #[cfg(target_arch = "riscv64")]
+    {
+        let address = find_device(kernel, info)?;
+        crate::println!("Gensokyo: {label}: the block device is at {address:#x}");
+        // SAFETY: `find_device` mapped the candidate as a device window and
+        // confirmed the legacy VirtIO block identity.
+        unsafe { BlockDevice::open(address) }.map_err(|error| DeviceFailure::OpenFailed { error })
+    }
+    #[cfg(target_arch = "loongarch64")]
+    {
+        let device = BlockDevice::open(kernel, info).map_err(|error| match error {
+            BlockError::NoDevice => DeviceFailure::NoDevice,
+            BlockError::MoreThanOneBlock => DeviceFailure::MoreThanOneBlock,
+            other => DeviceFailure::OpenFailed { error: other },
+        })?;
+        let (bus, dev, func) = device.bdf();
+        let (bar, pa, size) = device.primary_bar();
+        crate::println!(
+            "Gensokyo: {label}: the block device is at pci {bus:02x}:{dev:02x}.{func} (bar{bar}={pa:#x} size={size:#x})"
+        );
+        Ok(device)
+    }
 }

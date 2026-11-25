@@ -3,33 +3,63 @@ use core::{
     mem::{offset_of, size_of},
 };
 
+use crate::syscall::{SyscallOutcome, SyscallRequest};
+use crate::user::{UserEnd, UserFault};
+
 #[repr(C, align(16))]
 struct TrapFrame {
     registers: [usize; 32],
+    fregisters: [u64; 32],
     era: usize,
     estat: usize,
     badv: usize,
     prmd: usize,
     crmd: usize,
     ecfg: usize,
+    fcsr: usize,
 }
 
 const _: () = assert!(offset_of!(TrapFrame, registers) == 0);
+const _: () = assert!(offset_of!(TrapFrame, fregisters) == 32 * 8);
+const _: () = assert!(size_of::<TrapFrame>().is_multiple_of(16));
+
+impl TrapFrame {
+    /// Snapshot the interrupted user GPRs, scalar FP state, and continuation PC.
+    const fn to_user_context(&self) -> super::user::UserContext {
+        super::user::UserContext {
+            registers: self.registers,
+            fregisters: self.fregisters,
+            pc: self.era,
+            fcsr: self.fcsr,
+        }
+    }
+}
+
+/// Resume the interrupted user context after a trap.
+const RESUME: usize = 0;
+/// End the user slice and unwind to the saved kernel continuation point.
+const TERMINATE: usize = 1;
 
 global_asm!(
     include_str!("trap.S"),
     frame_size = const size_of::<TrapFrame>(),
+    fregisters = const offset_of!(TrapFrame, fregisters),
     era = const offset_of!(TrapFrame, era),
     estat = const offset_of!(TrapFrame, estat),
     badv = const offset_of!(TrapFrame, badv),
     prmd = const offset_of!(TrapFrame, prmd),
     crmd = const offset_of!(TrapFrame, crmd),
     ecfg = const offset_of!(TrapFrame, ecfg),
+    fcsr = const offset_of!(TrapFrame, fcsr),
+    euen_fpe = const super::user::CSR_EUEN_FPE,
+    trap_stack_size = const super::user::TRAP_STACK_SIZE,
+    kernel_r21 = const super::user::CONTEXT_R21_OFFSET,
+    kernel_tp = const super::user::CONTEXT_TP_OFFSET,
 );
 
 unsafe extern "C" {
     fn loongarch64_trap_entry();
-    #[cfg(feature = "trap-illegal")]
+    #[cfg(any(feature = "trap-illegal", feature = "trap-nested"))]
     fn loongarch64_probe_illegal() -> !;
     #[cfg(feature = "trap-breakpoint")]
     fn loongarch64_probe_breakpoint() -> !;
@@ -39,19 +69,20 @@ pub fn initialize() {
     let entry = loongarch64_trap_entry as *const () as usize;
     assert_eq!(entry & 63, 0, "EENTRY must be aligned");
     // SAFETY: EENTRY points to the integer-register save stub. Zero ECFG selects
-    // VS=0 (one entry) and masks local interrupts. CRMD.IE remains disabled.
-    // csrwr overwrites its source register with the old CSR, hence inout.
+    // VS=0 (one entry) and masks local interrupts; zero SAVE0 establishes the
+    // PLV0 trap-stack invariant. CRMD.IE remains disabled.
     unsafe {
         asm!(
             "csrwr {entry}, 0xc",
             "csrwr $zero, 0x4",
+            "csrwr $zero, 0x30",
             entry = inout(reg) entry => _,
             options(nostack),
         );
     }
 }
 
-#[cfg(feature = "trap-illegal")]
+#[cfg(any(feature = "trap-illegal", feature = "trap-nested"))]
 pub fn trigger_illegal() -> ! {
     // SAFETY: a deliberate kernel exception after installing the fatal handler.
     unsafe { loongarch64_probe_illegal() }
@@ -63,8 +94,254 @@ pub fn trigger_breakpoint() -> ! {
     unsafe { loongarch64_probe_breakpoint() }
 }
 
+#[cfg(feature = "trap-nested")]
+static NESTED_PROBE_ARMED: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(true);
+
+#[cfg(feature = "trap-nested")]
+static OUTER_TRAP_FRAME: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(feature = "trap-nested")]
+const NESTED_PROBE_TARGET: usize = 0xdead_0000;
+
+/// Report a PLV0 trap frame and deliberately fault once while live to verify
+/// nested supervisor frames never overlap the outer frame.
+#[cfg(feature = "trap-nested")]
+fn nested_probe(frame: &TrapFrame) {
+    let address = frame as *const TrapFrame as usize;
+    let size = core::mem::size_of::<TrapFrame>();
+    let outer = OUTER_TRAP_FRAME.load(core::sync::atomic::Ordering::Relaxed);
+    // `$t0` is `$r12` on LoongArch64; verify outer frame slot 12 remained intact.
+    let outer_t0 = if outer == 0 {
+        0
+    } else {
+        // SAFETY: the outer frame sits live on the kernel stack until fatal exit.
+        unsafe { core::ptr::read_volatile((outer + 12 * size_of::<usize>()) as *const usize) }
+    };
+    crate::println!(
+        "Gensokyo: nested trap probe frame={:#x} frame-size={} interrupted-sp={:#x} outer-frame={:#x} outer-t0={:#x}",
+        address,
+        size,
+        frame.registers[3],
+        outer,
+        outer_t0
+    );
+    if NESTED_PROBE_ARMED.swap(false, core::sync::atomic::Ordering::Relaxed) {
+        OUTER_TRAP_FRAME.store(address, core::sync::atomic::Ordering::Relaxed);
+        crate::println!(
+            "Gensokyo: nested trap probe target={:#x}",
+            NESTED_PROBE_TARGET
+        );
+        // SAFETY: unmapped virtual address triggers an intentional PIL inside PLV0.
+        unsafe { core::ptr::read_volatile(NESTED_PROBE_TARGET as *const u64) };
+    }
+}
+
+/// Snapshot of the most recent PLV3 user trap for `invalid-sp` verification.
+#[cfg(feature = "user-probe")]
+#[derive(Clone, Copy)]
+pub struct UserTrapRecord {
+    pub frame: usize,
+    pub stack_low: usize,
+    pub stack_high: usize,
+    pub interrupted_sp: usize,
+}
+
+#[cfg(feature = "user-probe")]
+static USER_TRAP_FRAME: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+#[cfg(feature = "user-probe")]
+static USER_TRAP_STACK_LOW: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(0);
+#[cfg(feature = "user-probe")]
+static USER_TRAP_STACK_HIGH: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(0);
+#[cfg(feature = "user-probe")]
+static USER_TRAP_SP: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(usize::MAX);
+
+#[cfg(feature = "user-probe")]
+pub fn last_user_trap() -> Option<UserTrapRecord> {
+    let frame = USER_TRAP_FRAME.load(core::sync::atomic::Ordering::Relaxed);
+    if frame == 0 {
+        return None;
+    }
+    Some(UserTrapRecord {
+        frame,
+        stack_low: USER_TRAP_STACK_LOW.load(core::sync::atomic::Ordering::Relaxed),
+        stack_high: USER_TRAP_STACK_HIGH.load(core::sync::atomic::Ordering::Relaxed),
+        interrupted_sp: USER_TRAP_SP.load(core::sync::atomic::Ordering::Relaxed),
+    })
+}
+
+fn handle_user_trap(frame: &mut TrapFrame) -> usize {
+    let code = (frame.estat >> 16) & 0x3f;
+    #[cfg(feature = "disk-suite")]
+    if code == 0 && (frame.estat & (1 << 11)) != 0 {
+        let stack = core::ptr::addr_of!(super::user::LOONGARCH64_TRAP_STACK) as *const u8 as usize;
+        let address = frame as *const TrapFrame as usize;
+        assert!(
+            address >= stack
+                && address + size_of::<TrapFrame>() <= stack + super::user::TRAP_STACK_SIZE
+        );
+        crate::println!(
+            "Gensokyo: watchdog trap stack: frame={:#x} size={} low={:#x} high={:#x} interrupted-sp={:#x}",
+            address,
+            size_of::<TrapFrame>(),
+            stack,
+            stack + super::user::TRAP_STACK_SIZE,
+            frame.registers[3]
+        );
+        return match super::watchdog::timer_interrupt() {
+            Some(outcome) => {
+                crate::user::record_outcome(outcome);
+                TERMINATE
+            }
+            None => RESUME,
+        };
+    }
+    #[cfg(feature = "user-probe")]
+    {
+        let stack = core::ptr::addr_of!(super::user::LOONGARCH64_TRAP_STACK) as *const u8 as usize;
+        let frame_address = frame as *const TrapFrame as usize;
+        crate::println!(
+            "Gensokyo: user trap frame={:#x} trap-stack={:#x}..{:#x} interrupted-sp={:#x} cause={}",
+            frame_address,
+            stack,
+            stack + super::user::TRAP_STACK_SIZE,
+            frame.registers[3],
+            code
+        );
+        USER_TRAP_FRAME.store(frame_address, core::sync::atomic::Ordering::Relaxed);
+        USER_TRAP_STACK_LOW.store(stack, core::sync::atomic::Ordering::Relaxed);
+        USER_TRAP_STACK_HIGH.store(
+            stack + super::user::TRAP_STACK_SIZE,
+            core::sync::atomic::Ordering::Relaxed,
+        );
+        USER_TRAP_SP.store(frame.registers[3], core::sync::atomic::Ordering::Relaxed);
+    }
+    // LoongArch Ecode=11 (SYS): $r11 ($a7) = syscall number, $r4..$r9 ($a0..$a5) = args.
+    if code == 11 {
+        #[cfg(feature = "disk-suite")]
+        if let Some(outcome) = super::watchdog::expired() {
+            crate::user::record_outcome(outcome);
+            return TERMINATE;
+        }
+        let request = SyscallRequest {
+            number: frame.registers[11],
+            args: [
+                frame.registers[4],
+                frame.registers[5],
+                frame.registers[6],
+                frame.registers[7],
+                frame.registers[8],
+                frame.registers[9],
+            ],
+        };
+        // SAFETY: one CPU runs PLV0 with interrupts disabled; the runner owns
+        // and keeps `ACTIVE_USER_SPACE` alive for this slice.
+        let Some(outcome) = (unsafe { crate::user::dispatch_user_syscall(&request) }) else {
+            crate::println!("Gensokyo: user system call without a user address space");
+            crate::arch::shutdown(true);
+        };
+        // Polling syscalls can hit the budget while CRMD.IE stays 0; unwind
+        // only after dispatch released its exclusive borrow of user space.
+        #[cfg(feature = "disk-suite")]
+        if let Some(outcome) = super::watchdog::expired() {
+            crate::println!("Gensokyo: watchdog syscall boundary: {:?}", outcome);
+            crate::user::record_outcome(outcome);
+            return TERMINATE;
+        }
+        return match outcome {
+            SyscallOutcome::Return(value) => {
+                frame.registers[4] = value as usize;
+                frame.era += 4;
+                RESUME
+            }
+            SyscallOutcome::Exit(code) => {
+                crate::user::record_outcome(UserEnd::Exited(code));
+                TERMINATE
+            }
+            SyscallOutcome::Yield => {
+                frame.registers[4] = 0;
+                frame.era += 4;
+                crate::user::record_yield(frame.to_user_context());
+                TERMINATE
+            }
+            request @ (SyscallOutcome::Fork { .. }
+            | SyscallOutcome::Wait { .. }
+            | SyscallOutcome::File(_)
+            | SyscallOutcome::Memory(_)
+            | SyscallOutcome::Process(_)
+            | SyscallOutcome::Signal(_)
+            | SyscallOutcome::Thread(_)) => {
+                frame.era += 4;
+                let context = frame.to_user_context();
+                let event = match request {
+                    SyscallOutcome::Process(request) => {
+                        crate::user::UserEvent::Process { context, request }
+                    }
+                    SyscallOutcome::Thread(request) => {
+                        crate::user::UserEvent::Thread { context, request }
+                    }
+                    SyscallOutcome::Signal(request) => {
+                        crate::user::UserEvent::Signal { context, request }
+                    }
+                    SyscallOutcome::Memory(request) => {
+                        crate::user::UserEvent::Memory { context, request }
+                    }
+                    SyscallOutcome::File(request) => {
+                        crate::user::UserEvent::File { context, request }
+                    }
+                    SyscallOutcome::Fork {
+                        stack,
+                        flags,
+                        parent_tid,
+                        child_tid,
+                    } => crate::user::UserEvent::Fork {
+                        context,
+                        stack,
+                        flags,
+                        parent_tid,
+                        child_tid,
+                    },
+                    SyscallOutcome::Wait {
+                        pid,
+                        status,
+                        nohang,
+                    } => crate::user::UserEvent::Wait {
+                        context,
+                        pid,
+                        status,
+                        nohang,
+                    },
+                    _ => unreachable!(),
+                };
+                crate::user::record_process_event(event);
+                TERMINATE
+            }
+        };
+    }
+    let fault = UserFault {
+        cause: code,
+        fault_address: frame.badv,
+        program_counter: frame.era,
+    };
+    crate::user::record_outcome(UserEnd::Faulted(fault));
+    TERMINATE
+}
+
 #[no_mangle]
-extern "C" fn loongarch64_trap_handler(frame: &TrapFrame) -> ! {
+extern "C" fn loongarch64_trap_handler(frame: &mut TrapFrame) -> usize {
+    if frame.prmd & 3 != 0 {
+        crate::cpu::kernel();
+        let result = handle_user_trap(frame);
+        if result == RESUME {
+            crate::cpu::user();
+        }
+        return result;
+    }
+    #[cfg(feature = "trap-nested")]
+    nested_probe(frame);
     let code = (frame.estat >> 16) & 0x3f;
     let subcode = (frame.estat >> 22) & 0x1ff;
     let reason = match code {
@@ -84,6 +361,8 @@ extern "C" fn loongarch64_trap_handler(frame: &TrapFrame) -> ! {
         13 => "illegal-instruction",
         14 => "instruction-privilege-fault",
         15 => "floating-point-disabled",
+        16 => "simd-disabled",
+        17 => "lasx-disabled",
         _ => "unknown-exception",
     };
     crate::trap::begin_report(reason, frame.era);

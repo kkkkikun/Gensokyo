@@ -36,6 +36,7 @@ pub fn report_audit() {
 pub const SYS_WRITE: usize = 64;
 pub const SYS_READV: usize = 65;
 pub const SYS_WRITEV: usize = 66;
+pub const SYS_STATX: usize = 291;
 /// `getpid(2)`.
 pub const SYS_GETPID: usize = 172;
 pub const SYS_GETPPID: usize = 173;
@@ -165,7 +166,10 @@ const NODENAME: &str = "gensokyo";
 /// that Gensokyo is Linux or implements every syscall of that kernel. Glibc
 /// parses this field as a Linux ABI version; the actual package/build version
 /// remains explicit here and in VERSION. RISC-V glibc's LP64 baseline is 4.15.
+#[cfg(target_arch = "riscv64")]
 const RELEASE: &str = concat!("4.15.0-gensokyo-abi+", env!("CARGO_PKG_VERSION"));
+#[cfg(target_arch = "loongarch64")]
+const RELEASE: &str = concat!("5.19.0-gensokyo-abi+", env!("CARGO_PKG_VERSION"));
 /// The version of this kernel.
 ///
 /// It carries the name of the kernel and the version of the package, so the
@@ -208,12 +212,11 @@ pub fn dispatch(request: &SyscallRequest, user: &mut UserAddressSpace<'_, '_>) -
             args: request.args,
         }),
         17 | 23 | 24 | 25 | 29 | 34 | 35 | 46 | 48 | 49 | 52 | 53 | 54 | 55 | 56 | 57 | 59 | 61
-        | 62 | 63 | 67 | 68 | 69 | 70 | 79 | 80 | 166 | SYS_WRITE | SYS_READV | SYS_WRITEV => {
-            SyscallOutcome::File(FileRequest {
-                number: request.number,
-                args: request.args,
-            })
-        }
+        | 62 | 63 | 67 | 68 | 69 | 70 | 79 | 80 | 166 | SYS_STATX | SYS_WRITE | SYS_READV
+        | SYS_WRITEV => SyscallOutcome::File(FileRequest {
+            number: request.number,
+            args: request.args,
+        }),
         174 | 175 => SyscallOutcome::Return(
             gensokyo::task::current::identity()
                 .map_or(ERRNO_ESRCH, |_| i64::from(gensokyo::task::ROOT_UID)),

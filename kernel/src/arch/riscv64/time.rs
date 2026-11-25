@@ -26,6 +26,11 @@ pub fn ticks() -> u64 {
     value
 }
 
+/// Return the timebase frequency reported by the firmware DTB.
+pub fn frequency(boot_info: &gensokyo::boot::BootInfo) -> Option<u64> {
+    boot_info.timebase
+}
+
 /// The clock of the kernel.
 ///
 /// The clock counts from the Unix epoch, because this project has no driver

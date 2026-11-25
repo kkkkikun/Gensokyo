@@ -1,0 +1,172 @@
+//! Single-owner wall-clock budget for a LoongArch64 timed user run.
+//!
+//! PLV0 remains non-interruptible (`CRMD.IE == 0`) throughout kernel execution
+//! so Rust locks/borrows are never preempted by an IRQ. Only the architectural
+//! core timer (`CSR_TCFG 0x41` / `CSR_TICLR 0x44` / `ECFG.LIE[11]`) is enabled
+//! while one `Budget` guard is alive, and `LOONGARCH64_USER_PRMD` temporarily
+//! carries `PRMD.PIE = 1` so the timer can preempt CPU-bound PLV3 loops. Syscalls
+//! and `wait_until` still poll `expired()` cooperatively while in PLV0.
+
+use core::arch::asm;
+use core::marker::PhantomData;
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+use gensokyo::time::{loongarch_oneshot_tcfg, Timespec};
+
+use crate::user::UserEnd;
+
+const CRMD_IE: usize = 1 << 2;
+const ECFG_TI: usize = 1 << 11;
+static OWNED: AtomicBool = AtomicBool::new(false);
+static DEADLINE: AtomicU64 = AtomicU64::new(0);
+
+/// Not `Send`/`Sync`: this guard owns the single hart's core timer.
+pub struct Budget {
+    prior_ecfg: usize,
+    _hart: PhantomData<*mut ()>,
+}
+
+fn interrupt_state() -> (usize, usize) {
+    let crmd: usize;
+    let ecfg: usize;
+    // SAFETY: reading `CSR_CRMD (0x0)` and `CSR_ECFG (0x4)` in PLV0 has no
+    // side effects; boot initializes interrupts disabled and `ECFG = 0`.
+    unsafe {
+        asm!(
+            "csrrd {crmd}, 0x0",
+            "csrrd {ecfg}, 0x4",
+            crmd = out(reg) crmd,
+            ecfg = out(reg) ecfg,
+            options(nomem, nostack),
+        );
+    }
+    (crmd, ecfg)
+}
+
+fn clear_pending_timer() {
+    let one: usize = 1;
+    // SAFETY: `CSR_TICLR (0x44)` bit 0 is write-1-to-clear for local timer IRQ.
+    // `csrwr` overwrites its GPR operand with the prior CSR value (`0`), so it
+    // must be `inout(reg)` rather than `in(reg)`.
+    unsafe {
+        asm!("csrwr {val}, 0x44", val = inout(reg) one => _, options(nomem, nostack));
+    }
+}
+
+fn program_oneshot(deadline: u64) {
+    let remaining = deadline.saturating_sub(super::time::ticks());
+    let tcfg = loongarch_oneshot_tcfg(remaining) as usize;
+    clear_pending_timer();
+    // SAFETY: `CSR_TCFG (0x41)` configures single-shot architectural core timer
+    // (`En = 1, Periodic = 0`). `csrwr` swaps old CSR into `tcfg`, so `inout` is required.
+    unsafe {
+        asm!("csrwr {tcfg}, 0x41", tcfg = inout(reg) tcfg => _, options(nomem, nostack));
+    }
+}
+
+fn disable_timer() {
+    // SAFETY: writing 0 to `CSR_TCFG (0x41)` disables the core timer counter;
+    // `clear_pending_timer()` clears any latched `ESTAT.IS[11]`.
+    unsafe {
+        asm!("csrwr $zero, 0x41", options(nomem, nostack));
+    }
+    clear_pending_timer();
+}
+
+/// Arm the caller's user-run budget on LoongArch64. Refuses to commandeer active
+/// PLV0/ECFG interrupts or guess an uninitialized timebase.
+pub fn arm(duration: &Timespec) -> Result<Budget, &'static str> {
+    let (crmd, prior_ecfg) = interrupt_state();
+    if crmd & CRMD_IE != 0 || prior_ecfg != 0 {
+        return Err("watchdog requires exclusive timer and PLV0 IRQs disabled");
+    }
+    let deadline = super::time::CLOCK
+        .deadline(duration)
+        .map_err(|_| "watchdog has no valid deadline")?;
+    if deadline == 0 {
+        return Err("watchdog deadline cannot use the inactive sentinel");
+    }
+    if OWNED
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return Err("watchdog is already owned");
+    }
+    DEADLINE.store(deadline, Ordering::Release);
+    super::user::LOONGARCH64_USER_PRMD.store(
+        super::user::USER_PRMD | super::user::PRMD_PIE,
+        Ordering::Release,
+    );
+    program_oneshot(deadline);
+    let ecfg_ti = ECFG_TI;
+    // SAFETY: `CRMD.IE == 0` keeps PLV0 non-interruptible while enabling `ECFG.TI`.
+    // PLV3 user slices observe `PRMD.PIE = 1` via `LOONGARCH64_USER_PRMD`.
+    unsafe {
+        asm!("csrwr {ecfg}, 0x4", ecfg = inout(reg) ecfg_ti => _, options(nomem, nostack));
+    }
+    crate::println!(
+        "Gensokyo: watchdog armed: deadline={deadline} ecfg-before={prior_ecfg} crmd-ie={}",
+        crmd & CRMD_IE
+    );
+    Ok(Budget {
+        prior_ecfg,
+        _hart: PhantomData,
+    })
+}
+
+pub fn expired() -> Option<UserEnd> {
+    let deadline = DEADLINE.load(Ordering::Acquire);
+    if deadline == 0 {
+        return None;
+    }
+    let observed = super::time::ticks();
+    if observed >= deadline {
+        Some(UserEnd::TimedOut { deadline, observed })
+    } else {
+        None
+    }
+}
+
+/// Handle `ESTAT.Ecode = 0 / IS[11]` (TI) on the trusted user trap stack.
+/// Early/capped intervals are rearmed and resume at the exact `ERA`.
+pub fn timer_interrupt() -> Option<UserEnd> {
+    clear_pending_timer();
+    if !OWNED.load(Ordering::Acquire) {
+        crate::println!("Gensokyo: watchdog invariant failed: unowned timer interrupt");
+        crate::arch::shutdown(true);
+    }
+    if let Some(outcome) = expired() {
+        disable_timer();
+        crate::println!("Gensokyo: watchdog interrupt: code=0/ti {:?}", outcome);
+        return Some(outcome);
+    }
+    program_oneshot(DEADLINE.load(Ordering::Acquire));
+    None
+}
+
+impl Drop for Budget {
+    fn drop(&mut self) {
+        let (crmd, _) = interrupt_state();
+        assert_eq!(
+            crmd & CRMD_IE,
+            0,
+            "watchdog cleanup needs non-interruptible PLV0"
+        );
+        // SAFETY: mask `CSR_ECFG` (`0`) and stop hardware timer before clearing
+        // `LOONGARCH64_USER_PRMD.PIE` and restoring prior `ECFG`.
+        unsafe {
+            asm!("csrwr $zero, 0x4", options(nomem, nostack));
+        }
+        disable_timer();
+        super::user::LOONGARCH64_USER_PRMD.store(super::user::USER_PRMD, Ordering::Release);
+        DEADLINE.store(0, Ordering::Release);
+        let prior = self.prior_ecfg;
+        // SAFETY: `prior_ecfg` was zero and timer IRQ was cancelled above.
+        unsafe {
+            asm!("csrwr {ecfg}, 0x4", ecfg = inout(reg) prior => _, options(nomem, nostack));
+        }
+        OWNED.store(false, Ordering::Release);
+        let (_, after) = interrupt_state();
+        crate::println!("Gensokyo: watchdog disarmed: ecfg-after={after}");
+    }
+}

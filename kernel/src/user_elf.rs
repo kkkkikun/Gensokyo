@@ -62,6 +62,7 @@ pub const DEFAULT_PROGRAM_NAME: &[u8] = b"init";
 pub struct RunOptions<'a> {
     pub program_name: &'a [u8],
     pub directory: &'a [u8],
+    #[cfg(feature = "disk-elf")]
     pub bindings: &'a [gensokyo::fs::namespace::Binding<'a>],
     #[cfg(feature = "disk-suite")]
     pub budget: Option<gensokyo::time::Timespec>,
@@ -72,6 +73,7 @@ impl<'a> RunOptions<'a> {
         Self {
             program_name,
             directory: b"/",
+            #[cfg(feature = "disk-elf")]
             bindings: &[],
             #[cfg(feature = "disk-suite")]
             budget: None,

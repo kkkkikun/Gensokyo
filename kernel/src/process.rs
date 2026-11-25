@@ -206,7 +206,7 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
                 task.context
                     .as_mut()
                     .expect("saved file continuation")
-                    .registers[10] = value as usize;
+                    .set_return(value as usize);
                 task.state = State::Ready;
             }
             crate::file::FileOutcome::Wait => {
@@ -226,8 +226,9 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
                         task.context
                             .as_mut()
                             .expect("saved signal continuation")
-                            .registers[10] =
-                            (if unsupported_handler { -95i64 } else { -32i64 }) as usize;
+                            .set_return(
+                                (if unsupported_handler { -95i64 } else { -32i64 }) as usize,
+                            );
                         task.state = State::Ready;
                     }
                 } else {
@@ -425,7 +426,7 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
                 task.context
                     .as_mut()
                     .expect("random continuation")
-                    .registers[10] = value as usize;
+                    .set_return(value as usize);
                 task.state = State::Ready;
             }
             gensokyo::random_io::Read::Wait => task.state = State::RandomWaiting(request),
@@ -512,7 +513,7 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
                 .context
                 .as_mut()
                 .expect("saved wait continuation")
-                .registers[10] = result as usize;
+                .set_return(result as usize);
             parent.state = State::Ready;
             parent.usage.own.add(gensokyo::task::accounting::Cpu {
                 user: 0,
@@ -598,9 +599,9 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
                                     } else {
                                         let mut context =
                                             parent.context.expect("saved fork continuation");
-                                        context.registers[10] = 0;
+                                        context.set_return(0);
                                         if stack != 0 {
-                                            context.registers[2] = stack;
+                                            context.set_stack_pointer(stack);
                                         }
                                         let mut thread = gensokyo::task::thread::ThreadState::new();
                                         if flags & crate::syscall::CLONE_CHILD_CLEARTID != 0 {
@@ -660,7 +661,7 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
             .context
             .as_mut()
             .expect("saved fork continuation")
-            .registers[10] = result as usize;
+            .set_return(result as usize);
         parent.state = State::Ready;
     }
 
@@ -698,10 +699,18 @@ fn wait_status(end: UserEnd) -> i32 {
     match end {
         UserEnd::Exited(code) => ((code as u32 & 0xff) << 8) as i32,
         UserEnd::Signaled(signal) => i32::from(signal),
+        #[cfg(target_arch = "riscv64")]
         UserEnd::Faulted(fault) => match fault.cause {
             2 => 4,
             3 => 5,
             0 | 4 | 6 => 7,
+            _ => 11,
+        },
+        #[cfg(target_arch = "loongarch64")]
+        UserEnd::Faulted(fault) => match fault.cause {
+            13..=17 => 4,
+            12 => 5,
+            8 | 9 => 7,
             _ => 11,
         },
         #[cfg(feature = "disk-suite")]
@@ -946,7 +955,7 @@ pub fn run<'pool, 'storage>(
                         .map_or_else(|e| e, |p| i64::from(p.get())),
                     _ => unreachable!("decoded process request"),
                 };
-                context.registers[10] = value as usize;
+                context.set_return(value as usize);
                 let caller = family.slots[index].as_mut().expect("process caller");
                 if !matches!(caller.state, State::Zombie(_)) {
                     caller.context = Some(context);
@@ -984,7 +993,7 @@ pub fn run<'pool, 'storage>(
                 })();
                 match replacement {
                     Err(error) => {
-                        context.registers[10] = error as usize;
+                        context.set_return(error as usize);
                         task.context = Some(context);
                     }
                     Ok(image) => {
@@ -999,14 +1008,7 @@ pub fn run<'pool, 'storage>(
                         family.refused_breaks =
                             family.refused_breaks.saturating_add(old.refused_breaks());
                         drop(old);
-                        let mut registers = [0; 32];
-                        registers[2] = image.stack;
-                        task.context = Some(UserContext {
-                            registers,
-                            fregisters: [0; 32],
-                            pc: image.entry,
-                            fcsr: 0,
-                        });
+                        task.context = Some(UserContext::fresh(image.entry, image.stack));
                         family.table.mark_exec(task.pid);
                     }
                 }
@@ -1142,7 +1144,7 @@ pub fn run<'pool, 'storage>(
                     163 | 164 | 261 => family.rlimit(index, request).map_or_else(|e| e, |_| 0),
                     _ => unreachable!("decoded thread request"),
                 };
-                context.registers[10] = value as usize;
+                context.set_return(value as usize);
                 family.slots[index]
                     .as_mut()
                     .expect("thread continuation")
@@ -1164,7 +1166,7 @@ pub fn run<'pool, 'storage>(
                         .rt_sigprocmask(space, a[0] as u32 as i32, a[1], a[2], a[3]),
                     _ => unreachable!("decoded signal request"),
                 };
-                context.registers[10] = value as usize;
+                context.set_return(value as usize);
                 task.context = Some(context);
             }
             UserEvent::Memory {
@@ -1177,7 +1179,7 @@ pub fn run<'pool, 'storage>(
                     task.space.as_mut().expect("live space"),
                     request,
                 );
-                context.registers[10] = value as usize;
+                context.set_return(value as usize);
                 task.context = Some(context);
             }
             UserEvent::File { context, request } => {

@@ -2,9 +2,28 @@ use core::arch::{asm, global_asm};
 
 global_asm!(include_str!("entry.S"));
 
+#[cfg(any(
+    feature = "block-probe",
+    feature = "ext4-probe",
+    feature = "ext4-file-probe",
+    feature = "disk-elf"
+))]
+pub mod block;
 pub mod boot;
 pub mod paging;
+pub mod time;
 pub mod trap;
+pub mod user;
+#[cfg(any(
+    feature = "virtio-probe",
+    feature = "block-probe",
+    feature = "ext4-probe",
+    feature = "ext4-file-probe",
+    feature = "disk-elf"
+))]
+pub mod virtio;
+#[cfg(feature = "disk-suite")]
+pub mod watchdog;
 
 pub const NAME: &str = "loongarch64";
 

@@ -1,10 +1,11 @@
-//! Sequential boot execution on one read-only volume (RISC-V only).
+//! Sequential boot execution on one read-only volume.
 //!
 //! Discovery is bounded and content based; the loader owns a fresh address
 //! space and identity for each attempt. This is not a shell, test oracle or
-//! scheduler. A program that never traps can be terminated by SBI TIME in a
-//! timed run. S-mode stays non-interruptible; polling
-//! syscalls must cooperate. The host still bounds the entire boot.
+//! scheduler. A program that never traps can be terminated by the architecture's
+//! single-owner watchdog timer in a timed run. Kernel mode stays
+//! non-interruptible; polling syscalls must cooperate. The host still bounds the
+//! entire boot.
 
 use core::fmt;
 

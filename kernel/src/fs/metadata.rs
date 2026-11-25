@@ -6,6 +6,8 @@
 //! is separate from the synthetic device number assigned to its mount.
 
 pub const STAT_SIZE: usize = 128;
+pub const STATX_SIZE: usize = 256;
+pub const STATX_BASIC_STATS: u32 = 0x7ff;
 pub const DIRENT_NAME: usize = 19;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -72,6 +74,60 @@ pub fn stat_bytes(metadata: &Metadata, device: u64, rdev: u64) -> Option<[u8; ST
     ] {
         out[offset..offset + 8].copy_from_slice(&time.seconds.to_le_bytes());
         out[offset + 8..offset + 16].copy_from_slice(&u64::from(time.nanoseconds).to_le_bytes());
+    }
+    Some(out)
+}
+
+const fn decode_device(device: u64) -> (u32, u32) {
+    let major = (((device >> 8) & 0xfff) | ((device >> 32) & !0xfff)) as u32;
+    let minor = ((device & 0xff) | ((device >> 12) & !0xff)) as u32;
+    (major, minor)
+}
+
+/// Encode `Metadata` as a 256-byte Linux `struct statx` (`__NR_statx = 291`).
+/// Follows `include/uapi/linux/stat.h`; reserved/padding bytes stay zeroed.
+pub fn statx_bytes(metadata: &Metadata, device: u64, rdev: u64) -> Option<[u8; STATX_SIZE]> {
+    if metadata.mode > u16::MAX as u32
+        || metadata.size > i64::MAX as u64
+        || metadata.blocks_512 > i64::MAX as u64
+        || metadata.block_size > i32::MAX as u32
+        || [metadata.atime, metadata.mtime, metadata.ctime]
+            .iter()
+            .any(|time| time.nanoseconds >= 1_000_000_000)
+    {
+        return None;
+    }
+    let (dev_major, dev_minor) = decode_device(device);
+    let (rdev_major, rdev_minor) = decode_device(rdev);
+    let mut out = [0u8; STATX_SIZE];
+    for (offset, value) in [
+        (0x00, STATX_BASIC_STATS),
+        (0x04, metadata.block_size),
+        (0x10, metadata.links),
+        (0x14, metadata.uid),
+        (0x18, metadata.gid),
+        (0x80, rdev_major),
+        (0x84, rdev_minor),
+        (0x88, dev_major),
+        (0x8c, dev_minor),
+    ] {
+        out[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    out[0x1c..0x1e].copy_from_slice(&(metadata.mode as u16).to_le_bytes());
+    for (offset, value) in [
+        (0x20, metadata.inode),
+        (0x28, metadata.size),
+        (0x30, metadata.blocks_512),
+    ] {
+        out[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+    }
+    for (offset, time) in [
+        (0x40, metadata.atime),
+        (0x60, metadata.ctime),
+        (0x70, metadata.mtime),
+    ] {
+        out[offset..offset + 8].copy_from_slice(&time.seconds.to_le_bytes());
+        out[offset + 8..offset + 12].copy_from_slice(&time.nanoseconds.to_le_bytes());
     }
     Some(out)
 }
@@ -164,6 +220,73 @@ mod tests {
         )
         .is_none());
         assert!(anonymous_device(1 << 20).is_none());
+    }
+
+    #[test]
+    fn statx_encodes_layout_timestamps_and_decoded_devices() {
+        let data = Metadata {
+            inode: 0x123456789,
+            mode: 0o100640,
+            links: 7,
+            uid: 65537,
+            gid: 131074,
+            size: 1 << 40,
+            block_size: 4096,
+            blocks_512: 24,
+            atime: Timestamp {
+                seconds: -1,
+                nanoseconds: 123,
+            },
+            mtime: Timestamp {
+                seconds: 1 << 33,
+                nanoseconds: 999_999_999,
+            },
+            ctime: Timestamp {
+                seconds: i32::MIN as i64,
+                nanoseconds: 42,
+            },
+        };
+        let out = statx_bytes(&data, anonymous_device(0xabcde).unwrap(), 0x456).unwrap();
+        let word = |i| u64::from_le_bytes(out[i..i + 8].try_into().unwrap());
+        let int = |i| u32::from_le_bytes(out[i..i + 4].try_into().unwrap());
+        let half = |i| u16::from_le_bytes(out[i..i + 2].try_into().unwrap());
+        assert_eq!((int(0x00), int(0x04)), (STATX_BASIC_STATS, 4096));
+        assert_eq!(
+            (int(0x10), int(0x14), int(0x18), half(0x1c), half(0x1e)),
+            (7, 65537, 131074, 0o100640, 0)
+        );
+        assert_eq!(
+            (word(0x20), word(0x28), word(0x30)),
+            (0x123456789, 1 << 40, 24)
+        );
+        assert_eq!((word(0x40) as i64, int(0x48), int(0x4c)), (-1, 123, 0));
+        assert_eq!(
+            (word(0x60) as i64, int(0x68), int(0x6c)),
+            (i32::MIN as i64, 42, 0)
+        );
+        assert_eq!(
+            (word(0x70) as i64, int(0x78), int(0x7c)),
+            (1 << 33, 999_999_999, 0)
+        );
+        assert_eq!(
+            (int(0x80), int(0x84), int(0x88), int(0x8c)),
+            (4, 0x56, 0, 0xabcde)
+        );
+        assert!(out[0x08..0x10]
+            .iter()
+            .chain(&out[0x38..0x40])
+            .chain(&out[0x50..0x60])
+            .chain(&out[0x90..0x100])
+            .all(|&b| b == 0));
+        assert!(statx_bytes(
+            &Metadata {
+                mode: u32::from(u16::MAX) + 1,
+                ..data
+            },
+            0,
+            0
+        )
+        .is_none());
     }
 
     #[test]

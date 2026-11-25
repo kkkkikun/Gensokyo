@@ -236,6 +236,33 @@ impl Timebase {
     }
 }
 
+/// Compute LoongArch constant-counter frequency from CPUCFG words `0x4`
+/// (`CCFREQ`) and `0x5` (`CCMUL` in bits `[15:0]`, `CCDIV` in bits `[31:16]`):
+/// `CCFREQ * CCMUL / CCDIV`.
+///
+/// Returns `None` if any factor is zero, the multiplication overflows `u64`,
+/// or integer division truncates to zero.
+pub fn loongarch_const_frequency(cfg4: u32, cfg5: u32) -> Option<u64> {
+    let base = u64::from(cfg4);
+    let mul = u64::from(cfg5 & 0xffff);
+    let div = u64::from(cfg5 >> 16);
+    if base == 0 || mul == 0 || div == 0 {
+        return None;
+    }
+    let hz = base.checked_mul(mul)? / div;
+    (hz != 0).then_some(hz)
+}
+
+/// Encode a single-shot `CSR_TCFG` value (`En = 1`, `Periodic = 0`, 4-tick
+/// aligned `InitVal`) bounded to the architectural minimum 32-bit timer width.
+/// Longer remaining intervals fire at `0xffff_fffc` ticks and rearm cleanly.
+pub fn loongarch_oneshot_tcfg(remaining_ticks: u64) -> u64 {
+    const MAX_ONESHOT_TICKS: u64 = 0xffff_fffc;
+    const TCFG_EN: u64 = 1;
+    let aligned = (remaining_ticks.min(MAX_ONESHOT_TICKS).saturating_add(3) & !0x3).max(4);
+    aligned | TCFG_EN
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -441,5 +468,35 @@ mod tests {
             Err(SleepError::Invalid),
             "a billion nanoseconds must not be read as a part of a second"
         );
+    }
+
+    #[test]
+    fn loongarch_const_frequency_decodes_cpucfg_and_rejects_invalid() {
+        assert_eq!(
+            loongarch_const_frequency(100_000_000, 0x0001_0001),
+            Some(100_000_000)
+        );
+        assert_eq!(
+            loongarch_const_frequency(25_000_000, 0x0001_0004),
+            Some(100_000_000)
+        );
+        assert_eq!(
+            loongarch_const_frequency(u32::MAX, 0x0001_ffff),
+            Some(u64::from(u32::MAX) * 0xffff)
+        );
+        assert_eq!(loongarch_const_frequency(0, 0x0001_0001), None);
+        assert_eq!(loongarch_const_frequency(100_000_000, 0x0001_0000), None);
+        assert_eq!(loongarch_const_frequency(100_000_000, 0x0000_0001), None);
+        assert_eq!(loongarch_const_frequency(1, 0x0002_0001), None);
+    }
+
+    #[test]
+    fn loongarch_oneshot_tcfg_aligns_clamps_and_enables() {
+        assert_eq!(loongarch_oneshot_tcfg(0), 5);
+        assert_eq!(loongarch_oneshot_tcfg(1), 5);
+        assert_eq!(loongarch_oneshot_tcfg(4), 5);
+        assert_eq!(loongarch_oneshot_tcfg(5), 9);
+        assert_eq!(loongarch_oneshot_tcfg(0xffff_fffc), 0xffff_fffd);
+        assert_eq!(loongarch_oneshot_tcfg(u64::MAX), 0xffff_fffd);
     }
 }

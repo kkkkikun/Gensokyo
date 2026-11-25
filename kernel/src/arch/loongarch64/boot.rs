@@ -1,6 +1,9 @@
 use gensokyo::boot::{from_dtb_address, BootError, BootInfo, Region};
 
 pub const MEMORY_SOURCE: &str = "efi-dtb";
+/// Minimum physical address for allocator bitmap metadata so it stays in
+/// identity-mapped high RAM across the LoongArch64 paging transition.
+pub const METADATA_MIN_ADDR: Option<usize> = Some(0x8000_0000);
 const BOOT_ROM_END: usize = 1024 * 1024;
 const EFI_SIGNATURE: u64 = 0x5453595320494249;
 // UEFI DEVICE_TREE_GUID in its stored mixed-endian byte representation.

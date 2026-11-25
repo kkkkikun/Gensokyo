@@ -19,40 +19,71 @@ import sys
 from pathlib import Path
 
 log_path = sys.argv[1]
+arch = sys.argv[2] if len(sys.argv) > 2 else "riscv64"
+assert arch in ("riscv64", "loongarch64"), f"unsupported arch: {arch}"
 text = Path(log_path).read_text()
 
 ROUNDS = 3
-SCENARIO_NAMES = [
-    "write-exit",
-    "syscall-errors",
-    "noexec-page",
-    "readonly-page",
-    "kernel-read",
-    "kernel-write",
-    "uname-pointer",
-    "brk-grow",
-    "brk-shrink",
-    "brk-budget",
-    "gettimeofday",
-    "nanosleep",
-]
-
-# What every scenario must produce: outcome, expected outcome and, for the
-# faulting scenarios, the exception cause and the faulting address.
-EXPECTED = {
-    "write-exit": ("exited", "exit", None, None),
-    "syscall-errors": ("exited", "exit", None, None),
-    "noexec-page": ("faulted", "fault", 12, 0x4000),
-    "readonly-page": ("faulted", "fault", 15, 0x5000),
-    "kernel-read": ("faulted", "fault", 13, 0x80200000),
-    "kernel-write": ("faulted", "fault", 15, 0x80200000),
-    "uname-pointer": ("exited", "exit", None, None),
-    "brk-grow": ("exited", "exit", None, None),
-    "brk-shrink": ("faulted", "fault", 15, 0x3000),
-    "brk-budget": ("faulted", "fault", 13, 0x5000),
-    "gettimeofday": ("exited", "exit", None, None),
-    "nanosleep": ("exited", "exit", None, None),
-}
+if arch == "riscv64":
+    SCENARIO_NAMES = [
+        "write-exit",
+        "syscall-errors",
+        "noexec-page",
+        "readonly-page",
+        "kernel-read",
+        "kernel-write",
+        "uname-pointer",
+        "brk-grow",
+        "brk-shrink",
+        "brk-budget",
+        "gettimeofday",
+        "nanosleep",
+    ]
+    EXPECTED = {
+        "write-exit": ("exited", "exit", None, None),
+        "syscall-errors": ("exited", "exit", None, None),
+        "noexec-page": ("faulted", "fault", 12, 0x4000),
+        "readonly-page": ("faulted", "fault", 15, 0x5000),
+        "kernel-read": ("faulted", "fault", 13, 0x80200000),
+        "kernel-write": ("faulted", "fault", 15, 0x80200000),
+        "uname-pointer": ("exited", "exit", None, None),
+        "brk-grow": ("exited", "exit", None, None),
+        "brk-shrink": ("faulted", "fault", 15, 0x3000),
+        "brk-budget": ("faulted", "fault", 13, 0x5000),
+        "gettimeofday": ("exited", "exit", None, None),
+        "nanosleep": ("exited", "exit", None, None),
+    }
+    EXPECTED_EXEC_NAME = "noexec-page"
+else:
+    SCENARIO_NAMES = [
+        "write-exit",
+        "syscall-errors",
+        "unmapped-exec",
+        "readonly-page",
+        "kernel-read",
+        "kernel-write",
+        "uname-pointer",
+        "brk-grow",
+        "brk-shrink",
+        "brk-budget",
+        "gettimeofday",
+        "nanosleep",
+    ]
+    EXPECTED = {
+        "write-exit": ("exited", "exit", None, None),
+        "syscall-errors": ("exited", "exit", None, None),
+        "unmapped-exec": ("faulted", "fault", 3, 0x4000),
+        "readonly-page": ("faulted", "fault", 4, 0x5000),
+        "kernel-read": ("faulted", "fault", 7, 0x80200000),
+        "kernel-write": ("faulted", "fault", 7, 0x80200000),
+        "uname-pointer": ("exited", "exit", None, None),
+        "brk-grow": ("exited", "exit", None, None),
+        "brk-shrink": ("faulted", "fault", 2, 0x3000),
+        "brk-budget": ("faulted", "fault", 1, 0x5000),
+        "gettimeofday": ("exited", "exit", None, None),
+        "nanosleep": ("exited", "exit", None, None),
+    }
+    EXPECTED_EXEC_NAME = "unmapped-exec"
 
 # The user program is copied to the first user page.
 CODE_PAGE_LOW = 0x1000
@@ -66,7 +97,7 @@ CODE_PAGE_HIGH = 0x2000
 EXPECTED_PC_PAGE = {
     "write-exit": None,
     "syscall-errors": None,
-    "noexec-page": (0x4000, 0x5000),
+    EXPECTED_EXEC_NAME: (0x4000, 0x5000),
     "readonly-page": (CODE_PAGE_LOW, CODE_PAGE_HIGH),
     "kernel-read": (CODE_PAGE_LOW, CODE_PAGE_HIGH),
     "kernel-write": (CODE_PAGE_LOW, CODE_PAGE_HIGH),
@@ -263,7 +294,7 @@ for gp, tp, gp_before, tp_before in environments:
     assert tp == tp_before, f"the kernel tp changed across a user run: {tp} != {tp_before}"
 
 # The kernel survived the user faults and finished the normal boot path.
-assert "Gensokyo: boot ok (arch=riscv64)" in text, "kernel did not finish the boot"
+assert f"Gensokyo: boot ok (arch={arch})" in text, "kernel did not finish the boot"
 assert "Gensokyo: shutdown" in text
 assert "Gensokyo: PANIC:" not in text, "kernel panicked during a user probe"
 assert "Gensokyo: TRAP " not in text, "kernel took a fatal exception during a user probe"
@@ -271,6 +302,7 @@ assert "Gensokyo: TRAP " not in text, "kernel took a fatal exception during a us
 Path(log_path).with_suffix(".check.json").write_text(
     json.dumps(
         {
+            "arch": arch,
             "rounds": ROUNDS,
             "scenarios": len(scenarios),
             "directed_checks": len(checks),
@@ -289,7 +321,7 @@ Path(log_path).with_suffix(".check.json").write_text(
     + "\n"
 )
 print(
-    "PASS: riscv64/user-probe: %d rounds of %d scenarios, %d directed checks, "
+    "PASS: %s/user-probe: %d rounds of %d scenarios, %d directed checks, "
     "system-call results, protection faults and frame reclamation"
-    % (ROUNDS, len(SCENARIO_NAMES), len(checks))
+    % (arch, ROUNDS, len(SCENARIO_NAMES), len(checks))
 )

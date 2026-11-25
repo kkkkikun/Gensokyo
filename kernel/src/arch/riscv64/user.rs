@@ -38,6 +38,55 @@ pub struct UserContext {
     pub(crate) fcsr: usize,
 }
 
+impl UserContext {
+    /// Construct a fresh zeroed user context starting at `entry` with user stack `stack`.
+    #[allow(dead_code)]
+    pub fn fresh(entry: usize, stack: usize) -> Self {
+        let mut registers = [0; 32];
+        registers[2] = stack;
+        Self {
+            registers,
+            fregisters: [0; 32],
+            pc: entry,
+            fcsr: 0,
+        }
+    }
+
+    /// Read the user stack pointer (`x2` on RISC-V).
+    pub const fn stack_pointer(&self) -> usize {
+        self.registers[2]
+    }
+
+    /// Set the user stack pointer (`x2` on RISC-V).
+    #[allow(dead_code)]
+    pub fn set_stack_pointer(&mut self, sp: usize) {
+        self.registers[2] = sp;
+    }
+
+    /// Read the syscall number register (`a7` / `x17` on RISC-V).
+    pub const fn syscall_number(&self) -> usize {
+        self.registers[17]
+    }
+
+    /// Set the syscall return value register (`a0` / `x10` on RISC-V).
+    pub fn set_return(&mut self, value: usize) {
+        self.registers[10] = value;
+    }
+}
+
+/// Read the kernel's reserved global and thread pointer registers (`gp`, `tp`)
+/// to verify a user slice did not disturb kernel register invariants.
+pub fn kernel_call_environment() -> (usize, usize) {
+    let mut gp: usize;
+    let mut tp: usize;
+    // SAFETY: reading general-purpose registers has no side effect.
+    unsafe {
+        core::arch::asm!("mv {0}, gp", out(reg) gp, options(nomem, nostack));
+        core::arch::asm!("mv {0}, tp", out(reg) tp, options(nomem, nostack));
+    }
+    (gp, tp)
+}
+
 const _: () = assert!(offset_of!(UserContext, registers) == 0);
 const _: () = assert!(offset_of!(UserContext, fregisters) == 32 * 8);
 const _: () = assert!(offset_of!(UserContext, pc) == 64 * 8);

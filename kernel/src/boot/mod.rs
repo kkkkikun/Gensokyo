@@ -181,6 +181,41 @@ impl<const N: usize> Regions<N> {
     }
 }
 
+/// A memory window translated by a PCIe host bridge `ranges` entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PciWindow {
+    /// Starting address in PCI bus address space.
+    pub pci_start: u64,
+    /// Starting physical address in CPU address space.
+    pub cpu_start: usize,
+    /// Window size in bytes.
+    pub size: usize,
+}
+
+impl PciWindow {
+    /// The CPU physical region covered by this PCI window.
+    pub fn cpu_region(self) -> Result<Region, BootError> {
+        Region::from_size(self.cpu_start, self.size)
+    }
+}
+
+/// Bounded descriptor for a `pci-host-ecam-generic` host bridge from DTB.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PciHostBridge {
+    /// Physical ECAM configuration window.
+    pub ecam: Region,
+    /// First PCI bus number covered by `ecam`.
+    pub bus_start: u8,
+    /// Last PCI bus number covered by `ecam` (inclusive).
+    pub bus_end: u8,
+    /// Optional 32-bit non-prefetchable/prefetchable MMIO window.
+    pub mmio32: Option<PciWindow>,
+    /// Optional 64-bit MMIO window.
+    pub mmio64: Option<PciWindow>,
+    /// Whether the DTB node declared `dma-coherent`.
+    pub dma_coherent: bool,
+}
+
 #[derive(Debug)]
 pub struct BootInfo {
     /// Opaque, non-cloneable boot seed. Debug output never prints its bytes.
@@ -204,6 +239,9 @@ pub struct BootInfo {
     /// the machine is left out as well, so that a device is never read
     /// through a mapping of the random access memory.
     pub virtio_mmio: VirtioMmioSlots,
+    /// Optional root-level `pci-host-ecam-generic` host bridge validated against
+    /// RAM and reserved regions.
+    pub pci_host: Option<PciHostBridge>,
 }
 
 impl BootInfo {
@@ -219,6 +257,16 @@ impl BootInfo {
             return Err(BootError::NoMemory);
         }
         Ok(())
+    }
+
+    /// Whether any discovered RAM or reserved region overlaps `region`.
+    pub fn overlaps_memory_or_reserved(&self, region: Region) -> bool {
+        self.ram.as_slice().iter().any(|ram| ram.overlaps(region))
+            || self
+                .reserved
+                .as_slice()
+                .iter()
+                .any(|reserved| reserved.overlaps(region))
     }
 
     /// Return whole granules in RAM minus every reservation; never bridge holes.
@@ -317,6 +365,7 @@ mod tests {
             initrd: None,
             timebase: None,
             virtio_mmio: VirtioMmioSlots::default(),
+            pci_host: None,
         };
         info.ram
             .push(Region {
@@ -387,6 +436,7 @@ mod tests {
             initrd: None,
             timebase: None,
             virtio_mmio: VirtioMmioSlots::default(),
+            pci_host: None,
         };
         info.ram
             .push(Region {

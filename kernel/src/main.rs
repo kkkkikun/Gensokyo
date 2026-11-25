@@ -3,67 +3,53 @@
 #![feature(alloc_error_handler)]
 
 extern crate alloc;
-#[cfg(target_arch = "riscv64")]
 mod cpu;
-#[cfg(target_arch = "riscv64")]
 mod entropy;
 
 mod arch;
+#[cfg(feature = "block-probe")]
+mod block_probe;
 mod console;
 mod heap;
 mod memory;
 mod paging;
-mod trap;
-// The restricted user mode exists for RISC-V in this stage only.
-#[cfg(feature = "block-probe")]
-mod block_probe;
-#[cfg(target_arch = "riscv64")]
 mod syscall;
-#[cfg(target_arch = "riscv64")]
+mod trap;
 mod user;
-#[cfg(all(target_arch = "riscv64", feature = "user-probe"))]
+#[cfg(feature = "user-probe")]
 mod user_probe;
 // The loader of a user program. The entry that reads the program from the
 // initrd and the entry that reads it from a disk share it, so that there is
 // only one loader in the kernel.
-#[cfg(all(
-    target_arch = "riscv64",
-    any(feature = "user-elf", feature = "disk-elf")
-))]
+#[cfg(any(feature = "user-elf", feature = "disk-elf"))]
 mod file;
-#[cfg(all(
-    target_arch = "riscv64",
-    any(feature = "user-elf", feature = "disk-elf")
-))]
+#[cfg(any(feature = "user-elf", feature = "disk-elf"))]
 mod process;
-#[cfg(all(
-    target_arch = "riscv64",
-    any(feature = "user-elf", feature = "disk-elf")
-))]
+#[cfg(any(feature = "user-elf", feature = "disk-elf"))]
 mod user_elf;
 // The block device of the platform as a device of blocks.
 //
 // The module is used by the entry that reads a program from a disk. The
 // probes of the file system carry their own copy of the same helper, because
 // each of them was written before the module existed.
-#[cfg(all(target_arch = "riscv64", feature = "disk-elf"))]
+#[cfg(feature = "disk-elf")]
 mod block_device;
-// Reading a user program from a disk (RISC-V only).
-#[cfg(all(target_arch = "riscv64", feature = "disk-elf"))]
+// Reading a user program from a disk.
+#[cfg(feature = "disk-elf")]
 mod disk_elf;
-#[cfg(all(target_arch = "riscv64", feature = "disk-suite"))]
+#[cfg(feature = "disk-suite")]
 mod disk_suite;
-// The focused probe of the memory mapped VirtIO slots (RISC-V only).
-#[cfg(all(target_arch = "riscv64", feature = "virtio-probe"))]
+// The focused probe of the VirtIO transport slots or PCIe ECAM devices.
+#[cfg(feature = "virtio-probe")]
 mod virtio_probe;
-// The bounded reader of the format of ext4 (RISC-V only).
-#[cfg(all(target_arch = "riscv64", feature = "ext4-probe"))]
+// The bounded reader of the format of ext4.
+#[cfg(feature = "ext4-probe")]
 mod ext4_probe;
-// The probe of the files of a file system of ext4 (RISC-V only).
+// The probe of the files of a file system of ext4.
 //
 // The two probes of the file system take the block device of the platform
 // over, so that only one of them is built into a kernel.
-#[cfg(all(target_arch = "riscv64", feature = "ext4-file-probe"))]
+#[cfg(feature = "ext4-file-probe")]
 mod ext4_file_probe;
 
 use core::panic::PanicInfo;
@@ -153,7 +139,6 @@ extern "C" fn rust_main(arg0: usize, arg1: usize, arg2: usize) -> ! {
     // the entry stub/compiler; paging is still off and the firmware data is stable.
     let mut boot_info = unsafe { arch::boot::discover([arg0, arg1, arg2]) }
         .expect("firmware memory discovery failed");
-    #[cfg(target_arch = "riscv64")]
     println!(
         "Gensokyo: startup entropy ready={}",
         entropy::initialize(boot_info.entropy.take())
@@ -164,13 +149,11 @@ extern "C" fn rust_main(arg0: usize, arg1: usize, arg2: usize) -> ! {
             end: kernel_end_addr,
         })
         .expect("reserve kernel image and boot stack");
-    // The clock of the machine: the frequency comes from the device tree and
-    // the origin from the time counter. A machine without a time base has no
-    // clock, and the rest of the boot does not depend on it.
-    #[cfg(target_arch = "riscv64")]
+    // The clock of the machine: resolved from DTB timebase or architectural
+    // CPUCFG constant-counter parameters, anchored at boot.
     {
         let origin = arch::time::ticks();
-        match boot_info.timebase {
+        match arch::time::frequency(&boot_info) {
             Some(frequency) => match arch::time::CLOCK.start(frequency, origin) {
                 Ok(()) => println!(
                     "Gensokyo: the clock counts {} ticks per second, the origin is {}",
@@ -179,7 +162,7 @@ extern "C" fn rust_main(arg0: usize, arg1: usize, arg2: usize) -> ! {
                 Err(error) => println!("Gensokyo: the clock could not be started: {:?}", error),
             },
             None => {
-                println!("Gensokyo: the device tree has no timebase-frequency, there is no clock")
+                println!("Gensokyo: the platform reported no timer frequency, there is no clock")
             }
         }
     }
@@ -222,16 +205,16 @@ extern "C" fn rust_main(arg0: usize, arg1: usize, arg2: usize) -> ! {
 
     // The user-mode probes run in their own address space and return to the
     // kernel, so they stay out of the fatal probe paths below.
-    #[cfg(all(target_arch = "riscv64", feature = "user-probe"))]
+    #[cfg(feature = "user-probe")]
     {
-        // SAFETY: the kernel mapping exposes the managed RAM at its physical
-        // address, the pool owns every frame it hands out, and no device or
-        // second CPU writes that RAM.
+        // SAFETY: the kernel mapping exposes the managed RAM via `phys_to_virt`,
+        // the pool owns every frame it hands out, and no device or second CPU
+        // writes that RAM.
         let identity_ram = unsafe { gensokyo::mm::phys::IdentityRam::new() };
         user_probe::run(&pool, &identity_ram, &address_space);
     }
 
-    #[cfg(all(target_arch = "riscv64", feature = "user-elf"))]
+    #[cfg(feature = "user-elf")]
     {
         // The initrd is the only source of a user program in this stage. It
         // is reserved during boot, so its content is stable while the loader
@@ -265,7 +248,7 @@ extern "C" fn rust_main(arg0: usize, arg1: usize, arg2: usize) -> ! {
 
     // The VirtIO probe observes the devices of the platform. It runs after
     // the page tables are active, because the device windows are mapped then.
-    #[cfg(all(target_arch = "riscv64", feature = "virtio-probe"))]
+    #[cfg(feature = "virtio-probe")]
     {
         // SAFETY: the kernel mapping exposes the managed RAM at its physical
         // address, the pool owns every frame it hands out, and no device or
@@ -285,9 +268,7 @@ extern "C" fn rust_main(arg0: usize, arg1: usize, arg2: usize) -> ! {
     // runs it. It takes the device over, so the build with the feature does
     // not contain a probe that takes the device over, and it does not need an
     // initrd: it never falls back to one.
-    #[cfg(all(target_arch = "loongarch64", feature = "contest"))]
-    crate::println!("Gensokyo: boot plan not run: LoongArch user/PCI path is not implemented");
-    #[cfg(all(target_arch = "riscv64", feature = "disk-elf"))]
+    #[cfg(feature = "disk-elf")]
     {
         // SAFETY: the kernel mapping exposes the managed RAM at its physical
         // address, the pool owns every frame it hands out, and no device or
@@ -326,7 +307,7 @@ extern "C" fn rust_main(arg0: usize, arg1: usize, arg2: usize) -> ! {
     // The block probe reads a few sectors of the block device of the
     // platform. It runs after the page tables are active, because the device
     // windows are mapped then.
-    #[cfg(all(target_arch = "riscv64", feature = "block-probe"))]
+    #[cfg(feature = "block-probe")]
     match block_probe::run(&mut address_space, &boot_info) {
         Ok(()) => crate::println!("Gensokyo: block probe: the observation succeeded"),
         // The observation failed, so the boot does not announce success.
@@ -337,7 +318,7 @@ extern "C" fn rust_main(arg0: usize, arg1: usize, arg2: usize) -> ! {
     // of the platform. It runs after the page tables are active, because the
     // device windows are mapped then. It takes the device over, so the build
     // with the feature does not contain the block probe.
-    #[cfg(all(target_arch = "riscv64", feature = "ext4-probe"))]
+    #[cfg(feature = "ext4-probe")]
     match ext4_probe::run(&mut address_space, &boot_info) {
         Ok(()) => crate::println!("Gensokyo: ext4 probe: the observation succeeded"),
         // The observation failed, so the boot does not announce success.
@@ -348,7 +329,7 @@ extern "C" fn rust_main(arg0: usize, arg1: usize, arg2: usize) -> ! {
     // device of the platform through the generic path lookup and the generic
     // read of a regular file. It takes the device over, so the build with the
     // feature does not contain the probe of the root directory.
-    #[cfg(all(target_arch = "riscv64", feature = "ext4-file-probe"))]
+    #[cfg(feature = "ext4-file-probe")]
     match ext4_file_probe::run(&mut address_space, &boot_info) {
         Ok(()) => crate::println!("Gensokyo: ext4 file probe: the observation succeeded"),
         // The observation failed, so the boot does not announce success.

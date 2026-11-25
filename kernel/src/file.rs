@@ -18,6 +18,8 @@ const AT_FDCWD: i32 = -100;
 const AT_SYMLINK_NOFOLLOW: u32 = 0x100;
 const AT_NO_AUTOMOUNT: u32 = 0x800;
 const AT_EMPTY_PATH: u32 = 0x1000;
+const AT_STATX_SYNC_TYPE: u32 = 0x6000;
+const STATX_RESERVED: u32 = 0x8000_0000;
 
 pub enum Target {
     Input,
@@ -430,6 +432,18 @@ impl<'a> Files<'a> {
         }
     }
 
+    fn write_stat_bytes(
+        space: &UserAddressSpace<'_, '_>,
+        address: usize,
+        bytes: &[u8],
+    ) -> Result<i64, i64> {
+        space
+            .check_writable(address, bytes.len())
+            .map_err(|_| -14)?;
+        space.copy_to_user(address, bytes).map_err(|_| -14)?;
+        Ok(0)
+    }
+
     fn write_stat(
         space: &UserAddressSpace<'_, '_>,
         address: usize,
@@ -437,9 +451,47 @@ impl<'a> Files<'a> {
         data: &Metadata,
     ) -> Result<i64, i64> {
         let out = metadata::stat_bytes(data, device, 0).ok_or(-75)?;
-        space.check_writable(address, out.len()).map_err(|_| -14)?;
-        space.copy_to_user(address, &out).map_err(|_| -14)?;
-        Ok(0)
+        Self::write_stat_bytes(space, address, &out)
+    }
+
+    fn write_statx(
+        space: &UserAddressSpace<'_, '_>,
+        address: usize,
+        device: u64,
+        data: &Metadata,
+    ) -> Result<i64, i64> {
+        let out = metadata::statx_bytes(data, device, 0).ok_or(-75)?;
+        Self::write_stat_bytes(space, address, &out)
+    }
+
+    fn stat_at_target(
+        &self,
+        fs: &mut Option<&mut dyn FileSystem>,
+        space: &UserAddressSpace<'_, '_>,
+        dirfd: i32,
+        path_address: usize,
+        empty_path: bool,
+    ) -> Result<(u64, Metadata), i64> {
+        let raw = self.read_user_path(space, path_address)?;
+        if raw.is_empty() {
+            if !empty_path {
+                return Err(-2);
+            }
+            if dirfd == AT_FDCWD {
+                Self::validate_directory(fs, &self.cwd, self.cwd_node.as_ref())?;
+                let filesystem = fs.as_deref_mut().ok_or(-19)?;
+                let node = filesystem.lookup(&self.cwd).map_err(fs_error)?;
+                filesystem.metadata(&node).map_err(fs_error)
+            } else {
+                let description = self.table.description(dirfd as usize).map_err(fd_error)?;
+                self.stat_target(fs, &description.object)
+            }
+        } else {
+            let path = self.resolve_path(fs, raw, dirfd)?;
+            let filesystem = fs.as_deref_mut().ok_or(-19)?;
+            let node = filesystem.lookup(&path).map_err(fs_error)?;
+            filesystem.metadata(&node).map_err(fs_error)
+        }
     }
 
     /// This path-based frontend deliberately rejects detached/replaced cwd or
@@ -1344,29 +1396,34 @@ impl<'a> Files<'a> {
                 if flags & !(AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT | AT_EMPTY_PATH) != 0 {
                     return Err(-22);
                 }
-                let raw = self.read_user_path(space, a[1])?;
-                let dirfd = a[0] as u32 as i32;
-                let (device, data) = if raw.is_empty() {
-                    if flags & AT_EMPTY_PATH == 0 {
-                        return Err(-2);
-                    }
-                    if dirfd == AT_FDCWD {
-                        Self::validate_directory(fs, &self.cwd, self.cwd_node.as_ref())?;
-                        let filesystem = fs.as_deref_mut().ok_or(-19)?;
-                        let node = filesystem.lookup(&self.cwd).map_err(fs_error)?;
-                        filesystem.metadata(&node).map_err(fs_error)?
-                    } else {
-                        let description =
-                            self.table.description(dirfd as usize).map_err(fd_error)?;
-                        self.stat_target(fs, &description.object)?
-                    }
-                } else {
-                    let path = self.resolve_path(fs, raw, dirfd)?;
-                    let filesystem = fs.as_deref_mut().ok_or(-19)?;
-                    let node = filesystem.lookup(&path).map_err(fs_error)?;
-                    filesystem.metadata(&node).map_err(fs_error)?
-                };
+                let (device, data) = self.stat_at_target(
+                    fs,
+                    space,
+                    a[0] as u32 as i32,
+                    a[1],
+                    flags & AT_EMPTY_PATH != 0,
+                )?;
                 Self::write_stat(space, a[2], device, &data)
+            }
+            291 => {
+                let flags = a[2] as u32;
+                let mask = a[3] as u32;
+                if flags
+                    & !(AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT | AT_EMPTY_PATH | AT_STATX_SYNC_TYPE)
+                    != 0
+                    || (flags & AT_STATX_SYNC_TYPE) == AT_STATX_SYNC_TYPE
+                    || mask & STATX_RESERVED != 0
+                {
+                    return Err(-22);
+                }
+                let (device, data) = self.stat_at_target(
+                    fs,
+                    space,
+                    a[0] as u32 as i32,
+                    a[1],
+                    flags & AT_EMPTY_PATH != 0,
+                )?;
+                Self::write_statx(space, a[4], device, &data)
             }
             61 => {
                 let mut description = self.table.description(descriptor).map_err(fd_error)?;

@@ -11,6 +11,19 @@ global_asm!(include_str!("paging.S"));
 #[no_mangle]
 static mut loongarch64_refill_count: usize = 0;
 
+/// Scratch storage for `$t1..$t5` during `loongarch64_tlb_refill`.
+///
+/// The refill handler enters physical direct addressing (`DA=1, PG=0`) and
+/// may interrupt PLV3 user code whose `$sp` is untrusted or zero. Using `TLBRSAVE`
+/// (`0x8b`) plus this single-hart, non-nested physical buffer keeps TLB refill
+/// completely independent of `$sp`.
+#[repr(align(64))]
+#[allow(dead_code)]
+struct RefillScratch([u64; 5]);
+
+#[no_mangle]
+static mut LOONGARCH64_REFILL_SCRATCH: RefillScratch = RefillScratch([0; 5]);
+
 unsafe extern "C" {
     fn loongarch64_tlb_refill();
     fn loongarch64_paging_load(address: usize) -> !;
@@ -19,9 +32,10 @@ unsafe extern "C" {
 }
 
 /// # Safety
-/// Caller provides identity-mapped code, a valid identity-mapped kernel stack,
-/// all RAM/table/metadata mappings and device mappings. Refill temporarily uses
-/// physical addressing and that same stack. No userspace, SMP or interrupts yet.
+/// Caller provides identity-mapped code/TLB-refill handler + scratch storage,
+/// identity or `PGDH` direct-mapped table/metadata/stack RAM, and explicit
+/// device mappings. Refill temporarily uses physical addressing (`DA=1, PG=0`)
+/// and never touches `$sp`. Single-hart, interrupts disabled.
 pub unsafe fn activate(roots: [PhysAddr; 2]) {
     let low = roots[0].0;
     let high = roots[1].0;

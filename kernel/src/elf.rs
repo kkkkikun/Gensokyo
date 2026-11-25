@@ -27,9 +27,18 @@ pub const ELFDATA2LSB: u8 = 1;
 pub const EV_CURRENT: u8 = 1;
 /// Object type of an executable.
 pub const ET_EXEC: u16 = 2;
+/// Object type of a shared/PIE object.
 pub const ET_DYN: u16 = 3;
 /// Machine type of RISC-V.
 pub const EM_RISCV: u16 = 243;
+/// Machine type of LoongArch.
+pub const EM_LOONGARCH: u16 = 258;
+/// Native machine type enforced by default kernel [`Limits`].
+#[cfg(target_arch = "loongarch64")]
+pub const TARGET_MACHINE: u16 = EM_LOONGARCH;
+/// Native machine type enforced by default kernel [`Limits`].
+#[cfg(not(target_arch = "loongarch64"))]
+pub const TARGET_MACHINE: u16 = EM_RISCV;
 
 /// A loadable segment.
 pub const PT_LOAD: u32 = 1;
@@ -186,6 +195,8 @@ pub struct Limits {
     /// policy of this kernel rejects it; an explicit user program loading
     /// policy allows it.
     pub allow_writable_executable: bool,
+    /// Accepted ELF `e_machine` value (`EM_RISCV` or `EM_LOONGARCH`).
+    pub machine: u16,
 }
 
 impl Limits {
@@ -198,6 +209,7 @@ impl Limits {
             window_end: USER_VA_END as u64,
             reserved_stack: (USER_VA_END as u64 - USER_STACK_BYTES, USER_VA_END as u64),
             allow_writable_executable: false,
+            machine: TARGET_MACHINE,
         }
     }
 
@@ -270,7 +282,7 @@ pub fn parse_image(bytes: &[u8], limits: &Limits, role: ImageRole) -> Result<Pro
     if object_type != ET_EXEC && (object_type != ET_DYN || role == ImageRole::Static) {
         return Err(ElfError::NotExecutable);
     }
-    if machine != EM_RISCV {
+    if machine != limits.machine {
         return Err(ElfError::WrongArchitecture);
     }
     let load_bias = if object_type == ET_DYN {
@@ -787,7 +799,28 @@ mod tests {
             window_end: 0x10000,
             reserved_stack: (0xf000, 0x10000),
             allow_writable_executable: false,
+            machine: EM_RISCV,
         }
+    }
+
+    #[test]
+    fn accepts_loongarch64_elf_under_loongarch_limits_and_rejects_riscv() {
+        let mut la_limits = test_limits();
+        la_limits.machine = EM_LOONGARCH;
+        let rv_image = valid_image();
+        assert_eq!(
+            parse(&rv_image, &la_limits),
+            Err(ElfError::WrongArchitecture)
+        );
+
+        let mut la_image = rv_image;
+        la_image[18..20].copy_from_slice(&EM_LOONGARCH.to_le_bytes());
+        let parsed = parse(&la_image, &la_limits).expect("valid LoongArch64 static ELF");
+        assert_eq!(parsed.entry, 0x1000);
+        assert_eq!(
+            parse(&la_image, &test_limits()),
+            Err(ElfError::WrongArchitecture)
+        );
     }
 
     #[test]

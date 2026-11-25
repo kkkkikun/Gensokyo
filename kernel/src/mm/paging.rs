@@ -20,6 +20,60 @@ pub const VIRTIO_MMIO_SLOT_COUNT: usize = 8;
 /// The first address behind the window.
 pub const VIRTIO_MMIO_WINDOW_END: usize =
     VIRTIO_MMIO_WINDOW_START + VIRTIO_MMIO_SLOT_COUNT * VIRTIO_MMIO_SLOT_SIZE;
+
+/// Physical ECAM window of the LoongArch64 QEMU `virt` PCIe host bridge.
+pub const LA64_PCI_ECAM_PHYS_START: usize = 0x2000_0000;
+/// Exclusive physical upper bound of the LoongArch64 ECAM window.
+pub const LA64_PCI_ECAM_PHYS_END: usize = 0x2800_0000;
+/// Physical 32-bit PCI MMIO BAR window of the LoongArch64 QEMU `virt` host bridge.
+pub const LA64_PCI_MMIO_PHYS_START: usize = 0x4000_0000;
+/// Exclusive physical upper bound of the LoongArch64 PCI MMIO BAR window.
+pub const LA64_PCI_MMIO_PHYS_END: usize = 0x8000_0000;
+
+/// High-half (`PGDH`) virtual base where ECAM is mapped on LoongArch64.
+/// Keeps low `0x2000_0000` (`PGDL`, `INTERPRETER_BIAS`) completely free for userspace.
+pub const LA64_PCI_ECAM_VA_BASE: usize = 0xffff_ff80_0000_0000;
+/// High-half (`PGDH`) virtual base where PCI MMIO BARs are mapped on LoongArch64.
+pub const LA64_PCI_MMIO_VA_BASE: usize = 0xffff_ff80_4000_0000;
+
+fn la64_pci_window_va(
+    phys_start: usize,
+    phys_end: usize,
+    va_base: usize,
+    pa: usize,
+    size: usize,
+) -> Option<usize> {
+    if size == 0 || pa % PAGE_SIZE != 0 || size % PAGE_SIZE != 0 {
+        return None;
+    }
+    let end = pa.checked_add(size)?;
+    if pa < phys_start || end > phys_end {
+        return None;
+    }
+    va_base.checked_add(pa - phys_start)
+}
+
+/// Validate and translate a physical ECAM sub-range to its fixed `PGDH` virtual address.
+pub fn la64_pci_ecam_va(pa: usize, size: usize) -> Option<usize> {
+    la64_pci_window_va(
+        LA64_PCI_ECAM_PHYS_START,
+        LA64_PCI_ECAM_PHYS_END,
+        LA64_PCI_ECAM_VA_BASE,
+        pa,
+        size,
+    )
+}
+
+/// Validate and translate a physical PCI MMIO BAR range to its fixed `PGDH` virtual address.
+pub fn la64_pci_mmio_va(pa: usize, size: usize) -> Option<usize> {
+    la64_pci_window_va(
+        LA64_PCI_MMIO_PHYS_START,
+        LA64_PCI_MMIO_PHYS_END,
+        LA64_PCI_MMIO_VA_BASE,
+        pa,
+        size,
+    )
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VirtAddr(pub usize);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -442,6 +496,156 @@ mod tests {
                 .unwrap();
         }
     }
+
+    #[test]
+    fn copy_leaves_preserves_loongarch48_low_and_high_halves() {
+        let mut src_store = Store {
+            pages: Vec::new(),
+            limit: 64,
+        };
+        let mut src = PageTables::new(Format::LoongArch48, &mut src_store).unwrap();
+        let low = VirtAddr(0x8020_0000);
+        let dm_small = VirtAddr(0xffff_8000_0000_1000);
+        let dm_block = VirtAddr(0xffff_8000_0020_0000);
+        let high_alias = VirtAddr(0xffff_ffc0_0000_0000);
+        src.map(
+            &mut src_store,
+            low,
+            PhysAddr(0x8020_0000),
+            BLOCK_SIZE,
+            Permissions::RX,
+        )
+        .unwrap();
+        src.map(
+            &mut src_store,
+            dm_small,
+            PhysAddr(0x1000),
+            PAGE_SIZE,
+            Permissions::RW,
+        )
+        .unwrap();
+        src.map(
+            &mut src_store,
+            dm_block,
+            PhysAddr(0x20_0000),
+            BLOCK_SIZE,
+            Permissions::RW,
+        )
+        .unwrap();
+        src.map(
+            &mut src_store,
+            high_alias,
+            PhysAddr(0x9000),
+            PAGE_SIZE,
+            Permissions::READ,
+        )
+        .unwrap();
+
+        let mut dst_store = Store {
+            pages: Vec::new(),
+            limit: 64,
+        };
+        let mut dst = PageTables::new(Format::LoongArch48, &mut dst_store).unwrap();
+        dst.copy_leaves(&mut dst_store, &src, &src_store).unwrap();
+
+        assert_eq!(
+            dst.translate(&dst_store, low).unwrap(),
+            Mapping {
+                physical: PhysAddr(0x8020_0000),
+                size: BLOCK_SIZE,
+                permissions: Permissions::RX,
+            }
+        );
+        assert_eq!(
+            dst.translate(&dst_store, dm_small).unwrap(),
+            Mapping {
+                physical: PhysAddr(0x1000),
+                size: PAGE_SIZE,
+                permissions: Permissions::RW,
+            }
+        );
+        assert_eq!(
+            dst.translate(&dst_store, dm_block).unwrap(),
+            Mapping {
+                physical: PhysAddr(0x20_0000),
+                size: BLOCK_SIZE,
+                permissions: Permissions::RW,
+            }
+        );
+        assert_eq!(
+            dst.translate(&dst_store, high_alias).unwrap(),
+            Mapping {
+                physical: PhysAddr(0x9000),
+                size: PAGE_SIZE,
+                permissions: Permissions::READ,
+            }
+        );
+    }
+
+    #[test]
+    fn la64_pci_high_half_windows_encode_device_without_user_access() {
+        let ecam_va = la64_pci_ecam_va(LA64_PCI_ECAM_PHYS_START, BLOCK_SIZE).unwrap();
+        let mmio_va = la64_pci_mmio_va(LA64_PCI_MMIO_PHYS_START, PAGE_SIZE).unwrap();
+        assert_eq!(ecam_va, LA64_PCI_ECAM_VA_BASE);
+        assert_eq!(mmio_va, LA64_PCI_MMIO_VA_BASE);
+        assert!(Format::LoongArch48.canonical(VirtAddr(ecam_va)));
+        assert!(Format::LoongArch48.canonical(VirtAddr(mmio_va)));
+        assert_eq!(la64_pci_ecam_va(LA64_PCI_ECAM_PHYS_END, PAGE_SIZE), None);
+        assert_eq!(
+            la64_pci_mmio_va(LA64_PCI_MMIO_PHYS_START - PAGE_SIZE, PAGE_SIZE),
+            None
+        );
+
+        let mut src_store = Store::new();
+        let mut src = PageTables::new(Format::LoongArch48, &mut src_store).unwrap();
+        assert!(src
+            .is_range_free(&src_store, VirtAddr(ecam_va), 128 * 1024 * 1024)
+            .unwrap());
+        src.map(
+            &mut src_store,
+            VirtAddr(ecam_va),
+            PhysAddr(LA64_PCI_ECAM_PHYS_START),
+            BLOCK_SIZE,
+            Permissions::DEVICE,
+        )
+        .unwrap();
+        src.map(
+            &mut src_store,
+            VirtAddr(mmio_va),
+            PhysAddr(LA64_PCI_MMIO_PHYS_START),
+            PAGE_SIZE,
+            Permissions::DEVICE,
+        )
+        .unwrap();
+        assert!(!src
+            .is_range_free(&src_store, VirtAddr(ecam_va), BLOCK_SIZE)
+            .unwrap());
+        assert!(!src
+            .is_range_free(&src_store, VirtAddr(ecam_va + PAGE_SIZE), PAGE_SIZE)
+            .unwrap());
+        assert!(src
+            .is_range_free(&src_store, VirtAddr(ecam_va + BLOCK_SIZE), BLOCK_SIZE)
+            .unwrap());
+
+        let mut dst_store = Store::new();
+        let mut dst = PageTables::new(Format::LoongArch48, &mut dst_store).unwrap();
+        dst.copy_leaves(&mut dst_store, &src, &src_store).unwrap();
+        let ecam_map = dst.translate(&dst_store, VirtAddr(ecam_va)).unwrap();
+        assert_eq!(ecam_map.physical, PhysAddr(LA64_PCI_ECAM_PHYS_START));
+        assert_eq!(ecam_map.size, BLOCK_SIZE);
+        assert_eq!(ecam_map.permissions, Permissions::DEVICE);
+        assert!(!ecam_map.permissions.user);
+        assert!(!ecam_map.permissions.execute);
+        let mmio_map = dst.translate(&dst_store, VirtAddr(mmio_va)).unwrap();
+        assert_eq!(mmio_map.physical, PhysAddr(LA64_PCI_MMIO_PHYS_START));
+        assert_eq!(mmio_map.size, PAGE_SIZE);
+        assert_eq!(mmio_map.permissions, Permissions::DEVICE);
+        // Low PGDL 0x2000_0000 remains completely free for INTERPRETER_BIAS.
+        assert_eq!(
+            dst.translate(&dst_store, VirtAddr(LA64_PCI_ECAM_PHYS_START)),
+            Err(PageError::NotMapped)
+        );
+    }
 }
 
 impl Format {
@@ -677,6 +881,48 @@ impl PageTables {
             permissions: self.format.permissions(entry),
         })
     }
+
+    /// Return `true` only when no leaf covers any part of `[address, address + size)`.
+    pub fn is_range_free(
+        &self,
+        store: &impl TableStore,
+        address: VirtAddr,
+        size: usize,
+    ) -> Result<bool, PageError> {
+        if size == 0 || address.0 % PAGE_SIZE != 0 || size % PAGE_SIZE != 0 {
+            return Err(PageError::InvalidAddress);
+        }
+        let end_inclusive = address
+            .0
+            .checked_add(size - 1)
+            .ok_or(PageError::InvalidAddress)?;
+        if !self.format.canonical(address) || !self.format.canonical(VirtAddr(end_inclusive)) {
+            return Err(PageError::InvalidAddress);
+        }
+        let mut cursor = address.0;
+        let mut remaining = size;
+        while remaining > 0 {
+            let mut table = self.root(VirtAddr(cursor))?;
+            let mut step = PAGE_SIZE;
+            for level in (0..self.format.levels()).rev() {
+                let index = (cursor >> (12 + 9 * level)) & 511;
+                let entry = store.read(table, index)?;
+                let level_span = 1usize << (12 + 9 * level);
+                if entry & 1 == 0 {
+                    step = level_span - (cursor % level_span);
+                    break;
+                }
+                if self.format.leaf(entry, level) {
+                    return Ok(false);
+                }
+                table = self.format.physical(entry);
+            }
+            let advance = step.min(remaining);
+            cursor = cursor.wrapping_add(advance);
+            remaining -= advance;
+        }
+        Ok(true)
+    }
     /// Replace one existing 4 KiB leaf. Caller owns local/remote TLB invalidation.
     pub fn remap_page(
         &mut self,
@@ -736,8 +982,10 @@ impl PageTables {
             1
         };
         for slot in 0..slots {
-            // The second LoongArch root covers the high half of the window.
-            let base = if slot == 1 { 1usize << 47 } else { 0 };
+            // In LoongArch48, PGDH covers upper-half addresses whose L3 index bits
+            // [47:39] already have bit 8 set (indices 256..511); starting base at 0
+            // avoids double-adding (1 << 47) and canonicalizes slots 256..511 cleanly.
+            let base = 0;
             self.copy_level(
                 store,
                 source,

@@ -39,7 +39,10 @@ pub unsafe fn initialize(info: &mut BootInfo) -> Result<FrameAllocator<'static>,
     let start = before
         .as_slice()
         .iter()
-        .find(|r| r.end - r.start >= metadata_bytes)
+        .find(|r| {
+            crate::arch::boot::METADATA_MIN_ADDR.is_none_or(|min| r.start >= min)
+                && r.end - r.start >= metadata_bytes
+        })
         .ok_or(BootError::NoMemory)?
         .start;
     let metadata = Region::from_size(start, metadata_bytes)?;

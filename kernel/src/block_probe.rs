@@ -25,9 +25,11 @@ use gensokyo::boot::BootInfo;
 use gensokyo::mm::dma;
 #[cfg(feature = "block-budget")]
 use gensokyo::mm::dma::GensokyoHal;
+#[cfg(target_arch = "riscv64")]
 use gensokyo::mm::paging::PageError;
 
 use crate::arch::block::{BlockDevice, BlockError};
+#[cfg(target_arch = "riscv64")]
 use crate::arch::virtio;
 use crate::paging::KernelPaging;
 
@@ -43,12 +45,14 @@ const SECTORS: [u64; 3] = [0, 2, 7];
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProbeFailure {
     /// The window of a slot could not be mapped.
+    #[cfg(target_arch = "riscv64")]
     MappingFailed {
         /// The address of the slot.
         address: usize,
     },
     /// A slot answered with a magic value that is not the magic value of the
     /// transport.
+    #[cfg(target_arch = "riscv64")]
     UnexpectedMagic {
         /// The address of the slot.
         address: usize,
@@ -58,6 +62,7 @@ pub enum ProbeFailure {
     /// More than one slot holds a block device.
     MoreThanOneBlock,
     /// A slot holds a device of a transport that this kernel does not drive.
+    #[cfg(target_arch = "riscv64")]
     UnsupportedTransport {
         /// The address of the slot.
         address: usize,
@@ -122,12 +127,14 @@ pub enum ProbeFailure {
 impl fmt::Display for ProbeFailure {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            #[cfg(target_arch = "riscv64")]
             Self::MappingFailed { address } => {
                 write!(
                     formatter,
                     "the window of the slot at {address:#x} could not be mapped"
                 )
             }
+            #[cfg(target_arch = "riscv64")]
             Self::UnexpectedMagic { address, magic } => write!(
                 formatter,
                 "the slot at {address:#x} answered with the magic value {magic:#x}"
@@ -138,6 +145,7 @@ impl fmt::Display for ProbeFailure {
                     "more than one slot of the platform holds a block device"
                 )
             }
+            #[cfg(target_arch = "riscv64")]
             Self::UnsupportedTransport { address, version } => write!(
                 formatter,
                 "the slot at {address:#x} holds a device of the transport version {version}"
@@ -231,31 +239,11 @@ fn arena_is_reserved() -> bool {
 }
 
 /// Take the block device behind a slot of the platform.
-fn open_device(address: usize) -> Result<BlockDevice, ProbeFailure> {
-    // SAFETY: the slot is mapped as a device window of the kernel half, and
-    // the device behind it answered with the identity of a block device of
-    // the legacy transport.
-    match unsafe { BlockDevice::open(address) } {
-        Ok(device) => Ok(device),
-        Err(error) => Err(ProbeFailure::OpenFailed { error }),
-    }
-}
-
-/// The bytes of a buffer as a string of hexadecimal digits.
-#[cfg(not(feature = "block-timeout"))]
-fn hexadecimal(bytes: &[u8]) -> String {
-    let mut text = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        text.push_str(&format!("{byte:02x}"));
-    }
-    text
-}
-
-/// Read a few sectors of the block device of the platform.
-///
-/// The probe returns an error when the platform does not behave as it has to,
-/// so that the boot does not announce a success that did not happen.
-pub fn run(kernel: &mut KernelPaging<'_, '_>, info: &BootInfo) -> Result<(), ProbeFailure> {
+#[cfg(target_arch = "riscv64")]
+fn open_platform_device(
+    kernel: &mut KernelPaging<'_, '_>,
+    info: &BootInfo,
+) -> Result<Option<(BlockDevice, usize)>, ProbeFailure> {
     let mut address = None;
     for candidate in info.virtio_mmio.as_slice() {
         if !virtio::is_platform_slot(candidate.address, candidate.size) {
@@ -302,6 +290,72 @@ pub fn run(kernel: &mut KernelPaging<'_, '_>, info: &BootInfo) -> Result<(), Pro
     }
 
     let Some(address) = address else {
+        return Ok(None);
+    };
+    crate::println!("Gensokyo: block probe: the block device is at {address:#x}");
+    // SAFETY: the slot is mapped as a device window of the kernel half, and
+    // the device behind it answered with the identity of a block device of
+    // the legacy transport.
+    let device = unsafe { BlockDevice::open(address) }
+        .map_err(|error| ProbeFailure::OpenFailed { error })?;
+    Ok(Some((device, address)))
+}
+
+#[cfg(target_arch = "loongarch64")]
+fn open_platform_device(
+    kernel: &mut KernelPaging<'_, '_>,
+    info: &BootInfo,
+) -> Result<Option<(BlockDevice, ())>, ProbeFailure> {
+    match BlockDevice::open(kernel, info) {
+        Ok(device) => {
+            let (bus, dev, func) = device.bdf();
+            let (bar, pa, size) = device.primary_bar();
+            crate::println!(
+                "Gensokyo: block probe: the block device is at pci {bus:02x}:{dev:02x}.{func} (bar{bar}={pa:#x} size={size:#x})"
+            );
+            Ok(Some((device, ())))
+        }
+        Err(BlockError::NoDevice) => Ok(None),
+        Err(BlockError::MoreThanOneBlock) => Err(ProbeFailure::MoreThanOneBlock),
+        Err(error) => Err(ProbeFailure::OpenFailed { error }),
+    }
+}
+
+#[cfg(all(feature = "block-timeout", target_arch = "riscv64"))]
+unsafe fn reopen_platform_device(
+    _kernel: &mut KernelPaging<'_, '_>,
+    _info: &BootInfo,
+    address: usize,
+) -> Result<BlockDevice, BlockError> {
+    // SAFETY: caller passes the mapped legacy MMIO platform slot address.
+    unsafe { BlockDevice::open(address) }
+}
+
+#[cfg(all(feature = "block-timeout", target_arch = "loongarch64"))]
+unsafe fn reopen_platform_device(
+    kernel: &mut KernelPaging<'_, '_>,
+    info: &BootInfo,
+    _target: (),
+) -> Result<BlockDevice, BlockError> {
+    BlockDevice::open(kernel, info)
+}
+
+/// The bytes of a buffer as a string of hexadecimal digits.
+#[cfg(not(feature = "block-timeout"))]
+fn hexadecimal(bytes: &[u8]) -> String {
+    let mut text = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        text.push_str(&format!("{byte:02x}"));
+    }
+    text
+}
+
+/// Read a few sectors of the block device of the platform.
+///
+/// The probe returns an error when the platform does not behave as it has to,
+/// so that the boot does not announce a success that did not happen.
+pub fn run(kernel: &mut KernelPaging<'_, '_>, info: &BootInfo) -> Result<(), ProbeFailure> {
+    let Some(opened) = open_platform_device(kernel, info)? else {
         crate::println!(
             "Gensokyo: block probe: no block device behind a slot of the platform: NoDevice"
         );
@@ -310,15 +364,10 @@ pub fn run(kernel: &mut KernelPaging<'_, '_>, info: &BootInfo) -> Result<(), Pro
         arena_report();
         return Ok(());
     };
-    crate::println!("Gensokyo: block probe: the block device is at {address:#x}");
-
-    // The driver takes the device over. In the build with the timeout test
-    // the driver owns the device and drops it, so it does not need the
-    // binding to be mutable.
-    #[cfg(feature = "block-timeout")]
-    let device = open_device(address)?;
     #[cfg(not(feature = "block-timeout"))]
-    let mut device = open_device(address)?;
+    let (mut device, _target) = opened;
+    #[cfg(feature = "block-timeout")]
+    let (device, target) = opened;
     crate::println!(
         "Gensokyo: block probe: the capacity is {} sector(s), the device is {}",
         device.capacity(),
@@ -352,7 +401,7 @@ pub fn run(kernel: &mut KernelPaging<'_, '_>, info: &BootInfo) -> Result<(), Pro
     // The test of a request that the driver did not confirm owns the device
     // and drops it, so it is the last thing that the probe does.
     #[cfg(feature = "block-timeout")]
-    let result = timeout_test(device, address);
+    let result = timeout_test(device, kernel, info, target);
     #[cfg(not(feature = "block-timeout"))]
     let result = {
         let mut buffer = [0u8; SECTOR_SIZE];
@@ -505,8 +554,19 @@ const QUEUE_PAGES: usize = 2;
 
 /// The number of the records of the bookkeeping that the queue of the device
 /// holds.
-#[cfg(feature = "block-budget")]
+#[cfg(all(feature = "block-budget", target_arch = "riscv64"))]
 const QUEUE_RECORDS: usize = 1;
+
+/// Modern VirtIO-PCI splits driver_to_device and device_to_driver queue areas
+/// into two HAL DMA allocations (still totaling two 4 KiB pages).
+#[cfg(all(feature = "block-budget", target_arch = "loongarch64"))]
+const QUEUE_RECORDS: usize = 2;
+
+#[cfg(all(feature = "block-timeout", target_arch = "riscv64"))]
+type ReopenTarget = usize;
+
+#[cfg(all(feature = "block-timeout", target_arch = "loongarch64"))]
+type ReopenTarget = ();
 
 /// A read that the arena has no room for.
 ///
@@ -561,7 +621,12 @@ fn refuse_and_report(device: &mut BlockDevice, what: &str) -> Result<(), ProbeFa
 /// The test exists only in a build with the feature `block-timeout`: a build
 /// without the feature always trusts the completion of the device.
 #[cfg(feature = "block-timeout")]
-fn timeout_test(mut device: BlockDevice, address: usize) -> Result<(), ProbeFailure> {
+fn timeout_test(
+    mut device: BlockDevice,
+    kernel: &mut KernelPaging<'_, '_>,
+    info: &BootInfo,
+    target: ReopenTarget,
+) -> Result<(), ProbeFailure> {
     crate::println!(
         "Gensokyo: block probe: the timeout test: the driver does not trust the completion of the device"
     );
@@ -650,9 +715,9 @@ fn timeout_test(mut device: BlockDevice, address: usize) -> Result<(), ProbeFail
     // The device of the platform was taken over once, and the claim is never
     // given back: a second takeover is refused instead of initializing the
     // queue of the device a second time.
-    // SAFETY: the address is the slot of the device, which is mapped as a
-    // device window of the kernel half.
-    match unsafe { BlockDevice::open(address) } {
+    // SAFETY: `target` identifies the same mapped platform block device opened
+    // above, and re-opening after claim must return `AlreadyClaimed`.
+    match unsafe { reopen_platform_device(kernel, info, target) } {
         Err(BlockError::AlreadyClaimed) => crate::println!(
             "Gensokyo: block probe: the timeout test: the device was opened again: AlreadyClaimed"
         ),

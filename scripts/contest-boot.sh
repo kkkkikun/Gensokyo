@@ -75,6 +75,63 @@ grep -Fq 'Gensokyo: boot plan finished: groups-run=0' "$directory/empty.log"
 grep -Fq 'Gensokyo: shutdown' "$directory/empty.log"
 ! grep -Fq '#### OS COMP TEST GROUP START' "$directory/empty.log"
 ! grep -Eq 'Gensokyo: (PANIC:|TRAP |disk suite begin:)' "$directory/empty.log"
+
+# LoongArch64 same contest boot plan over PCIe virtio-blk (including fstat/statx),
+# with extra contest platform devices and read-only guest safety against writable image.
+la_programs=(write getpid uname brk gettimeofday sleep fstat)
+mkdir "$directory/la"
+bash scripts/la-basic-build.sh "$directory/la/bin" "${la_programs[@]}" >"$directory/la/program-build.log" 2>&1
+loongarch64-linux-gnu-as -mabi=lp64d -o "$directory/la/spin.o" - <<<$'.text\n1: b 1b\n'
+loongarch64-linux-gnu-objcopy -O binary -j .text "$directory/la/spin.o" "$directory/la/spin.bin"
+python3 - "$directory/la/bin/write.elf" "$directory/la/ignored-spin.elf" "$directory/la/spin.bin" <<'PY'
+from pathlib import Path
+import struct
+import sys
+image = bytearray(Path(sys.argv[1]).read_bytes())
+spin = Path(sys.argv[3]).read_bytes()
+entry, phoff = struct.unpack_from('<QQ', image, 24)
+size, count = struct.unpack_from('<HH', image, 54)
+for i in range(count):
+    kind, flags, offset, vaddr, _, filesz, _, _ = struct.unpack_from('<IIQQQQQQ', image, phoff + size * i)
+    if kind == 1 and flags & 1 and vaddr <= entry and entry + len(spin) <= vaddr + filesz:
+        start = offset + entry - vaddr
+        image[start:start + len(spin)] = spin
+        break
+else:
+    raise RuntimeError('no executable entry')
+Path(sys.argv[2]).write_bytes(image)
+PY
+la_image="$PWD/$directory/la/test-disk.img"
+dd if=/dev/zero of="$la_image" bs=4096 count=8192 status=none
+mke2fs -t ext4 -b 4096 -F "$la_image" 8192 >"$directory/la/mkfs.log" 2>&1
+{
+    echo "write $directory/la/ignored-spin.elf /ignored-spin"
+    for flavor in musl glibc; do
+        echo "mkdir /$flavor"
+        echo "mkdir /$flavor/basic"
+        echo "write $directory/plain.txt /$flavor/basic/run-all.sh"
+        echo "write $directory/la/bin/text.txt /$flavor/basic/text.txt"
+        if [[ "$flavor" == musl ]]; then echo "write $directory/rejected.elf /$flavor/basic/rejected"; fi
+        for program in "${la_programs[@]}"; do
+            echo "write $directory/la/bin/$program.elf /$flavor/basic/$program"
+        done
+    done
+} >"$directory/la/debugfs.commands"
+debugfs -w -f "$directory/la/debugfs.commands" "$la_image" >"$directory/la/debugfs.log" 2>&1
+sha256sum "$la_image" "$directory/la/bin/"*.elf >>"$directory/inputs.sha256"
+la_before=$(sha256sum "$la_image" | cut -d' ' -f1)
+env QEMU_CONTEST_DEVICES=1 QEMU_DISK_READONLY=0 DISK="$la_image" INITRD= \
+    timeout --foreground --kill-after=2s 45s bash scripts/run.sh loongarch64 >"$directory/la/serial.log" 2>&1
+[[ "$(sha256sum "$la_image" | cut -d' ' -f1)" == "$la_before" ]]
+python3 scripts/check-contest-boot.py --arch loongarch64 "$directory/la/serial.log" "$artifact/basic/user/src/oscomp" "${la_programs[@]}"
+
+env DISK="$empty" INITRD= timeout --foreground --kill-after=2s 15s \
+    bash scripts/run.sh loongarch64 >"$directory/empty-la.log" 2>&1
+grep -Fq 'Gensokyo: boot plan finished: groups-run=0' "$directory/empty-la.log"
+grep -Fq 'Gensokyo: shutdown' "$directory/empty-la.log"
+! grep -Fq '#### OS COMP TEST GROUP START' "$directory/empty-la.log"
+! grep -Eq 'Gensokyo: (PANIC:|TRAP |disk suite begin:)' "$directory/empty-la.log"
+
 for arch in riscv64 loongarch64; do
     env QEMU_CONTEST_DEVICES=1 DISK= INITRD= timeout --foreground --kill-after=2s 15s \
         bash scripts/run.sh "$arch" >"$directory/no-disk-$arch.log" 2>&1
@@ -82,4 +139,4 @@ for arch in riscv64 loongarch64; do
     grep -Fq 'Gensokyo: shutdown' "$directory/no-disk-$arch.log"
     ! grep -Eq 'Gensokyo: (PANIC:|TRAP )' "$directory/no-disk-$arch.log"
 done
-echo "CONTEST BOOT OK: default make all, configured groups, skipped unrelated ELF, empty/no disk, dual boot ($directory)"
+echo "CONTEST BOOT OK: default make all, configured groups, skipped unrelated ELF, empty/no disk, dual-arch contest disk ($directory)"

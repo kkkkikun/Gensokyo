@@ -1,8 +1,8 @@
 //! A deliberately bounded DTB v17 memory-map reader, not a general device API.
 
 use super::{
-    BootError, BootInfo, Region, Regions, VirtioMmioSlot, VirtioMmioSlots, MAX_DTB_SIZE,
-    MAX_VIRTIO_MMIO_SLOTS,
+    BootError, BootInfo, PciHostBridge, PciWindow, Region, Regions, VirtioMmioSlot,
+    VirtioMmioSlots, MAX_DTB_SIZE, MAX_VIRTIO_MMIO_SLOTS,
 };
 
 const MAX_DEPTH: usize = 32;
@@ -16,6 +16,8 @@ struct Node<'a> {
     reg_size_cells: usize,
     enabled: bool,
     memory: bool,
+    pci_device_type: bool,
+    pci_device_type_seen: bool,
     reserved_root: bool,
     in_reserved: bool,
     chosen: bool,
@@ -30,6 +32,12 @@ struct Node<'a> {
     /// The ranges property of the node: absent when the node does not have
     /// one, empty when the node states that its children keep their address.
     ranges: Option<bool>,
+    /// Raw bytes of the `ranges` property, used for PCI host bridge parsing.
+    ranges_raw: Option<&'a [u8]>,
+    /// Raw bytes of `bus-range` property.
+    bus_range: Option<&'a [u8]>,
+    bus_range_seen: bool,
+    dma_coherent: bool,
     /// Whether a property of the node appeared twice, which leaves the node
     /// ambiguous.
     ambiguous: bool,
@@ -59,6 +67,8 @@ impl Node<'_> {
         reg_size_cells: 1,
         enabled: true,
         memory: false,
+        pci_device_type: false,
+        pci_device_type_seen: false,
         reserved_root: false,
         in_reserved: false,
         chosen: false,
@@ -70,6 +80,10 @@ impl Node<'_> {
         initrd_end: None,
         compatible: None,
         ranges: None,
+        ranges_raw: None,
+        bus_range: None,
+        bus_range_seen: false,
+        dma_coherent: false,
         ambiguous: false,
         address_cells_seen: false,
         size_cells_seen: false,
@@ -116,6 +130,7 @@ pub fn parse(bytes: &[u8], address: usize) -> Result<BootInfo, BootError> {
         initrd: None,
         timebase: None,
         virtio_mmio: VirtioMmioSlots::default(),
+        pci_host: None,
     };
     loop {
         let start = double_word(bytes, reserve_offset)?;
@@ -140,6 +155,8 @@ pub fn parse(bytes: &[u8], address: usize) -> Result<BootInfo, BootError> {
     let mut root_seen = false;
     let mut initrd = None;
     let mut timebase = None;
+    let mut pci_host = None;
+    let mut pci_host_count = 0usize;
     // The boot has no heap yet, so the candidates live in a fixed array.
     let mut candidates = [None; MAX_VIRTIO_MMIO_SLOTS];
     let mut candidate_count = 0usize;
@@ -220,6 +237,19 @@ pub fn parse(bytes: &[u8], address: usize) -> Result<BootInfo, BootError> {
                     }
                 }
                 if let Some(compatible) = node.compatible {
+                    if compatible_contains(compatible, b"pci-host-ecam-generic")
+                        && node.pci_device_type
+                        && node.depth == 1
+                    {
+                        pci_host_count += 1;
+                        if pci_host_count == 1 {
+                            pci_host = parse_pci_host_bridge(&node);
+                        } else {
+                            // Fail closed if the DTB declares more than one
+                            // root-level ECAM PCIe host bridge.
+                            pci_host = None;
+                        }
+                    }
                     if compatible_contains(compatible, b"virtio,mmio") {
                         // A slot is a candidate only when it sits directly
                         // below the bus of the platform, when that bus
@@ -337,7 +367,17 @@ pub fn parse(bytes: &[u8], address: usize) -> Result<BootInfo, BootError> {
                         }
                         node.size_cells_seen = true;
                     }
-                    b"device_type" if c_string(value) == b"memory" => node.memory = true,
+                    b"device_type" => match c_string(value) {
+                        b"memory" => node.memory = true,
+                        b"pci" => {
+                            if node.pci_device_type_seen {
+                                node.ambiguous = true;
+                            }
+                            node.pci_device_type = true;
+                            node.pci_device_type_seen = true;
+                        }
+                        _ => (),
+                    },
                     b"status" => node.enabled &= matches!(c_string(value), b"ok" | b"okay"),
                     b"reg" => {
                         if node.reg.is_some() {
@@ -370,9 +410,19 @@ pub fn parse(bytes: &[u8], address: usize) -> Result<BootInfo, BootError> {
                             node.ambiguous = true;
                         } else {
                             node.ranges = Some(!value.is_empty());
+                            node.ranges_raw = Some(value);
                             node.translated = !value.is_empty();
                         }
                     }
+                    b"bus-range" => {
+                        if node.bus_range_seen {
+                            node.ambiguous = true;
+                        } else {
+                            node.bus_range_seen = true;
+                            node.bus_range = Some(value);
+                        }
+                    }
+                    b"dma-coherent" => node.dma_coherent = true,
                     b"size" if node.in_reserved => node.dynamic_reservation = true,
                     b"rng-seed" if node.chosen => {
                         if info.entropy.is_some() || value.len() < 32 || value.len() > 256 {
@@ -437,19 +487,139 @@ pub fn parse(bytes: &[u8], address: usize) -> Result<BootInfo, BootError> {
             return Err(BootError::Malformed("repeated virtio slot"));
         }
         let region = Region::from_size(candidate.address, candidate.size)?;
-        let overlaps_memory = info.ram.as_slice().iter().any(|ram| ram.overlaps(region));
-        let overlaps_reserved = info
-            .reserved
-            .as_slice()
-            .iter()
-            .any(|reserved| reserved.overlaps(region));
-        if overlaps_memory || overlaps_reserved {
+        if info.overlaps_memory_or_reserved(region) {
             continue;
         }
         slots.push(*candidate)?;
     }
     info.virtio_mmio = slots;
+    if pci_host_count == 1 {
+        if let Some(host) = pci_host {
+            let mut valid = !info.overlaps_memory_or_reserved(host.ecam);
+            let mmio32_region = host.mmio32.map(PciWindow::cpu_region).transpose()?;
+            let mmio64_region = host.mmio64.map(PciWindow::cpu_region).transpose()?;
+            if let Some(region) = mmio32_region {
+                valid &= !info.overlaps_memory_or_reserved(region) && !region.overlaps(host.ecam);
+            }
+            if let Some(region) = mmio64_region {
+                valid &= !info.overlaps_memory_or_reserved(region) && !region.overlaps(host.ecam);
+            }
+            if let (Some(r32), Some(r64)) = (mmio32_region, mmio64_region) {
+                valid &= !r32.overlaps(r64);
+            }
+            if valid {
+                info.pci_host = Some(host);
+            }
+        }
+    }
     Ok(info)
+}
+
+/// Parse a direct root child `pci-host-ecam-generic` node into a bounded
+/// [`PciHostBridge`], failing closed (`None`) on any ambiguity or malformed
+/// property.
+fn parse_pci_host_bridge(node: &Node<'_>) -> Option<PciHostBridge> {
+    if node.ambiguous || node.ancestor_translated {
+        return None;
+    }
+    if !node.address_cells_seen
+        || node.child_address_cells != 3
+        || !node.size_cells_seen
+        || node.child_size_cells != 2
+        || !(1..=2).contains(&node.reg_address_cells)
+        || !(1..=2).contains(&node.reg_size_cells)
+    {
+        return None;
+    }
+
+    let reg = node.reg?;
+    let reg_width = (node.reg_address_cells + node.reg_size_cells) * 4;
+    if reg.len() != reg_width {
+        return None;
+    }
+    let ecam_start = read_cells(reg, 0, node.reg_address_cells)?;
+    let ecam_size = read_cells(reg, node.reg_address_cells * 4, node.reg_size_cells)?;
+    if ecam_size == 0 {
+        return None;
+    }
+    let ecam = Region::from_size(ecam_start, ecam_size).ok()?;
+
+    let bus_range = node.bus_range?;
+    if bus_range.len() != 8 {
+        return None;
+    }
+    let bus_start_raw = word(bus_range, 0).ok()?;
+    let bus_end_raw = word(bus_range, 4).ok()?;
+    if bus_start_raw > bus_end_raw {
+        return None;
+    }
+    let bus_start = u8::try_from(bus_start_raw).ok()?;
+    let bus_end = u8::try_from(bus_end_raw).ok()?;
+    let bus_count = usize::from(bus_end) - usize::from(bus_start) + 1;
+    let ecam_needed = bus_count.checked_mul(0x10_0000)?;
+    if ecam_size < ecam_needed {
+        return None;
+    }
+
+    let ranges = node.ranges_raw?;
+    let entry_bytes = (3 + node.reg_address_cells + 2) * 4;
+    if ranges.is_empty() || ranges.len() % entry_bytes != 0 {
+        return None;
+    }
+
+    let mut mmio32: Option<PciWindow> = None;
+    let mut mmio64: Option<PciWindow> = None;
+    for tuple in ranges.chunks_exact(entry_bytes) {
+        let phys_hi = word(tuple, 0).ok()?;
+        let space_code = (phys_hi >> 24) & 0x3;
+        let pci_hi = u64::from(word(tuple, 4).ok()?);
+        let pci_lo = u64::from(word(tuple, 8).ok()?);
+        let pci_start = (pci_hi << 32) | pci_lo;
+        let cpu_start = read_cells(tuple, 12, node.reg_address_cells)?;
+        let size = read_cells(tuple, 12 + node.reg_address_cells * 4, 2)?;
+        if size == 0
+            || pci_start.checked_add(size as u64).is_none()
+            || cpu_start.checked_add(size).is_none()
+        {
+            return None;
+        }
+        let window = PciWindow {
+            pci_start,
+            cpu_start,
+            size,
+        };
+        match space_code {
+            1 => {
+                // I/O space is not used for VirtIO-PCI memory BARs.
+            }
+            2 => {
+                if mmio32.is_some() {
+                    return None;
+                }
+                mmio32 = Some(window);
+            }
+            3 => {
+                if mmio64.is_some() {
+                    return None;
+                }
+                mmio64 = Some(window);
+            }
+            _ => return None,
+        }
+    }
+
+    if mmio32.is_none() && mmio64.is_none() {
+        return None;
+    }
+
+    Some(PciHostBridge {
+        ecam,
+        bus_start,
+        bus_end,
+        mmio32,
+        mmio64,
+        dma_coherent: node.dma_coherent,
+    })
 }
 
 /// Read one address or one size of a region, with one or two cells.
@@ -1129,5 +1299,131 @@ mod tests {
             parse(&tree.finish(&[]), 0x8f000000),
             Err(BootError::NoMemory)
         ));
+    }
+
+    fn pcie_ranges_la64() -> Vec<u8> {
+        let mut ranges = Vec::new();
+        // IOPORT: space_code=1 -> (0x0100_0000), pci=0x4000, cpu=0x1800_4000, size=0xc000
+        for cell in [
+            0x0100_0000u32,
+            0,
+            0x4000,
+            0,
+            0x1800_4000,
+            0,
+            0xc000,
+            // MMIO32: space_code=2 -> (0x0200_0000), pci=0x4000_0000, cpu=0x4000_0000, size=0x4000_0000
+            0x0200_0000,
+            0,
+            0x4000_0000,
+            0,
+            0x4000_0000,
+            0,
+            0x4000_0000,
+        ] {
+            ranges.extend_from_slice(&cell.to_be_bytes());
+        }
+        ranges
+    }
+
+    fn emit_pcie_host(tree: &mut Dtb, addr_cells: u32, ranges: &[u8], dma_coherent: bool) {
+        tree.begin(b"pcie@20000000");
+        tree.property(b"compatible", b"pci-host-ecam-generic\0");
+        tree.property(b"device_type", b"pci\0");
+        tree.property(b"#address-cells", &addr_cells.to_be_bytes());
+        tree.property(b"#size-cells", &2u32.to_be_bytes());
+        let mut bus_range = 0u32.to_be_bytes().to_vec();
+        bus_range.extend_from_slice(&127u32.to_be_bytes());
+        tree.property(b"bus-range", &bus_range);
+        let mut reg = 0u64.to_be_bytes().to_vec();
+        reg[0..8].copy_from_slice(&0x2000_0000u64.to_be_bytes());
+        reg.extend_from_slice(&0x0800_0000u64.to_be_bytes());
+        tree.property(b"reg", &reg);
+        tree.property(b"ranges", ranges);
+        if dma_coherent {
+            tree.property(b"dma-coherent", &[]);
+        }
+        tree.end();
+    }
+
+    #[test]
+    fn parses_loongarch_pcie_host_bridge_with_and_without_dma_coherent() {
+        let mut tree = Dtb::new(2, 2);
+        tree.memory(0x8000_0000, 0x1000_0000, true);
+        emit_pcie_host(&mut tree, 3, &pcie_ranges_la64(), true);
+        let info = parse(&tree.finish(&[]), 0x10_0000).expect("valid la64 pci dtb");
+        assert_eq!(
+            info.pci_host,
+            Some(PciHostBridge {
+                ecam: Region {
+                    start: 0x2000_0000,
+                    end: 0x2800_0000,
+                },
+                bus_start: 0,
+                bus_end: 127,
+                mmio32: Some(PciWindow {
+                    pci_start: 0x4000_0000,
+                    cpu_start: 0x4000_0000,
+                    size: 0x4000_0000,
+                }),
+                mmio64: None,
+                dma_coherent: true,
+            })
+        );
+
+        let mut tree = Dtb::new(2, 2);
+        tree.memory(0x8000_0000, 0x1000_0000, true);
+        emit_pcie_host(&mut tree, 3, &pcie_ranges_la64(), false);
+        let info = parse(&tree.finish(&[]), 0x10_0000).expect("valid pci dtb without coherent");
+        assert_eq!(info.pci_host.map(|h| h.dma_coherent), Some(false));
+    }
+
+    #[test]
+    fn rejects_malformed_duplicate_nested_and_overlapping_pci_hosts() {
+        // Truncated ranges fails closed to None.
+        let mut tree = Dtb::new(2, 2);
+        tree.memory(0x8000_0000, 0x1000_0000, true);
+        let truncated = &pcie_ranges_la64()[..24];
+        emit_pcie_host(&mut tree, 3, truncated, true);
+        let info = parse(&tree.finish(&[]), 0x10_0000).unwrap();
+        assert_eq!(info.pci_host, None);
+
+        // Wrong #address-cells fails closed to None.
+        let mut tree = Dtb::new(2, 2);
+        tree.memory(0x8000_0000, 0x1000_0000, true);
+        emit_pcie_host(&mut tree, 2, &pcie_ranges_la64(), true);
+        let info = parse(&tree.finish(&[]), 0x10_0000).unwrap();
+        assert_eq!(info.pci_host, None);
+
+        // Duplicate root PCIe host bridges fail closed to None.
+        let mut tree = Dtb::new(2, 2);
+        tree.memory(0x8000_0000, 0x1000_0000, true);
+        emit_pcie_host(&mut tree, 3, &pcie_ranges_la64(), true);
+        emit_pcie_host(&mut tree, 3, &pcie_ranges_la64(), true);
+        let info = parse(&tree.finish(&[]), 0x10_0000).unwrap();
+        assert_eq!(info.pci_host, None);
+
+        // RV64-style /soc/pci at depth == 2 is ignored by root PCI host discovery.
+        let mut tree = Dtb::new(2, 2);
+        tree.memory(0x8000_0000, 0x1000_0000, true);
+        tree.virtio_bus(2, 2, &[]);
+        emit_pcie_host(&mut tree, 3, &pcie_ranges_la64(), true);
+        tree.end();
+        let info = parse(&tree.finish(&[]), 0x10_0000).unwrap();
+        assert_eq!(info.pci_host, None);
+
+        // ECAM or MMIO32 overlapping RAM fails closed to None.
+        let mut tree = Dtb::new(2, 2);
+        tree.memory(0x4000_0000, 0x1000_0000, true);
+        emit_pcie_host(&mut tree, 3, &pcie_ranges_la64(), true);
+        let info = parse(&tree.finish(&[]), 0x10_0000).unwrap();
+        assert_eq!(info.pci_host, None);
+
+        // ECAM overlapping a reserved range fails closed to None.
+        let mut tree = Dtb::new(2, 2);
+        tree.memory(0x8000_0000, 0x1000_0000, true);
+        emit_pcie_host(&mut tree, 3, &pcie_ranges_la64(), true);
+        let info = parse(&tree.finish(&[(0x2100_0000, 0x1000)]), 0x10_0000).unwrap();
+        assert_eq!(info.pci_host, None);
     }
 }

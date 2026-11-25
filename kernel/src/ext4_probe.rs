@@ -19,9 +19,11 @@ use gensokyo::fs::ext4_ro::{
     extent_layout, read_directory, read_group_descriptor, read_inode, read_superblock, BlockRead,
     DirEntry, FsError, GroupDescriptor, Inode, Superblock, BLOCK_SIZE, SECTORS_PER_BLOCK,
 };
+#[cfg(target_arch = "riscv64")]
 use gensokyo::mm::paging::PageError;
 
 use crate::arch::block::{BlockDevice, BlockError};
+#[cfg(target_arch = "riscv64")]
 use crate::arch::virtio;
 use crate::paging::KernelPaging;
 
@@ -29,12 +31,14 @@ use crate::paging::KernelPaging;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProbeFailure {
     /// The window of a slot could not be mapped.
+    #[cfg(target_arch = "riscv64")]
     MappingFailed {
         /// The address of the slot.
         address: usize,
     },
     /// A slot answered with a magic value that is not the magic value of the
     /// transport.
+    #[cfg(target_arch = "riscv64")]
     UnexpectedMagic {
         /// The address of the slot.
         address: usize,
@@ -44,6 +48,7 @@ pub enum ProbeFailure {
     /// More than one slot holds a block device.
     MoreThanOneBlock,
     /// A slot holds a device of a transport that this kernel does not drive.
+    #[cfg(target_arch = "riscv64")]
     UnsupportedTransport {
         /// The address of the slot.
         address: usize,
@@ -64,12 +69,14 @@ pub enum ProbeFailure {
 impl fmt::Display for ProbeFailure {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            #[cfg(target_arch = "riscv64")]
             Self::MappingFailed { address } => {
                 write!(
                     formatter,
                     "the window of the slot at {address:#x} could not be mapped"
                 )
             }
+            #[cfg(target_arch = "riscv64")]
             Self::UnexpectedMagic { address, magic } => write!(
                 formatter,
                 "the slot at {address:#x} answered with the magic value {magic:#x}"
@@ -80,6 +87,7 @@ impl fmt::Display for ProbeFailure {
                     "more than one slot of the platform holds a block device"
                 )
             }
+            #[cfg(target_arch = "riscv64")]
             Self::UnsupportedTransport { address, version } => write!(
                 formatter,
                 "the slot at {address:#x} holds a device of the transport version {version}"
@@ -137,6 +145,7 @@ fn hexadecimal(bytes: &[u8]) -> alloc::string::String {
 }
 
 /// Find the block device behind a slot of the platform.
+#[cfg(target_arch = "riscv64")]
 fn find_device(kernel: &mut KernelPaging<'_, '_>, info: &BootInfo) -> Result<usize, ProbeFailure> {
     let mut address = None;
     for candidate in info.virtio_mmio.as_slice() {
@@ -177,6 +186,37 @@ fn find_device(kernel: &mut KernelPaging<'_, '_>, info: &BootInfo) -> Result<usi
         address = Some(candidate.address);
     }
     address.ok_or(ProbeFailure::NoDevice)
+}
+
+#[cfg(target_arch = "riscv64")]
+fn open_platform_device(
+    kernel: &mut KernelPaging<'_, '_>,
+    info: &BootInfo,
+) -> Result<BlockDevice, ProbeFailure> {
+    let address = find_device(kernel, info)?;
+    crate::println!("Gensokyo: ext4 probe: the block device is at {address:#x}");
+    // SAFETY: the slot is mapped as a device window of the kernel half, and
+    // the device behind it answered with the identity of a block device of
+    // the legacy transport.
+    unsafe { BlockDevice::open(address) }.map_err(|error| ProbeFailure::OpenFailed { error })
+}
+
+#[cfg(target_arch = "loongarch64")]
+fn open_platform_device(
+    kernel: &mut KernelPaging<'_, '_>,
+    info: &BootInfo,
+) -> Result<BlockDevice, ProbeFailure> {
+    let device = BlockDevice::open(kernel, info).map_err(|error| match error {
+        BlockError::NoDevice => ProbeFailure::NoDevice,
+        BlockError::MoreThanOneBlock => ProbeFailure::MoreThanOneBlock,
+        other => ProbeFailure::OpenFailed { error: other },
+    })?;
+    let (bus, dev, func) = device.bdf();
+    let (bar, pa, size) = device.primary_bar();
+    crate::println!(
+        "Gensokyo: ext4 probe: the block device is at pci {bus:02x}:{dev:02x}.{func} (bar{bar}={pa:#x} size={size:#x})"
+    );
+    Ok(device)
 }
 
 /// Report the superblock of the file system.
@@ -237,13 +277,7 @@ fn report_entry(index: usize, entry: &DirEntry) {
 
 /// Read the format of the file system of the block device of the platform.
 pub fn run(kernel: &mut KernelPaging<'_, '_>, info: &BootInfo) -> Result<(), ProbeFailure> {
-    let address = find_device(kernel, info)?;
-    crate::println!("Gensokyo: ext4 probe: the block device is at {address:#x}");
-    // SAFETY: the slot is mapped as a device window of the kernel half, and
-    // the device behind it answered with the identity of a block device of
-    // the legacy transport.
-    let device = unsafe { BlockDevice::open(address) }
-        .map_err(|error| ProbeFailure::OpenFailed { error })?;
+    let device = open_platform_device(kernel, info)?;
     crate::println!(
         "Gensokyo: ext4 probe: the capacity is {} sector(s), the device is {}",
         device.capacity(),

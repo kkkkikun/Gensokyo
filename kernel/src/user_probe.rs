@@ -59,6 +59,7 @@ const UTSNAME_FIRST_BYTE: u8 = b'G';
 /// structure stands behind it.
 const UTSNAME_TERMINATOR_OFFSET: usize = 8;
 
+#[cfg(target_arch = "riscv64")]
 global_asm!(
     include_str!("arch/riscv64/user_probe.S"),
     data_base = const USER_DATA_BASE,
@@ -71,9 +72,28 @@ global_asm!(
     utsname_terminator_offset = const UTSNAME_TERMINATOR_OFFSET,
 );
 
+#[cfg(target_arch = "loongarch64")]
+global_asm!(
+    include_str!("arch/loongarch64/user_probe.S"),
+    data_base = const USER_DATA_BASE,
+    message_one_len = const MESSAGE_ONE_LEN,
+    message_two_len = const MESSAGE_TWO_LEN,
+    stack_top = const USER_STACK_TOP,
+    noexec_page = const USER_NOEXEC_BASE,
+    readonly_page = const USER_READONLY_BASE,
+    utsname_first_byte = const UTSNAME_FIRST_BYTE,
+    utsname_terminator_offset = const UTSNAME_TERMINATOR_OFFSET,
+);
+
 unsafe extern "C" {
+    #[cfg(target_arch = "riscv64")]
     static riscv64_user_probe_entry: u8;
+    #[cfg(target_arch = "riscv64")]
     static riscv64_user_probe_end: u8;
+    #[cfg(target_arch = "loongarch64")]
+    static loongarch64_user_probe_entry: u8;
+    #[cfg(target_arch = "loongarch64")]
+    static loongarch64_user_probe_end: u8;
 }
 
 /// What a probe scenario must produce.
@@ -102,12 +122,44 @@ struct Scenario {
     expected: Expected,
 }
 
-/// Instruction page fault.
-const CAUSE_INSTRUCTION_PAGE_FAULT: usize = 12;
-/// Load page fault.
-const CAUSE_LOAD_PAGE_FAULT: usize = 13;
-/// Store page fault.
-const CAUSE_STORE_PAGE_FAULT: usize = 15;
+#[cfg(target_arch = "riscv64")]
+const SCENARIO_THREE_NAME: &str = "noexec-page";
+#[cfg(target_arch = "riscv64")]
+const SCENARIO_THREE_EXTRA_PAGE: Option<(usize, Permissions)> =
+    Some((USER_NOEXEC_BASE, Permissions::RW));
+#[cfg(target_arch = "riscv64")]
+const CAUSE_INSTRUCTION_FAULT: usize = 12;
+#[cfg(target_arch = "riscv64")]
+const CAUSE_LOAD_FAULT: usize = 13;
+#[cfg(target_arch = "riscv64")]
+const CAUSE_STORE_FAULT: usize = 15;
+#[cfg(target_arch = "riscv64")]
+const CAUSE_READONLY_FAULT: usize = 15;
+#[cfg(target_arch = "riscv64")]
+const CAUSE_KERNEL_READ_FAULT: usize = 13;
+#[cfg(target_arch = "riscv64")]
+const CAUSE_KERNEL_WRITE_FAULT: usize = 15;
+
+// On QEMU 10.0.2 LoongArch64, executing a mapped NX page loops recursively in
+// EXCCODE_PNX BADI fetch before entering EENTRY (`loongarch64/paging-noexec`
+// remains an honest XFAIL). Scenario 3 explicitly probes unmapped-page fetch
+// (`PIF = 3`) instead of falsifying a mapped NX test.
+#[cfg(target_arch = "loongarch64")]
+const SCENARIO_THREE_NAME: &str = "unmapped-exec";
+#[cfg(target_arch = "loongarch64")]
+const SCENARIO_THREE_EXTRA_PAGE: Option<(usize, Permissions)> = None;
+#[cfg(target_arch = "loongarch64")]
+const CAUSE_INSTRUCTION_FAULT: usize = 3; // PIF
+#[cfg(target_arch = "loongarch64")]
+const CAUSE_LOAD_FAULT: usize = 1; // PIL
+#[cfg(target_arch = "loongarch64")]
+const CAUSE_STORE_FAULT: usize = 2; // PIS
+#[cfg(target_arch = "loongarch64")]
+const CAUSE_READONLY_FAULT: usize = 4; // PME
+#[cfg(target_arch = "loongarch64")]
+const CAUSE_KERNEL_READ_FAULT: usize = 7; // PPI
+#[cfg(target_arch = "loongarch64")]
+const CAUSE_KERNEL_WRITE_FAULT: usize = 7; // PPI
 
 /// The scenarios, repeated in every round.
 const SCENARIOS: [Scenario; 12] = [
@@ -126,32 +178,32 @@ const SCENARIOS: [Scenario; 12] = [
         expected: Expected::Exit(0),
     },
     Scenario {
-        name: "noexec-page",
+        name: SCENARIO_THREE_NAME,
         id: 3,
-        extra_page: Some((USER_NOEXEC_BASE, Permissions::RW)),
+        extra_page: SCENARIO_THREE_EXTRA_PAGE,
         frame_budget: None,
-        expected: Expected::Fault(CAUSE_INSTRUCTION_PAGE_FAULT),
+        expected: Expected::Fault(CAUSE_INSTRUCTION_FAULT),
     },
     Scenario {
         name: "readonly-page",
         id: 4,
         extra_page: Some((USER_READONLY_BASE, Permissions::READ)),
         frame_budget: None,
-        expected: Expected::Fault(CAUSE_STORE_PAGE_FAULT),
+        expected: Expected::Fault(CAUSE_READONLY_FAULT),
     },
     Scenario {
         name: "kernel-read",
         id: 5,
         extra_page: None,
         frame_budget: None,
-        expected: Expected::Fault(CAUSE_LOAD_PAGE_FAULT),
+        expected: Expected::Fault(CAUSE_KERNEL_READ_FAULT),
     },
     Scenario {
         name: "kernel-write",
         id: 6,
         extra_page: None,
         frame_budget: None,
-        expected: Expected::Fault(CAUSE_STORE_PAGE_FAULT),
+        expected: Expected::Fault(CAUSE_KERNEL_WRITE_FAULT),
     },
     Scenario {
         name: "uname-pointer",
@@ -172,7 +224,7 @@ const SCENARIOS: [Scenario; 12] = [
         id: 11,
         extra_page: None,
         frame_budget: None,
-        expected: Expected::Fault(CAUSE_STORE_PAGE_FAULT),
+        expected: Expected::Fault(CAUSE_STORE_FAULT),
     },
     Scenario {
         name: "brk-budget",
@@ -182,7 +234,7 @@ const SCENARIOS: [Scenario; 12] = [
         // takes the last frame for its first page and then fails, so the
         // rollback has a frame to retire.
         frame_budget: Some(3),
-        expected: Expected::Fault(CAUSE_LOAD_PAGE_FAULT),
+        expected: Expected::Fault(CAUSE_LOAD_FAULT),
     },
     Scenario {
         name: "gettimeofday",
@@ -290,8 +342,16 @@ fn probe_program() -> &'static [u8] {
     // SAFETY: both symbols live in the kernel image, which is mapped and
     // readable, and the bytes are copied into a user page before they run.
     unsafe {
-        let start = core::ptr::addr_of!(riscv64_user_probe_entry) as usize;
-        let end = core::ptr::addr_of!(riscv64_user_probe_end) as usize;
+        #[cfg(target_arch = "riscv64")]
+        let (start, end) = (
+            core::ptr::addr_of!(riscv64_user_probe_entry) as usize,
+            core::ptr::addr_of!(riscv64_user_probe_end) as usize,
+        );
+        #[cfg(target_arch = "loongarch64")]
+        let (start, end) = (
+            core::ptr::addr_of!(loongarch64_user_probe_entry) as usize,
+            core::ptr::addr_of!(loongarch64_user_probe_end) as usize,
+        );
         core::slice::from_raw_parts(start as *const u8, end - start)
     }
 }
@@ -619,9 +679,9 @@ fn check_vm_memory(
             .copy_from_user(MMAP_BASE + PAGE_SIZE, &mut byte)
             .unwrap();
         assert_eq!(byte, [42]);
-        // The validated RV virt UART is mapped even in user-probe builds
-        // which do not enable the optional VirtIO discovery feature.
-        let device = 0x1000_0000;
+        // Platform UART MMIO window stays U=0 kernel-only even when no VirtIO
+        // block/device driver is enabled in user-probe builds.
+        let device = crate::arch::paging::MMIO[0].0;
         let old_device = parent.mapping_at(device).unwrap();
         assert_eq!(
             unsafe {
@@ -690,7 +750,7 @@ fn check_vm_memory(
         }
         let physical = parent.mapping_at(MMAP_BASE).unwrap().physical;
         {
-            let mut child = parent.fork_copy(tables, store).unwrap();
+            let child = parent.fork_copy(tables, store).unwrap();
             assert_eq!(child.mapping_at(MMAP_BASE).unwrap().physical, physical);
             child.copy_to_user(MMAP_BASE, b"S").unwrap();
             parent.copy_from_user(MMAP_BASE, &mut byte).unwrap();
@@ -868,10 +928,7 @@ fn report(line: &mut ReportLine, report: &Report, outcome: &UserEnd) {
         }
     }
     match outcome {
-        #[cfg(all(
-            target_arch = "riscv64",
-            any(feature = "user-elf", feature = "disk-elf")
-        ))]
+        #[cfg(any(feature = "user-elf", feature = "disk-elf"))]
         UserEnd::Signaled(signal) => {
             let _ = write!(line, "outcome=signaled signal={signal} exit-code=- fault-cause=- fault-address=- fault-pc=- ");
         }

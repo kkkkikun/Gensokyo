@@ -48,11 +48,11 @@ impl SharedPage {
         };
     }
     /// # Safety
-    /// Kernel heap must be backed by identity-mapped real RAM, reserved from
+    /// Kernel heap must be backed by direct-mapped real RAM, reserved from
     /// FramePool. Keep an owning Rc alive for every installed user leaf; stop
     /// user execution and invalidate TLBs before dropping the last map owner.
     pub unsafe fn identity_address(&self) -> PhysAddr {
-        PhysAddr(self.bytes.as_ptr() as usize)
+        super::phys::virt_to_phys(self.bytes.as_ptr() as usize)
     }
 }
 impl Drop for SharedPage {

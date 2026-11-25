@@ -45,13 +45,6 @@ esac
 # personal/external image writable just to imitate platform flags.
 disk_args=()
 if [[ -n "${DISK:-}" ]]; then
-    if [[ "$arch" != "riscv64" ]]; then
-        # The device window of the disk belongs to the memory mapped bus of
-        # the RISC-V machine. The LoongArch machine of the platform uses the
-        # PCI bus, and this script does not attach a disk there.
-        echo "A disk is only supported on the RISC-V machine" >&2
-        exit 2
-    fi
     [[ -f "$DISK" ]] || { echo "The disk does not exist: $DISK" >&2; exit 2; }
     case "${QEMU_DISK_READONLY:-1}" in
         1) disk_readonly=on ;;
@@ -64,8 +57,13 @@ if [[ -n "${DISK:-}" ]]; then
             ;;
         *) echo 'QEMU_DISK_READONLY must be 0 or 1' >&2; exit 2 ;;
     esac
-    disk_args=(-drive "file=$DISK,if=none,format=raw,id=virtio0,readonly=$disk_readonly"
-               -device virtio-blk-device,drive=virtio0,bus=virtio-mmio-bus.0)
+    if [[ "$arch" == riscv64 ]]; then
+        disk_args=(-drive "file=$DISK,if=none,format=raw,id=virtio0,readonly=$disk_readonly"
+                   -device virtio-blk-device,drive=virtio0,bus=virtio-mmio-bus.0)
+    else
+        disk_args=(-drive "file=$DISK,if=none,format=raw,id=x0,readonly=$disk_readonly"
+                   -device virtio-blk-pci,drive=x0)
+    fi
 fi
 args=(-machine virt -kernel "$kernel" -m "$memory" -smp "$smp"
       -nographic -no-reboot

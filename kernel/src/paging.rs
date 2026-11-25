@@ -27,14 +27,23 @@ pub(crate) struct RawTables<'a, 'b> {
     frames: &'a FramePool<'b>,
     pages: [PhysAddr; MAX_TABLES],
     len: usize,
+    active: bool,
 }
 
 impl RawTables<'_, '_> {
+    fn table_va(&self, page: PhysAddr) -> usize {
+        if self.active {
+            gensokyo::mm::phys::phys_to_virt(page)
+        } else {
+            page.0
+        }
+    }
+
     fn pointer(&self, page: PhysAddr, index: usize) -> Result<*mut u64, PageError> {
         if index >= 512 || !self.pages[..self.len].contains(&page) {
             return Err(PageError::InvalidTable);
         }
-        Ok((page.0 + index * 8) as *mut u64)
+        Ok((self.table_va(page) + index * 8) as *mut u64)
     }
 }
 
@@ -45,11 +54,13 @@ impl TableStore for RawTables<'_, '_> {
         }
         let owned = self.frames.allocate().ok_or(PageError::NoFrames)?;
         let page = owned.address();
-        // SAFETY: newly owned writable RAM, no other references, physical or
-        // identity addressing. Initialize all PTEs before publishing a pointer.
+        let base = self.table_va(page);
+        // SAFETY: newly owned writable RAM, no other references, physical before
+        // paging activation or direct-mapped afterward. Initialize all PTEs
+        // before publishing a pointer.
         unsafe {
             for index in 0..512 {
-                ((page.0 + index * 8) as *mut u64).write_volatile(0);
+                ((base + index * 8) as *mut u64).write_volatile(0);
             }
         }
         self.pages[self.len] = page;
@@ -91,6 +102,7 @@ pub unsafe fn initialize<'a, 'b>(
         frames,
         pages: [PhysAddr(0); MAX_TABLES],
         len: 0,
+        active: false,
     };
     let mut tables = PageTables::new(crate::arch::paging::FORMAT, &mut store)?;
     let text_start = core::ptr::addr_of!(kernel_text_start) as usize;
@@ -103,9 +115,27 @@ pub unsafe fn initialize<'a, 'b>(
     let boundaries = [text_start, text_end, ro_start, ro_end, guard, stack];
 
     for ram in info.ram.as_slice() {
-        let mut cursor = ram.start.max(PAGE_SIZE);
-        if cursor % PAGE_SIZE != 0 || ram.end % PAGE_SIZE != 0 {
+        if ram.start % PAGE_SIZE != 0 || ram.end % PAGE_SIZE != 0 {
             return Err(PageError::InvalidAddress);
+        }
+        if gensokyo::mm::phys::DIRECT_MAP_BASE != 0 {
+            let dm_start = ram.start.max(PAGE_SIZE);
+            if dm_start < ram.end {
+                map_offset(
+                    &mut tables,
+                    &mut store,
+                    gensokyo::mm::phys::DIRECT_MAP_BASE + dm_start,
+                    dm_start,
+                    ram.end - dm_start,
+                    Permissions::RW,
+                )?;
+            }
+        }
+        let mut cursor = ram.start.max(PAGE_SIZE);
+        if gensokyo::mm::phys::DIRECT_MAP_BASE != 0 {
+            // Leave the low user window unmapped in PGDL on LoongArch64; low
+            // RAM is accessed through the PGDH direct-map window instead.
+            cursor = cursor.max(gensokyo::mm::user::USER_VA_END);
         }
         while cursor < ram.end {
             let end = boundaries
@@ -154,9 +184,11 @@ pub unsafe fn initialize<'a, 'b>(
         Err(PageError::NotMapped)
     );
     let roots = tables.roots();
-    // SAFETY: identity maps preserve executing code, SP, vector, metadata and all
-    // table RAM; MMIO is explicitly mapped. Table frames remain allocated/owned.
+    // SAFETY: identity/direct maps preserve executing code, SP, vector,
+    // metadata and all table RAM; MMIO is explicitly mapped. Table frames
+    // remain allocated/owned.
     unsafe { crate::arch::paging::activate(roots) };
+    store.active = true;
     crate::println!("Gensokyo: paging enabled (arch={})", crate::arch::NAME);
     crate::arch::paging::report_state();
     Ok(KernelPaging { tables, store })
@@ -165,18 +197,38 @@ pub unsafe fn initialize<'a, 'b>(
 fn map_identity(
     tables: &mut PageTables,
     store: &mut impl TableStore,
-    mut start: usize,
+    start: usize,
     end: usize,
     permissions: Permissions,
 ) -> Result<(), PageError> {
-    while start < end {
-        let size = if start % BLOCK_SIZE == 0 && end - start >= BLOCK_SIZE {
-            BLOCK_SIZE
-        } else {
-            PAGE_SIZE
-        };
-        tables.map(store, VirtAddr(start), PhysAddr(start), size, permissions)?;
-        start += size;
+    map_offset(tables, store, start, start, end - start, permissions)
+}
+
+fn map_offset(
+    tables: &mut PageTables,
+    store: &mut impl TableStore,
+    mut va_start: usize,
+    mut pa_start: usize,
+    mut length: usize,
+    permissions: Permissions,
+) -> Result<(), PageError> {
+    while length > 0 {
+        let size =
+            if va_start % BLOCK_SIZE == 0 && pa_start % BLOCK_SIZE == 0 && length >= BLOCK_SIZE {
+                BLOCK_SIZE
+            } else {
+                PAGE_SIZE
+            };
+        tables.map(
+            store,
+            VirtAddr(va_start),
+            PhysAddr(pa_start),
+            size,
+            permissions,
+        )?;
+        va_start += size;
+        pa_start += size;
+        length -= size;
     }
     Ok(())
 }
@@ -239,6 +291,38 @@ impl<'a, 'b> KernelPaging<'a, 'b> {
         result
     }
 
+    /// Translate a mapped virtual address inside the active kernel root.
+    #[cfg(target_arch = "loongarch64")]
+    #[allow(dead_code)]
+    pub fn translate(&self, va: usize) -> Result<gensokyo::paging::Mapping, PageError> {
+        self.tables.translate(&self.store, VirtAddr(va))
+    }
+
+    /// Map a validated LoongArch64 PCIe ECAM or BAR MMIO window into `PGDH` as
+    /// `Permissions::DEVICE` (`U=0`, `NX=1`, strongly ordered uncached `MAT=0`).
+    #[cfg(target_arch = "loongarch64")]
+    #[allow(dead_code)]
+    pub fn map_pci_window(&mut self, va: usize, pa: usize, size: usize) -> Result<(), PageError> {
+        let valid_va = gensokyo::mm::paging::la64_pci_ecam_va(pa, size) == Some(va)
+            || gensokyo::mm::paging::la64_pci_mmio_va(pa, size) == Some(va);
+        if !valid_va {
+            return Err(PageError::InvalidAddress);
+        }
+        if !self.tables.is_range_free(&self.store, VirtAddr(va), size)? {
+            return Err(PageError::AlreadyMapped);
+        }
+        let result = map_offset(
+            &mut self.tables,
+            &mut self.store,
+            va,
+            pa,
+            size,
+            Permissions::DEVICE,
+        );
+        crate::arch::paging::flush();
+        result
+    }
+
     pub fn check_aliases(&mut self) {
         let before = self.store.frames.free_frames();
         let old_tables = self.store.len;
@@ -264,18 +348,17 @@ impl<'a, 'b> KernelPaging<'a, 'b> {
             )
             .unwrap();
         crate::arch::paging::flush();
-        // SAFETY: identity and test aliases refer to our two exclusive frames;
+        // SAFETY: direct-map and test aliases refer to our two exclusive frames;
         // no Rust references alias them and no user/DMA/concurrent CPU exists.
         unsafe {
-            (first.address().0 as *mut usize).write_volatile(0x12345678);
+            let first_va = gensokyo::mm::phys::phys_to_virt(first.address());
+            let second_va = gensokyo::mm::phys::phys_to_virt(second.address());
+            (first_va as *mut usize).write_volatile(0x12345678);
             assert_eq!((TEST_VA as *const usize).read_volatile(), 0x12345678);
             (TEST_VA as *mut usize).write_volatile(0x87654321);
-            assert_eq!(
-                (first.address().0 as *const usize).read_volatile(),
-                0x87654321
-            );
+            assert_eq!((first_va as *const usize).read_volatile(), 0x87654321);
             assert_eq!((HIGH_TEST_VA as *const usize).read_volatile(), 0x87654321);
-            (second.address().0 as *mut usize).write_volatile(0xabcdef);
+            (second_va as *mut usize).write_volatile(0xabcdef);
         }
         assert_eq!(
             self.tables
@@ -348,11 +431,11 @@ impl<'a, 'b> KernelPaging<'a, 'b> {
         }
         if cfg!(feature = "paging-noexec") {
             let frame = self.store.frames.allocate().expect("NX probe frame");
-            // SAFETY: initialize an owned frame with a valid return instruction;
-            // if NX is broken, the probe returns and fails rather than inventing
-            // an unrelated illegal-instruction fault.
+            // SAFETY: initialize an owned frame via its direct-map view with a
+            // valid return instruction; if NX is broken, the probe returns and
+            // fails rather than inventing an unrelated illegal-instruction fault.
             unsafe {
-                (frame.address().0 as *mut u32)
+                (gensokyo::mm::phys::phys_to_virt(frame.address()) as *mut u32)
                     .write_volatile(crate::arch::paging::RETURN_INSTRUCTION)
             };
             self.tables

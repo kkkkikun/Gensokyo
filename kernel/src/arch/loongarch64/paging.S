@@ -1,18 +1,19 @@
 # QEMU LA464, 48-bit VA, four 9-bit directory/PTE indices and 4 KiB tables.
-# TLB refill enters DA=1, PG=0. Current kernel SP must remain an identity address.
-# Preserve every temporary touched here before walking physical table pointers.
+# TLB refill enters DA=1, PG=0, IE=0 on TLBRENTRY. It must never touch $sp
+# because user mode (PLV3) may trigger a refill with an untrusted or zero $sp.
+# Save $t0 in TLBRSAVE (0x8b) and spill $t1..$t5 into static physical scratch.
 .section .text.tlb_refill, "ax"
 .balign 4096
 .globl loongarch64_tlb_refill
 .type loongarch64_tlb_refill, @function
 loongarch64_tlb_refill:
-    addi.d $sp, $sp, -48
-    st.d $t0, $sp, 0
-    st.d $t1, $sp, 8
-    st.d $t2, $sp, 16
-    st.d $t3, $sp, 24
-    st.d $t4, $sp, 32
-    st.d $t5, $sp, 40
+    csrwr $t0, 0x8b
+    la.local $t0, LOONGARCH64_REFILL_SCRATCH
+    st.d $t1, $t0, 0
+    st.d $t2, $t0, 8
+    st.d $t3, $t0, 16
+    st.d $t4, $t0, 24
+    st.d $t5, $t0, 32
     la.local $t1, loongarch64_refill_count
     ld.d $t2, $t1, 0
     addi.d $t2, $t2, 1
@@ -73,13 +74,13 @@ loongarch64_tlb_refill:
     bstrins.d $t1, $t2, 5, 0
     csrwr $t1, 0x8e
     tlbfill
-    ld.d $t0, $sp, 0
-    ld.d $t1, $sp, 8
-    ld.d $t2, $sp, 16
-    ld.d $t3, $sp, 24
-    ld.d $t4, $sp, 32
-    ld.d $t5, $sp, 40
-    addi.d $sp, $sp, 48
+    la.local $t0, LOONGARCH64_REFILL_SCRATCH
+    ld.d $t1, $t0, 0
+    ld.d $t2, $t0, 8
+    ld.d $t3, $t0, 16
+    ld.d $t4, $t0, 24
+    ld.d $t5, $t0, 32
+    csrrd $t0, 0x8b
     ertn
 
 .section .text.paging_probes, "ax"

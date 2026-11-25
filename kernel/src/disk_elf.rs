@@ -23,8 +23,7 @@ use gensokyo::mm::owned::FramePool;
 use gensokyo::mm::phys::IdentityRam;
 use gensokyo::task::TaskTable;
 
-use crate::arch::block::BlockDevice;
-use crate::block_device::{find_device, DeviceFailure, SectorDevice};
+use crate::block_device::{open_block_device, DeviceFailure, SectorDevice};
 use crate::paging::KernelPaging;
 use crate::user_elf::{self, LoadOutcome, RunOptions};
 
@@ -93,26 +92,18 @@ pub fn open_volume(
     kernel: &mut KernelPaging<'_, '_>,
     boot: &BootInfo,
 ) -> Result<ReadOnlyVolume<SectorDevice>, &'static str> {
-    let address = match find_device(kernel, boot) {
-        Ok(address) => address,
-        Err(failure) => {
+    let device = match open_block_device(kernel, boot, "disk elf") {
+        Ok(device) => device,
+        Err(failure @ DeviceFailure::OpenFailed { .. }) => {
             crate::println!(
-                "Gensokyo: disk elf: the block device of the platform was not found: {}",
+                "Gensokyo: disk elf: the device could not be taken over: {}",
                 failure
             );
             return Err("no block device");
         }
-    };
-    crate::println!("Gensokyo: disk elf: the block device is at {address:#x}");
-    // SAFETY: the slot is mapped as a device window of the kernel half, and
-    // the device behind it answered with the identity of a block device of
-    // the legacy transport.
-    let device = match unsafe { BlockDevice::open(address) } {
-        Ok(device) => device,
-        Err(error) => {
-            let failure = DeviceFailure::OpenFailed { error };
+        Err(failure) => {
             crate::println!(
-                "Gensokyo: disk elf: the device could not be taken over: {}",
+                "Gensokyo: disk elf: the block device of the platform was not found: {}",
                 failure
             );
             return Err("no block device");

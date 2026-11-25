@@ -17,15 +17,21 @@
 //! by the script that runs the probe, because only the caller knows which
 //! device it attached to which slot.
 
+#[cfg(target_arch = "riscv64")]
 use alloc::vec::Vec;
 use core::fmt;
 
 use gensokyo::boot::BootInfo;
 use gensokyo::mm::owned::FramePool;
-use gensokyo::mm::paging::{Permissions, PAGE_SIZE};
+use gensokyo::mm::paging::Permissions;
+#[cfg(target_arch = "loongarch64")]
+use gensokyo::mm::paging::BLOCK_SIZE;
+#[cfg(target_arch = "riscv64")]
+use gensokyo::mm::paging::PAGE_SIZE;
 use gensokyo::mm::phys::IdentityRam;
 use gensokyo::mm::user::{UserAddressSpace, UserError};
 
+#[cfg(target_arch = "riscv64")]
 use crate::arch::virtio;
 use crate::paging::KernelPaging;
 
@@ -36,18 +42,29 @@ use crate::paging::KernelPaging;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProbeFailure {
     /// The device window of a slot could not be mapped.
+    #[cfg(target_arch = "riscv64")]
     MappingFailed {
         /// The address of the slot.
         address: usize,
     },
     /// A slot answered with a magic value that is not the magic value of the
     /// transport.
+    #[cfg(target_arch = "riscv64")]
     UnexpectedMagic {
         /// The address of the slot.
         address: usize,
         /// The value that the slot answered with.
         magic: u32,
     },
+    /// PCIe ECAM host bridge validation or mapping failed on LoongArch64.
+    #[cfg(target_arch = "loongarch64")]
+    Discovery(crate::arch::virtio::PciDiscoveryError),
+    /// A VirtIO-PCI device exposed a malformed or cyclic capability list.
+    #[cfg(target_arch = "loongarch64")]
+    InvalidCapList { bus: u8, device: u8, function: u8 },
+    /// The low `PGDL` user address matching physical ECAM was mapped.
+    #[cfg(target_arch = "loongarch64")]
+    LowAliasMapped { address: usize },
     /// The user space could not be built or did not get the kernel half.
     UserSpaceUnavailable,
     /// The device window is missing in the user space.
@@ -97,12 +114,26 @@ pub enum ProbeFailure {
 impl fmt::Display for ProbeFailure {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            #[cfg(target_arch = "riscv64")]
             Self::MappingFailed { address } => {
                 write!(formatter, "the device window at {address:#x} could not be mapped")
             }
+            #[cfg(target_arch = "riscv64")]
             Self::UnexpectedMagic { address, magic } => write!(
                 formatter,
                 "the slot at {address:#x} answered with the magic value {magic:#x}"
+            ),
+            #[cfg(target_arch = "loongarch64")]
+            Self::Discovery(error) => write!(formatter, "{error}"),
+            #[cfg(target_arch = "loongarch64")]
+            Self::InvalidCapList { bus, device, function } => write!(
+                formatter,
+                "pci {bus:02x}:{device:02x}.{function} reported an invalid capability list"
+            ),
+            #[cfg(target_arch = "loongarch64")]
+            Self::LowAliasMapped { address } => write!(
+                formatter,
+                "low PGDL user address {address:#x} was unexpectedly mapped"
             ),
             Self::UserSpaceUnavailable => {
                 write!(formatter, "no user address space could be built")
@@ -138,18 +169,20 @@ impl fmt::Display for ProbeFailure {
     }
 }
 
-/// What the probe found on the slots of the platform.
+/// What the probe found on the slots or PCI bus of the platform.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Summary {
-    /// The number of candidates that the device tree described.
+    /// The number of candidates that the device tree or bus described.
     pub candidates: usize,
     /// The number of candidates that the platform refused.
+    #[cfg(target_arch = "riscv64")]
     pub refused: usize,
-    /// The number of slots with a device behind them.
+    /// The number of slots or functions with a device behind them.
     pub present: usize,
-    /// The number of block devices behind the slots.
+    /// The number of block devices discovered.
     pub blocks: usize,
     /// The number of slots that answered with an unexpected magic value.
+    #[cfg(target_arch = "riscv64")]
     pub unexpected_magic: usize,
 }
 
@@ -157,6 +190,7 @@ pub struct Summary {
 ///
 /// The slots are mapped as device windows of the kernel half, so the reads
 /// reach the device itself and not the random access memory.
+#[cfg(target_arch = "riscv64")]
 pub fn run(
     pool: &FramePool<'_>,
     ram: &IdentityRam,
@@ -232,11 +266,189 @@ pub fn run(
     Ok(summary)
 }
 
+/// Observe the LoongArch64 PCIe Bus 0 without modifying PCI BARs or device state.
+#[cfg(target_arch = "loongarch64")]
+pub fn run(
+    pool: &FramePool<'_>,
+    ram: &IdentityRam,
+    kernel: &mut KernelPaging<'_, '_>,
+    info: &BootInfo,
+) -> Result<Summary, ProbeFailure> {
+    let host = crate::arch::virtio::validate_and_map_ecam(kernel, info)
+        .map_err(ProbeFailure::Discovery)?;
+    crate::println!(
+        "Gensokyo: virtio probe: pci host ecam={:#x}->{:#x} size={:#x} bus={}..={} mmio32={:#x} size={:#x} dma_coherent={}",
+        host.ecam_pa,
+        host.ecam_va,
+        host.ecam_size,
+        host.bus_start,
+        host.bus_end,
+        host.mmio32.cpu_start,
+        host.mmio32.size,
+        u8::from(host.dma_coherent)
+    );
+
+    let functions = crate::arch::virtio::scan_bus0(&host);
+    let mut summary = Summary {
+        candidates: functions.len(),
+        present: functions.len(),
+        blocks: 0,
+    };
+
+    for func in &functions {
+        if func.caps.cap_loop {
+            return Err(ProbeFailure::InvalidCapList {
+                bus: func.bus,
+                device: func.device,
+                function: func.function,
+            });
+        }
+        if func.virtio_device_type == Some(crate::arch::virtio::VIRTIO_DEVICE_BLK) {
+            summary.blocks += 1;
+        }
+        crate::println!(
+            "Gensokyo: virtio probe: pci {:02x}:{:02x}.{} vendor={:#06x} device={:#06x} class={:#08x} header={:#04x} virtio={} caps={}",
+            func.bus,
+            func.device,
+            func.function,
+            func.vendor_id,
+            func.device_id,
+            func.class_code,
+            func.header_type,
+            crate::arch::virtio::virtio_device_type_name(func.virtio_device_type),
+            func.caps.cap_count,
+        );
+        if func.virtio_device_type.is_some() {
+            if let (Some(common), Some((notify, mult)), Some(isr), Some(device)) = (
+                func.caps.common,
+                func.caps.notify,
+                func.caps.isr,
+                func.caps.device,
+            ) {
+                crate::println!(
+                    "Gensokyo: virtio probe: pci {:02x}:{:02x}.{} caps common=bar{}+{:#x}/{:#x} notify=bar{}+{:#x}/{:#x}(*{}) isr=bar{}+{:#x}/{:#x} device=bar{}+{:#x}/{:#x}",
+                    func.bus,
+                    func.device,
+                    func.function,
+                    common.bar,
+                    common.offset,
+                    common.length,
+                    notify.bar,
+                    notify.offset,
+                    notify.length,
+                    mult,
+                    isr.bar,
+                    isr.offset,
+                    isr.length,
+                    device.bar,
+                    device.offset,
+                    device.length,
+                );
+            }
+        }
+    }
+
+    crate::println!(
+        "Gensokyo: virtio probe: {} pci function(s) found, {} block device(s)",
+        summary.present,
+        summary.blocks
+    );
+
+    check_user_isolation_la64(pool, ram, kernel, &host)?;
+    Ok(summary)
+}
+
+#[cfg(target_arch = "loongarch64")]
+fn check_user_isolation_la64(
+    pool: &FramePool<'_>,
+    ram: &IdentityRam,
+    kernel: &KernelPaging<'_, '_>,
+    host: &crate::arch::virtio::ValidatedPciHost,
+) -> Result<(), ProbeFailure> {
+    let before = pool.free_frames();
+    {
+        let mut space = UserAddressSpace::new(crate::arch::paging::FORMAT, pool, ram)
+            .map_err(|_| ProbeFailure::UserSpaceUnavailable)?;
+        let (tables, store) = kernel.kernel_half();
+        space
+            .share_kernel_half(tables, store)
+            .map_err(|_| ProbeFailure::UserSpaceUnavailable)?;
+
+        let window = space
+            .mapping_at(host.ecam_va)
+            .ok_or(ProbeFailure::WindowMissing {
+                address: host.ecam_va,
+            })?;
+        if window.permissions.user {
+            return Err(ProbeFailure::WindowReachable {
+                address: host.ecam_va,
+            });
+        }
+        if window.physical.0 != host.ecam_pa
+            || window.size != BLOCK_SIZE
+            || window.permissions != Permissions::DEVICE
+        {
+            return Err(ProbeFailure::WindowUnexpected {
+                address: host.ecam_va,
+                physical: window.physical.0,
+                size: window.size,
+                permissions: window.permissions,
+            });
+        }
+        crate::println!(
+            "Gensokyo: virtio probe: the pci ecam window at {:#x} (phys {:#x}) stays outside the user mode",
+            host.ecam_va,
+            host.ecam_pa
+        );
+
+        match space.map_user_page(host.ecam_va, Permissions::RW) {
+            Err(UserError::OutOfRange) => {
+                crate::println!(
+                    "Gensokyo: virtio probe: a user page at {:#x} was refused: OutOfRange",
+                    host.ecam_va
+                );
+            }
+            Err(_) | Ok(_) => {
+                return Err(ProbeFailure::UserPageAccepted {
+                    address: host.ecam_va,
+                });
+            }
+        }
+        match space.mapping_at(host.ecam_va) {
+            Some(after) if after == window => {}
+            _ => {
+                return Err(ProbeFailure::MappingChanged {
+                    address: host.ecam_va,
+                });
+            }
+        }
+
+        if space.mapping_at(host.ecam_pa).is_some() {
+            return Err(ProbeFailure::LowAliasMapped {
+                address: host.ecam_pa,
+            });
+        }
+        crate::println!(
+            "Gensokyo: virtio probe: low user address {:#x} stays unmapped in PGDL",
+            host.ecam_pa
+        );
+    }
+    let after = pool.free_frames();
+    if before != after {
+        return Err(ProbeFailure::FramesLeaked { before, after });
+    }
+    crate::println!(
+        "Gensokyo: virtio probe: the user space gave its frames back: {after} free frames"
+    );
+    Ok(())
+}
+
 /// Check that a user program cannot reach the device window.
 ///
 /// The user space copies the kernel half, so the device window is part of it.
 /// The copy keeps the user bit clear, and a user page may not replace the
 /// window.
+#[cfg(target_arch = "riscv64")]
 fn check_user_isolation(
     pool: &FramePool<'_>,
     ram: &IdentityRam,
@@ -310,8 +522,7 @@ fn check_user_isolation(
         return Err(ProbeFailure::FramesLeaked { before, after });
     }
     crate::println!(
-        "Gensokyo: virtio probe: the user space gave its frames back: {} free frames",
-        after
+        "Gensokyo: virtio probe: the user space gave its frames back: {after} free frames"
     );
     Ok(())
 }

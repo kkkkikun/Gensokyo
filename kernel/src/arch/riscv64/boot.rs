@@ -1,6 +1,7 @@
 use gensokyo::boot::{from_dtb_address, BootError, BootInfo, Region};
 
 pub const MEMORY_SOURCE: &str = "opensbi-dtb";
+pub const METADATA_MIN_ADDR: Option<usize> = None;
 
 /// Discover QEMU virt RAM from the original OpenSBI entry arguments.
 ///

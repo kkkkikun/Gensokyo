@@ -15,10 +15,7 @@ pub enum UserEnd {
     /// The program called `exit` with this code.
     Exited(i32),
     /// Default terminating signal; no handler or shared signal state implied.
-    #[cfg(all(
-        target_arch = "riscv64",
-        any(feature = "user-elf", feature = "disk-elf")
-    ))]
+    #[cfg(any(feature = "user-elf", feature = "disk-elf"))]
     Signaled(u8),
     /// The program took a fault.
     Faulted(UserFault),
@@ -179,18 +176,9 @@ pub fn take_outcome() -> UserEvent {
     outcome.expect("user program ended without a recorded outcome")
 }
 
-/// The kernel's gp and tp, used to show that a user run leaves the kernel
-/// call environment unchanged.
+/// Query the kernel's reserved ABI registers to verify user mode preserves them.
 fn kernel_call_environment() -> (usize, usize) {
-    let mut gp: usize;
-    let mut tp: usize;
-    // SAFETY: reading the general purpose registers has no side effect. The
-    // assembly writes both outputs before they are read.
-    unsafe {
-        core::arch::asm!("mv {0}, gp", out(reg) gp, options(nomem, nostack));
-        core::arch::asm!("mv {0}, tp", out(reg) tp, options(nomem, nostack));
-    }
-    (gp, tp)
+    crate::arch::user::kernel_call_environment()
 }
 
 /// Run the user program at `entry` on the user stack `stack`.
@@ -235,8 +223,9 @@ pub unsafe fn run_user(
                 // SAFETY: run_context restored the kernel root and cleared
                 // its active pointer; this runner still owns the live space
                 // exclusively, and the borrow ends before the next U slice.
-                context.registers[10] =
-                    unsafe { crate::syscall::standalone_file(request, &mut *space) } as usize;
+                context.set_return(
+                    unsafe { crate::syscall::standalone_file(request, &mut *space) } as usize,
+                );
                 event = unsafe { run_context(space, kernel_roots, Entry::Saved(&context), true) };
             }
             UserEvent::Stopped(end) => return end,
@@ -252,8 +241,8 @@ pub unsafe fn run_user(
                 // This convenience owns no process table/queue. Production
                 // ELF runs use the family dispatcher; standalone probes
                 // explicitly report an unsupported request, never a fake PID.
-                crate::syscall::record_unsupported(context.registers[17]);
-                context.registers[10] = crate::syscall::ERRNO_ENOSYS as usize;
+                crate::syscall::record_unsupported(context.syscall_number());
+                context.set_return(crate::syscall::ERRNO_ENOSYS as usize);
                 event = unsafe { run_context(space, kernel_roots, Entry::Saved(&context), true) };
             }
         }
@@ -326,7 +315,7 @@ unsafe fn run_context(
     // stack and every table the kernel touches while the program runs.
     let (pc, stack) = match &entry {
         Entry::Fresh { entry, stack, .. } => (*entry, *stack),
-        Entry::Saved(context) => (context.pc, context.registers[2]),
+        Entry::Saved(context) => (context.pc, context.stack_pointer()),
     };
     if diagnostics && matches!(&entry, Entry::Fresh { .. }) {
         crate::println!(

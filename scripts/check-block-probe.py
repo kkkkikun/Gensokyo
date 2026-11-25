@@ -17,7 +17,7 @@ Exit codes:
   2  the checker was called with wrong arguments
   3  the checker could not judge the report at all
 
-Usage: check-block-probe.py <log> <with-disk|without-disk> <fixture>
+Usage: check-block-probe.py <log> <with-disk|without-disk|budget|timeout> <fixture> [riscv64|loongarch64]
 """
 
 import re
@@ -31,14 +31,19 @@ EXPECTED_SECTORS = [0, 2, 7, 0]
 
 def main(argv):
     if len(argv) < 4:
-        print("Usage: check-block-probe.py <log> <mode> <fixture>")
+        print("Usage: check-block-probe.py <log> <mode> <fixture> [arch]")
         return 2
     log_path = Path(argv[1])
     mode = argv[2]
     fixture_path = Path(argv[3])
+    arch = argv[4] if len(argv) >= 5 else "riscv64"
+    if arch not in ("riscv64", "loongarch64"):
+        print("FAIL: arch must be riscv64 or loongarch64")
+        return 2
     if mode not in ("with-disk", "without-disk", "budget", "timeout"):
         print("FAIL: the mode must be with-disk, without-disk, budget or timeout")
         return 2
+    expected_queue_records = 1 if arch == "riscv64" else 2
 
     try:
         text = log_path.read_text(errors="replace")
@@ -54,7 +59,7 @@ def main(argv):
             failures.append(message)
 
     # The boot has to finish and the kernel must not have died.
-    require("Gensokyo: boot ok (arch=riscv64)" in text, "the boot did not finish")
+    require("Gensokyo: boot ok (arch=%s)" % arch in text, "the boot did not finish")
     require("Gensokyo: PANIC" not in text, "the kernel panicked")
     require("Gensokyo: TRAP " not in text, "the kernel took a fatal exception")
 
@@ -79,8 +84,13 @@ def main(argv):
         # completion of the device. It has to report the timeout, refuse the
         # next request, keep the device and the request and refuse to take the
         # device over again.
+        expected_location = (
+            "Gensokyo: block probe: the block device is at pci "
+            if arch == "loongarch64"
+            else "Gensokyo: block probe: the block device is at "
+        )
         require(
-            "Gensokyo: block probe: the block device is at " in text,
+            expected_location in text,
             "the kernel did not find the block device",
         )
         require(len(reads) == 0, "the kernel read %d sector(s) in the timeout run" % len(reads))
@@ -135,7 +145,10 @@ def main(argv):
             )
         for used, total, live, faults in held:
             require(int(used) > 2, "the arena holds %s page(s), which is only the queue" % used)
-            require(int(live) > 1, "the arena holds %s allocation(s), which is only the queue" % live)
+            require(
+                int(live) > expected_queue_records,
+                "the arena holds %s allocation(s), which is only the queue" % live,
+            )
             require(int(faults) == 0, "the arena counted %s failure(s)" % faults)
         heaps = re.findall(
             r"^Gensokyo: block probe: the timeout test: the heap holds (\d+) allocation\(s\) "
@@ -158,8 +171,13 @@ def main(argv):
     else:
         # The device has to be found, and its capacity has to be the size of
         # the file that was attached.
+        expected_location = (
+            "Gensokyo: block probe: the block device is at pci "
+            if arch == "loongarch64"
+            else "Gensokyo: block probe: the block device is at "
+        )
         require(
-            "Gensokyo: block probe: the block device is at " in text,
+            expected_location in text,
             "the kernel did not find the block device",
         )
         capacity = re.findall(
@@ -346,9 +364,9 @@ def main(argv):
         require(len(restored) == 1, "the log holds %d restorations instead of 1" % len(restored))
         for used, total, live in restored:
             require(
-                int(used) == 2 and int(live) == 1,
-                "the arena came back with %s page(s) and %s allocation(s) instead of 2 and 1"
-                % (used, live),
+                int(used) == 2 and int(live) == expected_queue_records,
+                "the arena came back with %s page(s) and %s allocation(s) instead of 2 and %d"
+                % (used, live, expected_queue_records),
             )
 
     if failures:

@@ -17,6 +17,7 @@ import sys
 from pathlib import Path
 
 log_path = sys.argv[1]
+arch = sys.argv[2] if len(sys.argv) > 2 else "riscv64"
 text = Path(log_path).read_text()
 
 # The sentinel the illegal instruction probe loads into `t0` before it faults.
@@ -103,6 +104,6 @@ Path(log_path).with_suffix(".check.json").write_text(
     + "\n"
 )
 print(
-    "PASS: riscv64/nested-trap: nested frame region below and disjoint from "
+    f"PASS: {arch}/nested-trap: nested frame region below and disjoint from "
     "the outer frame region, outer frame content intact"
 )

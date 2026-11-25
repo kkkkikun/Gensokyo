@@ -82,9 +82,10 @@ static ALLOCATOR: LockedHeap = LockedHeap {
 
 /// # Safety
 /// All pool allocations must describe exclusive real writable RAM, with valid
-/// identity mappings lasting for the kernel lifetime. Call once, interrupts off.
-/// The backing is explicitly pinned; it must never be returned to the frame pool
-/// while global allocation remains possible. No alias may access heap payload.
+/// direct-map kernel mappings (`phys_to_virt`) lasting for the kernel lifetime.
+/// Call once, interrupts off. The backing is explicitly pinned; it must never be
+/// returned to the frame pool while global allocation remains possible. No alias
+/// may access heap payload.
 pub unsafe fn initialize(pool: &FramePool<'_>) {
     let before = pool.free_frames();
     let backing = pool
@@ -94,7 +95,10 @@ pub unsafe fn initialize(pool: &FramePool<'_>) {
     // SAFETY: pinned exclusive contiguous mapped RAM; MaybeUninit permits old
     // contents. Its static lifetime is justified by never releasing these frames.
     let bytes = unsafe {
-        core::slice::from_raw_parts_mut(range.start.0 as *mut MaybeUninit<u8>, HEAP_BYTES)
+        core::slice::from_raw_parts_mut(
+            gensokyo::mm::phys::phys_to_virt(range.start) as *mut MaybeUninit<u8>,
+            HEAP_BYTES,
+        )
     };
     let heap = Heap::new(bytes).expect("kernel heap arena");
     let initialized = ALLOCATOR.with(|slot| {
@@ -118,19 +122,15 @@ pub unsafe fn initialize(pool: &FramePool<'_>) {
 #[cfg(any(
     feature = "ramfs-probe",
     feature = "block-timeout",
-    all(
-        target_arch = "riscv64",
-        any(feature = "disk-suite", feature = "user-elf", feature = "disk-elf")
-    )
+    feature = "user-elf",
+    feature = "disk-suite",
+    feature = "disk-elf"
 ))]
 pub fn stats() -> HeapStats {
     ALLOCATOR.stats()
 }
 
-#[cfg(all(
-    target_arch = "riscv64",
-    any(feature = "user-elf", feature = "disk-elf")
-))]
+#[cfg(any(feature = "user-elf", feature = "disk-elf"))]
 pub fn peak_used() -> usize {
     ALLOCATOR.with(|heap| {
         heap.as_ref()
@@ -139,10 +139,7 @@ pub fn peak_used() -> usize {
     })
 }
 
-#[cfg(all(
-    target_arch = "riscv64",
-    any(feature = "user-elf", feature = "disk-elf")
-))]
+#[cfg(any(feature = "user-elf", feature = "disk-elf"))]
 pub fn reset_peak() {
     ALLOCATOR.with(|heap| heap.as_mut().expect("heap not initialized").reset_peak());
 }

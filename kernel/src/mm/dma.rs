@@ -483,6 +483,160 @@ unsafe impl Sync for ArenaStorage {}
 // of that buffer, and the processor touches them only outside of that time.
 unsafe impl Sync for DmaArena {}
 
+/// Number of MMIO BAR windows tracked for `Hal::mmio_phys_to_virt`.
+pub const MAX_MMIO_WINDOWS: usize = 8;
+
+/// Error returned when registering a PCI BAR MMIO translation window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MmioWindowError {
+    /// Physical or virtual address/size is zero, unaligned, or overflows.
+    InvalidRange,
+    /// New window conflicts with an already-registered physical or virtual range.
+    Overlap,
+    /// Fixed MMIO registry is full.
+    Capacity,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct MmioWindow {
+    paddr: usize,
+    vaddr: usize,
+    size: usize,
+}
+
+impl MmioWindow {
+    const EMPTY: Self = Self {
+        paddr: 0,
+        vaddr: 0,
+        size: 0,
+    };
+
+    fn ranges_overlap(a_start: usize, a_size: usize, b_start: usize, b_size: usize) -> bool {
+        let a_end = a_start + a_size;
+        let b_end = b_start + b_size;
+        a_start < b_end && b_start < a_end
+    }
+}
+
+struct MmioRegistry {
+    entries: [MmioWindow; MAX_MMIO_WINDOWS],
+    used: [bool; MAX_MMIO_WINDOWS],
+}
+
+impl MmioRegistry {
+    const fn new() -> Self {
+        Self {
+            entries: [MmioWindow::EMPTY; MAX_MMIO_WINDOWS],
+            used: [false; MAX_MMIO_WINDOWS],
+        }
+    }
+
+    fn register(&mut self, paddr: usize, vaddr: usize, size: usize) -> Result<(), MmioWindowError> {
+        if size == 0
+            || vaddr == 0
+            || paddr % PAGE_SIZE != 0
+            || vaddr % PAGE_SIZE != 0
+            || size % PAGE_SIZE != 0
+            || paddr.checked_add(size).is_none()
+            || vaddr.checked_add(size).is_none()
+        {
+            return Err(MmioWindowError::InvalidRange);
+        }
+
+        let mut free_slot = None;
+        for index in 0..MAX_MMIO_WINDOWS {
+            if !self.used[index] {
+                if free_slot.is_none() {
+                    free_slot = Some(index);
+                }
+                continue;
+            }
+            let entry = self.entries[index];
+            if entry.paddr == paddr && entry.vaddr == vaddr && entry.size == size {
+                return Ok(());
+            }
+            if MmioWindow::ranges_overlap(entry.paddr, entry.size, paddr, size)
+                || MmioWindow::ranges_overlap(entry.vaddr, entry.size, vaddr, size)
+            {
+                return Err(MmioWindowError::Overlap);
+            }
+        }
+
+        let slot = free_slot.ok_or(MmioWindowError::Capacity)?;
+        self.entries[slot] = MmioWindow { paddr, vaddr, size };
+        self.used[slot] = true;
+        Ok(())
+    }
+
+    fn translate(&self, paddr: usize, size: usize) -> Option<usize> {
+        if size == 0 || paddr.checked_add(size).is_none() {
+            return None;
+        }
+        for index in 0..MAX_MMIO_WINDOWS {
+            if !self.used[index] {
+                continue;
+            }
+            let entry = self.entries[index];
+            if paddr < entry.paddr {
+                continue;
+            }
+            let offset = paddr - entry.paddr;
+            if offset
+                .checked_add(size)
+                .is_some_and(|end| end <= entry.size)
+            {
+                return entry.vaddr.checked_add(offset);
+            }
+        }
+        None
+    }
+}
+
+struct LockedMmioRegistry {
+    state: UnsafeCell<MmioRegistry>,
+    locked: AtomicBool,
+}
+
+impl LockedMmioRegistry {
+    const fn new() -> Self {
+        Self {
+            state: UnsafeCell::new(MmioRegistry::new()),
+            locked: AtomicBool::new(false),
+        }
+    }
+
+    fn with_state<R>(&self, action: impl FnOnce(&mut MmioRegistry) -> R) -> R {
+        while self.locked.swap(true, Ordering::Acquire) {
+            core::hint::spin_loop();
+        }
+        // SAFETY: single-hart kernel with interrupts off and `locked` held;
+        // exclusive mutable access to `state` does not outlive `action`.
+        let result = action(unsafe { &mut *self.state.get() });
+        self.locked.store(false, Ordering::Release);
+        result
+    }
+}
+
+// SAFETY: accessed under single-hart spin guard `locked`, storing only integer
+// address bounds mapped as kernel-half device windows.
+unsafe impl Sync for LockedMmioRegistry {}
+
+static MMIO_WINDOWS: LockedMmioRegistry = LockedMmioRegistry::new();
+
+/// Register a mapped device MMIO window so [`GensokyoHal::mmio_phys_to_virt`]
+/// translates physical BAR sub-ranges strictly within this window.
+pub fn register_mmio_window(
+    paddr: usize,
+    vaddr: usize,
+    size: usize,
+) -> Result<(), MmioWindowError> {
+    MMIO_WINDOWS.with_state(|registry| registry.register(paddr, vaddr, size))
+}
+
+fn translate_mmio(paddr: usize, size: usize) -> Option<usize> {
+    MMIO_WINDOWS.with_state(|registry| registry.translate(paddr, size))
+}
+
 /// The HAL of the VirtIO library for this kernel.
 ///
 /// The library asks for the memory of a device through a trait without a
@@ -557,25 +711,13 @@ unsafe impl Hal for GensokyoHal {
     }
 
     unsafe fn mmio_phys_to_virt(paddr: PhysAddr, size: usize) -> NonNull<u8> {
-        // The library uses this only for the addresses of the bars of a PCI
-        // device. This kernel drives the memory mapped transport of the
-        // platform, whose registers are at their own address, so the call is
-        // not expected.
-        //
-        // The answer would be a pointer that the library may read or write,
-        // so a call that names an address outside of the arena stops the
-        // kernel instead of answering with a pointer that cannot be used.
-        let end = match paddr.checked_add(size) {
-            Some(end) => end,
-            None => panic!("the address {paddr:#x} and the size {size:#x} do not fit an address"),
+        let Some(vaddr) = translate_mmio(paddr, size) else {
+            panic!("GensokyoHal: unregistered MMIO window {paddr:#x} size={size:#x}");
         };
-        if paddr >= ARENA.base() && end <= ARENA.base() + ARENA_BYTES {
-            // SAFETY: the address lies inside the arena, so the pages of the
-            // arena are mapped at that address.
-            unsafe { NonNull::new_unchecked(paddr as *mut u8) }
-        } else {
-            panic!("the address {paddr:#x} is not inside the arena");
-        }
+        let Some(ptr) = NonNull::new(vaddr as *mut u8) else {
+            panic!("GensokyoHal: zero MMIO virtual address for {paddr:#x}");
+        };
+        ptr
     }
 
     unsafe fn share(buffer: NonNull<[u8]>, direction: BufferDirection) -> PhysAddr {
@@ -640,4 +782,66 @@ pub fn can_serve_request() -> bool {
 /// kernel image, and the image is mapped at its physical address.
 pub fn base_address() -> usize {
     ARENA.base()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mmio_registry_translates_and_enforces_bounds() {
+        let mut reg = MmioRegistry::new();
+        assert_eq!(reg.translate(0x4000_0000, 4), None);
+        assert_eq!(
+            reg.register(0x4000_0001, 0xffff_ff80_4000_0000, 0x4000),
+            Err(MmioWindowError::InvalidRange)
+        );
+        assert_eq!(
+            reg.register(0x4000_0000, 0, 0x4000),
+            Err(MmioWindowError::InvalidRange)
+        );
+        assert_eq!(
+            reg.register(0x4000_0000, 0xffff_ff80_4000_0000, 0),
+            Err(MmioWindowError::InvalidRange)
+        );
+
+        reg.register(0x4000_0000, 0xffff_ff80_4000_0000, 0x4000)
+            .unwrap();
+        // Idempotent repeat registration is accepted.
+        reg.register(0x4000_0000, 0xffff_ff80_4000_0000, 0x4000)
+            .unwrap();
+        // Overlapping PA or VA is refused.
+        assert_eq!(
+            reg.register(0x4000_2000, 0xffff_ff80_4000_4000, 0x2000),
+            Err(MmioWindowError::Overlap)
+        );
+        assert_eq!(
+            reg.register(0x4000_4000, 0xffff_ff80_4000_2000, 0x2000),
+            Err(MmioWindowError::Overlap)
+        );
+
+        assert_eq!(
+            reg.translate(0x4000_0000, 0x4000),
+            Some(0xffff_ff80_4000_0000)
+        );
+        assert_eq!(
+            reg.translate(0x4000_1004, 0x38),
+            Some(0xffff_ff80_4000_1004)
+        );
+        assert_eq!(reg.translate(0x4000_0000, 0), None);
+        assert_eq!(reg.translate(0x4000_3ff0, 0x20), None);
+
+        for i in 1..MAX_MMIO_WINDOWS {
+            reg.register(
+                0x4000_0000 + i * 0x10_0000,
+                0xffff_ff80_4000_0000 + i * 0x10_0000,
+                0x4000,
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            reg.register(0x5000_0000, 0xffff_ff80_5000_0000, 0x4000),
+            Err(MmioWindowError::Capacity)
+        );
+    }
 }
