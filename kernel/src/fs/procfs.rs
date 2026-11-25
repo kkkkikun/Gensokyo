@@ -1,4 +1,4 @@
-//! Read-only `/proc` overlay exposing real memory and process snapshots.
+//! Read-only `/proc` overlay exposing CPU, memory and process snapshots.
 //!
 //! `/proc/meminfo` and `/proc/sys/kernel/pid_max` use bounded inline text.
 //! Meminfo is fixed inline formatting
@@ -20,6 +20,7 @@ use super::{
 
 const PROC_ROOT_INODE: u64 = 1;
 const MEMINFO_BUF_LEN: usize = 256;
+const CPUINFO_BUF_LEN: usize = 96;
 const PROC_STAT_BUF_LEN: usize = 96;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -82,6 +83,7 @@ pub enum ProcKind {
     Sys,
     Kernel,
     PidMax,
+    Cpuinfo,
     Pid(ProcKey),
     Stat(ProcKey),
 }
@@ -97,6 +99,7 @@ impl ProcKind {
             Self::Sys => 3,
             Self::Kernel => 4,
             Self::PidMax => 5,
+            Self::Cpuinfo => 6,
             Self::Pid(key) => 16 + key.incarnation as u64 * 2,
             Self::Stat(key) => 17 + key.incarnation as u64 * 2,
         }
@@ -104,7 +107,7 @@ impl ProcKind {
     fn parent(self) -> Option<Self> {
         match self {
             Self::Root => None,
-            Self::Meminfo | Self::Sys | Self::Pid(_) => Some(Self::Root),
+            Self::Meminfo | Self::Cpuinfo | Self::Sys | Self::Pid(_) => Some(Self::Root),
             Self::Kernel => Some(Self::Sys),
             Self::PidMax => Some(Self::Kernel),
             Self::Stat(key) => Some(Self::Pid(key)),
@@ -112,7 +115,11 @@ impl ProcKind {
     }
     fn children(self) -> &'static [(&'static [u8], Self)] {
         match self {
-            Self::Root => &[(b"meminfo", Self::Meminfo), (b"sys", Self::Sys)],
+            Self::Root => &[
+                (b"cpuinfo", Self::Cpuinfo),
+                (b"meminfo", Self::Meminfo),
+                (b"sys", Self::Sys),
+            ],
             Self::Sys => &[(b"kernel", Self::Kernel)],
             Self::Kernel => &[(b"pid_max", Self::PidMax)],
             _ => &[],
@@ -124,6 +131,14 @@ impl ProcKind {
 pub struct MemInfo {
     pub total_kib: u64,
     pub available_kib: u64,
+}
+
+/// Identity of the single logical CPU the kernel actually runs, with the
+/// discovered counter frequency when available. No host/model claims.
+#[derive(Clone, Copy)]
+pub struct CpuInfo {
+    pub architecture: &'static str,
+    pub timebase_hz: Option<u64>,
 }
 
 struct FixedWriter<'a> {
@@ -211,17 +226,38 @@ pub struct ReadOnlyProc<'a> {
     lower_root_inode: u64,
     meminfo: [u8; MEMINFO_BUF_LEN],
     meminfo_len: usize,
+    cpuinfo: [u8; CPUINFO_BUF_LEN],
+    cpuinfo_len: usize,
     pid_max: [u8; 16],
     pid_max_len: usize,
     tasks: Vec<ProcTask>,
 }
 
 impl<'a> ReadOnlyProc<'a> {
-    pub fn new(lower: &'a mut dyn FileSystem, info: MemInfo) -> Result<Self, FsError> {
+    pub fn new(
+        lower: &'a mut dyn FileSystem,
+        info: MemInfo,
+        cpu: CpuInfo,
+    ) -> Result<Self, FsError> {
         let root = lower.lookup(b"/")?;
         let (lower_root_dev, root_meta) = lower.metadata(&root)?;
         let device = anonymous_device(PROC_DEVICE_MINOR).ok_or(FsError::Overflow)?;
         let (meminfo, meminfo_len) = format_meminfo(info);
+        let mut cpuinfo = [0; CPUINFO_BUF_LEN];
+        let mut writer = FixedWriter {
+            buf: &mut cpuinfo,
+            len: 0,
+        };
+        write!(
+            writer,
+            "processor\t: 0\narchitecture\t: {}\n",
+            cpu.architecture
+        )
+        .map_err(|_| FsError::Overflow)?;
+        if let Some(frequency) = cpu.timebase_hz {
+            writeln!(writer, "timebase\t: {frequency}").map_err(|_| FsError::Overflow)?;
+        }
+        let cpuinfo_len = writer.len;
         let mut pid_max = [0u8; 16];
         let mut writer = FixedWriter {
             buf: &mut pid_max,
@@ -242,6 +278,8 @@ impl<'a> ReadOnlyProc<'a> {
             lower_root_inode: root_meta.inode,
             meminfo,
             meminfo_len,
+            cpuinfo,
+            cpuinfo_len,
             pid_max,
             pid_max_len,
             tasks,
@@ -396,6 +434,7 @@ impl<'a> ReadOnlyProc<'a> {
     fn content(&self, kind: ProcKind) -> Option<&[u8]> {
         match kind {
             ProcKind::Meminfo => Some(&self.meminfo[..self.meminfo_len]),
+            ProcKind::Cpuinfo => Some(&self.cpuinfo[..self.cpuinfo_len]),
             ProcKind::PidMax => Some(&self.pid_max[..self.pid_max_len]),
             _ => None,
         }
@@ -651,6 +690,11 @@ mod tests {
     use crate::fs::{metadata::Timestamp, ramfs::Limits, vfs::MemoryVolume};
     use alloc::string::String;
 
+    const CPU: CpuInfo = CpuInfo {
+        architecture: "riscv64",
+        timebase_hz: Some(10_000_000),
+    };
+
     #[test]
     fn pid_stat_changes_with_snapshot_and_reaped_nodes_do_not_follow_reuse() {
         let mut lower = MemoryVolume::new(Limits::default(), Timestamp::default()).unwrap();
@@ -660,6 +704,7 @@ mod tests {
                 total_kib: 100,
                 available_kib: 80,
             },
+            CPU,
         )
         .unwrap();
         let mut task = ProcTask {
@@ -708,6 +753,7 @@ mod tests {
                 total_kib: 100,
                 available_kib: 80,
             },
+            CPU,
         )
         .unwrap();
         let n = fs.lookup(b"/proc/sys/kernel/pid_max").unwrap();
@@ -752,6 +798,7 @@ mod tests {
                 total_kib: 1_048_576,
                 available_kib: 900_000,
             },
+            CPU,
         )
         .unwrap();
 

@@ -1,5 +1,8 @@
 {
   "schema": 1,
+  "case_budgets": {
+    "clock-sleep": 15
+  },
   "profiles": {
     "core": [
       "exit01",
@@ -36,6 +39,11 @@
       "wait401",
       "wait402",
       "wait403"
+    ],
+    "clock-sleep": [
+      "clock_nanosleep01",
+      "clock_nanosleep02",
+      "clock_nanosleep04"
     ]
   }
 }

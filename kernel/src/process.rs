@@ -35,6 +35,7 @@ enum State {
     Waiting(Wait),
     FileWaiting(crate::syscall::FileRequest),
     RandomWaiting(crate::syscall::ThreadRequest),
+    ClockSleeping(u64),
     Zombie(i32),
 }
 
@@ -171,9 +172,10 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
                     comm: task.comm,
                     state: match task.state {
                         State::Ready => ProcState::Runnable,
-                        State::Waiting(_) | State::FileWaiting(_) | State::RandomWaiting(_) => {
-                            ProcState::Sleeping
-                        }
+                        State::Waiting(_)
+                        | State::FileWaiting(_)
+                        | State::RandomWaiting(_)
+                        | State::ClockSleeping(_) => ProcState::Sleeping,
                         State::Zombie(_) => ProcState::Zombie,
                     },
                     parent: identity.parent().map_or(0, ProcessId::get),
@@ -890,9 +892,8 @@ pub fn run<'pool, 'storage>(
         }
         family.wake_waiters();
         family.reap_orphans();
-        // Expire per-task wall timers and deliver default pending signals
-        // before the next U entry. No user address-space borrow is alive.
-        #[cfg(all(target_arch = "loongarch64", feature = "disk-suite"))]
+        // Complete timed sleeps and deliver default signals before the next
+        // U entry. A fatal signal wins over reentry even when a sleep is due.
         let now = crate::arch::time::ticks();
         for index in 0..family.slots.len() {
             let signal = family.slots[index].as_mut().and_then(|task| {
@@ -902,6 +903,9 @@ pub fn run<'pool, 'storage>(
                     #[cfg(all(target_arch = "loongarch64", feature = "disk-suite"))]
                     if task.real_timer.take_due(now) {
                         task.signals.raise_alarm();
+                    }
+                    if matches!(task.state, State::ClockSleeping(deadline) if now >= deadline) {
+                        task.state = State::Ready;
                     }
                     task.signals
                         .take_default_pipe()
@@ -977,9 +981,8 @@ pub fn run<'pool, 'storage>(
                     .is_some_and(|task| matches!(task.state, State::Ready))
             });
         let Some(index) = index else {
-            // A pipe can legitimately have every task waiting. S-mode IRQs
-            // stay disabled: poll the existing absolute family deadline at
-            // the loop head rather than panic, fake EOF or return EAGAIN.
+            // Every task can be blocked. Kernel IRQs stay disabled, so poll
+            // wait conditions, sleep deadlines and the budget at the loop head.
             core::hint::spin_loop();
             continue;
         };
@@ -1075,6 +1078,26 @@ pub fn run<'pool, 'storage>(
                 if !matches!(caller.state, State::Zombie(_)) {
                     caller.context = Some(context);
                 }
+            }
+            UserEvent::Thread {
+                mut context,
+                request,
+            } if request.number == crate::syscall::SYS_CLOCK_NANOSLEEP => {
+                let task = family.slots[index].as_mut().expect("clock sleep caller");
+                let space = task.space.as_ref().expect("live space");
+                let value = match crate::syscall::clock_sleep_deadline(request, space) {
+                    Ok(deadline) => {
+                        if deadline > crate::arch::time::ticks() {
+                            task.state = State::ClockSleeping(deadline);
+                        }
+                        0
+                    }
+                    Err(error) => error,
+                };
+                // The saved PC is already past the syscall. A future
+                // deadline owns only this context and the scalar tick value.
+                context.set_return(value as usize);
+                task.context = Some(context);
             }
             UserEvent::Thread {
                 mut context,

@@ -85,13 +85,14 @@ case "${1:-smoke}" in
     resume-check) task='make check && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target riscv64imac-unknown-none-elf --features contest -- -D warnings && bash scripts/resume-probe.sh && python3 scripts/regression.py --group core && bash scripts/probe-user.sh && make all' ;;
     disk-suite) task='make check && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target riscv64imac-unknown-none-elf --features disk-suite -- -D warnings && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target loongarch64-unknown-none-softfloat --features disk-suite -- -D warnings && bash scripts/disk-suite.sh && make all' ;;
     la-disk-suite) task='make check && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target riscv64imac-unknown-none-elf --features disk-suite -- -D warnings && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target loongarch64-unknown-none-softfloat --features disk-suite -- -D warnings && bash scripts/la-disk-suite.sh && make all' ;;
-    la-platform-probe|la-platform-vfat|ltp-la-core|ltp-la-core-audit|ltp-la-wait4)
+    la-platform-probe|la-platform-vfat|ltp-la-core|ltp-la-core-audit|ltp-la-wait4|ltp-la-clock-sleep)
         case "$1" in
             la-platform-probe) task='env QEMU_SMP=1 MEMORY=1G bash scripts/platform-probe.sh loongarch64' ;;
             la-platform-vfat) task='env QEMU_SMP=1 MEMORY=1G bash scripts/platform-probe.sh loongarch64 vfat-fixture' ;;
             ltp-la-core) task='env QEMU_SMP=1 MEMORY=1G bash scripts/ltp-probe.sh core loongarch64' ;;
             ltp-la-core-audit) task='env QEMU_SMP=1 MEMORY=1G bash scripts/ltp-probe.sh core loongarch64 audit' ;;
             ltp-la-wait4) task='env QEMU_SMP=1 MEMORY=1G bash scripts/ltp-probe.sh wait4 loongarch64' ;;
+            ltp-la-clock-sleep) task='env QEMU_SMP=1 MEMORY=1G bash scripts/ltp-probe.sh clock-sleep loongarch64' ;;
         esac
         la_asset=tests-artifacts/platform/pre-20250615/sdcard-la.img.xz
         la_digest=3cbeae1095d788cd8255e4929bcc6dace96dbe4999b6eaec003ae6fe2cdba42b

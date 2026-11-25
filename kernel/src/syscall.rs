@@ -81,6 +81,10 @@ pub const SYS_GETTIMEOFDAY: usize = 169;
 pub const SYS_NANOSLEEP: usize = 101;
 /// `clock_gettime(2)`.
 pub const SYS_CLOCK_GETTIME: usize = 113;
+/// `clock_getres(2)`.
+pub const SYS_CLOCK_GETRES: usize = 114;
+/// `clock_nanosleep(2)` on the shared 64-bit asm-generic ABI.
+pub const SYS_CLOCK_NANOSLEEP: usize = 115;
 /// `exit(2)`; the official basic user library terminates with this number.
 pub const SYS_EXIT: usize = 93;
 /// A process has one thread in the current CLONE_VM-free model.
@@ -218,7 +222,7 @@ pub fn dispatch(request: &SyscallRequest, user: &mut UserAddressSpace<'_, '_>) -
             number: request.number,
             args: [request.args[0] as u32 as i32, request.args[1] as u32 as i32],
         }),
-        96 | 99 | 100 | 123 | 153 | 163 | 164 | 221 | 261 | 278 => {
+        96 | 99 | 100 | SYS_CLOCK_NANOSLEEP | 123 | 153 | 163 | 164 | 221 | 261 | 278 => {
             SyscallOutcome::Thread(ThreadRequest {
                 number: request.number,
                 args: [
@@ -272,7 +276,7 @@ pub fn dispatch(request: &SyscallRequest, user: &mut UserAddressSpace<'_, '_>) -
         SYS_BRK => SyscallOutcome::Return(brk(request, user)),
         SYS_GETTIMEOFDAY => SyscallOutcome::Return(gettimeofday(request, user)),
         SYS_NANOSLEEP => SyscallOutcome::Return(nanosleep(request, user)),
-        SYS_CLOCK_GETTIME => SyscallOutcome::Return(clock_gettime(request, user)),
+        SYS_CLOCK_GETTIME | SYS_CLOCK_GETRES => SyscallOutcome::Return(clock_query(request, user)),
         SYS_EXIT | SYS_EXIT_GROUP => SyscallOutcome::Exit(request.args[0] as i32),
         SYS_SCHED_YIELD => SyscallOutcome::Yield,
         SYS_CLONE => {
@@ -515,44 +519,17 @@ fn gettimeofday(request: &SyscallRequest, user: &mut UserAddressSpace<'_, '_>) -
 /// counter of the machine and not with a loop of the program, so the wait
 /// takes the requested time whatever the program does.
 ///
-/// The pointer to the remaining time is not read and not written. The raw
-/// convention writes it when the call is interrupted, and this kernel has
-/// neither signals nor a timer interrupt, so the call never ends early and
-/// never reports a remaining time.
+/// The standalone sleep does not write remaining time. The trap/scheduler
+/// stops the program when a supervisor budget or default fatal alarm ends
+/// this wait; caught signal restart is not implemented.
 fn nanosleep(request: &SyscallRequest, user: &mut UserAddressSpace<'_, '_>) -> i64 {
-    let request_address = request.args[0];
-    let mut structure = [0u8; gensokyo::time::TIMESPEC_SIZE];
-    if user
-        .copy_from_user(request_address, &mut structure)
-        .is_err()
-    {
-        return ERRNO_EFAULT;
-    }
-    // The two fields of the structure are read as the signed values that the
-    // raw call defines, so a negative duration is visible as one.
-    let seconds = i64::from_le_bytes(
-        structure[..8]
-            .try_into()
-            .expect("the first field of the structure is eight bytes"),
-    );
-    let nanoseconds = i64::from_le_bytes(
-        structure[8..]
-            .try_into()
-            .expect("the second field of the structure is eight bytes"),
-    );
-    let duration = match gensokyo::time::Timespec::new(seconds, nanoseconds) {
+    let duration = match read_sleep_time(request.args[0], user) {
         Ok(duration) => duration,
-        Err(_) => return ERRNO_EINVAL,
+        Err(error) => return error,
     };
     let deadline = match crate::arch::time::CLOCK.deadline(&duration) {
         Ok(deadline) => deadline,
-        // The clock has no frequency, so the kernel cannot measure the
-        // duration and does not pretend that it waited.
-        Err(gensokyo::time::SleepError::NoTimebase) => return ERRNO_ENOSYS,
-        // The duration does not describe a length of time.
-        Err(gensokyo::time::SleepError::Invalid) => return ERRNO_EINVAL,
-        // The duration does not fit into the counter of the machine.
-        Err(gensokyo::time::SleepError::Overflow) => return ERRNO_EOVERFLOW,
+        Err(error) => return sleep_error(error),
     };
     if !crate::arch::time::wait_until(deadline) {
         // The trap/scheduler boundary handles the supervisor budget or a
@@ -560,6 +537,58 @@ fn nanosleep(request: &SyscallRequest, user: &mut UserAddressSpace<'_, '_>) -> i
         return -4; // Linux EINTR.
     }
     0
+}
+
+fn read_sleep_time(
+    address: usize,
+    user: &UserAddressSpace<'_, '_>,
+) -> Result<gensokyo::time::Timespec, i64> {
+    let mut structure = [0u8; gensokyo::time::TIMESPEC_SIZE];
+    user.copy_from_user(address, &mut structure)
+        .map_err(|_| ERRNO_EFAULT)?;
+    let seconds = i64::from_le_bytes(structure[..8].try_into().unwrap());
+    let nanoseconds = i64::from_le_bytes(structure[8..].try_into().unwrap());
+    gensokyo::time::Timespec::new(seconds, nanoseconds).map_err(sleep_error)
+}
+
+fn sleep_error(error: gensokyo::time::SleepError) -> i64 {
+    use gensokyo::time::SleepError;
+    match error {
+        SleepError::NoTimebase => ERRNO_ENOSYS,
+        SleepError::Invalid => ERRNO_EINVAL,
+        SleepError::Overflow => ERRNO_EOVERFLOW,
+    }
+}
+
+/// Copy the request on the inactive kernel root and return an owned deadline.
+/// Linux v6.12 hrtimer-backed clocks select absolute time with flag bit 0.
+/// Realtime, monotonic and boottime use the existing boot-origin timebase here.
+/// Successful sleeps leave rem untouched. Delivering caught handlers requires
+/// signal frames and remains outside the family scheduler's current support.
+#[cfg(any(feature = "user-elf", feature = "disk-elf"))]
+pub fn clock_sleep_deadline(
+    request: ThreadRequest,
+    user: &UserAddressSpace<'_, '_>,
+) -> Result<u64, i64> {
+    const TIMER_ABSTIME: u32 = 1;
+    match request.args[0] as i32 {
+        0 | 1 | 7 => {}
+        2..=6 | 8..=9 | 11 => return Err(-95), // Other known clocks are unsupported.
+        _ => return Err(ERRNO_EINVAL),
+    }
+    let time = read_sleep_time(request.args[2], user)?;
+    if request.args[1] as u32 & TIMER_ABSTIME == 0 {
+        return crate::arch::time::CLOCK
+            .deadline(&time)
+            .map_err(sleep_error);
+    }
+    let clock = crate::arch::time::CLOCK.timebase().map_err(clock_error)?;
+    let ticks =
+        gensokyo::time::ticks_for_duration(clock.frequency(), &time).map_err(sleep_error)?;
+    clock
+        .origin_ticks()
+        .checked_add(ticks)
+        .ok_or(ERRNO_EOVERFLOW)
 }
 
 /// `uname(2)`: fill the system information structure of the user program.
@@ -609,17 +638,28 @@ fn clock_error(error: gensokyo::time::ClockError) -> i64 {
     }
 }
 
-/// `clock_gettime(2)`: read monotonic or epoch-relative kernel timebase.
-fn clock_gettime(request: &SyscallRequest, user: &mut UserAddressSpace<'_, '_>) -> i64 {
+/// Read the boot-relative clock or its resolution. Both use the same
+/// hardware counter, including the current coarse clock aliases.
+fn clock_query(request: &SyscallRequest, user: &mut UserAddressSpace<'_, '_>) -> i64 {
     let clock_id = request.args[0] as u32 as i32;
     if !matches!(clock_id, 0 | 1 | 4 | 5 | 6 | 7) {
         return ERRNO_EINVAL;
     }
     let tp = request.args[1];
-    let (seconds, nanoseconds) = match crate::arch::time::CLOCK.now_timespec_signed() {
+    let result = if request.number == SYS_CLOCK_GETRES {
+        crate::arch::time::CLOCK
+            .timebase()
+            .map(|clock| clock.resolution_timespec())
+    } else {
+        crate::arch::time::CLOCK.now_timespec_signed()
+    };
+    let (seconds, nanoseconds) = match result {
         Ok(time) => time,
         Err(error) => return clock_error(error),
     };
+    if request.number == SYS_CLOCK_GETRES && tp == 0 {
+        return 0;
+    }
     let mut structure = [0u8; gensokyo::time::TIMESPEC_SIZE];
     structure[..8].copy_from_slice(&seconds.to_le_bytes());
     structure[8..].copy_from_slice(&nanoseconds.to_le_bytes());

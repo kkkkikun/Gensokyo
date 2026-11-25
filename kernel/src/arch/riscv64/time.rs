@@ -118,7 +118,7 @@ impl Clock {
     }
 
     /// The clock of the kernel with its frequency and its origin.
-    fn timebase(&self) -> Result<Timebase, ClockError> {
+    pub(crate) fn timebase(&self) -> Result<Timebase, ClockError> {
         let frequency = self.frequency.load(Ordering::Acquire);
         let origin = self.origin_ticks.load(Ordering::Relaxed);
         Timebase::new(frequency, origin)

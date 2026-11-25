@@ -15,7 +15,10 @@ def selection(profile):
     names = data["profiles"][profile]
     if not 1 <= len(names) <= 8 or len(set(names)) != len(names) or any(not re.fullmatch(r"[a-z][a-z0-9_]{0,63}", n) for n in names):
         raise ValueError("invalid or unbounded LTP selection")
-    return {"schema": 1, "profile": profile, "programs": names, "case_budget_seconds": 5,
+    budget = data.get("case_budgets", {}).get(profile, 5)
+    if type(budget) is not int or not 1 <= budget <= 15:
+        raise ValueError("invalid LTP case budget")
+    return {"schema": 1, "profile": profile, "programs": names, "case_budget_seconds": budget,
             "manifest_sha256": hashlib.sha256(raw).hexdigest()}
 if __name__ == "__main__":
     item = selection(sys.argv[1])

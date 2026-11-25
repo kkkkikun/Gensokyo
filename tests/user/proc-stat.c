@@ -123,6 +123,107 @@ static void close(long fd)
     require(call(57, fd, 0, 0, 0) == 0, "close");
 }
 
+struct timespec {
+    long sec, nsec;
+};
+
+static long clock_ns(long clock)
+{
+    struct timespec now;
+    require(call(113, clock, (long)&now, 0, 0) == 0, "clock_gettime");
+    return now.sec * 1000000000L + now.nsec;
+}
+
+static long clock_sleep(long clock, long flags, const struct timespec *request,
+                        struct timespec *remaining)
+{
+    return call(115, clock, flags, (long)request, (long)remaining);
+}
+
+static void test_clock_environment(void)
+{
+    const char *path = "/proc/cpuinfo";
+    long fd = call(56, -100, (long)path, 0, 0);
+    require(fd >= 0, "open cpuinfo");
+    char bytes[128];
+    long len = call(63, fd, (long)bytes, sizeof(bytes) - 1, 0);
+    require(len > 0 && len < (long)sizeof(bytes), "read cpuinfo");
+    bytes[len] = 0;
+    char extra;
+    require(call(63, fd, (long)&extra, 1, 0) == 0, "cpuinfo EOF");
+    close(fd);
+    require(call(56, -100, (long)path, 1, 0) == -30, "cpuinfo read-only");
+    const char *cursor = bytes;
+#if defined(__loongarch__)
+    const char *prefix = "processor\t: 0\narchitecture\t: loongarch64\ntimebase\t: ";
+#else
+    const char *prefix = "processor\t: 0\narchitecture\t: riscv64\ntimebase\t: ";
+#endif
+    while (*prefix) {
+        require(*cursor++ == *prefix++, "cpuinfo architecture");
+    }
+    long frequency = read_number(&cursor);
+    require(frequency > 0 && *cursor == '\n', "cpuinfo timebase");
+    long expected = 1000000000L / frequency + (1000000000L % frequency != 0);
+    struct timespec resolution;
+    require(call(114, 1, (long)&resolution, 0, 0) == 0, "clock_getres");
+    require(resolution.sec * 1000000000L + resolution.nsec == expected,
+            "resolution matches hardware tick");
+    require(call(114, 1, 0, 0, 0) == 0, "resolution null");
+    require(call(114, 123, 0, 0, 0) == -22, "resolution bad clock with null");
+    require(call(114, 0, 1, 0, 0) == -14, "resolution bad destination");
+    out("CPUINFO AND CLOCK RESOLUTION OK\n");
+}
+
+static void test_clock_sleep(long me)
+{
+    const struct timespec zero = {0, 0};
+    const struct timespec negative = {-1, 0};
+    const struct timespec bad_nsec = {0, 1000000000L};
+    const struct timespec too_long = {__LONG_MAX__, 0};
+    struct timespec remaining = {11, 22};
+    require(clock_sleep(123, 0, &zero, 0) == -22, "unknown clock");
+    require(clock_sleep(4, 0, &zero, 0) == -95, "raw monotonic cannot sleep");
+    require(clock_sleep(0, 0, &negative, 0) == -22, "negative seconds");
+    require(clock_sleep(0, 0, &bad_nsec, 0) == -22, "invalid nanoseconds");
+    require(clock_sleep(0, 0, &too_long, 0) == -75, "deadline overflow");
+    require(clock_sleep(0, 0, 0, 0) == -14, "unmapped request");
+    require(clock_sleep(0, 0, &zero, &remaining) == 0, "zero relative");
+    require(clock_sleep(1, 1, &zero, (struct timespec *)1) == 0, "past deadline");
+    const long target = clock_ns(1) + 5000000;
+    const struct timespec absolute = {target / 1000000000L, target % 1000000000L};
+    require(clock_sleep(1, 1, &absolute, &remaining) == 0 && clock_ns(1) >= target,
+            "future absolute deadline");
+    require(remaining.sec == 11 && remaining.nsec == 22, "success does not change rem");
+
+    long child = fork();
+    if (child == 0) {
+        const struct timespec delay = {0, 250000000};
+        long start = clock_ns(1);
+        require(clock_sleep(0, 0, &delay, &remaining) == 0, "relative sleep");
+        long elapsed = clock_ns(1) - start;
+        require(elapsed >= delay.nsec, "relative sleep ended early");
+        require(remaining.sec == 11 && remaining.nsec == 22, "relative rem untouched");
+        end(0);
+    }
+    close(await_state(child, me, 'S'));
+    int status = -1;
+    require(call(260, child, (long)&status, 0, 0) == child && status == 0,
+            "sleeping child resumed and reaped");
+
+    child = fork();
+    if (child == 0) {
+        const struct timespec long_delay = {10, 0};
+        clock_sleep(1, 0, &long_delay, 0);
+        require(0, "killed sleep returned");
+    }
+    close(await_state(child, me, 'S'));
+    require(call(129, child, 9, 0, 0) == 0, "kill sleeping child");
+    require(call(260, child, (long)&status, 0, 0) == child && status == 9,
+            "sleep deadline discarded on exit");
+    out("CLOCK SLEEP RELATIVE ABSOLUTE CONCURRENT AND KILL OK\n");
+}
+
 __attribute__((noreturn)) void _start(void)
 {
     long me = call(172, 0, 0, 0, 0);
@@ -162,5 +263,7 @@ __attribute__((noreturn)) void _start(void)
     close(fd);
     require(open_stat(child, 0) == -2, "reaped PID no longer exists");
     out("PROC STAT R S Z AND REAP OK\n");
+    test_clock_environment();
+    test_clock_sleep(me);
     end(0);
 }

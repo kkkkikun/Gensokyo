@@ -33,6 +33,8 @@ case "$arch" in
     *) echo 'Choose riscv64 or loongarch64' >&2; exit 2 ;;
 esac
 python3 scripts/ltp-profile.py "$profile" "$directory/selection.json" >"$directory/programs.txt"
+budget=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["case_budget_seconds"])' \
+    "$directory/selection.json")
 mapfile -t programs <"$directory/programs.txt"
 printf '%s  %s\n' "$compressed_sha" "$asset" | sha256sum -c - >"$directory/asset-check.log"
 original="$PWD/$runtime/original.img"
@@ -87,7 +89,8 @@ trap restore_plan EXIT
     if [[ "$arch" == loongarch64 ]]; then
         printf 'bind /lib /glibc/lib\nbind /usr/lib64 /glibc/lib\n'
     fi
-    printf 'group ltp-musl-probe /musl/ltp/testcases/bin 5\ngroup ltp-glibc-probe /glibc/ltp/testcases/bin 5\n'
+    printf 'group ltp-musl-probe /musl/ltp/testcases/bin %s\ngroup ltp-glibc-probe /glibc/ltp/testcases/bin %s\n' \
+        "$budget" "$budget"
 } >"$plan"
 cp "$plan" "$directory/boot-plan.probe"
 bash scripts/build.sh "$arch" release "$features"

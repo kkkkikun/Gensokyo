@@ -95,7 +95,7 @@ impl Clock {
         Ok((t.frequency(), elapsed))
     }
 
-    fn timebase(&self) -> Result<Timebase, ClockError> {
+    pub(crate) fn timebase(&self) -> Result<Timebase, ClockError> {
         let frequency = self.frequency.load(Ordering::Acquire);
         let origin = self.origin_ticks.load(Ordering::Relaxed);
         Timebase::new(frequency, origin)

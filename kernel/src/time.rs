@@ -186,6 +186,16 @@ impl Timebase {
         self.frequency
     }
 
+    /// One hardware tick rounded up to the observable time64 ABI granularity.
+    /// Frequencies below 1 GHz may be fractional in ns and must not report
+    /// a resolution finer than the counter. At or above 1 GHz the ABI
+    /// cannot report fractions of a nanosecond.
+    pub fn resolution_timespec(&self) -> (i64, i64) {
+        let units = NANOSECONDS_PER_SECOND as u64;
+        let nanoseconds = units.div_ceil(self.frequency);
+        ((nanoseconds / units) as i64, (nanoseconds % units) as i64)
+    }
+
     /// The value of the counter when the clock was started.
     pub const fn origin_ticks(&self) -> u64 {
         self.origin_ticks
@@ -266,6 +276,22 @@ pub fn loongarch_oneshot_tcfg(remaining_ticks: u64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn counter_resolution_is_nonzero_and_normalized() {
+        for (frequency, expected) in [
+            (1, (1, 0)),
+            (3, (0, 333_333_334)),
+            (10_000_000, (0, 100)),
+            (100_000_000, (0, 10)),
+            (2_000_000_000, (0, 1)),
+        ] {
+            assert_eq!(
+                Timebase::new(frequency, 42).unwrap().resolution_timespec(),
+                expected
+            );
+        }
+    }
 
     #[test]
     fn a_clock_without_a_frequency_is_refused() {
