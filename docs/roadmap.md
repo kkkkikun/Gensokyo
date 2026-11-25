@@ -1,6 +1,28 @@
+2026-11-25，双架构实现原生 pselect6。LA 原 select02/03/04 两套 libc 共六项退出 0，原 poll/ppoll 六项保持。tainted 与原盘缺分区结果保留。[阶段](stages/2026-11-25-pipe-pselect.md)
+
+2026-11-24最新：RV/LA RAM 共享映射 msync 通过定向回归。同六原始 LA ELF 204条 TPASS、exit0、unknown0。原盘缺分区两项历史结果保留。[阶段](stages/2026-11-24-msync.md)
+
+2026-11-24最新：LA core 原六 ELF 保持主体 TPASS/exit0。实际确认 [103,103,227]，支持单次 ITIMER_REAL 后仅余 msync。原盘 FAT32 缺分区结果保持历史证据。[阶段](stages/2026-11-24-la64-itimer.md)
+
+2026-11-24最新：LA 启动预算调整后，原 core 六项均主体 TPASS/exit0，资源平衡，原 FAT32 缺分区结果保留。只复扫固定小批，未作全套裁定。[阶段](stages/2026-11-24-la64-startup-pages.md)
+
+2026-11-24最新：LA 原 LTP 核心三项的 glibc ELF 全部主体 TPASS/exit0，musl 均越过固定地址窗，当前由 256 页初始预算拒绝。只跑固定小批，basic 原盘缺分区两项继续保留。[阶段](stages/2026-11-24-la64-ltp-core.md)
+
+2026-11-24最新：真实 FAT32 mount/umount 已完成，原盘缺少 /dev/vda2，离线各30/32。另建夹具保留原 ext4 字节并提供 FAT32 第二分区，各32/32。区别见[阶段](stages/2026-11-24-vfat-mount.md)。
+
+2026-11-24最新：LA 原盘借助解释器有界分段读取首次全部进入用户态。离线 checker 两组各30/32，仅 mount/umount 因真实挂载缺口失败。定向和双架构回归通过，见[阶段](stages/2026-11-24-elf-interpreter-reads.md)。
+
+2026-11-24最新：FCC 固定服务器验收与双架构回归已完成。LA 原盘已实测，修复 /lib64 查找后下一共同阻塞是解释器文件大小，32×2项仍未进入用户态。优先实现有界 ELF 分段读。见[原盘阶段](stages/2026-11-24-la64-release-basic.md)。
+
+2026-11-24最新复审：LA Stage3的FPR/FCSR以外尚漏FCC，已用本地实证修复fork/fresh泄露并通过相关本地门；固定服务器runner被审批拒绝，须先补验收再扩LA原盘。官方LA盘已取得、发布SHA匹配且xz完整性通过，状态与边界见[补正阶段](stages/2026-11-24-la64-fcc.md)。RV readv已完成，不重复此前已过机制。
+
+2026-11-24 `readv` 阶段（Gemini）：已完成 `SYS_READV=65` 接入与阻塞管道/游标/别名验证，`readv01/02×2`（30 `TPASS`）、`preadv`/`pwritev×2`（42 `TPASS`）与 `core` 6 项均 `exited=0` 且资源平衡（`not_adjudicated`），`basic` 沿前轮 `run.c5e9e64b` 两组各 `30/32` 未重跑。见[readv 设计与 LA64 评估](design/readv.md)及[阶段证据](stages/2026-11-24-readv.md)：距离 12/27 约余 33 天，鉴于共用内核主干（约 85% 架构无关模块）已齐备而 LA64 仍为 0 用户/PCI 执行，**建议下一阶段直接启动 LA64 独立主线第一阶段（`rdtime.d`/`cpucfg` 时钟 + PLV3 用户陷入/返回 + `PGDL` 用户空间 + `user-probe`/`user-elf`）**，随后接 LA64 PCIe ECAM `VirtIO-blk` 与基线对齐，优先于继续 RV64 长尾或 `vfat` 挂载。
+
+2026-11-24定位向量IO增量：8原preadv/pwritev ELF最终全部主体TPASS/exit0，写侧快照优化后定向门和core6保持，详见[阶段](stages/2026-11-24-positioned-vector-io.md)。basic最新实跑仍沿run.c5e9e64b两组各30/32，本轮不重复；readv/信号与LA用户/PCI仍是后续候选，不能以有限LTP批次推断省赛成绩或全部ABI兼容。
+
 # Gensokyo 比赛内核开发路线（初稿）
 
-2026-11-24当前未提交检查点：真实times/单hart CPU记账已验收，原basic匹配checker两组29/32→30/32，剩mount/umount，非官网成绩。282 host、四Clippy、times/exec/job/ABI生命周期/FP、双构建通过；core六原LTP主体TPASS/exit0保持，random十项本轮未重跑。索引为空，累计成果建议约13个逻辑提交单元，详见[提交盘点](commit-plan.md)、[本轮证据](stages/2026-11-24-times.md)、[交接](handoff.md)。下方旧状态按历史run解释。
+2026-11-24当前未提交阶段：pread64/pwrite64显式位置IO已验收，新增8个原始LTP ELF均主体TPASS/exit0，core6保持；原basic匹配checker两组仍30/32，剩mount/umount，非官网分数。282 host/四Clippy及相关IO/共享/FD/管道回归与双构建通过。HEAD保持前序14提交末端00cb4ef…，本轮未提交；[阶段证据](stages/2026-11-24-positioned-io.md)、[交接](handoff.md)。下方旧状态按历史run解释。
 
 
 2026-11-23 ELF 生命周期阶段后：已在 `shared-vm`、`job-control` 与 `elf-lifetime` 依次打通共享映射、进程组/会话/监督者与 ELF 启动缓冲回收，首批六项原 LTP 全部 `exited=0` 且主体 `TPASS`（未构成正式 LTP 评分），原始 `basic` 盘保持两组各 `28/32`。后续建议按真实新失败驱动推进：扩展更多原始 LTP 测例观察（含 `103` `setitimer`、`227`、`278` `getrandom` 等实际调用栈），或推进 `basic` 剩余四项（`execve`/`mount`/`times`/`umount`）及 LoongArch 64 用户态接入。

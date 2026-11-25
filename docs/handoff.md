@@ -1,59 +1,444 @@
-# 跨工具实时检查点
+# 提交检查点（2026-11-25）
 
-2026-11-24 发布整理更新：用户随后已明确授权按建议执行commit。当前HEAD为本提交序列末端（见git log），暂存/提交控制状态以[提交整理记录](stages/2026-11-24-commit-series.md)为准；下方“未提交/未授权/旧HEAD”保留为功能开发及最初盘点时的历史上下文。未推送，也未提交比赛平台。
+前序共享匿名映射与 LA 原 futex-core 阶段已整理为 13 个本地功能提交。[提交与归档映射](stages/2026-11-25-commit-series.md)记录每个中间树的宿主测试和双架构构建。下方旧 HEAD 和暂存状态属于原开发及验收快照。历史原盘小批的最新证据仍是 `run.EAjVZvdU` 八项退出 0、26 TPASS。
 
-最后更新：2026-11-24，Codex times/CPU记账阶段已验收，现按授权整理为13个机制/依赖提交及1个权限收口提交。无在途本地/远程任务、无待恢复/人工输入。原basic匹配checker两组各30/32（上轮29），times新增通过，剩mount/umount。282 host/四Clippy与times/exec/job/ABI生命周期/FP、core六原LTP主体TPASS/exit0保持；非官网成绩。提交清单与本次验证见[提交整理记录](stages/2026-11-24-commit-series.md)；未推送。
+后续开发按本轮的新阶段记录接手。用 `git log -1` 和 `git status --short` 核对实时状态。本次 Git 授权覆盖上述已有改动和提交记录，后续开发的暂存、提交、推送和平台操作按 AGENTS.md 另行确认。
 
-## 接手规则与权限
+---
 
-- 同一工作树WSL /home/kikun/Competition/core/Gensokyo（Windows \wsl.localhost\Ubuntu-22.04\home\kikun\Competition\core\Gensokyo）。先读AGENTS、本文件、最新阶段及相关设计，核对HEAD、git status和实际diff（含未跟踪文件）及交接后的新变动；不要只clone远程。
-- main，HEAD为提交整理记录中的最终第14个收口提交，完整hash用git rev-parse HEAD核对；原功能开发基线为0b3a76ab3c44ed50772bc764e69a880fef6eaae8，阶段日志的dirty状态属于当时。禁止reset/stash/clean/覆盖未知文件，保留vendor/隐藏输入备份/分页堆/FP与其他工具成果。
-- 用户授权自主实现、定位、修复、服务器验证与文档；不依赖MiniMax，不恢复旧AgentHub/heartbeat或新建委派目标。一次只有一个工具写工作树，服务器任务串行；本轮无需重新请求已有实现授权。
-- 本次13个逻辑单元及其发布闭包/权限收口已获commit授权，执行完成后即耗尽该范围；后续新工作与push/改写历史/平台提交仍需相应授权。旧发布许可不自动延伸。未提交不阻断实现，保留可审阅diff和Conventional Commit草案，不git add .。
-- 每阶段维护设计、debug、AI使用、来源、索引及本文件。失败/unknown/XFAIL保留，不把dirty归档或旧HEAD当已提交被测版本，不把源码自测/TPASS/exit0当官网分数，不改写AI贡献为开发者独立掌握。
-- 切出前收齐运行任务。若必须带任务切出，记原run/session与只观察方法，不重复启动或因结果不确定新发替代。无在途时明确写无，文档改动不重复无关内核检查。
+# 最新状态（2026-11-25，LA 原 `futex-core` 小批：`MAP_SHARED | MAP_ANONYMOUS` 与共享匿名 `futex`）
 
-## 前序接手复审（保留贡献）
+挑选原 LA 发布盘未依赖 `pthread_create` 且未在并发阶段提前耗尽固定 `2 MiB` 堆的 `futex_wait01`/`futex_wait02`/`futex_wait_bitset01`/`futex_wake01`（`musl`/`glibc`）固定为 `futex-core` 小批（每项 `15 s`）。基线 `run.mTLs7jTV` 实证 `futex_wait01`/`futex_wait_bitset01`/`futex_wake01` 两套 libc 已全 `exited=0`（`24 TPASS`），而 `musl`/`glibc` `futex_wait02` 均因 `mmap(..., 33 /* MAP_SHARED | MAP_ANONYMOUS */, -1, 0)` 返回 `-95 EOPNOTSUPP` 报 `Exited(2)` `TBROK`。现已在 RV64/LA64 共用内核 [mm/user.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/mm/user.rs)、[mm/user_vm.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/mm/user_vm.rs) 与 [file.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/file.rs) 实现基于 `FramePool` + `Rc<OwnedFrames>` 的 `MemoryBacking::SharedAnonymous` 与 `UserFrame::SharedAnon`，支持 `fork()` 零拷贝共享物理页、`PROT_NONE`/`mprotect`/`msync` 与最后释放回收，并在不改 `futex_key` 的前提下打通共享匿名页上的跨进程 `futex(98)` 唤醒；新增 `user_vm.rs` 两项宿主单测、更新 [vm.c](file:///w:/home/kikun/Competition/core/Gensokyo/tests/user/vm.c)（`0x23 == -95` 与 `0x21` 往返），并扩展 [proc-stat.c](file:///w:/home/kikun/Competition/core/Gensokyo/tests/user/proc-stat.c) 双架构正反例与 [proc-stat-probe.sh](file:///w:/home/kikun/Competition/core/Gensokyo/scripts/proc-stat-probe.sh) 断言。留存 `run.dsihui2j`/`run.neTiXJPD` 两份中间失败快照后，同一冻结源码归档（`6b51e92aaf60d2e666518396c14082aaba993da27f59ffd87ae3b315c2ce6df5`）串行完成八轮验收：
 
-Antigravity完成[ELF生命周期](stages/2026-11-23-elf-lifetime.md)：诊断vm-metadata1，释放原main/PT_INTERP Vec后再入Family，36并发子反例及原六LTP全主体TPASS。Codex已实际审查Program只含owned Vec/标量、映射/auxv/stack与错误RAII、PreparedImage只有Space+入口，六最终run默认产物SHA全部d01a7b2…/72760cc…，亲读dbecaa2c失败水位与f3886909修后峰值。未把Antigravity工作写成自己实现。
+- `run.zyMULZlj` 最终双架构定向（`proc-stat-check`）：`cargo fmt --check`、`304 passed; 0 failed` 宿主单测、4 组 Clippy `-D warnings`、RV64/LA64 `proc-stat`（`SHARED ANON MMAP FORK MPROTECT AND FUTEX OK`、`children=29 reaped=30`、`unsupported=0`）、`wait-rusage`/`exec`/`abi` 与默认双构建通过。
+- `run.Igl2uQgF` 同快照 RV64 `vm-probe`：更新后 [vm.c](file:///w:/home/kikun/Competition/core/Gensokyo/tests/user/vm.c) `exited=0`、`children=8 reaped=9`、帧/堆完全平衡。
+- `run.EAjVZvdU` 同快照 `ltp-la-futex-core`（`15 s`）：`futex_wait01`/`futex_wait02`/`futex_wait_bitset01`/`futex_wake01` ×2 共 `8` 项全部 `exited=0`，合计 `26 TPASS`、`0 TFAIL`、`0 TBROK`、`0 TCONF`、0 超时、全部 8 项 `unsupported = 0` 且资源平衡。
+- `run.9dXBLxEx` 同快照 `ltp-la-pipe-sig`（`15 s`）：`pipe02`/`08`/`11` ×2 全 `exited=0`，`pipe13` ×2 通过前三轮后在 `100` 子进程触达 `2 MiB` 堆 `vm-metadata=1` `ENOMEM`；共 `150 TPASS`、`2 TBROK`、`unsupported=0`。
+- `run.yMNith6M` 同快照 `ltp-la-pipe-io`（`15 s`）：`pipe03`/`09`/`12` ×2 全 `exited=0`、共 `18 TPASS`、`unsupported=0`。
+- `run.cRwQYVY4` 同快照 `ltp-la-pipe-poll`（`15 s`）：`poll01`/`02`/`ppoll01` 六项全 `exited=0`、共 `58 TPASS`。
+- `run.lhe0AzdC` 同快照 `ltp-la-pipe-select`（`25 s`）：`select02`/`03`/`04` 六项全 `exited=0`、共 `68 TPASS`、`60 TCONF`。
+- `run.ud9L1H5s` 同快照 `ltp-la-pipe-pselect`（`25 s`）：`pselect01`/`02`/`03` 六项全 `exited=0`、共 `22 TPASS`。八轮默认 `kernel-rv`（`afef86de...`）与 `kernel-la`（`90cbd52c...`）产物逐字节一致，远端 `round_runtime_left=0`、`total_runtime_left=0`（服务器 `560G used`、`432G avail`、`57%`）。
 
-此前ownership-fd/shared-vm/job-control/FP/ABI/root/pipe成果继续保留；阶段记录是历史证据，不因本轮更新删除。旧logs/officer是更早平台导出且hash不全，不能当当前分数。
+[阶段记录与提交草案](stages/2026-11-25-futex-core.md)与[设计文档](design/shared-anon-futex.md)保存逐样本输入哈希、退出/消息统计、未知调用、资源回收和完整日志。仅作受限子集服务器验证证据，`futex_wait03`/`wake02`（`pthread_create`）、`futex_wake03`（`55` 子进程触及 `2 MiB` 堆上限）、`pipe13` 100 并发子进程、`select01`（`mkfifo`）、两套 `wait403` tainted 缺口及原盘单 ext4 缺 `/dev/vda2` 的 `mount`/`umount` 继续保留，未跑全量 LTP、原盘 `basic` 或平台裁定。HEAD `00cb4ef21366f6438074d85607ccadb671dd72e5`，暂存区空、无在途任务。最新锚点 `logs/handoff-2026-11-25-futex-core.json`。
 
-## 本轮完成的机制与实际修改
+## 给 Codex 的接续提示词
 
-[CPU记账设计](design/cpu-accounting.md)、[本轮完整证据](stages/2026-11-24-times.md)。新增库task/accounting.rs原始tick账本/纯采样状态机、RV cpu.rs单hart数值session；不新增unsafe/改汇编/Context布局。架构user进入/恢复与Rust用户trap handler边界区分U/S，Family选中开始、事件服务完毕结束；调度/阻塞与其他任务区间不计，完成的重试服务计S。Rust与sret/陷入之间存在保存/恢复的小量归属误差，SBI/QEMU主机时间不单独扣除，不是完整Linux vtime/SMP。
+```text
+请在同一个 WSL 工作树 /home/kikun/Competition/core/Gensokyo 接手。
 
-raw153写4×i64的tms，NULL只返回从Clock.start任意过去原点的USER_HZ100时间，输出完整检查/EFAULT；原始tick累加后才量化，AT_CLKTCK同一常数，溢出有界。Task持own/children，fork子零、exec留、zombie存；wait消费后转移own+已wait后代一次，包括status copyout EFAULT，重试ECHILD不重复。未wait孤儿由supervisor回收不会计回旧父。
+先阅读 AGENTS.md、docs/handoff.md、docs/design/shared-anon-futex.md、docs/stages/2026-11-25-futex-core.md 和 logs/handoff-2026-11-25-futex-core.json，并核对实际 HEAD（00cb4ef21366f6438074d85607ccadb671dd72e5）、git status --short、空暂存区、工作树 diff 与服务器证据。保留现有未提交工作树、vendor、只读原始测例和全部失败/基线日志快照；不要重新 clone、reset、stash 或 clean。未经具体范围授权，不暂存、不 commit、不 push、不提交平台。当前无在途任务。
 
-当前nanosleep是S态主动轮询，实际CPU耗时计S；不能把它当阻塞睡眠不耗CPU。未实现getrusage/process CPU clocks/CLONE_VM线程组或精确IRQ/SMP记账。Task新增32B×64=2048B，36子peak1078896符合增量、堆上限仍2MiB。
+已完成 LA 原 futex-core（futex_wait01/02、futex_wait_bitset01、futex_wake01）小批：
+- 基线 run.mTLs7jTV 实证 futex_wait01/futex_wait_bitset01/futex_wake01 已过，futex_wait02 两套 libc 因 mmap(..., MAP_SHARED|MAP_ANONYMOUS) 返回 -95 EOPNOTSUPP 报 TBROK。在 kernel/src/mm/user.rs、kernel/src/mm/user_vm.rs 与 kernel/src/file.rs 实现基于 FramePool + Rc<OwnedFrames> 的 SharedAnonymous/SharedAnon 页，支持 fork 物理共享、PROT_NONE/mprotect/msync、最后释放回收及共享匿名 futex(98) 同键唤醒；补充 user_vm.rs 宿主单测（304 passed），更新 tests/user/vm.c（0x23 == -95 与 0x21 往返），并扩展 tests/user/proc-stat.c 与 scripts/proc-stat-probe.sh（children=29 reaped=30）。
+- 保留 run.dsihui2j/run.neTiXJPD 两次中间失败快照；同一冻结快照 6b51e92a 八轮串行（proc-stat-check run.zyMULZlj、vm-probe run.Igl2uQgF、ltp-la-futex-core run.EAjVZvdU 8/8 exited=0 26 TPASS、ltp-la-pipe-sig run.9dXBLxEx 150 TPASS/2 TBROK、ltp-la-pipe-io run.yMNith6M 18 TPASS、ltp-la-pipe-poll run.cRwQYVY4 58 TPASS、ltp-la-pipe-select run.lhe0AzdC 68 TPASS/60 TCONF、ltp-la-pipe-pselect run.ud9L1H5s 22 TPASS）默认 RV/LA 内核逐字节一致，远端 round_runtime_left=0、total_runtime_left=0。
 
-新增tests/user/times.c、times-probe/checker、固定times-probe（局部）与times-check（阶段门），未引入依赖。已有exec/NOFILE/ELF/FP/shared等成果保留；Antigravity ELF贡献见前序说明与各历史阶段。
+下一轮建议依据 docs/handoff.md 与 pre-20250615 原 LA 盘目录（排除 pthread_create、/dev/、mkfifo 与 55+ 并发子进程触达 2 MiB 堆上限用例），检查并挑定下一组可独立隔离的 LTP 小批（例如 LA 原盘 `dup`/`dup2`/`dup3`、`readv`/`preadv`/`pwritev` 或 `fcntl`/`lseek` 组，先核对依赖与反汇编并跑原 ELF 基线）。继续沿用“原盘查依赖 -> 原 ELF 基线 -> 复用既有机制实现并补双架构正反例 -> 同一冻结快照串行跑定向、新批及相关回归 -> 维护全部文档、调试/AI/来源记录与交接锚点并附提交草案”；服务器继续使用 WSL 入口 bash scripts/remote.sh、固定镜像和只读资产 run.RDUEbjw6 串行执行，不跑全量 LTP，不输出连接信息或凭据（futex_wait03/wake02/wake03、pipe13、select01、wait403 tainted 与缺 /dev/vda2 的 mount/umount 继续保留）。
+```
 
-## 最新实证（dirty快照）
+---
 
-| run | 源码归档SHA256 | 结果 |
-|---|---|---|
-| run.8d468175 | ed5ad8bc602043fd99840a7a95a1d2523035fa30626db0955256c4da95275ba8 | 282 host、默认/contest双Clippy、times/exec/job/ABI生命周期/FP、双构建通过 |
-| run.6fd90edc | 2a124e1a1ced50bb5eeca823f7c8f5eb34248dd1f9f67b9dc0b471811c90b5d1 | 原盘66尝试64exit0/2非零；adjudication-cd91456f各30通过/2失败 |
-| run.062bb344 | 651707faa7dd0a00de6aca2fa97f4878080b080731534ea6c2209f05b2a272d4 | core六原LTP主体TPASS/exit0、资源平衡/integrity[] |
+# 最新状态（2026-11-25，LA 原 pipe-sig 小批：`futex` 与捕获 `SIGPIPE`）
 
-全部task/fetch0、lease清理，之后只有文档改动。三run独立默认RV12c9f4b9d19c1ff949f7c495223d48bf842a72dfbd491397b55e1b4090569e34、LA a3461e013eb5a99144d3ec48afa5c947587318f24b856a833f9b305864998293一致。原运行基线是0b3a76ab…，其dirty源码验证证据与本次提交映射见提交整理记录。
+挑选原 LA 发布盘未依赖 `/dev/` 或 `mkfifo` 的 `pipe02`/`pipe08`/`pipe11`/`pipe13`（`musl`/`glibc`）固定为 `pipe-sig` 小批（每项 `15 s`）。基线 `run.6io3hMlz` 实证 `pipe02` 与 `pipe13` 因 `SYS_futex = 98` 返回 `ENOSYS` 在 `tst_checkpoint_wait` 报 `TBROK`，`pipe08` 因捕获 `SIGPIPE` 返回 `-95 EOPNOTSUPP` 报 `TFAIL`（`pipe11` 已 `140 TPASS`）。现已在 RV64/LA64 共用内核实现 [futex.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/futex.rs)（`WAIT`/`WAKE`/`WAIT_BITSET`/`WAKE_BITSET`、`PRIVATE`/`CLOCK_REALTIME`、精确物理键、FIFO 与 `EINTR`）与 `CAUGHT_SIGNALS = [SIGINT, SIGPIPE]` 信号帧投递，扩充 [proc-stat.c](file:///w:/home/kikun/Competition/core/Gensokyo/tests/user/proc-stat.c) 双架构正反例并更新 [abi-compat.c](file:///w:/home/kikun/Competition/core/Gensokyo/tests/user/abi-compat.c)（未实现捕获检查迁往 `SIGTERM`）。留存 `run.uu9TdWqF`/`run.poCu0w5s`/`run.GFe0ywPk` 三份中间调试快照后，同一冻结快照（`948a27129d7773f0d50c2f35ed55c9969e2af54ea6fc10444ae001fc2fb5c8fd`）串行完成六轮验证：
 
-- times-probe.fxL3ELhP五marker、exit0/unknown0、children3/reaped4，frames260926→260926/live0、namespace完整HeapStats相等；busy用户增长/S轮询分流、阻塞父不计子工作、fork零/zombie未wait零累计、wait EFAULT消费一次、后代累计与exec保留、跨页输出哨兵都实际断言。原times程序很短，四字段均0是100HZ截断；不能用原basic字段0来证明机制，也不能把自测当评分。
-- 原盘platform-probe.t3Ydrxie匹配source/checker HEAD4b40ee92e8b594fb20e3957ebc2f79ad43aca538，经adjudication-cd91456f times accepted/unknown0，剩mount/umount。无fault/timeout/reject/integrity问题、所有资源平衡/原盘前后不变、namespace完全回收；判定器exit1是剩余失败，非官网分数。
-- core ltp-probe.AqszKnmy两getpid各100条TPASS，其余各1；exit unknown0、其余count3/first103/last227。not_adjudicated/ltp_pass_count=null/platform_score_confirmed=false保留。core probe3a2bee26a6393770ed394c673ee8497e95d9bf48ab6b47004948bd5256352b2e、subset前后3558d1973fb624a56a57a046df9e73596a2b6803854531591aa3d195bf8cf1d0，与默认产物不混用。random十项沿上轮NOFILE结果，本轮未重跑；没有全LTP/全smoke/LA用户/PCI，known LA NX XFAIL旧证据保留。
-- WSL Python29全过（logs/times-regression.log）；源码审查/转换host tests不冒充逐点故障注入或性能基准。
+- `run.EQd0dtX4` 最终双架构定向（`proc-stat-check`）：`cargo fmt --check`、`302 passed; 0 failed` 宿主单测、4 组 Clippy `-D warnings`、RV64/LA64 `proc-stat`（`CAUGHT SIGPIPE ... OK` 与 `FUTEX ... OK`，`children=27 reaped=28`，`unsupported=0`）、`wait-rusage`/`exec`/`abi` 与默认双构建通过。
+- `run.EqvDs9FP` 最终同快照 `ltp-la-pipe-sig`（`15 s`）：`pipe02`/`08`/`11` ×2 六项全 `exited=0`；`musl`/`glibc` `pipe13` 在 `2`/`10`/`27` 子进程三轮全部 `TPASS` 后，第 4 轮 `Creating 100 child processes` 触达既有固定 `2 MiB` 堆 `vm-metadata=1`（先于 `MAX_LIVE_PROCESSES = 64`）报 `Exited(2)` `TBROK: fork() failed: ENOMEM (12)`。合计 `150 TPASS`、`0 TFAIL`、`2 TBROK`、`0 TCONF`，全部 8 项 `unsupported = 0` 且资源平衡。
+- `run.RQS0M7uL` 同快照 `ltp-la-pipe-io`（`15 s`）：6 项全 `exited=0`、共 `18 TPASS`、`unsupported=0`。
+- `run.LzQzKVav` 同快照 `ltp-la-pipe-poll`（`15 s`）：6 项全 `exited=0`、共 `58 TPASS`。
+- `run.GKKTsmMo` 同快照 `ltp-la-pipe-select`（`25 s`）：6 项全 `exited=0`、共 `68 TPASS`、`60 TCONF`。
+- `run.CsmLnGms` 同快照 `ltp-la-pipe-pselect`（`25 s`）：6 项全 `exited=0`、共 `22 TPASS`。六轮默认 `kernel-rv`（`01284d67...`）与 `kernel-la`（`bd164027...`）逐字节一致，远端 `runtime_left=0`、`total_runtime_left=0`（服务器 `559G used`、`433G avail`、`57%`）。
 
-## 提交盘点与下一阶段
+[阶段记录与提交草案](stages/2026-11-25-pipe-sig.md)与[设计文档](design/futex-sigpipe.md)保存逐样本输入哈希、退出/消息统计、未知调用、资源回收和完整日志。仅作受限子集服务器验证证据，`pipe13` 100 并发子进程受既有 `2 MiB` 堆/`64` 槽位限制、`select01`（`mkfifo`）、两套 `wait403` tainted 缺口及原盘单 ext4 缺 `/dev/vda2` 的 `mount`/`umount` 继续保留，未跑全量 LTP、原盘 `basic` 或平台裁定。HEAD `00cb4ef21366f6438074d85607ccadb671dd72e5`，暂存区空、无在途任务。最新锚点 `logs/handoff-2026-11-25-pipe-sig.json`。
 
-用户本轮要求“检查是不是需要commit几次”，没有给新的具体提交范围许可。索引为空，工作区确实积累了多轮机制；docs/commit-plan.md建议约13个逻辑单元（依赖来源→VFS/root→pipe→FP→ABI→ownership→shared→job→ELF生命周期→random→NOFILE→exec→times），含范围/历史证据/共享文件提取与每组构建要求。不能直接整文件分组、不能拿历史dirty归档冒充将来拆分后commit的测试，强耦合边界必要时合并；未真正构造/验证中间提交，本次随后已获用户授权，13个逻辑单元已整理提交，实际清单与新验证见提交整理记录；没有push/平台提交。原草案仍保留历史盘点说明。
+## 给 Codex 的接续提示词
 
-下一轮可扩大原LTP少量profile以实证定位真实新阻塞，或先审mount/umount原源与真实设备/VFS约束；不能空返mount成功凑32。LA用户/PCI仍是独立主线。保持定向→相关→core→里程碑，不每次完整LTP。times已完成本轮边界，不重复实现或把墙钟进程年龄当CPU时间。
+```text
+请在同一个 WSL 工作树 /home/kikun/Competition/core/Gensokyo 接手。
 
-## 服务器与切回
+先阅读 AGENTS.md、docs/handoff.md、docs/design/futex-sigpipe.md、docs/stages/2026-11-25-pipe-sig.md 和 logs/handoff-2026-11-25-pipe-sig.json，并核对实际 HEAD（00cb4ef21366f6438074d85607ccadb671dd72e5）、git status --short、空暂存区、工作树 diff 与服务器证据。保留现有未提交工作树、vendor、只读原始测例和全部失败/基线日志快照；不要重新 clone、reset、stash 或 clean。未经具体范围授权，不暂存、不 commit、不 push、不提交平台。当前无在途任务。
 
-固定镜像docker.educg.net/cg/os-contest@sha256:8d501be54f4d8391d53037ef4d0dba7463115d1ea796c8f157d5d07a87af8d58；8CPU/16GiB/offline/非特权，nightly2025-05-20/QEMU10.0.2，guest1GiB/smp1，RV MMIO/LA PCI。既有config/remote.env/WSL SSH复用，不打印凭据、个人连接参数、另提取Xshell认证、不安装/拉镜像/改全局环境/清证据。
+已完成 LA 原 pipe02/08/11/13 小批（futex 与捕获 SIGPIPE）：
+- 基线 run.6io3hMlz 实证 pipe02/pipe13 缺 SYS_futex=98 且 pipe08 捕获 SIGPIPE 返回 -95 EOPNOTSUPP（pipe11 已 140 TPASS）。在 kernel/src/futex.rs、task/signal.rs、syscall.rs 与 process.rs 实现 futex WAIT/WAKE/WAIT_BITSET/WAKE_BITSET（PRIVATE/CLOCK_REALTIME、精确物理键、FIFO、EINTR）及 `[SIGINT, SIGPIPE]` 信号帧投递，并扩充 tests/user/proc-stat.c 正反例与更新 tests/user/abi-compat.c（302 项宿主单测）。
+- 同一冻结快照 `948a2712` 六轮串行（proc-stat-check run.EQd0dtX4；ltp-la-pipe-sig run.EqvDs9FP：pipe02/08/11 x2 全 exited=0，pipe13 x2 2/10/27 三轮 TPASS 后在 100 子进程触发既有 2 MiB 堆 vm-metadata=1 ENOMEM，共 150 TPASS/2 TBROK/unsupported=0；ltp-la-pipe-io run.RQS0M7uL 18 TPASS；ltp-la-pipe-poll run.LzQzKVav 58 TPASS；ltp-la-pipe-select run.GKKTsmMo 68 TPASS/60 TCONF；ltp-la-pipe-pselect run.CsmLnGms 22 TPASS）默认 RV/LA 内核逐字节一致，远端 `runtime_left=0`。
 
-Windows临时native runner必须给实际UNC -ProjectPath；exec-accept/ltp-nofile/ltp-random/ltp-probe/platform-probe用-AssetRun run.adadeec1仅复用已校验资产。-RecoverRun只观察/取回指定原run，不能重复不确定任务。所有新任务现已结束，临时lease均清除；无待恢复/人工输入。
+下一轮建议依据 docs/handoff.md 与 pre-20250615 原 LA 盘目录（排除 `/dev/`、`mkfifo` 与 100+ 并发子进程受限用例），检查并挑定下一组可独立隔离的 LTP 小批（例如 LA 原盘 `dup`/`dup2`/`dup3` 或 `readv01..02`/`writev`/`preadv`/`pwritev`/`lseek`/`fcntl`，先核对依赖与反汇编并跑原 ELF 基线）。继续沿用“原盘查依赖 -> 原 ELF 基线 -> 复用既有机制实现并补双架构正反例 -> 同一冻结快照串行跑定向、新批与相关回归 -> 维护全部文档、调试/AI/来源记录与交接锚点并附提交草案”；服务器继续通过 WSL 入口 bash scripts/remote.sh、固定镜像和只读资产 run.RDUEbjw6 串行执行，不跑全量 LTP，不输出连接信息或凭据（pipe13 100 并发堆/64 槽边界、select01、wait403 tainted 与缺 /dev/vda2 的 mount/umount 继续保留）。
+```
 
-切出时更新本文件、收齐任务并给一句指向本文件的接手提示；切回时先查交接后diff和真实证据，不重新从已完成阶段开始。Conventional Commit草案在最新阶段记录，尚未授权执行。
+---
+
+# 最新状态（2026-11-25，LA 原 pipe-io 小批与运行器清理）
+
+挑选原 LA 发布盘 `pipe03`/`pipe09`/`pipe12`（`musl`/`glibc`）固定为 `pipe-io` 小批（每项 15 s）。基线实证 `pipe12` 在 `setup()` 因 `F_GETPIPE_SZ (1032)` 返回 `EOPNOTSUPP (95)` 触发 `TBROK` 并反汇编确认后续调用写端 `ioctl(FIONREAD = 0x541B)`。已在 RV64/LA64 共用路径补齐只读管道容量/可读字节查询及非管道/只读页 `EFAULT` 防护、补充 `tests/user/proc-stat.c` 正反例、并在用户协助清理历史 root 遗留运行时目录后，为 `scripts/ltp-probe.sh`/`platform-probe.sh`/`platform-inspect.sh` 增加 `EXIT` 清理 trap 杜绝 4 GiB 临时解包盘泄漏。同一冻结快照串行跑通五轮门禁与原小批回归：
+
+- `run.DZqqSQWO` 原盘基线（归档 `04e8e08c74817ac0839b4d94ea227fc45755cef1d3793ac0f42f3873db5a9f5c`）：`pipe03`/`09` 共 `6 TPASS`、`exit=0`；`musl/pipe12` 与 `glibc/pipe12` 均 `Exited(2)` 停在 `pipe12.c:97: TBROK: fcntl(4,F_GETPIPE_SZ,...) failed: EOPNOTSUPP (95)`。
+- `run.tFa2Jakm` / `run.0cHVeeFK` / `run.RXak8LaI`（清理修复前快照 `3746a6a8bba6e253d2b08e3780d29f15b5a00a7afc7a8a9d3d174b81fd22db84`）保留作阶段中间通过记录。
+- `run.Ozt2fCJw` 最终双架构定向（冻结归档 `b75ffcf95f70ec25b0d5d0c726780968ce788e970ac8ee2d5cc369a4eb0fb7d9`）：`cargo fmt --all --check`、`299 passed; 0 failed` 宿主单测、4 组 Clippy `-D warnings`、RV64/LA64 `proc-stat`（`PIPE F_GETPIPE_SZ AND FIONREAD OK`、`children=20 reaped=21`、`unsupported=0`）、`wait-rusage`/`exec`/`abi` 与默认双构建通过。
+- `run.erztRlrP` 最终同快照 `ltp-la-pipe-io`（15 s）：`pipe03`/`09`/`12` ×2 六项全 `exited=0`、共 `18 TPASS`、`0 TFAIL`/`TBROK`/`TCONF`、`unsupported = 0`、资源平衡。
+- `run.gby6xQfo` 最终同快照 `ltp-la-pipe-poll`（15 s）：`poll01`/`02`/`ppoll01` 六项全 `exited=0`、共 `58 TPASS`。
+- `run.aIdlSU8G` 最终同快照 `ltp-la-pipe-select`（25 s）：`select02`/`03`/`04` 六项全 `exited=0`、共 `68 TPASS`、`60` 条旧架构 `TCONF`、`72` 未知调用归零。
+- `run.nNXSJUO8` 最终同快照 `ltp-la-pipe-pselect`（25 s）：`pselect01`/`02`/`03` 六项全 `exited=0`、共 `22 TPASS`。五轮默认 `kernel-rv`（`9db7503d...`）与 `kernel-la`（`ac0ff232...`）产物均逐字节一致，远端 `tests-artifacts/*-runtime.*` 残留 `0`（剩余 `434G`、`57%` 已用）。
+
+[阶段记录与提交草案](stages/2026-11-25-pipe-io.md)和[管道探测设计](design/pipe-io.md)保存逐样本输入哈希、退出/消息统计、未知调用、资源回收和完整日志路径。仅作为受限子集服务器验证证据，`select01`（命名 FIFO）、两套 `wait403` tainted 缺口及原盘单 ext4 缺 `/dev/vda2` 的 `mount`/`umount` 两组继续保留，未跑全量 LTP、原盘 `basic` 或平台裁定。HEAD `00cb4ef21366f6438074d85607ccadb671dd72e5`，暂存区空、无在途任务。最新锚点 `logs/handoff-2026-11-25-pipe-io.json`。
+
+## 给 Codex 的接续提示词
+
+```text
+请在同一个 WSL 工作树 /home/kikun/Competition/core/Gensokyo 接手。
+
+先阅读 AGENTS.md、docs/handoff.md、docs/design/pipe-io.md、docs/stages/2026-11-25-pipe-io.md 和 logs/handoff-2026-11-25-pipe-io.json，并核对实际 HEAD（00cb4ef21366f6438074d85607ccadb671dd72e5）、git status --short、空暂存区、工作树 diff 与服务器证据。保留现有未提交工作树、vendor、只读原始测例和全部失败日志快照；不要重新 clone、reset、stash 或 clean。未经具体范围授权，不暂存、不 commit、不 push、不提交平台。当前无在途任务。
+
+已完成 LA 原 pipe03/09/12 小批与探针临时盘自动清理修复：
+- 基线 run.DZqqSQWO 暴露 pipe12 的 F_GETPIPE_SZ (EOPNOTSUPP) 与写端 FIONREAD 需求后，在 kernel/src/pipe.rs 与 kernel/src/file.rs 补齐 `F_GETPIPE_SZ (1032)` / `FIONREAD (0x541B)`（非管道 EBADF/ENOTTY 与只读/坏指针 EFAULT）及 `tests/user/proc-stat.c` 双架构探针与宿主回绕单测（299 passed）。
+- 已为 `scripts/ltp-probe.sh`、`platform-probe.sh`、`platform-inspect.sh` 补齐 `EXIT` 清理 trap，消除容器内 4 GiB `tests-artifacts/*-runtime.*` 遗留问题。
+- 同一冻结快照（`b75ffcf9`）五轮串行（`proc-stat-check` run.Ozt2fCJw、`ltp-la-pipe-io` run.erztRlrP 18 TPASS、`ltp-la-pipe-poll` run.gby6xQfo 58 TPASS、`ltp-la-pipe-select` run.aIdlSU8G 68 TPASS/60 TCONF、`ltp-la-pipe-pselect` run.nNXSJUO8 22 TPASS）全部退出 0、默认 RV/LA 产物字节一致、远端运行时残留 0。
+
+下一轮建议依据 docs/handoff.md 与 pre-20250615 原 LA 盘目录，挑选下一组可独立隔离的 LTP 小批（例如检查原 LA 盘上 `dup`/`dup2`、`fcntl` 或已通 RV 的 `readv`/`positioned`/`nofile` 在 LA 上的原 ELF 覆盖，或先反汇编 `pipe01`/`pipe04`/`pipe05`/`pipe11`、`pipe` 其余测例及 `mkfifo`/命名 FIFO 需求后再立项；`select01`、两套 `wait403` tainted 缺口及缺 `/dev/vda2` 的 `mount`/`umount` 继续保留）。按“先查原 ELF 依赖 -> 跑原 ELF 基线 -> 复用既有机制实现并补双架构正反例 -> 串行跑定向、新小批及相关回归 -> 维护全部文档与交接锚点并附提交草案”推进；服务器继续使用 WSL 入口 bash scripts/remote.sh、固定镜像和只读资产 run.RDUEbjw6，严格串行，不跑全量 LTP，不输出连接信息或凭据。
+```
+
+---
+
+# 最新状态（2026-11-25，LA 原 pselect 小批）
+
+核对原 LA 发布盘 `pselect01`/`02`/`03`（`musl`/`glibc` 与 `_64` 对照）依赖后新增 `pipe-pselect` 固定小批（每项 25 s）。原 ELF 基线即全过、未暴露需改内核的缺口；补充双架构定向边界探针（忽略 `>= nfds` 闭合 FD、128 位 `EBADF`、负/越界 `timespec`、只读 `mmap` `fd_set` 页原子 `EFAULT`）后，同快照串行跑通四轮门禁与原小批回归。
+
+- `run.4rhUkKtL` 原盘基线（归档 `0940691af8d87a4c6e50600ccc88243185f1bda39b6c523dd421d2a245810962`）：`pselect01`/`02`/`03` 两套 libc 六项全 `exited=0`、共 `22 TPASS`、`0 TFAIL`/`TBROK`/`TCONF`，`pselect02`/`03` 未知调用归零，`pselect01` 保留既定 `167`/`435`/`179`。
+- `run.CHYQo0p4` 最终双架构定向（归档 `f892b1a0ece1e8d1843982ace11420ba0eed03b8eb5d91e40b5bd9d71f20a48d`）：`cargo fmt --check`、298 项宿主、四组 Clippy、RV64/LA64 `proc-stat`（含新补充正反例）、`wait-rusage`/`exec`/`abi` 与默认双构建通过。
+- `run.6AejzH6F` 最终同快照 `ltp-la-pipe-pselect`（25 s）：六项全 `exited=0`、共 `22 TPASS`、资源平衡。
+- `run.7rZfkbCF` 最终同快照 `ltp-la-pipe-select`（25 s）：`select02`/`03`/`04` 六项全 `exited=0`、共 `68 TPASS`、`60` 条旧架构 `TCONF`、`72` 未知调用归零。
+- `run.N1KzvtVe` 最终同快照 `ltp-la-pipe-poll`（15 s）：`poll01`/`02`/`ppoll01` 六项全 `exited=0`、共 `58 TPASS`。四轮默认 `kernel-rv`（`48281394...`）与 `kernel-la`（`cdec0ef4...`）产物均逐字节一致。
+
+[阶段记录与提交草案](stages/2026-11-25-la-pselect.md)和[pselect 设计](design/pipe-pselect.md)保存逐样本输入哈希、退出/消息统计、未知调用、资源回收和完整日志路径。仅作为受限子集服务器验证证据，`select01`（命名 FIFO）、两套 `wait403` tainted 缺口及原盘单 ext4 缺 `/dev/vda2` 的 `mount`/`umount` 两组继续保留，未跑全量 LTP、原盘 `basic` 或平台裁定。HEAD `00cb4ef21366f6438074d85607ccadb671dd72e5`，暂存区空、无在途任务。最新锚点 `logs/handoff-2026-11-25-la-pselect.json`。
+
+## 给 Codex 的接续提示词
+
+```text
+请在同一个 WSL 工作树 /home/kikun/Competition/core/Gensokyo 接手。
+
+先阅读 AGENTS.md、docs/handoff.md、docs/design/pipe-pselect.md、docs/stages/2026-11-25-la-pselect.md 和 logs/handoff-2026-11-25-la-pselect.json，并核对实际 HEAD（00cb4ef21366f6438074d85607ccadb671dd72e5）、git status --short、空暂存区、工作树 diff 与服务器证据。保留现有未提交工作树、vendor、只读原始测例和全部失败日志快照；不要重新 clone、reset、stash 或 clean。未经具体范围授权，不暂存、不 commit、不 push、不提交平台。当前无在途任务。
+
+已完成 LA 原 pselect01/02/03 小批与边界探针验收：
+- 基线 run.4rhUkKtL 与最终快照四轮串行（proc-stat-check run.CHYQo0p4、ltp-la-pipe-pselect run.6AejzH6F、ltp-la-pipe-select run.7rZfkbCF、ltp-la-pipe-poll run.N1KzvtVe）均退出 0、默认 RV/LA 产物字节一致、298 宿主/四组 Clippy 通过，pselect 六 ELF 共 22 TPASS、select 六 ELF 共 68 TPASS、poll/ppoll 六 ELF 共 58 TPASS。
+- 未改动内核，只在 tests/user/proc-stat.c 补充闭合位 >= nfds 忽略、128 位 EBADF、负/越界 timespec 与只读 mmap fd_set 原子 EFAULT 的双架构边界检查。
+
+下一轮建议依据 docs/handoff.md 与 pre-20250615 原 LA 盘目录，评估并选取下一组可独立隔离的 LTP 小批（例如检查 readv/positioned/random 等已有机制在 LA 上的回归覆盖，或针对新机制如 mkfifo/dup2/signalfd/other syscalls 先查原盘 ELF 与依赖后再建小批；两套 wait403 tainted 缺口及缺 /dev/vda2 的 mount/umount 仍明确保留）。按“先查原 ELF 依赖 -> 跑原 ELF 基线 -> 复用既有机制实现并补双架构正反例 -> 串行跑定向、新小批及相关回归 -> 维护全部文档与交接锚点并附提交草案”推进；服务器继续使用 WSL 入口 bash scripts/remote.sh、固定镜像和只读资产 run.RDUEbjw6，严格串行，不跑全量 LTP。
+```
+
+---
+
+# 最新状态（2026-11-25，原生 pselect6）
+
+原 LA musl/glibc select 的第一缺口为 72 ENOSYS。RV64/LA64 现复用管道 readiness、超时和信号等待，支持原生 LP64 三个 FD 集、EBADF、EOF、临时掩码及 EINTR 不修改集合。原 select02/03/04 六项 exit0/68 TPASS，旧 syscall 变体继续 TCONF。原 poll/ppoll 六项 exit0/58 TPASS。
+
+- `run.qVlhdxwg` 原基线，保留实际 72 序列和失败。
+- `run.N8Srs11G` 最终双架构定向、298 宿主、四组 Clippy、wait-rusage/exec/ABI 和默认构建。
+- `run.GUnuyCwV` 原 select 六项，`run.YzwegcDG` 原 poll/ppoll 六项。三轮默认内核一致，新小批 25 s、原 poll/ppoll 15 s。
+
+[设计](design/pipe-pselect.md)与[阶段记录](stages/2026-11-25-pipe-pselect.md)保存源码归档、输入/串口证据和提交草案。原 wait403、原盘缺分区的两项沿用旧结果。未跑原盘 basic、全量 LTP 和平台。HEAD `00cb4ef21366f6438074d85607ccadb671dd72e5`，暂存区空、无在途任务。锚点 `logs/handoff-2026-11-25-pipe-pselect.json`。
+
+---
+
+# 最新状态（2026-11-25，带描述符的管道 ppoll）
+
+RV64/LA64 支持管道实际 IN/OUT、HUP/EOF、ERR、关闭 FD 的 NVAL、普通文件默认就绪、信号和超时。零/单 pollfd 不分配，小数组一次捕获用户输入，完成仅回写 revents。控制台等其他对象仍返回 EOPNOTSUPP。
+
+- `run.8DJYPUR0` 原基线六项均 exit1，带 FD EOPNOTSUPP。
+- `run.hSqgpL5K` 初版双架构，`run.2heAoVSb` / `run.yiC6Gd8I` 保留 glibc poll02 100 ms 组超标，`run.zhNZhvwX` 初版 kill 组通过；`run.l68lPiVC` 保留临时计时审计。
+- `run.dnsjhoNg` 最终双架构定向通过，`run.XAjQudT7` 原 poll01/02、ppoll01 六项全 exit0、58 TPASS，`run.fIG9zmFQ` 原 kill 六项全 exit0/unknown0、10 TPASS。三轮默认内核一致。
+
+[设计](design/pipe-ppoll.md)和[阶段记录](stages/2026-11-25-pipe-ppoll.md)保存真实日志、来源、提交草案。原 wait403、原盘缺分区结果继续留存。本轮未跑原盘 basic、全量 LTP 和平台。HEAD `00cb4ef21366f6438074d85607ccadb671dd72e5`，暂存区空，无在途任务。锚点 `logs/handoff-2026-11-25-pipe-ppoll.json`。
+
+---
+
+# 最新状态（2026-11-25，零描述符 ppoll）
+
+RV64/LA64 支持 `ppoll(73)` 在零描述符时真实挂起、按硬件截止或捕获 SIGINT 返回、恢复临时掩码，并正常回写 raw 超时。非零描述符返回 EOPNOTSUPP。LA 原 kill03/06/08 六项全 exit0/unknown0，共 10 TPASS，原 pause 路径 20 次未支持调用归零。
+
+- `run.dpd20X4U` 基线六项退出 0，四个组用例各 5 次 73 ENOSYS；`run.aFwF5KHx` 初版定向留存。
+- `run.POIoUM4L` 原 kill-group 六项。原时钟 `run.dKwqPvK1` 六项退出 0，原 wait4 `run.RHCoUx5W` 四项退出 0 和两项 tainted TBROK，原 core `run.nWdNmHUU` 六项退出 0、204 TPASS。
+- `run.VXAkO61j` 最终双架构定向、298 宿主、四组 Clippy、wait-rusage/exec/ABI 和双构建，恢复产物与四个最终原小批一致。
+
+[设计](design/empty-ppoll.md)和[阶段记录](stages/2026-11-25-empty-ppoll.md)保存已验收范围、日志、源码归档和提交草案。原盘缺分区两项留存，未跑原盘 basic、全量 LTP 或平台。HEAD `00cb4ef21366f6438074d85607ccadb671dd72e5`，暂存区空，无在途任务。锚点 `logs/handoff-2026-11-25-empty-ppoll.json`。
+
+---
+
+# 最新状态（2026-11-25，LA 原 nanosleep 小批）
+
+`run.8bDuWtoW` 用 `ltp-la-nanosleep run.RDUEbjw6` 实跑原 01、02、04 的 musl/glibc 六个 ELF。全 exit0，共24 TPASS。02 实际 EINTR 和余量误差 3479/3582 μs 均达标，04 的三个 EINVAL 条件均通过。01 保留可选辅助调用未知序列，其他四项 unknown0。与原 clock 小批的探针内核及上一阶段两个默认内核字节一致。
+
+[小批记录](stages/2026-11-25-la-nanosleep.md)和[信号阶段](stages/2026-11-25-caught-sigint.md)保存证据及两份提交草案。本轮内核不变，保持原 wait403、原盘缺分区两项，以及更早的失败日志。未跑原盘 basic、全量 LTP 或平台。HEAD `00cb4ef21366f6438074d85607ccadb671dd72e5`、暂存区空、无在途任务。最新锚点 `logs/handoff-2026-11-25-la-nanosleep.json`。
+
+---
+
+# 最新状态（2026-11-25，捕获 SIGINT）
+
+RV64/LA64 按各自 Linux UAPI 帧交付 SIGINT，以私有 RX 返回页进入 139，校验帧和用户 PC/SP，恢复 FP/掩码。101/115 的进程族等待能被打断，相对回写余量，绝对不动 rem，坏相对 rem 返回 EFAULT。原 01 musl 初次在 syscall 边界超时，Family 的 101 改为调度式休眠后两套 01 各 12 TPASS、2 TCONF、exit0，原时钟六项均 exit0。
+
+- 首轮 `run.77j1rDK7` 定向及 `run.huWuCL2t` 时钟小批失败证据保留，另两批 `run.6Nq2s9jd`、`run.9afNWYc6` 同样存档。
+- `run.GAwpCqZx` 最终定向，RV/LA ABI、101/115 中断、坏帧、298 宿主、四组 Clippy、两个默认内核。
+- `run.k6diQ8om` 最终原时钟六项。原 02 各 7 TPASS、04 各 4 TPASS。
+- `run.tETLbFCN` 原 wait4 四项通过、两套 403 tainted TBROK。 `run.Gs3oX967` 原 core 六项 exit0/unknown0，共 204 TPASS。
+
+[设计](design/caught-sigint.md)和[阶段记录](stages/2026-11-25-caught-sigint.md)保存实际证据和提交草案。仍仅有 SIGINT 的捕获动作，不含 altstack、通用重启或完整 vDSO。原盘缺分区两项留存，未跑原盘 basic、全量 LTP 或平台。HEAD `00cb4ef21366f6438074d85607ccadb671dd72e5`，暂存区空。锚点 `logs/handoff-2026-11-25-caught-sigint.json`。
+
+---
+
+# 最新状态（2026-11-25，默认终止信号）
+
+RV64/LA64 的 `kill` 增加默认 SIGINT/SIGTERM 的真实终止、待处理/屏蔽/忽略和僵尸等待状态。原 clock_nanosleep01 的 SIGTERM 清理 TBROK 已消失，两套 01 现到达被捕获 SIGINT 的剩余时间失败，并在直接 syscall 变体触及原 15 s 预算。捕获处理器和 `rt_sigreturn` 是后续缺口。两套原 02 各 7 组 TPASS，04 各 4 TPASS，四项 exit0。
+
+- `run.jJcfmCxg` 两架构默认终止与 proc/sleep 定向、wait-rusage、exec/ABI、298 宿主测试、四组 Clippy、默认构建通过。
+- `run.1MMrhfWP` 原 01/02/04 六项，保留两个 01 TFAIL 及实际超时。
+- `run.XussZRso` 原 wait4 四项 exit0、两套 wait403 tainted TBROK；`run.Jnjc1esJ` 原 core 六项 exit0/unknown0，共 204 TPASS。
+
+[设计](design/default-termination-signals.md)和[阶段记录](stages/2026-11-25-default-termination-signals.md)保存输入、日志和提交草案。原盘缺分区两项继续保留。未跑全量 LTP、原盘 basic 或平台。HEAD `00cb4ef21366f6438074d85607ccadb671dd72e5`，暂存区空，无在途任务。锚点 `logs/handoff-2026-11-25-default-termination-signals.json`。后续继续用串行 WSL 入口，保留既有工作树、原始输入及失败证据。
+
+---
+
+# 最新状态（2026-11-25，原 LTP 时钟采样）
+
+双架构已补 `/proc/cpuinfo` 的单逻辑 CPU、当前架构和真实时基，以及 114 号 `clock_getres`。LA 原时钟小批 musl/glibc 的 02 在 10 ns 分辨率下各 7 组 TPASS，04 各 4 TPASS，四个 ELF exit0。01 两项前三条参数断言通过，随后因 SIGTERM 清理 EOPNOTSUPP 而 TBROK。原 03 需要时间命名空间，本轮未运行。15 s 预算只用于新小批。
+
+- `run.oCJW32PW` 基线两套 02 在 CPU 视图 ENOENT，01 在原 5 s 预算下超时，04 通过。
+- `run.8fNdWWEn` 仅 CPU 视图，02 报 114 ENOSYS 并用未初始化数据计算阈值。
+- `run.FjqAYq0L` `proc-stat-check`，297 宿主测试、四组 Clippy、双架构 CPU 视图/分辨率/既有 sleep 及 wait-rusage、exec/ABI 和双构建通过。
+- `run.Pnq0j2Cb` `ltp-la-clock-sleep run.RDUEbjw6`，原六项复验。02 仍观测 prctl，glibc 另外观测 clone3/sysinfo。
+- `run.dCp2N89Y` 原 wait4，四项 exit0，两个 wait403 保留 tainted TBROK。
+- `run.oWMwTS0d` 原 core，glibc getpid01 在 97 TPASS 后达到 5 s 预算。`run.AGKJCmBd` 同内核、同样本及同预算复测六项均 exit0/unknown0，合计 204 TPASS。保留超时及复跑，超时根因未确定。
+
+[设计](design/clock-probe-environment.md)及[阶段记录](stages/2026-11-25-clock-probe-environment.md)保存运行和提交草案。原盘缺分区两项继续留存，原盘 basic、全量 LTP 和平台本轮未执行。HEAD `00cb4ef21366f6438074d85607ccadb671dd72e5`，暂存区空、无在途任务。锚点 `logs/handoff-2026-11-25-clock-probe-environment.json`。接手沿用串行 WSL 验收，保留原失败、vendor 和原始样本。
+
+---
+
+# 最新状态（2026-11-25，clock_nanosleep）
+
+原 glibc wait401 审计捕获四次 1 ms REALTIME 相对休眠（flags=0、rem=NULL）。双架构通过 Family 实现 115 号休眠，相对/绝对截止基于真实计数器。探针实测睡眠期间同族任务运行、到期恢复、SIGKILL 及回收。原 wait401/402 四项 exit0，glibc wait401 未支持调用由4降为0。两 wait403 保留 tainted ENOENT/TBROK，原 core 六项共204 TPASS、全 exit0/unknown0。
+
+- `run.pvzHF88P` 为临时实参审计，保留完整日志与忽略目录下的诊断补丁。
+- `run.YrrZU4fq` `proc-stat-check`，两架构定向、wait-rusage、exec/ABI、296 宿主测试、四组 Clippy 和两个默认构建通过。
+- `run.OHNowpv3` `ltp-la-wait4 run.RDUEbjw6`，原六 ELF 同批，四项通过、两项保留 TBROK。
+- `run.FVEfip9F` `ltp-la-core run.RDUEbjw6`，原 core 六项全部通过。两批实际探针 LA 内核相同，三轮默认 RV/LA 内核也分别相同。
+
+[设计](design/clock-sleep.md)记录既有协作调度、无就绪任务时轮询，以及未支持的信号帧和重启语义。[阶段记录](stages/2026-11-25-clock-sleep.md)含源码归档、日志、提交草案。全量 LTP、平台和原盘 basic 本轮未跑，原盘缺分区两项仍留存。HEAD `00cb4ef21366f6438074d85607ccadb671dd72e5`，暂存区空，无在途任务。锚点 `logs/handoff-2026-11-25-clock-sleep.json`。服务器验收沿用既有 WSL 入口串行，保留原失败、vendor 和只读样本。
+
+---
+
+# 最新状态（2026-11-25，进程 stat）
+
+`/proc/<pid>/stat` 已输出真实进程状态和身份的前六字段。双架构探针实测就绪 R、父 wait 和子 pipe S、回收前 Z、旧 FD 回收后 ENOENT。两套原 wait401 各 3 TPASS/exit0，两套 wait402 均 TPASS/exit0，glibc wait401 本次观测 4 次未支持的 clock_nanosleep(115)。两套 wait403 继续 tainted ENOENT/TBROK，原盘缺分区的 mount/umount 沿用原结果。原 core 六项共 204 TPASS、全 exit0/unknown0。
+
+- `run.R9IMjipP` `proc-stat-check`，双架构 proc-stat、wait-rusage、exec/ABI、296 宿主测试、四组 Clippy、双架构默认构建通过。
+- `run.xZB9iX2P` `ltp-la-wait4 run.RDUEbjw6`，原 wait4 六项。两 wait403 的 INT_MIN 检查未执行。
+- `run.SDrRTGvs` `ltp-la-core run.RDUEbjw6`，原 core 六项。两批探针内核一致，三轮默认内核哈希也分别一致，两批各项资源平衡。全量 LTP、平台和原盘 basic 本轮未运行。
+
+[设计](design/proc-pid-stat.md)记录真实状态快照、fork/exec comm、PID incarnation 和回收规则。[阶段记录](stages/2026-11-25-proc-pid-stat.md)保留三轮源码归档哈希、运行证据和提交草案。HEAD `00cb4ef21366f6438074d85607ccadb671dd72e5`，空暂存区，无在途任务。锚点 `logs/handoff-2026-11-25-proc-pid-stat.json`。接手保留原始失败、vendor 和只读测例资产，使用既有 WSL 入口串行验收。Git 和平台操作仍需具体范围授权。
+
+---
+
+# 最新状态（2026-11-24，wait4 资源统计）
+
+原盘 LA wait401/402/403×musl/glibc 六个 ELF 新小批。实现非空 rusage 的真实 CPU timeval 与用户驻留峰值回写后，两套 wait402 均 TPASS/exit0。两套 wait401 已成功回收正确 PID，但子程序缺 `/proc/<ppid>/stat`，用例失败。两套 wait403 在 tainted 检查处 TBROK，未到 INT_MIN 断言。六项 unknown0/资源平衡。原 core 六项再次 204 TPASS、全 exit0/unknown0。原盘缺分区两项保持历史，本轮未重跑 basic 或全 LTP。[阶段](stages/2026-11-24-wait4-rusage.md)
+
+- `run.L5Fn5rkp` `ltp-la-wait4 run.RDUEbjw6` 原始失败基线。
+- `run.WNx9MRdA` `wait-rusage-check`，295宿主、四个 Clippy、双架构实际 wait4 回写探针、times/exec 及双构建。
+- `run.6LmHO4kh` `ltp-la-wait4 run.RDUEbjw6` 同六 wait4 ELF，两个 wait402 过，其他四项独立 procfs 失败留存。
+- `run.1VFhRBZX` `ltp-la-core run.RDUEbjw6` 同原 core 六项保持。三轮默认产物一致，未应用正式 LTP 或平台计分。
+
+[设计](design/wait4-rusage.md)记录先回收、统计转移、状态后 rusage、错误输出与 RSS 峰值边界。没有添加虚构的 `/proc` 内容。HEAD `00cb4ef21366f6438074d85607ccadb671dd72e5`，空暂存区，无在途任务，未暂存、提交或推送。新锚点 `logs/handoff-2026-11-24-wait4-rusage.json`。继续时保留旧证据、vendor 和原盘，使用 WSL 服务器入口串行，Git/平台操作仍需具体授权。以下是历史阶段。
+
+---
+
+# 最新状态（2026-11-24，msync）
+
+LA getpid01/getppid01 四项原调用已查清为一页 RAM 共享结果区的 `MS_SYNC`。实现 RV/LA 公共有效映射同步，六原 ELF 均 TPASS/exit0/unknown0，共204条，资源平衡，无正式全 LTP 或平台裁定。原 basic 缺分区仍沿历史结果，此轮未重跑。[阶段](stages/2026-11-24-msync.md)
+
+- `run.ruxSI5HW` `ltp-la-core-audit run.RDUEbjw6`，逐次参数与实际 shared-ram backing 审计。
+- `run.wLrrjDyL` `msync-check`，294宿主、四组 Clippy、RV/LA 实际 msync 正反例、原共享 VM 和双构建通过。
+- `run.xyomrIft` `ltp-la-core run.RDUEbjw6`，定向门同源码与默认产物，同六原 ELF 和库，204 TPASS、全 exit0、无未知/超时/故障。
+
+[设计](design/msync.md)记录 flags 和区间所有权校验、PROT_NONE/EOF、有界扫描、canonical RAM 与私有页、无磁盘持久写回。原始资产保持只读。HEAD `00cb4ef21366f6438074d85607ccadb671dd72e5`，空暂存区，无在途任务，未暂存、提交或推送。锚点 `logs/handoff-2026-11-24-msync.json`。接手继续以固定小批定位新缺口，既有 WSL 服务器入口串行，保留旧失败、原盘和 vendor，未经具体授权不 Git/平台提交。以下为历史阶段。
+
+---
+
+# 最新状态（2026-11-24，LA 单次 ITIMER_REAL）
+
+LA musl/glibc 的 getpid01/getppid01 四项未知序列由实际审计确定为 `[103,103,227]`。两次103依次注册30秒单次框架超时、wait后取消，227是msync。实现 LA 单次 ITIMER_REAL 后，同六原 ELF 均主体 TPASS/exit0，204条 TPASS，四项现在只剩 `[227]`。资源回收平衡，旧 FAT32 缺分区的原盘两项保持历史结果。本轮未跑全 LTP 或基本套件。[阶段](stages/2026-11-24-la64-itimer.md)
+
+- `run.KJZqLvZ6` `ltp-la-core-audit run.RDUEbjw6` 捕获原编号和 itimerval 字段。
+- `run.VK6MTLIa` 首个定向失败保留。长 nanosleep 退出忙等后曾短暂进入用户输出，再由 TI 终止。修复默认致命 alarm 到期时先回调度边界。
+- `run.UnRMnFKR` `la-itimer-check` 通过，294 宿主、四组 Clippy、控制/自旋/长睡眠/屏蔽/捕获 pending 五例、原外部 watchdog 与浮点回归。
+- `run.uW8znPnb` `ltp-la-core run.RDUEbjw6` 通过，同六原始 ELF、运行库与夹具 boot-plan，恢复的默认内核与定向 SHA 一致。正式 LTP 与平台裁定仍空。
+
+[设计](design/la64-itimer.md)提供真实 task 计时器、默认终止、屏蔽、忽略、fork 和独立 supervisor guard 边界。捕获的信号仍只有 pending，用户 handler 信号帧未实现。周期/CPU timers 与无 owner 的 arming 未支持。下一轮可依据原 [LTP cleanup_ipc](https://github.com/linux-test-project/ltp/blob/20240524/lib/tst_test.c) 和实际共享映射数据核对 msync，避免常量成功。
+
+同一工作树 HEAD `00cb4ef21366f6438074d85607ccadb671dd72e5`，空暂存区，无在途任务，未暂存、提交或推送。最新锚点 `logs/handoff-2026-11-24-la64-itimer.json`。既有 WSL 服务器入口严格串行，保留旧失败、原盘和 vendor，未经明确范围授权不执行 Git 提交或平台操作。以下为历史阶段。
+
+---
+
+# 最新状态（2026-11-24，LA 启动页）
+
+LA64 初始总预算 288 页，RV 保持 256。按原 PT_LOAD 范围核对 musl 三个 ELF 和解释器实际需 276/275/275 页。原盘六个 core ELF（exit01/getpid01/getppid01×musl/glibc）现均主体 TPASS/exit0。资源平衡，无 fork 失败，两套现代用例的未知调用仍保留。此前 basic 的原盘 FAT32 缺分区两项维持历史证据。本轮未跑全 LTP 或重复 basic。[阶段](stages/2026-11-24-la64-startup-pages.md)
+
+- `run.8A6bQMbu` `la-ltp-startup-check` 完成，294 宿主、四组 Clippy、LA 288页 fork 与 289页边界拒绝、内核页冲突、LA低地址/trap/initrd 和 RV ABI。
+- `run.TkLE9UK1` `ltp-la-core run.RDUEbjw6`，同六原 ELF 与库，合计204条 TPASS。musl 单次最大 fork 帧差 298，fork 发布样本最低余帧259986，堆峰值885072 B。定向和小批恢复默认产物一致。详见阶段文件。
+
+[设计](design/la64-startup-pages.md)解释上限、独立资源和帧采样范围。目前没有正式 LTP 或平台得分。HEAD仍 `00cb4ef21366f6438074d85607ccadb671dd72e5`，无在途任务，index空，未暂存、提交或推送。最新锚点 `logs/handoff-2026-11-24-la64-startup-pages.json`。接手先查真实差异和证据，既有 WSL 服务器入口串行，保留原输入、vendor、失败记录与 Git 授权。以下属于历史阶段。
+
+---
+
+# 最新状态（2026-11-24，LA LTP core 小批）
+
+官方 LA 盘的六个原始 LTP ELF 已在只读子集夹具复跑。glibc 目录三项主体 TPASS/exit0，musl 目录三项已越过地址范围检查，现因 259–260 个映像页加16栈页超过 256 页预算未进入用户态。没有正式 LTP 或平台裁定。此前的原盘 FAT32 两项缺分区继续保留，本轮未重复 basic/全 LTP。[阶段](stages/2026-11-24-la64-ltp-core.md)
+
+- `run.oVRsMAyH` 原夹具基线，musl 三区间拒绝和 glibc 三项缺 `/usr/lib64` 运行库。
+- `run.PdmbkKAS` 补真实库绑定后，glibc 三项 fork EFAULT/TID 写入故障，原失败保留。
+- `run.t4ZFXpvy` 最终定向通过，294宿主、四 Clippy、LA 高地址与映射冲突正反例、低窗/trap/initrd、RV ABI。1 GiB 高窗可用，4 GiB 同地址有 kernel leaf 拒绝，回收平衡。
+- `run.OVUSX7hf` 最终原六 ELF，glibc exit01/getpid01/getppid01 分别 1/100/1 TPASS，均 exit0，其他三项拒绝。六项资源平衡、无超时，无完整性问题。旧定向 initrd 启动失败 `run.zbgXk3qW` 保留。
+
+[设计](design/la64-ltp-startup.md)记录 4–5 GiB disjoint window、复制/映射/堆约束、LA a3 与 RV a4 的 child_tid 差异。下轮若继续 musl，先核对初始页布局和实际 fork 峰值，再决定页数政策。保持低窗、不可覆盖内核叶、2MiB heap、既有 benchmark 小批约束。
+
+同一工作树 HEAD `00cb4ef21366f6438074d85607ccadb671dd72e5`，暂存区空，无在途任务。新锚点 `logs/handoff-2026-11-24-la64-ltp-core.json`。服务器串行用已有 WSL 入口，不重复当前已完成任务，未经授权不暂存、提交、推送或提交平台。以下为历史阶段。
+
+---
+
+# 最新状态（2026-11-24，FAT32 挂载）
+
+真实只读 FAT32 `mount`/`umount2` 已完成。正式原盘独立复测各30/32，剩余两项因其单盘整盘 ext4 缺 `/dev/vda2`。另外创建真正的 MBR 双分区夹具，第一分区整个 ext4 与官方盘 SHA 一致，第二分区有可实际读取的 FAT32，原 ELF 与库保持字节不变。这次离线 checker 两组各32/32。没有提交平台官网。[阶段证据](stages/2026-11-24-vfat-mount.md)
+
+- `run.acoXB2xA` `bash scripts/remote.sh vfat-mount-check`，293 宿主和四 Clippy、双架构竞赛启动及真实 LA 定向分区读、覆盖、拒绝与卸载通过。初版 `run.x5o3AM2m` /proc 转发失败证据保留。
+- `run.Zi43N1tT` `bash scripts/remote.sh la-platform-probe run.RDUEbjw6`，原盘 `disk_layout=raw`，`adjudication-3e2f9dc4` 各30/32。两组四次 mount 均 ENOENT，未知系统调用为零。
+- `run.ICi5NVMs` `bash scripts/remote.sh la-platform-vfat run.RDUEbjw6`，独立夹具 `disk_layout=vfat-fixture`，`adjudication-4a354dbf` 各32/32。66 ELF exit0，无故障、超时或资源泄漏。原盘和夹具均只读，三次默认产物 SHA 一致。
+
+[设计](design/vfat-mount.md)给出设备和寿命边界。支持首块 VirtIO 设备上的主 MBR 分区及一个只读 FAT32 挂载，ASCII 短名，暂无 VFAT 长名解码、写入、多盘、GPT 或懒卸载。若后续需要让实际平台两项通过，需要平台输入本身提供真实 FAT32 第二分区。普通 LTP 增量可保持固定小批流程，不用伪造设备或成功结果。
+
+HEAD `00cb4ef21366f6438074d85607ccadb671dd72e5`，空暂存区，既有未提交修改和证据保留，无在途任务。新锚点 `logs/handoff-2026-11-24-vfat-mount.json`。接手先读AGENTS和实际差异，服务器走既有 WSL 入口串行，未经授权不暂存、提交、推送或提交平台。以下为历史阶段。
+
+---
+
+# 最新状态（2026-11-24，解释器分段读取完成）
+
+LA 原盘成功进入用户态。固定 checker 两组各 30/32，仅 mount/umount 失败。66 个尝试含两个辅助，64 exit0、2 非零，无装载拒绝、用户故障或超时，资源平衡。前两轮同盘的 66 次拒绝历史完整保留。此次同一原盘只读，未提交平台。[阶段和证据](stages/2026-11-24-elf-interpreter-reads.md)
+
+解释器共用 `elf::parse_image_from` 验证真实 inode 长度，读取固定头与最多 32 项表，按 PT_LOAD 用单个 4 KiB 临时缓冲映射。没有提高内核堆、主 ELF 1 MiB 或总页预算，原 `execve` 事务路径与 RV/LA 地址隔离保持。[设计](design/elf-interpreter-reads.md)
+
+- `run.DyDxEJ3X` 定向门通过，293 宿主、四 Clippy、RV 自编 2 MiB 正例和缺失/截断反例、exec、双架构启动回归。WSL `bash scripts/remote.sh interpreter-check`。
+- `run.9jJcMAvI` 官方原盘与 `adjudication-043922f5`，执行命令 `bash scripts/remote.sh la-platform-probe run.RDUEbjw6`。同镜像、同压缩资产、独立快照，默认内核 SHA 与定向门一致。
+- 下一轮若推进剩余 basic，先针对 `/dev/vda2` + vfat 验证真实设备/后端和 `mount`/`umount` 语义。`umount` 测例目前因前置 mount 返回 ENOSYS 没有实际执行卸载。也可按用户优先级继续精选 LTP，避免重复已完成工作。
+
+同一工作树 HEAD `00cb4ef21366f6438074d85607ccadb671dd72e5`，暂存区为空，已有改动和证据保留，无在途任务。未暂存、提交或推送。最新锚点 `logs/handoff-2026-11-24-elf-interpreter-reads.json`。沿用 WSL 自动服务器入口和严格串行，runner 退出和证据取回后才编辑它。以下状态属于前序检查点。
+
+---
+
+# 最新状态（2026-11-24）
+
+固定服务器可通过仓库原有 WSL 入口自动运行，用户已授权，无需再次确认。Windows UNC 的 PowerShell 脚本签名检查仍生效。使用 `bash scripts/remote.sh la-fcc-check` 及 `bash scripts/remote.sh contest-boot`，等任务与证据取回结束后再编辑 runner。固定镜像、既有 SSH 配置和严格串行约束保持。
+
+FCC 服务器定向验收 `run.3MtyghHn` 的任务日志完成原生 C 探针、相关浮点/用户保护回归与双构建。因本地脚本编辑时机导致原自动取回失败，已只读取回原 run 证据，未补造原退出码。`contest-boot` `run.hfFyntK6` 的任务/取回均为0，双架构回归通过，LA 静态夹具每组7项。两次的默认双架构产物 SHA 一致。[FCC 阶段](stages/2026-11-24-la64-fcc.md)保留原始本地反例和最终服务器证据。
+
+LA 原盘基线 `run.RDUEbjw6` 与加入 LA `/lib64` 可选只读绑定后复测 `run.BAw4SDAS` 均完成。各66个原 ELF 尝试（含2辅助）全从找不到 loader 推进到 loader 文件大小限制，仍在进入用户态前拒绝。每组32项 `not_run`，原盘 SHA 保持，所有资源平衡。`run.1YsBHygC` `contest-check` 和 `run.iMa4GAFq` `delivery-check` 均通过。[原盘阶段](stages/2026-11-24-la64-release-basic.md)记录镜像、命令、归档与逐项串口。
+
+下一轮优先处理 interpreter 的文件长度与读取方式。原 loader 1,385,368 B 超过1 MiB读取上限，实际两个 PT_LOAD 仅165,608 B。使用有界 ELF 头/段读取方案前先审查启动、execve 与失败释放路径。原盘可用 `bash scripts/remote.sh la-platform-probe run.RDUEbjw6` 复用经校验的压缩资产重跑。保留既有失败、dirty源码、只读输入、LA NX XFAIL与git授权边界。HEAD仍 `00cb4ef21366f6438074d85607ccadb671dd72e5`，暂存区为空，无在途任务。最新锚点 `logs/handoff-2026-11-24-la64-release-basic.json`。以下状态属于前序检查点。
+
+---
+
+# 最新接手状态：FCC补正本地通过，固定服务器待验收（2026-11-24）
+
+## 服务器验收追加授权与阻塞（2026-11-24）
+
+用户已明确授权“允许服务器验收，完成后继续下一轮”，该授权持续有效，无需再次询问是否允许测试；不包含git提交/推送。尝试启动固定la-fcc-check时，exec工具仍在CreateProcess前拒绝，仅返回blocked by policy，未给更具体原因。没有本地/远程runner进程、run ID或在途任务，未切换远程通道绕过限制。独立重验FCC交接源hash全部吻合，index空，内核实现未变。
+
+待工具侧允许执行既有runner后，先串行la-fcc-check，审查新C probe与完整日志；通过后contest-boot/相关LA回归，再开始已校验官方LA原盘基线和下一聚焦机制。当前不能将未完成的固定服务器验收写成通过，也不能开始依赖其正确性的下一阶段。
+
+
+HEAD仍00cb4ef21366f6438074d85607ccadb671dd72e5，STAGED=''；完整保留前序readv/LA Stage1–3和RV定位IO改动及所有失败。当前没有本地或远程在途任务。最新锚点logs/handoff-2026-11-24-la64-fcc-authorized.json（旧FCC锚点仅因本次文档追加而不同，内核未变）；旧Stage3锚点不可覆盖/冒充当前代码。
+
+## 本次复审与变化
+
+Codex已核对旧锚点100文件SHA全吻合及六run的task.status和默认产物hash。发现Stage3只保存32FPR+FCSR，未处理独立FCC0..7；旧探针33槽通过不能证明FCC隔离。完整源审、本地旧失败→修复、所有权/布局/限制见[补正阶段](stages/2026-11-24-la64-fcc.md)、[设计](design/la64-fcc.md)。前序Stage3由Antigravity实现，保留其贡献和历史六轮证据。
+
+新增fcc字段：UserContext536B（原528B），fcc offset528；TrapFrame fcc offset568复用padding，仍576B/16对齐。LA trap在FPE开启时pack8bit，EUEN0嵌套路径零槽；两个resume恢复、fresh/unwind清零；fork按值继承。无新分配/unsafe、MM/FD/看门狗策略或RV上下文变更。新增C服务器探针与本地独立S诊断、la-fcc-probe/check两传输映射。
+
+## 最新证据与未执行项
+
+- 固定服务器runner两次在CreateProcess前被自动审批拒绝（仅blocked by policy，无更具体理由），没有新服务器run ID；没有切换SSH通道规避或改变权限。此限制未解除前不能宣称完成服务器验收，也不要因没有run而重复未知任务。
+- 本地WSL QEMU9.2.1/nightly2025-05-20，不是学校Docker/QEMU10.0.2。本机缺LA交叉GCC，服务器C probe未编译/未执行；独立tests/user/la64-fcc-local.S由Rust汇编器构建，不冒充同一LP64D C输入。
+- logs/la-fcc-local/baseline2.serial.log：原run.ebae7e67内核SHA9d564dff…下fork检查99、全FCC置1后故障、新程序fresh检查99；帧/heap仍平衡。baseline-probe.S、固定ELF/盘SHA保留，首次LLD VA0拒绝与PATH失败也记录，不当有效测试。
+- 修后同盘after.serial.log两正常程序exit0；final.serial.log扩展5程序对逐FCC bit、getpid直接resume/yield/File/SP0、fork和child status、fault后fresh、无ecall timer超时后fresh全部按预期。5条ecfg-after0/unknown0、所有帧/完整heap平衡。新内核仅在target/loongarch64-unknown-none-softfloat/release/gensokyo，SHA026d06d2c1971ff49e7d87170ecd29a2ac4de69a24b538a836aa5aed4daebddf；不要把根目录旧kernel-la当修后候选。
+- 原run.354d7b4b的5项LA FP盘bytes未改（QEMU readonly=on），新内核本地重跑原checker通过，含32FPR/FCSR、SP0、LP64D fork和fault/timeout。291host、RV/LA默认+contest四Clippy、LA release build和fmt通过；raw命令/日志/audit在logs/la-fcc-local/。
+- 未重跑固定服务器六门、原basic、LTP/全smoke/平台。known LA NX XFAIL保留；旧六轮两个默认产物hash在下文仅为历史已验收Stage3，不是当前补正版本。历史basic值不得宣称当前快照新实测。
+
+## LA原盘已取得
+
+新文件tests-artifacts/platform/pre-20250615/sdcard-la.img.xz来自官方pre-20250615 release（asset id264111425），293268140B，SHA256 3cbeae1095d788cd8255e4929bcc6dace96dbe4999b6eaec003ae6fe2cdba42b，与发布digest匹配、xz -t通过；原release元数据在logs/la-fcc-local/release-pre-20250615.json。尚未解压/执行该原盘，没有LA原basic32×2结果。不要覆盖文件、改原ELF/库或把先前自编7项当原盘通过。
+
+## 接续优先级与授权
+
+先读AGENTS、本文件及FCC阶段/设计；核对最新锚点、实际diff和空暂存区。保持同一工作树，不reset/stash/clean、不动vendor或只读输入，无授权不暂存/commit/push/提交平台。旧commit许可已用尽；本次草案fix(loongarch64): preserve floating-point condition codes across user contexts，用户尚未批准。自主实现/修正/本地验证/文档仍获授权，不调用旧MiniMax/heartbeat。
+
+下一步在工具限制解除后严格串行la-fcc-check，再contest-boot/相关LA门（选择与修复关联的检查，不机械重跑无关PCI/全LTP）；确认FCC后再用已校验LA原盘建立真正baseline。la-fcc-check新C probe必须真实编译/执行，不能拿本地独立S结果代替；固定镜像/8CPU16GiB/非特权/smp1、既有runner/SSH/config沿用，不打印凭据、不安装或拉镜像。RV readv已完成，不重复开发。切回时更新交接/阶段/锚点并收齐在途任务。
+
+---
+
+以下是前序Stage3历史交接（快照/数字属于当时；FCC遗漏和资产缺失已由上述最新状态补正）。其旧接续提示词不再代表当前最新任务。
+
+# 交接状态（LA64 Stage 3 完成，2026-11-24）
+
+- **当前 HEAD**：`00cb4ef21366f6438074d85607ccadb671dd72e5`
+- **暂存区与工作区**：`STAGED` 为空（未经授权未执行 `git add`、`git commit`、`git push`、`reset`、`stash` 或 `clean`）；前序 RV 定位/向量 IO、`readv`、LA64 Stage 1/2 及本轮 LA64 Stage 3 全部未提交改动完整保留；`vendor/` 与只读原始盘输入未修改（`Restored vendor inputs: 0`）。
+- **验证锚点归档**：`logs/handoff-2026-11-24-la64-stage3.json`
+- **验证容器**：`docker.educg.net/cg/os-contest@sha256:8d501be54f4d8391d53037ef4d0dba7463115d1ea796c8f157d5d07a87af8d58`
+- **进行中的进程或远程任务**：无。
+
+## 本阶段完成摘要（LA64 Stage 3）
+
+1. **LA64 用户标量浮点上下文与隔离**
+   - 扩展 `kernel/src/arch/loongarch64/user.rs`（`UserContext` `528 B`）与 `trap.rs`（`TrapFrame` `576 B`，16 字节对齐）及对应汇编 `user.S` / `trap.S`，保存并恢复 32×64-bit `$f0..$f31` 与 `$fcsr0`。
+   - 仅在进入/恢复用户态时设置 `CSR_EUEN.FPE = 1`（`SXE`/`ASXE` 保持 `0`，对应陷阱 `16 => "simd-disabled"`、`17 => "lasx-disabled"`，与 `13..=15` 共同映射为 `SIGILL (4)`）；PLV0 内核维持 `loongarch64-unknown-none-softfloat`，入陷时硬件浮点仅当 `CSR_EUEN.FPE != 0` 才保存（否则零填充帧槽）并随即写 `CSR_EUEN = 0`。
+   - `fork` 完整继承并隔离父子用户浮点寄存器与 `$fcsr0`；`unwind_to_kernel` 临时开启 `FPE=1` 清零硬件浮点寄存器后再关闭 `CSR_EUEN`。
+   - 新增 5 项 LA64 用户浮点探针：`tests/user/la64-fp-{dirty,state,helpers,clean-after}.S`、`tests/user/la64-fp-fork.c`，以及 `scripts/{la-fp-probe.sh,check-la-fp-probe.py}`。
+2. **LA64 核心定时器看门狗与双架构磁盘入口解锁**
+   - 新增 `kernel/src/arch/loongarch64/watchdog.rs`（单拥有者 `CSR_TCFG 0x41`、`CSR_TICLR 0x44`、`CSR_ECFG.TI` 与动态 `LOONGARCH64_USER_PRMD`，PLV0 `CRMD.IE` 始终保持 `0`）；修复首轮测试暴露的 `csrwr` `in(reg)` 覆盖源寄存器 `$a1` 缺陷为 `inout(reg) x => _`。
+   - 更新 `kernel/src/time.rs`、`arch/loongarch64/time.rs`、`block_device.rs`、`disk_elf.rs`、`disk_suite.rs` 等，提供双架构 `open_block_device`，解锁 LA64 `disk-elf`、`disk-suite`、`contest` 入口及 `scripts/{la-basic-build.sh,la-disk-suite.sh,contest-boot.sh,check-disk-suite.py,check-contest-boot.py}`。
+3. **跨架构 `SYS_statx (291)`**
+   - 在 `kernel/src/fs/metadata.rs`、`file.rs`、`syscall.rs` 实现 256 字节 `struct statx`（`STATX_BASIC_STATS = 0x7ff`、`decode_device`、`AT_EMPTY_PATH`/`AT_SYMLINK_NOFOLLOW`/`AT_NO_AUTOMOUNT`/`AT_STATX_SYNC_TYPE`/`STATX__RESERVED` 参数校验）及共享 `stat_at_target`，并在 `tests/user/la64_initrd.c`（Step 8）、`la-disk-suite` 与 `contest-boot` 中端到端验证。
+4. **过程与设计文档**
+   - 新增 `docs/design/la64-stage3.md` 与 `docs/stages/2026-11-24-la64-stage3.md`，并同步更新 `docs/design.md`、`docs/debug-log.md`、`docs/documentation.md`、`docs/references.md`、`docs/ai-usage.md`（前序 Stage 2 与 RV IO 参见 `docs/stages/2026-11-24-la64-pci.md` 与 `docs/stages/2026-11-24-positioned-vector-io.md`）。
+
+## 本轮串行服务器验证汇总（全部在最终代码快照上顺序通过）
+
+最终代码下全部 6 次 `contest` 构建产物字节级一致：
+- `kernel-rv` SHA256: `d46d37f33276182760fc831021f4a95ca2b393348bffddb37c01e3bc13998df2`
+- `kernel-la` SHA256: `9d564dffb3e75b06bee33c2bb988a93b797df1e380b6c9b9b60a37dfc0440053`
+
+| 运行 ID | Target | 结果 | 关键证据与覆盖范围 |
+| :--- | :--- | :--- | :--- |
+| `run.354d7b4b` | `la-fp-check` | `Status: 0` | `make check`（`291 passed`）、RV64+LA64 `contest` Clippy `-D warnings`、`la-fp-probe.sh`（5/5，含 `cause=2`、`code=0/ti` + `ecfg-after=0`、3×33 浮点槽位与 `fork` 隔离）、`fp-probe.sh`、`la-user-probe.sh`（含 `la64_initrd` Step 8 `SYS_statx`）与 `make all` |
+| `run.0b5819eb` | `la-disk-suite` | `Status: 0` | `make check`、RV64+LA64 `disk-suite` Clippy `-D warnings`、`la-disk-suite.sh`（`exited-zero=7 failed=1 timed-out=3 rejected=1`，自编 7 项通过未改动 `official-check.py`，12 轮帧/堆平衡）与 `make all` |
+| `run.cec5e798` | `contest-boot` | `Status: 0` | RV64 `musl`/`glibc`（2×6）与 LA64 `QEMU_CONTEST_DEVICES=1, QEMU_DISK_READONLY=0` `musl`/`glibc`（2×7 含 `fstat`=`SYS_statx`，14 PID 平衡，镜像 SHA 不变）、`empty`、`empty-la`、`no-disk-*` |
+| `run.7936a8b8` | `disk-suite` | `Status: 0` | RV64 `disk-suite`（`exited-zero=6 failed=1 timed-out=3 rejected=1`，`code=5`，`sie-after=0`）与 `make all` |
+| `run.a12878d7` | `smoke` | `Status: 0` | `QEMU cases: 46 passed, 2 known failures (XFAIL, not passes)`、`User-mode probe cases: 2 passed (riscv64 only)`、`Nested-trap cases: 1 passed (riscv64 only)`、`make all` |
+| `run.ebae7e67` | `la-pci-check` | `Status: 0` | `make check`、`make check-virtio`（`292 passed`）、14× Clippy `-D warnings`、`la-pci-probe.sh`、`block-probe.sh`、`virtio-probe.sh` 与 `make all` |
+
+保留的中间失败快照（未删除，均已定位修复并记录于 `docs/debug-log.md`）：
+- `run.9e8d3447`：`watchdog.rs` 初版 `csrwr` 使用 `in(reg)` 破坏 `$a1`，导致 `println!` 参数截断。
+- `run.be9f2f5c`：`la64_initrd` Step 8 假定无磁盘 `initrd` 下 `"/"` 可做路径 `statx`（实际应返回 `-ENODEV` / `-19`）。
+- `run.b10a8901`：`check-disk-suite.py` 按 RV64 预置镜像固定校验 `entries=18`（7 项自编盘创建 `text.txt` 后实为 `17`）。
+
+## 已知边界与下一阶段优先级
+
+1. **未验证边界**：`tests-artifacts/platform/pre-20250615/` 当前仅有 `sdcard-rv.img.xz`，尚无 `sdcard-la.img.xz`；本轮 `la-disk-suite` 与 `contest-boot` 的 LA64 部分运行的是 `scripts/la-basic-build.sh` 基于 `official-basic` 源码静态编译的 7 项测试集（`write getpid uname brk gettimeofday sleep fstat`），**不代表**官方 `sdcard-la.img.xz` 全量 `basic`（32×2）、动态链接 `musl`/`glibc` 或 `LTP` 通过，也不等同竞赛平台得分。
+2. **下一步建议**：
+   - 下载并校验 `tests-artifacts/platform/pre-20250615/sdcard-la.img.xz`，建立 LA64 全量原始 `basic`（`musl` + `glibc`）基线并逐一补齐缺失系统调用与动态装载/运行时支持；
+   - 同步推进 RV64 既有的 `basic`（历史 30/32）、动态 `musl`/`fork` 与 `LTP` 缺口评估，继续保持服务器验证严格串行；
+   - 所有后续阶段完成后，再由用户统一审阅并明确授权如何拆分 Git 提交。
+
+## 给 Codex 的接续提示词
+
+```text
+在同一个工作目录 /home/kikun/Competition/core/Gensokyo 接手继续 Gensokyo 项目。
+
+先阅读 AGENTS.md、docs/handoff.md、docs/design/la64-stage3.md 和 docs/stages/2026-11-24-la64-stage3.md，并核对 HEAD（00cb4ef21366f6438074d85607ccadb671dd72e5）、git status -s、暂存区为空（STAGED=''）、以及 logs/handoff-2026-11-24-la64-stage3.json。完整保留全部既有未提交修改与失败日志快照，不 reset/stash/clean，不修改 vendor/ 与既有只读测例输入；未经用户明确授权，不暂存、commit、push 或提交平台。当前没有仍在运行的本地或远程任务。
+
+LA64 Stage 3 已串行验收通过全部 6 轮最终检查（la-fp-check run.354d7b4b、la-disk-suite run.0b5819eb、contest-boot run.cec5e798、disk-suite run.7936a8b8、smoke run.a12878d7、la-pci-check run.ebae7e67），实现 LA64 用户标量浮点（CSR_EUEN.FPE=1、$f0..$f31+$fcsr0、fork 继承/隔离、SIMD/LASX 禁用映射 SIGILL）、核心定时器看门狗（TCFG/TICLR/ECFG.TI）与动态 PRMD、双架构磁盘入口及 SYS_statx(291)。当前 LA64 盘测试仅覆盖基于 official-basic 自编的 7 项静态 ELF（tests-artifacts/platform/pre-20250615/ 中尚无 sdcard-la.img.xz）。
+
+下一阶段建议优先获取并校验 pre-20250615/sdcard-la.img.xz（或评估先补齐 LA64 全量 basic vs RV64 readv/LTP 缺口），按“基线探针 -> 设计与最小实现 -> 自有正反例 -> 相关小批回归 -> 同步文档与交接”的节奏推进，所有服务器任务保持严格串行。切回其他工具前更新 docs/handoff.md、相关阶段文档和校验锚点，收齐全部在途任务，并提供新的接手提示词。
+```

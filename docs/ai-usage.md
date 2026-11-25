@@ -1,5 +1,21 @@
 # AI 使用记录
 
+2026-11-25 Codex 核对交接文件和原始归档、按阶段拆分已有变更、验证各提交的独立构建并撰写提交说明。各阶段的实现、源码阅读和服务器验证参与者沿用原记录。[提交整理记录](stages/2026-11-25-commit-series.md)
+
+2026-11-25（LA 原 `futex-core`，共享匿名 `MAP_SHARED | MAP_ANONYMOUS`）：AI 在保留前序全部未提交成果（`HEAD = 00cb4ef21366f6438074d85607ccadb671dd72e5`、`index_empty = true`、`Restored vendor inputs: 0`）前提下，协助完成官方 `pre-20250615` LA 盘 `futex_*` 二进制反汇编依赖排查与 `futex-core` 固定清单制定（排除 `pthread_create` 与 55 并发子进程触及固定堆上限的 `futex_wake03`）、基线 `run.mTLs7jTV` 故障定位、在 [mm/user.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/mm/user.rs)/[mm/user_vm.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/mm/user_vm.rs)/[file.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/file.rs) 实现基于 `FramePool` + `Rc<OwnedFrames>` 的共享匿名页及失败回滚、编写 `user_vm.rs` 宿主单测并扩展 [vm.c](file:///w:/home/kikun/Competition/core/Gensokyo/tests/user/vm.c)、[proc-stat.c](file:///w:/home/kikun/Competition/core/Gensokyo/tests/user/proc-stat.c) 与 [proc-stat-probe.sh](file:///w:/home/kikun/Competition/core/Gensokyo/scripts/proc-stat-probe.sh)、留存 `run.dsihui2j`/`run.neTiXJPD` 中间失败并执行同一冻结归档（`6b51e92a`）八轮串行服务器验证（`run.zyMULZlj`、`run.Igl2uQgF`、`run.EAjVZvdU`、`run.9dXBLxEx`、`run.yMNith6M`、`run.cRwQYVY4`、`run.lhe0AzdC`、`run.ud9L1H5s`）与远端残留核查，并同步更新设计/阶段/调试/来源/规划/交接文档及提交草案。未将 AI 实现或验证描述为开发者已独立掌握，未跑全量 LTP 或平台打分，未经授权未执行 Git 暂存、提交或推送。详表见[`futex-core` 阶段](stages/2026-11-25-futex-core.md)。
+
+2026-11-24（LA64 Stage 3，Gemini / Antigravity 接续）：在保留前序全部未提交改动（BASE `00cb4ef21366f6438074d85607ccadb671dd72e5`，`STAGED` 保持为空）与既有 `vendor/`/`tests-artifacts/` 只读快照的前提下，自主完成 LA64 Stage 3 设计、实现、自测探针与串行服务器验收：实现 LA64 用户标量浮点上下文与惰性/屏蔽隔离（`arch/loongarch64/{user,trap}.{rs,S}`、`CSR_EUEN.FPE=1`、32×64-bit `$f0..$f31` + `$fcsr0`、`fork` 继承与异常/退出清零，PLV0 内核保持软浮点 `EUEN=0`）；实现单拥有者 `CSR_TCFG`/`TICLR`/`ECFG.TI` 看门狗与动态 `LOONGARCH64_USER_PRMD`（`arch/loongarch64/watchdog.rs`、`time.rs`）；打通双架构 `open_block_device` 与 LA64 `disk-elf`/`disk-suite`/`contest` 入口（`block_device.rs`、`disk_elf.rs`、`disk_suite.rs` 等）；补齐共享 `SYS_statx (291)`（`fs/metadata.rs`、`file.rs`、`syscall.rs`）；新增与扩展 [tests/user/la64-fp-*](file:///w:/home/kikun/Competition/core/Gensokyo/tests/user/la64-fp-fork.c)、[tests/user/la64_initrd.c](file:///w:/home/kikun/Competition/core/Gensokyo/tests/user/la64_initrd.c)、[la-fp-probe.sh](file:///w:/home/kikun/Competition/core/Gensokyo/scripts/la-fp-probe.sh)、[la-basic-build.sh](file:///w:/home/kikun/Competition/core/Gensokyo/scripts/la-basic-build.sh)、[la-disk-suite.sh](file:///w:/home/kikun/Competition/core/Gensokyo/scripts/la-disk-suite.sh) 及检查脚本；在容器内完成 6 轮最终串行全通过（`run.354d7b4b`、`run.0b5819eb`、`run.cec5e798`、`run.7936a8b8`、`run.a12878d7`、`run.ebae7e67`）且 `kernel-rv`/`kernel-la` 产物 SHA256 全程一致，同时完整保留 3 次中间失败快照（`run.9e8d3447`、`run.be9f2f5c`、`run.b10a8901`）。局限与真实边界如实记入文档（LA64 盘用例为自编 7 项而非官方全量 `sdcard-la.img.xz` 32 项，亦非官方 LTP 或平台得分；未经授权未执行 Git 暂存、提交或推送）。详见[LA64 Stage 3 阶段](stages/2026-11-24-la64-stage3.md)。
+
+2026-11-24（LA64 Stage 2，Gemini / Antigravity 接续）：在保留前序 RV 定位 IO、`readv` 与 LA64 Stage 1 全部未提交成果的前提下，自主完成 LA64 Stage 2 设计、实现、测试与串行验收：`boot/mod.rs`/`boot/fdt.rs` PCIe 主桥解析（含 2 项宿主单测）、`mm/paging.rs`/`paging.rs` 高半区 `PGDH` ECAM/BAR 非缓存映射（含宿主单测）、`mm/dma.rs` 有界 `MmioRegistry` 与故障关闭转换（含宿主单测）、`arch/loongarch64/virtio.rs` 零 `virtio-drivers` 只读 Bus 0 扫描器、`arch/loongarch64/block.rs` BAR 分配/`FencedTransport`（`dbar 0`+`VIRTIO_F_VERSION_1`）与单设备/`Stuck` 驱动（`vendor/` 未改 1 字节）、解锁 `virtio-probe`/`block-*`/`ext4-*` 探针，以及 [la-pci-probe.sh](file:///w:/home/kikun/Competition/core/Gensokyo/scripts/la-pci-probe.sh)、[check-la-pci-probe.py](file:///w:/home/kikun/Competition/core/Gensokyo/scripts/check-la-pci-probe.py) 等验证工具。诚实保留全部 4 次中间失败快照（`run.298e065a`、`run.eef16052`、`run.dcccbfbe`、`run.cfc7d5ec`），如实记录 `run.34a9a399` 与 `run.5293d9ef` 曾在独立快照短暂并发排队并在同一最终代码上先后通过，同步收齐 `run.7dad13db`（`smoke`）与 `run.bd4edba0`（`contest-boot`）及跨四轮一致的默认恢复 ELF 摘要。不将 AI 工作写成开发者已独立掌握，不外推为 LA64 `basic`/`LTP` 或官方成绩；未经授权未执行 Git 暂存、提交或推送。详见[LA64 Stage 2 阶段](stages/2026-11-24-la64-pci.md)。
+
+2026-11-24（LA64 Stage 1，Gemini / Antigravity 接续）：延续前序 LA64 主线优先级评估，在保留全部未提交 RV 定位 IO 与 `readv` 代码及已有历史贡献的前提下，自主完成 LA64 Stage 1 设计、实现与串行服务端验证：高半区 `PGDH` 直映与 `PageTables::copy_leaves` 修复、`METADATA_MIN_ADDR`、`TLBRSAVE`+静态 scratch 无栈 refill、`CPUCFG`+`rdtime.d` 时钟（与 `loongarch_const_frequency` 单测）、`EUEN=0` PLV3 `user.S`/`user.rs` 现场及 `SAVE0` trap 栈隔离、`user`/`process`/`elf`/`syscall`/`user_elf`/`main` 跨架构解耦、LA64 `user_probe.S`、`la64_initrd.c` 及 `la-user-check`/`smoke`/`contest-boot` 串行全过。同时诚实保留全部 8 次中间失败日志（含一次 PowerShell 传入 `wsl -- sed` 造成的尾部 `'r'` 字符误删、LLVM `.size` 限制、`user-la64.ld` 16 KiB `MAXPAGESIZE` 问题与 `check-la-elf.py` 堆比较误判）及其根因修复；不将 AI 完成的内容写成开发者已独立掌握，不将 `user-elf`/自写探针推进等同于 LA64 `basic`/`LTP` 或官方成绩，未经授权未执行 Git 暂存/提交/推送。详见[LA64 Stage 1 阶段](stages/2026-11-24-la64-user.md)。
+
+2026-11-24（Gemini / Antigravity 接手 Codex）：按交接规则独立核对 Codex 标量/向量定位 IO 源码、`handoff` SHA256 清单与日志产物，随后自主完成 `ltp-readv` 基线探测（`run.a59a33fe`）、`SYS_READV=65` 共享向量解析/普通节点游标推进/管道阻塞与 `discard(copied)` 前缀实现、[pipe.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/pipe.rs) 宿主回绕前缀单测、自有用户反例 [readv.c](file:///w:/home/kikun/Competition/core/Gensokyo/tests/user/readv.c) 与运行校验脚本、串行服务端门禁及 18 项原 LTP 复测/新增验证，并产出 LA64 用户/PCI 主线优先级评估与全部同步文档。不将 AI 实现或验证写成开发者已独立掌握，不将 `TPASS`/`exit=0` 写成官网成绩，保留全部前序贡献及中间失败日志；无 Git 暂存/提交/推送授权，未用 MiniMax 或旧 AgentHub。详见[readv 阶段](stages/2026-11-24-readv.md)。
+
+
+2026-11-24 Codex接续已提交HEAD，自主盘点mount原源的vfat/设备缺口，并选择4个原LTP定位IO case×两libc实证新阻塞。独立实现67/68、复用已有后端/写入暂存，审查共享游标/借用与错误副作用，编写原始自有probe、固定小批入口、执行服务器阶段门/原ELF回归并撰写文档。保留无实现baseline与signed范围检查补充过程，不将TPASS/CLI0冒充官网成绩；没有复制Linux/LTP实现、引入依赖或改写已有开发者/Antigravity贡献。前次commit授权不延伸至本阶段，未暂存/提交/推送。
+
+
 2026-11-24提交收口：Codex在13个已独立验证的机制/依赖提交后，使用WSL核对并补录8个现有脚本执行位；脚本内容不变，通过语法/AST及blob比较，未重复声称新的内核运行。保留上游辅助脚本许可和既有实现贡献，未amend历史/未push。完整清单见提交整理记录。
 
 2026-11-24 提交整理 13/13（用户已明确授权commit，未授权push）：功能代码取自历史dirty归档 run.062bb344 / SHA256 651707faa7dd0a00de6aca2fa97f4878080b080731534ea6c2209f05b2a272d4；提交不倒填历史日期。本次实际验证：make check (282 host tests, default RV/LA Clippy), contest RV/LA Clippy and make all；日志 logs/commit-split/validation/13.log。 AI范围：原功能实际贡献按原AI/来源/阶段文档保留；本次提取、审查、验证与提交说明由Codex完成。下文dirty/未授权/旧HEAD均是功能开发当时的历史记录，不描述本次发布状态。
@@ -285,3 +301,89 @@ Codex经现有服务器连接追回原run.m77lRchC日志/源码归档，比较62
 - MiniMax实现只读卷/路径/read_at并服务器实跑；Codex直接读代码/日志，独立三方字节比较13568B成立，同时拒绝点组件与跨卷Node语义，要求修正后再进ELF。部分输出错误契约与多次真实失败均保留，文档由Codex定稿，无提交/开发者独立掌握声明。
 
 - MiniMax修复dot/卷身份并实跑194项/嵌套文件路径，Codex独立读源码/日志接受有限阶段，亲自写设计/提交草案与当前行为索引。跨卷与partial-I/O验证如实注明为provider测试；没有把自有文件读取当官方新增项。下一共享ELF装载由同一MiniMax实现，未提交代码。
+
+## 2026-11-24 定位向量 IO
+
+Codex自主核对工作区/原始LTP日志、primary ABI源码，设计并实现定位向量IO与自有正反例、服务器验证和文档；写snapshot优化是复审取舍，原positioned阶段改动保留。未调用MiniMax/子agent、未移植GPL实现、未改原ELF，未把AI成果或验证写成开发者独立掌握。详情及未执行项见[阶段](stages/2026-11-24-positioned-vector-io.md)。
+
+## 2026-11-24 LA FCC复审补正
+
+Codex接手时亲自校验前序100文件hash及六run产物，独立复审发现FCC遗漏，设计/实现4个LA上下文补正、自有C/本地汇编探针、本地验证及文档。Stage3原FPR/看门狗/PCI/statx为Antigravity前序成果，不改写贡献。固定服务器runner自动审批拒绝，未绕过远程限制；本地QEMU9.2.1证据不冒充固定10.0.2。新C测试未执行，开发者掌握程度未验证。
+
+## 2026-11-24 LA64 原盘基线
+
+Codex完成 WSL 固定服务器验收、原盘校验及逐项观察、LA只读绑定与交付清单、相关回归和文档。自动取回中断原因与原run恢复证据如实保留。当前原盘仍未进入用户态。前序工具成果及原始测例不改写为开发者独立实现。
+
+## 2026-11-24 ELF 解释器分段读取
+
+Codex 实现共享解析器的精确随机读取与解释器逐页装载，扩充自有正反例，完成学校服务器定向门、同盘实测和配套 checker 校验，保留旧失败与 Antigravity 前序贡献。开发者掌握程度未验证。参见[阶段](stages/2026-11-24-elf-interpreter-reads.md)。
+
+## 2026-11-24 FAT32 挂载
+
+Codex 核对原测例及真实设备，独立实现主 MBR/只读 FAT32、目录覆盖及寿命、原创探针和服务器迹证校验。原程序、发行库和 checker 按其真实来源保留。详见[阶段](stages/2026-11-24-vfat-mount.md)。
+
+## 2026-11-24 LA64 LTP 核心三项
+
+Codex 独立检查原始 ELF、动态链接器、Linux clone 参数及页面所有权，编写实现、原创正反例与 LA 小批入口，执行服务器定向与同批复跑。原 ELF 和运行库按来源保存，未重新编译或声称完整 LTP 通过。[阶段](stages/2026-11-24-la64-ltp-core.md)
+
+## 2026-11-24 LA64 启动页预算
+
+Codex 核对原 ELF 与真实解释器的逐段页数及 fork 所有权，完成 LA 页预算、帧采样、自有正反例及服务器同批复跑，未重编上游样本或扩大用户所授权的 Git 操作。[阶段](stages/2026-11-24-la64-startup-pages.md)
+
+## 2026-11-24 LA 单次 ITIMER_REAL
+
+Codex 添加有界审计，核对真实调用与固定参照源码，独立实现 LA 单次 ITIMER_REAL、原创探针、诊断和服务器验收。未编造 LTP 通过判定或扩大范围。[阶段](stages/2026-11-24-la64-itimer.md)
+
+## 2026-11-24 msync
+
+Codex 添加有界诊断、核查原结果区和 Linux 合法参数，独立编写 msync 与原创双架构探针，完成服务器验收和阶段文档。未改写原 ELF 或虚构正式分数。[阶段](stages/2026-11-24-msync.md)
+
+## 2026-11-24 wait4 资源统计
+
+Codex 选取并实跑原 wait4 小批，核对内核与测例源码，独立实现统计、回写及双架构探针，区分未计量字段和另有的 `/proc` 缺口，未重写原 ELF。[阶段](stages/2026-11-24-wait4-rusage.md)
+
+## 2026-11-25 PID stat
+
+Codex 核对实际原 wait401 失败与上游扫描，独立实现调度槽值快照、proc 节点和原创正反例，执行服务器小批验收，保留未实现字段及 wait403 原因。[阶段](stages/2026-11-25-proc-pid-stat.md)
+
+## 2026-11-25 clock_nanosleep
+
+Codex 采集原 glibc wait401 实参，核对 Linux 实现提供的 ABI 行为，独立实现调度式休眠与探针，执行服务器定向和两个小批，记录支持边界及原失败。[阶段](stages/2026-11-25-clock-sleep.md)
+
+## 2026-11-25 原时钟休眠小批
+
+Codex 选取原 ELF、复现两级阻塞、独立实现 CPU 视图和硬件时基分辨率，调整本批 watchdog 预算并执行定向与原样本复测。开发者授权延续小批路线。原 ELF、动态库与判定逻辑维持原样。[阶段](stages/2026-11-25-clock-probe-environment.md)
+
+## 2026-11-25 默认终止信号
+
+Codex 通过原 ELF 日志和 LTP 源码核对清理与发送路径，独立实现进程族默认终止、双架构正反例，执行固定服务器复验并编写文档。捕获处理和剩余时间行为按实际缺口记录。[阶段](stages/2026-11-25-default-termination-signals.md)
+
+## 2026-11-25 捕获 SIGINT
+
+Codex 对照两套 Linux UAPI 和 syscall 实现，独立设计用户帧、返回页、调度投递与余量回写，编写双架构正反例、运行固定服务器并记录已验收范围。保留原 ELF、运行库及判定逻辑。[阶段](stages/2026-11-25-caught-sigint.md)
+
+Codex 新增原 nanosleep 小批清单和服务器入口，核对真实采样、EINTR、余量和错误路径，记录辅助调用。该验证轮沿用上轮内核。[阶段](stages/2026-11-25-la-nanosleep.md)
+
+## 2026-11-25 零描述符 ppoll
+
+Codex 选择原组信号小批、关联实际 73 审计和 libc pause 路径，独立设计并编写等待、掩码与超时实现和双架构正反例，执行服务器验收并记录剩余描述符 readiness 边界。[阶段](stages/2026-11-25-empty-ppoll.md)
+
+## 2026-11-25 管道 ppoll
+
+Codex 选择原 pipe/ppoll 样本并复现 EOPNOTSUPP，独立接入真实端点状态与 pollfd 快照，编写双架构正反例，执行固定服务器的定向和两个原小批，并如实记录支持范围。[阶段](stages/2026-11-25-pipe-ppoll.md)
+
+## 2026-11-25 原生 pselect6
+
+Codex 选择原 select 小批并核对实际 syscall，独立实现集合布局和返回规则，复用既有 readiness 等待，编写双架构探针和执行服务器验收。保留原测试分支、源资产和真实结果。[阶段](stages/2026-11-25-pipe-pselect.md)
+
+## 2026-11-25 LA 原 pselect 小批（Gemini / Antigravity 接续）
+
+在核对交接 `HEAD`（`00cb4ef21366f6438074d85607ccadb671dd72e5`）、空暂存区及上轮 SHA256 清单后，自主完成原 LA 盘 `pselect01`/`02`/`03`（含 `_64`）只读二进制依赖与反汇编检查、在 [ltp-profiles.json](file:///w:/home/kikun/Competition/core/Gensokyo/tests/regression/ltp-profiles.json) 与 [remote.sh](file:///w:/home/kikun/Competition/core/Gensokyo/scripts/remote.sh) 新增 25 s 固定小批 `pipe-pselect`、执行基线 `run.4rhUkKtL`（零内核修改即全部 `exited=0`、共 `22 TPASS`）、在 [proc-stat.c](file:///w:/home/kikun/Competition/core/Gensokyo/tests/user/proc-stat.c) 扩充双架构边界正反例，并串行完成 `run.CHYQo0p4`、`run.6AejzH6F`、`run.7rZfkbCF` 与 `run.N1KzvtVe` 四轮同快照验收、文档维护、交接锚点更新与 Conventional Commits 草案撰写。不将小批结果写成全量 LTP 或平台得分，未把 AI 工作写成开发者已独立掌握，未经授权未执行 Git 暂存、提交或推送。[阶段](stages/2026-11-25-la-pselect.md)
+
+## 2026-11-25 LA 原 pipe-io 小批与运行器清理（Gemini / Antigravity）
+
+延续同一工作树与交接协议，自主检查 `sdcard-la.img.xz` 匿名管道用例并挑定 `pipe-io`（`pipe03`/`09`/`12`，15 s 预算），先跑基线 `run.DZqqSQWO` 实证 `pipe12` 的 `F_GETPIPE_SZ (EOPNOTSUPP)` 缺口并反汇编确认写端 `FIONREAD` 调用，随后在 [pipe.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/pipe.rs)、[file.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/file.rs) 与 [proc-stat.c](file:///w:/home/kikun/Competition/core/Gensokyo/tests/user/proc-stat.c) 独立完成容量/可读字节查询、非管道与 `EFAULT` 防护、宿主单测及双架构边界探针；协助诊断远端容器临时目录空间泄漏（由用户手动清理历史 root 遗留目录）并在 [ltp-probe.sh](file:///w:/home/kikun/Competition/core/Gensokyo/scripts/ltp-probe.sh)、[platform-probe.sh](file:///w:/home/kikun/Competition/core/Gensokyo/scripts/platform-probe.sh) 与 [platform-inspect.sh](file:///w:/home/kikun/Competition/core/Gensokyo/scripts/platform-inspect.sh) 增加 `EXIT` 清理 trap，完成 `run.tFa2Jakm`/`run.0cHVeeFK`/`run.RXak8LaI`（清理前中间存档）及同一冻结快照五轮串行验收（`run.Ozt2fCJw`、`run.erztRlrP`、`run.gby6xQfo`、`run.aIdlSU8G`、`run.nNXSJUO8`）、全套文档与交接锚点更新。未将 AI 实现或小批实证写成开发者已独立掌握或平台得分，未输出连接凭据，未经授权未执行 Git 暂存、提交或推送。[阶段](stages/2026-11-25-pipe-io.md)
+
+## 2026-11-25 LA 原 pipe-sig 小批：`futex` 与捕获 `SIGPIPE`（Gemini / Antigravity）
+
+延续同一工作树与交接协议，通过只读反汇编 `sdcard-la.img.xz` 的 `pipe02`/`08`/`11`/`13` 与宿主 Linux 实测对照确认 `SYS_futex = 98`（`WAIT`/`WAKE`/`WAIT_BITSET`/`WAKE_BITSET`）和捕获 `SIGPIPE` 帧投递需求；运行基线 `run.6io3hMlz` 后由 AI 协助设计并实现 [futex.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/futex.rs)、[signal.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/task/signal.rs)、[syscall.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/syscall.rs) 与 [process.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/process.rs)，扩充 [proc-stat.c](file:///w:/home/kikun/Competition/core/Gensokyo/tests/user/proc-stat.c) 双架构正反例并调整 [abi-compat.c](file:///w:/home/kikun/Competition/core/Gensokyo/tests/user/abi-compat.c) 的仍未支持捕获目标为 `SIGTERM`，记录 3 次中间失败（`run.uu9TdWqF`/`run.poCu0w5s`/`run.GFe0ywPk`），并串行执行同一冻结快照 `948a2712` 的六轮验收（`run.EQd0dtX4`、`run.EqvDs9FP`、`run.RQS0M7uL`、`run.LzQzKVav`、`run.GKKTsmMo`、`run.CsmLnGms`）与远端 `runtime_left=0` 核查，同步维护全套文档、Conventional Commits 草案与交接锚点。未将 AI 工作写成开发者已独立掌握，不将小批实证或 `pipe13` 容量上限结果写成全量 LTP 或平台得分，未输出连接凭据，未经授权未执行 Git 暂存、提交或推送。[阶段](stages/2026-11-25-pipe-sig.md)

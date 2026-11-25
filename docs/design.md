@@ -1,5 +1,19 @@
 # 内核分阶段设计
 
+2026-11-25（LA 原 `futex-core`）：新增 [`MAP_SHARED | MAP_ANONYMOUS` 共享匿名映射与跨进程 futex](design/shared-anon-futex.md)：在 [mm/user.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/mm/user.rs) 与 [mm/user_vm.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/mm/user_vm.rs) 新增 `MemoryBacking::SharedAnonymous` 与 `UserFrame::SharedAnon(Rc<OwnedFrames>)`，由 `FramePool` 分配并清零物理页帧，仅在固定 `2 MiB` 堆保留 `Rc` 控制块，于 `fork_copy_inner`（常规与堆页两条分支）共享同一物理页并在最后一次 `munmap`/`Drop` 释放归还；同步开放 [file.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/file.rs) `flags & 0x20 != 0 && flags & 3 == 1`（保留 `MAP_SHARED_VALIDATE` 返回 `-95`），使 `mprotect`（包括 `PROT_NONE` 保留与权限升级）、`msync` 与 `futex(98)` 物理共享键无需任何特判即可跨 `fork()` 协同工作。证据见 [`futex-core` 阶段记录](stages/2026-11-25-futex-core.md)。
+
+2026-11-24（LA64 Stage 3，Gemini）：新增[LoongArch64 用户浮点、定时器看门狗、`contest` 解锁与 `SYS_statx`](design/la64-stage3.md)：保留 PLV0 `loongarch64-unknown-none-softfloat`（`CSR_EUEN = 0`）隔离的同时，为 PLV3 用户态开放硬件标量浮点（`EUEN.FPE = 1`, `SXE/ASXE = 0`），扩展 `528 B` `UserContext` / `576 B` `TrapFrame` 覆盖 `$f0..$f31` + `$fcsr0`（含入核清 `EUEN=0`、`.Lresume`/`resume_user` 恢复、`unwind` 擦除及 `fork` 隔离）；新增单所有者 LA64 核心定时器看门狗（[arch/loongarch64/watchdog.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/arch/loongarch64/watchdog.rs) `TCFG 0x41`/`TICLR 0x44`/`ECFG.TI`/`loongarch_oneshot_tcfg` 及仅在限时运行时置位 `PRMD.PIE=1` 的动态 `LOONGARCH64_USER_PRMD`）；通过 [block_device::open_block_device](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/block_device.rs) 打通 LA64 PCI `disk-elf`/`disk-suite`/`contest` 链路；并新增跨架构 Linux **`SYS_statx` (`291`)**（[fs/metadata.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/fs/metadata.rs) `statx_bytes` 与 [file.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/file.rs) 共享 `stat_at_target` 分发）。证据见[LA64 Stage 3 阶段记录](stages/2026-11-24-la64-stage3.md)。
+
+2026-11-24（LA64 Stage 2，Gemini）：新增[LoongArch64 PCIe ECAM、VirtIO-PCI 块驱动与只读 ext4](design/la64-pci.md)：实现 DTB `pci-host-ecam-generic` 主桥有界解析（`BootInfo::pci_host`）与内存重叠拒绝、高半区 `PGDH` 独占 ECAM/BAR 非缓存映射（`0xffff_ff80_0000_0000` / `0xffff_ff80_4000_0000`，`MAT=0`、`U=0`、`NX=1`，彻底避开 `PGDL` `INTERPRETER_BIAS = 0x2000_0000`）、`GensokyoHal` 故障关闭 `MmioRegistry`（`MAX_MMIO_WINDOWS = 8`）、零 `virtio-drivers` 依赖 Bus 0 只读发现（[arch/loongarch64/virtio.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/arch/loongarch64/virtio.rs)），以及不修改 `vendor/` 的 VirtIO-PCI 块驱动（[arch/loongarch64/block.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/arch/loongarch64/block.rs)：`Command=0` BAR 分配与传输建立、`FencedTransport` `dbar 0`＋保留 `VIRTIO_F_VERSION_1`、2-record 队列 DMA 对账、单设备声明与 `Stuck`/超时保留），并在 LA64 打通 `virtio-probe`、`block-probe`/`block-budget`/`block-timeout`、`ext4-probe` 与 `ext4-file-probe`（保持 `disk-elf`/`disk-suite`/`contest` 仍限于 `riscv64`）。证据见[LA64 Stage 2 阶段记录](stages/2026-11-24-la64-pci.md)。
+
+2026-11-24（LA64 Stage 1，Gemini）：新增[LoongArch64 用户态、直映与时钟基线](design/la64-user.md)：完成 `PGDH` 高半区直映（`DIRECT_MAP_BASE = 0xffff_8000_0000_0000`）＋ `METADATA_MIN_ADDR = Some(0x8000_0000)` ＋ `copy_leaves` 高半区修复、无 `$sp` `TLBRSAVE` 软件 refill、`cpucfg`/`rdtime.d` 时钟（`100 MHz`）、`EUEN=0` PLV3 整数用户现场与 `SAVE0` 16 KiB trap 栈隔离，并解除 `user`/`elf`/`syscall`/`process`/`user_elf`/`main` 对 LA64 `user-probe`/`user-elf` 的门禁（保持 RV 独占磁盘/PCI/`watchdog` 门禁及 `loongarch64/paging-noexec` QEMU 10.0.2 XFAIL）。证据见[LA64 Stage 1 阶段记录](stages/2026-11-24-la64-user.md)。
+
+2026-11-24（Gemini）：新增[分散向量读设计与 LA64 优先级评估](design/readv.md)：接通 RV64 `SYS_READV=65`、`IovSnapshot`（8 项栈内快路径+有界堆快照）、共享 `f_pos` 推进、管道零堆分配阻塞与部分 `discard` 保留前缀；同时明确评估建议下一主线转入 LA64 用户态/PCI 独立打通。证据见[readv 阶段](stages/2026-11-24-readv.md)。
+
+
+2026-11-24新增[定位文件IO](design/positioned-io.md)：pread64/pwrite64直接传递显式位置，复用真实后端与写入暂存，dup/fork共享f_pos不变；Linux append差异、管道能力/访问错误、signed范围与有界copy事务单列。原LTP基线及最终证据见[本轮阶段](stages/2026-11-24-positioned-io.md)。
+
+
 2026-11-24新增[CPU记账/times](design/cpu-accounting.md)：Task原始tick、USER_HZ读取时换算、单hart U/S边界采样、fork零/exec保留与wait单次累计。纯等待不计入进程，现有S态轮询sleep实际耗CPU计S；Rust边界误差与SBI/QEMU限制明确记录。证据见[times阶段](stages/2026-11-24-times.md)。
 
 
@@ -169,3 +183,69 @@ run.yJZ5GzQC/run.zbGRSf65同dirty快照ba780e31…，76项宿主、标准46/2与
 有界brk的映射/回滚/TLB后释放已通过定向修订，见design/brk.md。gettimeofday使用DTB真实时基和RV time CSR；nanosleep验证有符号请求与溢出并轮询真实截止。当前无调度器，轮询占用CPU，无RTC校时/信号/LA用户态；设计理由、替代机制与边界见design/time.md。
 
 最终run.nCsKV6FU/run.OA1J1wbu同dirty归档8d758ea6…：88项宿主、六例RV原checker、46通过/2 LA NX XFAIL及新用户/nested回归。当前RV6/32、LA0/32，磁盘/文件系统仍未实现；总目标继续，未暂存或提交。
+
+## 2026-11-24 定位向量 IO
+
+定位向量IO见[设计](design/positioned-vector-io.md)：raw69/70、读取先snapshot iovec防输出覆盖表，写复用冻结表/既有有界writev，显式位置不改共享游标。无readv/v2/RWF、无新增unsafe或LA用户执行。
+
+## 2026-11-24 LA FCC复审补正
+
+复审发现Stage3缺独立FCC0..7，已补[条件码上下文设计](design/la64-fcc.md)。本地反证/修复及原FP回归通过，服务器因自动审批拒绝尚待验收，不能沿旧六run宣称新改动通过。
+
+## 2026-11-24 LA64 原盘基线
+
+LA 原盘启动使用独立 boot-plan-la.conf，通过可选只读绑定暴露原版 /lib64 解释器。机制、输入和边界见[设计](design/la64-release-basic.md)。
+
+## 2026-11-24 ELF 解释器分段读取
+
+[ELF 解释器分段读取](design/elf-interpreter-reads.md)把原整文件缓冲换为有界元数据和逐页 PT_LOAD，主映像、总页数和堆预算保持原值。
+
+## 2026-11-24 FAT32 挂载
+
+[只读 FAT32 挂载](design/vfat-mount.md)支持真实主分区，和 boot 生命周期内的一处目录覆盖。卷节点按引用防止忙时卸载，分区与 FAT 链都先检查范围。
+
+## 2026-11-24 LA64 LTP 核心三项
+
+[LA64 LTP 启动](design/la64-ltp-startup.md)增加独立 4–5 GiB 用户窗口，保留 kernel gap，按架构解码 clone child_tid。映射与失败回收沿原地址空间策略。
+
+## 2026-11-24 LA64 启动页预算
+
+[LA64 启动页预算](design/la64-startup-pages.md)以主 ELF、解释器、用户栈合计判定。LA64 上限 288，RV 256。定向和原 ELF 回归核对 fork 帧开销及回收。
+
+## 2026-11-24 LA 单次 ITIMER_REAL
+
+[LA64 单次 ITIMER_REAL](design/la64-itimer.md)把任务截止值与 supervisor 预算分开，现有硬件 owner 选择较早者。默认 SIGALRM、pending、忽略、fork 非继承及当前信号帧边界已记录。
+
+## 2026-11-24 msync
+
+[RAM 共享映射 msync](design/msync.md)验证整个页区间。已共享的 canonical bytes 保持有效，私有写入不回写。
+
+## 2026-11-24 wait4 资源统计
+
+[wait4 资源统计](design/wait4-rusage.md)记录子及已等待子树的真实 CPU 时间和驻留页峰值，回收后先写状态再写 rusage。
+
+## 2026-11-25 PID stat
+
+[PID stat 设计](design/proc-pid-stat.md)从真实调度槽刷新 R/S/Z 和实际身份，导出 Linux stat 的前六字段。PID 回收和复用以 incarnation 约束。
+
+## 2026-11-25 clock_nanosleep
+
+[时钟休眠设计](design/clock-sleep.md)记录 115 号调用的双架构 ABI、相对与绝对截止、调度及退出回收。睡眠中的任务仍通过 PID stat 可观察。
+
+[CPU 信息和时钟分辨率设计](design/clock-probe-environment.md)介绍原 LTP 时钟采样所需的只读 CPU 视图和 114 号查询。
+
+## 2026-11-25 默认终止信号
+
+[进程族默认 SIGINT / SIGTERM](design/default-termination-signals.md)复用实际 pending、mask 和停止回收机制。已登记的捕获动作仍需要架构信号帧。
+
+[捕获 SIGINT](design/caught-sigint.md)在双架构用户栈构造各自的 UAPI 帧，使用独立的 RX 返回页，恢复前校验 PC/SP、标量 FP 和活动帧归属。clock_nanosleep 的信号中断使用实际计数器余量。
+
+[零描述符 ppoll](design/empty-ppoll.md)为 libc pause 提供真正的等待，并复用已有计时与信号帧处理可选截止和临时掩码。
+
+[管道 ppoll](design/pipe-ppoll.md)将真实缓冲、端点寿命和 FD 状态接入同一等待，完成时只回写 revents。
+
+[原生 pselect6](design/pipe-pselect.md)复用 readiness，处理三个 FD 集合、EBADF、临时掩码及相对超时。原 `pselect01`/`02`/`03` 验证与 `proc-stat.c` 双架构越界忽略、128 位 `EBADF`、负/越界 `timespec` 及只读 `fd_set` 原子 `EFAULT` 探针沿用同一设计，未改动内核。
+
+[管道容量与可读字节探测](design/pipe-io.md)在双架构共用匿名管道环与文件分发上接入 `fcntl(F_GETPIPE_SZ=1032)`（非管道返 `-EBADF`，`F_SETPIPE_SZ` 保留 `-EOPNOTSUPP`）和 `ioctl(FIONREAD=0x541B)`（读/写两端均可，坏/只读指针返 `-EFAULT`，非管道返 `-ENOTTY`），并为探索性运行脚本补充 `EXIT` 临时目录回收。
+
+[跨进程 futex 等待唤醒与捕获 SIGPIPE 信号帧](design/futex-sigpipe.md)在双架构共用任务/信号/进程引擎中新增 `futex(98)`（`WAIT`/`WAKE`/`WAIT_BITSET`/`WAKE_BITSET` 及 `PRIVATE`/`CLOCK_REALTIME`、精确物理字节共享键与 FIFO 唤醒/`EINTR`）并将捕获信号帧投递扩展至 `[SIGINT, SIGPIPE]`，恢复断管 `-EPIPE` 与 `rt_sigreturn` 掩码，保留 `pipe13` 第 4 轮 `100` 并发子进程在既有 `2 MiB` 堆 / `64` 槽位下的 `-ENOMEM` 容量边界。

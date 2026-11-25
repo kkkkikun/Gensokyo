@@ -1,5 +1,11 @@
 # 描述符、共享打开描述与只读路径
 
+2026-11-24后续（`readv`）：[分散向量读设计](readv.md)接通 raw `65`（共享 `f_pos` 普通/虚拟节点与阻塞管道 `pipe_io`），与 `preadv`/`pwritev` 共用 `IovSnapshot` 与 `read_node_vectors`；具体阻塞/EOF 与前缀策略见该文档与文末节。
+
+
+2026-11-24后续：[定位IO](positioned-io.md)接raw67/68，显式位置不改变共享游标；pwrite复用原write_file，None仍按原write/writev推进。错误副作用、Linux append差异、有界copy/范围及原LTP证据见该设计/阶段。本页早期只读说明继续作为历史记录。
+
+
 2026-11-23后续增量：[execve事务](exec.md)保留原Task与独立FD表/共享描述引用，成功关闭CLOEXEC、重置捕获信号/thread及新上下文，失败保留旧程序；PID/组/会话/NOFILE延续，父对已exec子setpgid返回EACCES。下文早期未实现边界是历史阶段记录，不替代最新设计。
 
 
@@ -72,3 +78,15 @@ No writable FS/stat/getdents/exec/pipe, LTP, LA user or platform claim;
 full smoke/filtered delivery not repeated in this phase. Codex designed,
 implemented, reviewed, tested and wrote docs; earlier framework used MiniMax.
 ```
+
+## 2026-11-24 定位向量 IO
+
+定位向量扩展见[设计](positioned-vector-io.md)：最多1024记录，读取snapshot后逐向量有界copyout，写先表/总长校验再复用write_file；后续fault保留已完成前缀，共享f_pos不变。
+
+## 2026-11-24 分散向量读（readv）
+
+`SYS_READV=65` 扩展见[readv 设计](readv.md)：沿 `FileRequest` 接通普通/虚拟节点与阻塞管道；管道路径先零堆分配校验表与 `peek`，有数据后再冻结 `IovSnapshot` 防输出别名、首次 fault 无消耗、`pipe.discard(copied)` 保留后续前缀；普通节点同步按实际 `copied` 推进共享 `description.offset`。
+
+## 2026-11-24 FAT32 挂载
+
+运行时文件系统支持 FAT32 只读卷。与 ext4 和 RAM 节点一起由命名空间分配身份，存活的打开描述和 cwd 阻止普通卸载。[设计](vfat-mount.md)

@@ -1,5 +1,21 @@
 # 文档资产维护指南
 
+2026-11-25 [提交整理记录](stages/2026-11-25-commit-series.md)关联 13 个功能提交、原始服务器归档和本次独立双架构构建。下文的未提交状态描述原开发当时的检查点。
+
+2026-11-25（LA 原 `futex-core`）：新增[共享匿名映射设计](design/shared-anon-futex.md)与[`futex-core` 阶段证据](stages/2026-11-25-futex-core.md)，记录从 `run.mTLs7jTV`（`futex_wait02` `EOPNOTSUPP 95`）到基于 `FramePool` + `Rc<OwnedFrames>` 的 `MAP_SHARED | MAP_ANONYMOUS` 跨 `fork` 共享页帧与 `futex(98)` 同键协同、`304` 宿主单测、RV64 `vm-probe`（`run.Igl2uQgF`）、双架构 `proc-stat-check`（`run.zyMULZlj`，`children=29 reaped=30`）、新 `futex-core` 八项全 `exited=0 / 26 TPASS`（`run.EAjVZvdU`），以及同冻结快照串行回归的 `pipe-sig`（`run.9dXBLxEx`）、`pipe-io`（`run.yMNith6M`）、`pipe-poll`（`run.cRwQYVY4`）、`pipe-select`（`run.lhe0AzdC`）与 `pipe-pselect`（`run.ud9L1H5s`）；同步保留 `run.dsihui2j`/`run.neTiXJPD` 失败快照及已知并发/设备边界，未执行 Git 暂存、提交、全量 LTP 或平台打分。
+
+2026-11-24（LA64 Stage 3，Gemini）：新增[LA64 Stage 3 设计](design/la64-stage3.md)与[LA64 Stage 3 阶段证据](stages/2026-11-24-la64-stage3.md)，记录 PLV3 标量 FP（`EUEN.FPE = 1`, `SXE/ASXE = 0`）与 PLV0 `softfloat` 隔离、核心定时器看门狗（`TCFG`/`TICLR`/`ECFG.TI` ＋ 动态 `LOONGARCH64_USER_PRMD`）、`block_device::open_block_device` 解锁 LA64 `disk-elf`/`disk-suite`/`contest`、`SYS_statx` (`291`)、3 轮中间失败留痕（含 `csrwr` `in(reg)` 破坏 `$a1` 修复），以及 6 轮最终通过运行（`run.354d7b4b` `la-fp-check`、`run.0b5819eb` `la-disk-suite`、`run.cec5e798` `contest-boot`、`run.7936a8b8` `disk-suite`、`run.a12878d7` `smoke` 与 `run.ebae7e67` `la-pci-check`，291/292 宿主＋14×Clippy＋双架构 `kernel-rv`/`kernel-la` 逐字节一致）。明确仅验证自编译 7 项 LA64 `basic`（非未下载 `sdcard-la.img.xz`、全量 `basic` 或官网得分），未执行 Git 暂存或提交。
+
+2026-11-24（LA64 Stage 2，Gemini）：新增[LA64 PCIe/VirtIO-PCI 设计](design/la64-pci.md)与[LA64 Stage 2 阶段证据](stages/2026-11-24-la64-pci.md)，记录 DTB `pci-host-ecam-generic` 解析、`PGDH` 独占 ECAM/BAR 非缓存映射、`MmioRegistry` 故障关闭、`Command=0` BAR 分配、`FencedTransport`（`dbar 0` ＋ `VIRTIO_F_VERSION_1`）、2-record 现代队列 DMA 对账、4 轮中间失败留痕，以及 `run.5293d9ef`（`la-pci-check` 289/290 宿主、13× Clippy、LA64 `virtio-probe`/`block-*`/`ext4-*` 与 RV 回归）、`run.34a9a399`（`la-user-check`）、`run.7dad13db`（`smoke` 46/2 XFAIL+2+1）与 `run.bd4edba0`（`contest-boot`）全过且默认恢复 `kernel-rv`/`kernel-la` SHA 一致；`disk-elf`/`disk-suite`/`contest` 暂保持 RV64-only，未重跑 `basic`/LTP，未执行 Git 暂存或提交。
+
+2026-11-24（LA64 Stage 1，Gemini）：新增[LA64 用户态设计](design/la64-user.md)与[LA64 Stage 1 阶段证据](stages/2026-11-24-la64-user.md)，记录 `PGDH` 高半区直映/`copy_leaves` 修复、无栈 `TLBRSAVE` refill、`cpucfg`/`rdtime.d` 时钟（`100 MHz`）、`EUEN=0` PLV3 用户态与 `SAVE0` trap 栈、8 轮中间失败留痕（含 `wsl -- sed` `r$`、`.size`、16 KiB `MAXPAGESIZE` 与 `check-la-elf.py` 堆比较修复），以及 `run.f4786b28`（`la-user-check` 286 宿主/6×Clippy/LA64 `user-probe`+`trap-nested`+`user-elf`+RV 回归）、`run.b526782f`（`smoke` 46/2 XFAIL+2+1）与 `run.e5e87b74`（`contest-boot`）全通过证据与同态恢复默认内核 SHA；未重跑 `basic`/`LTP`，未执行 Git 暂存或提交。
+
+2026-11-24（`readv` 阶段，Gemini）：新增[readv 设计与 LA64 评估](design/readv.md)与[readv 阶段证据](stages/2026-11-24-readv.md)，记录独立复审 `positioned-vector`、`run.a59a33fe` 原基线（4 ELF 全 `ENOSYS`）、三轮中间失败留痕、`run.9bf82a9b`（`readv-check` 283 宿主/4× Clippy/`readv`+`pipe`+`positioned-vector`+`fd` 探针）、`run.49e15cf1`（`readv01`/`02`×2 全 `exited=0`/30 `TPASS`）、`run.a2862ecd`（8 ELF 42 `TPASS`）与 `run.79fbbc24`（`core` 6 全通过）。未重跑 `basic`（历史 `run.c5e9e64b` 30/32×2 保留），未执行 Git 暂存/提交。
+
+
+2026-11-24新增[positioned IO设计](design/positioned-io.md)与[阶段证据](stages/2026-11-24-positioned-io.md)，记录原始8 ELF的ENOSYS/TFAIL/TBROK基线、显式位置与共享offset隔离、原始自有正反例、相关回归及未提交源码对应。原LTP主体与官网裁定分开，最终新8原ELF及core6主体TPASS/exit0，原basic各30/32保持；本轮未提交，完整源码/日志对应见阶段收口。
+
+
 2026-11-24 提交整理 13/13（用户已明确授权commit，未授权push）：功能代码取自历史dirty归档 run.062bb344 / SHA256 651707faa7dd0a00de6aca2fa97f4878080b080731534ea6c2209f05b2a272d4；提交不倒填历史日期。本次实际验证：make check (282 host tests, default RV/LA Clippy), contest RV/LA Clippy and make all；日志 logs/commit-split/validation/13.log。 AI范围：原功能实际贡献按原AI/来源/阶段文档保留；本次提取、审查、验证与提交说明由Codex完成。下文dirty/未授权/旧HEAD均是功能开发当时的历史记录，不描述本次发布状态。
 
 2026-11-24新增[times设计](design/cpu-accounting.md)/[阶段证据](stages/2026-11-24-times.md)及[提交拆分盘点](commit-plan.md)。原basic原checker各30/32，times新增；提交盘点约13个逻辑单元但index仍空，未执行Git发布操作。core六原LTP主体TPASS/exit0保持，日志/归档/精度限制见阶段收口，非官网分数。
@@ -167,3 +183,77 @@
 随着内存、进程、文件等功能完成，补充端到端用例、跨模块行为、失败路径和必要图示。性能对比记录同环境的基线、改动、配置、测量方法与波动，不能只截取最好的一次结果。
 
 最终设计报告从已验证的设计和过程记录整理，工程规范说明使用真实接口/注释/提交实例，AI 说明使用持续记录的交互与验证，视频使用可复现的实际场景。提交前再对照本届官方要求核查格式、发布方式和必要材料。
+
+## 2026-11-24 定位向量 IO
+
+[定位向量IO阶段](stages/2026-11-24-positioned-vector-io.md) / [设计](design/positioned-vector-io.md)：原LTP基线→通用实现→alias/故障前缀/最大空表自有反例→定向及相关回归。为设计报告保留快照/资源/限制证据，非平台分数。
+
+## 2026-11-24 LA FCC复审补正
+
+[LA FCC补正阶段](stages/2026-11-24-la64-fcc.md)与[设计](design/la64-fcc.md)：保留前序Stage3贡献和六轮真实证据，明确33槽未含FCC，记录本地失败→修复、验证边界与审批阻塞，作为架构复审材料。
+
+## 2026-11-24 LA64 原盘基线
+
+[LA 原盘阶段](stages/2026-11-24-la64-release-basic.md)记录初次真实原盘、绑定补正、两轮66项未运行和过滤交付验证。[设计](design/la64-release-basic.md)记录按架构配置及只读命名空间边界。
+
+## 2026-11-24 ELF 解释器分段读取
+
+[解释器分段读取阶段](stages/2026-11-24-elf-interpreter-reads.md)记录定向回归、同一原盘 66 个 ELF 实际进入用户态和两组各 30/32 的离线证据。[设计](design/elf-interpreter-reads.md)记录所有权和边界。
+
+## 2026-11-24 FAT32 挂载
+
+[FAT32 挂载阶段](stages/2026-11-24-vfat-mount.md)保存官方参数、原盘分区证据、只读实装和正反例。另有[设备和寿命设计](design/vfat-mount.md)。
+
+## 2026-11-24 LA64 LTP 核心三项
+
+[LA LTP 核心三项阶段](stages/2026-11-24-la64-ltp-core.md)记录同六个原 ELF 的逐项基线、夹具诊断、定向验收和复跑。[设计](design/la64-ltp-startup.md)记录窗口、安全边界与 clone ABI。
+
+## 2026-11-24 LA64 启动页预算
+
+[LA 启动页阶段](stages/2026-11-24-la64-startup-pages.md)保存逐段计算、边界、实际 fork 帧及堆峰值和六原 ELF 审计。[设计](design/la64-startup-pages.md)记录地址和资源边界。
+
+## 2026-11-24 LA 单次 ITIMER_REAL
+
+[LA ITIMER 阶段](stages/2026-11-24-la64-itimer.md)记录逐次审计、原 ELF 的超时用途、负例和服务器验收。[设计](design/la64-itimer.md)记录 owner、copy 语义、可用范围及缺失信号帧。
+
+## 2026-11-24 msync
+
+[msync 阶段](stages/2026-11-24-msync.md)记录原参数与真实 backing、边界、双架构回归和同批未知0。[设计](design/msync.md)
+
+## 2026-11-24 wait4 资源统计
+
+[wait4 小批阶段](stages/2026-11-24-wait4-rusage.md)记录原始 ELF 基线、实际回写、相关 `/proc` 边界与串行回归。[设计](design/wait4-rusage.md)
+
+## 2026-11-25 PID stat
+
+[PID stat 阶段](stages/2026-11-25-proc-pid-stat.md)保存原 LTP 需求、真实阻塞/僵尸、FD 生命周期、PID 复用和原样本回归。[设计](design/proc-pid-stat.md)
+
+## 2026-11-25 clock_nanosleep
+
+[时钟休眠阶段](stages/2026-11-25-clock-sleep.md)存证 glibc wait401 实参审计、旧未知调用、新定向探针和原样本复验。[设计](design/clock-sleep.md)
+
+[时钟采样环境](stages/2026-11-25-clock-probe-environment.md)记录原 01/02/04 的基线、CPU 视图、分辨率、采样预算和同原样本结果。[设计](design/clock-probe-environment.md)
+
+## 2026-11-25 默认终止信号
+
+[默认 SIGINT / SIGTERM 阶段](stages/2026-11-25-default-termination-signals.md)保存原始 01 的信号路径、真实终止/屏蔽/回收和剩余的捕获动作缺口。[设计](design/default-termination-signals.md)
+
+## 2026-11-25 捕获 SIGINT
+
+[捕获 SIGINT 阶段](stages/2026-11-25-caught-sigint.md)存证双架构帧 ABI、返回校验、余量拷贝和同原 LTP 样本复验。[设计](design/caught-sigint.md)
+
+[LA 原 nanosleep 小批](stages/2026-11-25-la-nanosleep.md)保存真实采样结果、SIGINT 中断误差、原输入和提交草案。
+
+## 2026-11-25 零描述符 ppoll
+
+[进程组原测例与 ppoll 阶段](stages/2026-11-25-empty-ppoll.md)记录原 SIGKILL 断言、此前 pause 的未支持调用、定向等待和实际复验。[设计](design/empty-ppoll.md)
+
+[管道 ppoll 阶段](stages/2026-11-25-pipe-ppoll.md)保存带 FD 基线、EOF 和端点寿命的定向证据、原管道时钟与进程组小批。[设计](design/pipe-ppoll.md)
+
+[原生 pselect6 阶段](stages/2026-11-25-pipe-pselect.md)保存真实 libc 分流、旧失败、FD 集合和同批复验。[设计](design/pipe-pselect.md)
+
+[LA 原 pselect 小批阶段](stages/2026-11-25-la-pselect.md)记录原 `pselect01`/`02`/`03`（`musl`/`glibc`）的只读 ELF/反汇编依据、基线 `run.4rhUkKtL`、`tests/user/proc-stat.c` 双架构边界探针及最终同一快照四轮串行证据（`run.CHYQo0p4`、`run.6AejzH6F`、`run.7rZfkbCF`、`run.N1KzvtVe`）与 Conventional Commits 草案。
+
+[LA 原 pipe-io 阶段](stages/2026-11-25-pipe-io.md)与[管道探测设计](design/pipe-io.md)记录 `pipe03`/`09`/`12` 原 ELF 依据、基线 `run.DZqqSQWO`、`F_GETPIPE_SZ`/`FIONREAD` 实现与 `proc-stat.c` 边界探针、`ltp-probe`/`platform-*` 临时目录回收修复，以及同一冻结快照五轮串行验证（`run.Ozt2fCJw`、`run.erztRlrP`、`run.gby6xQfo`、`run.aIdlSU8G`、`run.nNXSJUO8`）和 Conventional Commits 草案。
+
+[LA 原 pipe-sig 阶段](stages/2026-11-25-pipe-sig.md)与[futex 与捕获 SIGPIPE 设计](design/futex-sigpipe.md)记录 `pipe02`/`08`/`11`/`13` 反汇编与 Linux 实测规则、基线 `run.6io3hMlz` 与 3 次中间失败（`run.uu9TdWqF`/`run.poCu0w5s`/`run.GFe0ywPk`）、`futex(98)`/`CAUGHT_SIGNALS` 实现与 `proc-stat.c`/`abi-compat.c` 探针、同一冻结快照六轮串行验收（`run.EQd0dtX4`、`run.EqvDs9FP`、`run.RQS0M7uL`、`run.LzQzKVav`、`run.GKKTsmMo`、`run.CsmLnGms`）、`pipe13` 100 并发子进程堆上限实证及 Conventional Commits 草案。

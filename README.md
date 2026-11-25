@@ -1,6 +1,17 @@
 # Gensokyo
 
-2026-11-24当前提交检查点：真实times/单hart CPU记账已验收，原basic匹配checker两组29/32→30/32，剩mount/umount，非官网成绩。282 host、四Clippy、times/exec/job/ABI生命周期/FP、双构建通过；core六原LTP主体TPASS/exit0保持，random十项本轮未重跑。本次按授权整理为13个机制/依赖提交及1个权限收口（未推送），详见[提交盘点](docs/commit-plan.md)、[本轮证据](docs/stages/2026-11-24-times.md)、[交接](docs/handoff.md)。下方旧状态按历史run解释。
+2026-11-25 提交检查点：LA 原 futex-core 八项退出 0，26 TPASS。双架构共享匿名映射及相关进程、文件和启动机制已整理为 13 个本地功能提交。[提交与验证](docs/stages/2026-11-25-commit-series.md) · [最新交接](docs/handoff.md)
+
+2026-11-25，双架构 pselect6 复用管道就绪，支持 LP64 FD 集、EOF、超时和信号。LA 原 select02/03/04 六项退出 0，68 条 TPASS；原 poll/ppoll 六项通过。[阶段](docs/stages/2026-11-25-pipe-pselect.md)
+
+
+2026-11-24最新：真实只读 FAT32 挂载和卸载已通过服务器定向回归。LA 原盘缺少第二分区，离线 checker 两组各30/32。另建夹具保持原 ext4 字节并提供实际 FAT32 第二分区，使用原版 basic ELF，两组各32/32。[阶段](docs/stages/2026-11-24-vfat-mount.md)与[交接](docs/handoff.md)。
+
+
+2026-11-24接手增量（Gemini，未提交）：复审确认 Codex 前序标量及向量定位 IO 后，完成 `SYS_READV=65` 接入（`IovSnapshot` 栈内/有界堆快照、普通/虚拟节点共享游标推进、管道零堆分配阻塞等待与 `pipe.discard(copied)` 前缀保留），新增 `readv-probe` 并发阻塞/前缀/别名反例与 `pipe.rs` 单测；同快照通过 `readv-check`（`run.9bf82a9b`，283 宿主/4× Clippy/相关探针/双构建）、`ltp-readv`（`run.49e15cf1`，4 原 ELF 全部 `exited=0` 且共 30 `TPASS`）、`ltp-positioned-vector`（`run.a2862ecd`，8 ELF 42 `TPASS`）与 `core` `ltp-probe`（`run.79fbbc24`，6 ELF 全通过），`basic` 未重跑仍沿历史 `run.c5e9e64b` 两组各 `30/32`；同时完成 LA64 用户/PCI 主线优先级评估。HEAD 仍 `00cb4ef…`，index 空，未提交/推送；见[readv 阶段](docs/stages/2026-11-24-readv.md)与[实时交接](docs/handoff.md)。
+
+
+2026-11-24当前未提交阶段：定位向量preadv/pwritev已实现，新增8原始LTP ELF均主体TPASS/exit0（42条）、core6保持，282 host/四Clippy、新向量及旧标量/可写探针与双构建通过。此前标量pread/pwrite阶段保留；basic最新实跑仍沿前轮两组各30/32，mount/umount未补，本轮不重跑，不是官网成绩。HEAD仍00cb4ef…，index空，未提交/推送；[本轮证据](docs/stages/2026-11-24-positioned-vector-io.md)、[交接](docs/handoff.md)。下方旧状态按历史run解释。
 
 
 2026-11-23接手增量（Antigravity，未提交）：承接 Codex `job-control` 阶段后，先通过 `PageError::OutOfMemory`、`Heap::peak_used` 与 `ForkFailures` 遥测实证定位 `musl/getpid01` 的 `fork ENOMEM` 为主/解释器 ELF 缓冲滞留 `2 MiB` 堆引发的 `vm-metadata` 耗尽，随后将 `user_elf`/`disk_elf` 改为按值移交并提前释放主/解释器缓冲，新增 `elf-lifetime` 大型 ELF 并发 fork 反例。同态树通过 `abi-check`/`elf-chain`/`job-check`/`smoke` 全部门禁，首批六项原 LTP（`exit01`/`getpid01`/`getppid01` musl+glibc）全部 `exited=0` 且主体 `TPASS`（未替代官方裁定），原始 `basic` 盘离线 checker 判定保持两组各 `28/32` 无回退。见[ELF 生命周期阶段](docs/stages/2026-11-23-elf-lifetime.md)与[实时交接](docs/handoff.md)。

@@ -1,5 +1,11 @@
 # 分层构建、测试与修复循环
 
+2026-11-24 `readv` 入口：`readv-check` 为 `make check`（`fmt`/283 宿主/默认 RV+LA Clippy）、`contest` RV+LA Clippy `-D warnings` 与 `readv-probe`/`pipe-probe`/`positioned-vector-probe`/`fd-probe` 探针及 `make all`；`ltp-readv` 固定 `readv01`/`readv02`×两 libc，与 `ltp-positioned-vector`、`ltp-probe` (`core`) 串行回归且均不重跑全量 LTP 或无关全 `basic`。详见[readv 阶段](stages/2026-11-24-readv.md)。
+
+
+2026-11-24定位IO入口：positioned-probe只运行自有位置/offset/错误/append/fork反例并恢复双产物；positioned-check为282 host/四Clippy及positioned/writable/shared/FD/pipe相关阶段门。ltp-positioned固定pread01/02、pwrite01/02×两libc，从同一原盘提取未改ELF；先baseline再实现后重跑，再core与里程碑原盘，不跑完整LTP。[阶段记录](stages/2026-11-24-positioned-io.md)。
+
+
 2026-11-24 times入口：`times-probe`只构建/执行有界CPU/等待/exec反例并恢复双产物；`times-check`阶段门为282 host/默认与contest双架构Clippy、times/exec/job/ABI生命周期/FP；阶段收口再串行原盘+匹配checker与core六原LTP。本轮一次阶段门已过，无新代码修改后不重复无关检查；等待扫描和忙算阈值不是性能基准。
 
 
@@ -106,3 +112,77 @@ earlier kernel implementation and validation involved MiniMax.
 
 
 发布前参数回归：native任务smp-probe复用已核对公开资产，在同固定镜像下以QEMU_SMP=2/MEMORY=2G运行原盘。run.e80629b3两组各19通过，原有12失败/1fault不变；不计LTP或LA用户通过。日常默认smp1，参数回归只在环境/候选改变时使用，不每次全跑。
+
+## 2026-11-24 定位向量 IO
+
+定位向量机制使用positioned-vector-check（宿主/四Clippy→自有vector→旧positioned/writable→双构建）、ltp-positioned-vector（四原程序×两libc）和core小批串行；不因新增隔离分支每轮重复全basic/全LTP。若写共享偏移/pipe/ELF机制发生变化再扩对应门，参数与失败记录见[阶段](stages/2026-11-24-positioned-vector-io.md)。
+
+## 2026-11-24 LA FCC复审补正
+
+新la-fcc-probe/check固定任务待服务器验证（自动审批拒绝未启动）；当前本地补充走独立Rust汇编探针、原LA FP只读输入回归、291host及四Clippy。见[阶段](stages/2026-11-24-la64-fcc.md)。不要把本地QEMU9.2.1与服务器10.0.2混合汇总，限制解除后先la-fcc-check，再contest-boot/相关LA门，之后原LA basic基线。
+
+## 2026-11-24 LA64 原盘基线
+
+学校服务器可直接走 WSL `bash scripts/remote.sh`。`la-platform-probe [既有 run ID]` 校验原资产并记录失败、原串口与资源。[原盘阶段](stages/2026-11-24-la64-release-basic.md)给出复现。串行等待任务与取证完结后再改 runner。
+
+## 2026-11-24 ELF 解释器分段读取
+
+WSL `bash scripts/remote.sh interpreter-check` 是解释器变更的定向门，覆盖大文件尾、截断、回收、exec 事务及双架构静态启动。通过后串行 `bash scripts/remote.sh la-platform-probe run.RDUEbjw6` 对同盘复验。当前证据见[阶段](stages/2026-11-24-elf-interpreter-reads.md)。
+
+## 2026-11-24 FAT32 挂载
+
+WSL 固定任务 `vfat-mount-check` 跑 MBR 上的定向读/卸载和双架构启动回归。原盘用 `la-platform-probe`。使用 `la-platform-vfat` 时报告会标为 vfat-fixture，并核对第一分区仍与原 ext4 逐字节一致。两种结果分列。[阶段](stages/2026-11-24-vfat-mount.md)
+
+## 2026-11-24 LA64 LTP 核心三项
+
+LA LTP 使用 `bash scripts/remote.sh ltp-la-core run.RDUEbjw6`，固定 core 六原 ELF。`la-ltp-startup-check` 先做定向高地址/clone 验收，随后串行复跑。夹具元数据、库路径和程序终态分列。[阶段](stages/2026-11-24-la64-ltp-core.md)
+
+## 2026-11-24 LA64 启动页预算
+
+启动页边界纳入 WSL `la-ltp-startup-check`，LA 288页执行并 fork，289页及内核页冲突拒绝。通过后串行 `ltp-la-core run.RDUEbjw6`，用相同六个原始样本验证。[阶段](stages/2026-11-24-la64-startup-pages.md)
+
+## 2026-11-24 LA 单次 ITIMER_REAL
+
+LA 超时走 `ltp-la-core-audit` 可取原拒绝时的有界请求参数。验收使用 `la-itimer-check` 与同批 `ltp-la-core run.RDUEbjw6`，先验证真实短定时和独立 watchdog，串行只复测六原 ELF。[阶段](stages/2026-11-24-la64-itimer.md)
+
+## 2026-11-24 msync
+
+WSL `bash scripts/remote.sh msync-check` 验证双架构范围/共享/回收和原共享探针，之后串行同六个 LA ELF。[阶段](stages/2026-11-24-msync.md)
+
+## 2026-11-24 wait4 资源统计
+
+WSL `wait-rusage-check` 验证实际 CPU/RSS、后代回收、错误与 times/exec，之后串行 `ltp-la-wait4`、`ltp-la-core`。每批保留原程序、夹具指纹和实际失败。[阶段](stages/2026-11-24-wait4-rusage.md)
+
+## 2026-11-25 PID stat
+
+WSL `proc-stat-check` 验证实际 R/S/Z、回收旧 fd 与既有 wait/exec/ABI。后续严格串行同 `ltp-la-wait4` 和 `ltp-la-core`，保持原样本与失败的原始日志。[阶段](stages/2026-11-25-proc-pid-stat.md)
+
+## 2026-11-25 clock_nanosleep
+
+`proc-stat-check` 的同一个双架构探针增加相对/绝对截止、睡眠中同进程族继续调度、SIGKILL 和回收。使用 `ltp-la-wait4`、`ltp-la-core` 串行复验原 ELF，完整审计基线保留在独立快照。[阶段](stages/2026-11-25-clock-sleep.md)
+
+## 2026-11-25 原时钟休眠小批
+
+`ltp-la-clock-sleep run.RDUEbjw6` 跑原 01/02/04 两个 libc 版本。运行器用 profile 中的 15 s 单项预算写入 boot-plan，原 wait4/core 仍为 5 s。用 02 的实际分辨率、逐组结果和未支持调用核对退出状态，保留旧 TCONF、失败与超时。[阶段](stages/2026-11-25-clock-probe-environment.md)
+
+## 2026-11-25 默认终止信号
+
+沿用 `proc-stat-check` 双架构探针同时验证终止休眠、屏蔽/忽略及僵尸状态。随后串行复验固定时钟、wait4、core 三个原 LTP 小批，预算、样本和 boot-plan 沿用上一轮。[阶段](stages/2026-11-25-default-termination-signals.md)
+
+## 2026-11-25 捕获 SIGINT
+
+`proc-stat-check` 验证真实 ABI 帧、返回页防写、FP/掩码恢复、相对 EINTR/余量、绝对余量未改、坏地址和坏帧拒绝。再依次执行原时钟、wait4、core 小批，用旧输入和预算核对真实断言。[阶段](stages/2026-11-25-caught-sigint.md)
+
+`ltp-la-nanosleep run.RDUEbjw6` 跑原 01/02/04 两组 libc，每项 15 s，保留原默认采样参数和运行库，检查实际 TPASS、退出与余量误差。[阶段](stages/2026-11-25-la-nanosleep.md)
+
+## 2026-11-25 零描述符 ppoll
+
+`ltp-la-kill-group run.RDUEbjw6` 跑原 kill03/06/08，检查 syscall 73 是否仍未支持，同时保留组终止和 wait status 断言。双架构定向补真实睡眠、有/无截止、坏地址、临时 mask 和信号唤醒，使用此处的小批入口做定向与历史回归。[阶段](stages/2026-11-25-empty-ppoll.md)
+
+## 2026-11-25 管道 ppoll
+
+连续执行 `proc-stat-check`、`ltp-la-pipe-poll run.RDUEbjw6`、`ltp-la-kill-group run.RDUEbjw6`。原 poll02 的完整默认样本保留，15 s 预算覆盖 8.25 s 请求时长，原组终止维持 5 s。[阶段](stages/2026-11-25-pipe-ppoll.md)
+
+## 2026-11-25 原生 pselect6
+
+`ltp-la-pipe-select run.RDUEbjw6` 跑原 select02/03/04 两套 libc。该组 25 s 覆盖两个 8.25 s 原计时变体，同时保留其旧架构变体 TCONF。用 `proc-stat-check` 双架构查真实 FD 集合，再复跑原 15 s 的 poll/ppoll 小批。[阶段](stages/2026-11-25-pipe-pselect.md)

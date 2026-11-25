@@ -1,5 +1,21 @@
 # 参考来源
 
+2026-11-25 LA 原 `futex-core`（共享匿名 `MAP_SHARED | MAP_ANONYMOUS`）：对照固定容器/Linux UAPI `/usr/include/asm-generic/mman-common.h`（`MAP_SHARED = 0x01`、`MAP_PRIVATE = 0x02`、`MAP_FIXED = 0x10`、`MAP_ANONYMOUS = 0x20`、`MAP_SHARED_VALIDATE = 0x03` 与 `PROT_NONE/READ/WRITE/EXEC`）及 [mmap(2)](https://man7.org/linux/man-pages/man2/mmap.2.html) 规范（匿名共享页零初始化、忽略 `fd`、`fork` 跨进程可读可写共享及支持 `mprotect`/`msync` 对齐 `shmem_zero_setup`）；未复制 Linux GPL/shmem 或 LTP 源码，也未引入外部 crate，而是在项目自有的 `FramePool` / `OwnedFrames` / `UserAddressSpace` / `UserFrame` 架构上独立编写引用计数物理页实现。只读查验与运行资产继续沿用未修改的 `pre-20250615` 官方 LA 镜像 `run.RDUEbjw6`（`official-la.img.xz` `3cbeae1095d788cd8255e4929bcc6dace96dbe4999b6eaec003ae6fe2cdba42b`、`Restored vendor inputs: 0`）内的 `futex_wait01`/`futex_wait02`/`futex_wait_bitset01`/`futex_wake01`（`musl`/`glibc`）。
+
+2026-11-24 LA64 Stage 3：对照 *LoongArch Reference Manual, Volume 1*（`CSR_EUEN 0x2` `FPE=1` / `SXE` / `ASXE`、`FCSR0` bits `[20:16]`/`[9:8]`/`[4:0]`、`CSR_PRMD` `PIE`、`CSR_TCFG 0x41`、`CSR_TICLR 0x44`、`CSR_ECFG` `TI` 与 `csrwr rd, csr` 写回旧值覆盖源寄存器的 ISA 语义），以及固定离线容器内 `/usr/include/linux/stat.h` 与 `/usr/include/linux/fcntl.h`（`struct statx` 256 字节布局、`STATX_BASIC_STATS=0x7ff`、`STATX__RESERVED`、`AT_EMPTY_PATH`/`AT_SYMLINK_NOFOLLOW`/`AT_NO_AUTOMOUNT`/`AT_STATX_SYNC_TYPE`）；参考仓库既有 RISC-V 浮点现场/看门狗实现与只读参考组 [tests-artifacts/official-basic](file:///w:/home/kikun/Competition/core/Gensokyo/tests-artifacts/official-basic/basic/user/lib/arch/loongarch64/syscall_ids.h.in)（确认 LA64 UAPI 省略 `79`/`80` 而使用 `SYS_statx=291`，以及容器内 GCC `lp64d` 启动约定；`vendor/` 与原始竞赛盘 `Restored vendor inputs: 0` 全程未改动），未新增外部 crate 或复制第三方内核源码。
+
+2026-11-24 LA64 Stage 2：对照 *Devicetree Specification*（`pci-host-ecam-generic` 主桥 `reg`/`bus-range`/`ranges` 空间码与 `dma-coherent`）、*PCI Express Base Specification*（ECAM 偏移与 `Command=0` BAR 尺寸探测协议）、*Virtual I/O Device (VIRTIO) Version 1.2*（VirtIO-PCI 能力结构 `COMMON_CFG=1`、`NOTIFY_CFG=2`、`ISR_CFG=3`、`DEVICE_CFG=4` 及 `VIRTIO_F_VERSION_1` bit 32）与 *LoongArch Reference Manual, Volume 1*（`dbar 0` 设备序屏障及页表 `MAT=0` 强序非缓存设备属性），并结合固定离线容器内 QEMU v10.0.2 `loongarch64` `virt` 实机转储 `.dtb`（`1048576` B，`/pcie@20000000`）交互核对；继续直接复用仓库既有的只读未改动三方包 `vendor/virtio-drivers v0.7.5`（`PciRoot`、`PciTransport`、`VirtIOBlk` 抽象及既有 Apache/MIT 声明，`Restored vendor inputs: 0`，未增改 `vendor/`），未新增任何外部 crate 或复制第三方内核驱动实现。
+
+2026-11-24 LA64 Stage 1：对照 *LoongArch Reference Manual, Volume 1: Basic Architecture*（CSR `CRMD 0x0`/`PRMD 0x1`/`EUEN 0x2`/`ECFG 0x4`/`ESTAT 0x5`/`ERA 0x6`/`BADV 0x7`/`EENTRY 0xc`/`PGDL 0x19`/`PGDH 0x1a`/`PGD 0x1b`/`SAVE0 0x30`/`TLBRENTRY 0x88`/`TLBRBADV 0x89`/`TLBRSAVE 0x8b`/`TLBRELO0 0x8c`/`TLBRELO1 0x8d`/`TLBREHI 0x8e`、异常处理、CPUCFG 字 `0x4`/`0x5` 恒定计数器参数计算公式 `CCFREQ * CCMUL / CCDIV` 及 `rdtime.d`）、`/usr/include/asm-generic/unistd.h`（LP64 syscall 号与 `$a7`/`$a0..$a5` 寄存器约定）与既有 QEMU v10.0.2 PNX 实证（保留 `loongarch64/paging-noexec` XFAIL 边界）。全部代码均基于项目既有架构与接口独立编写，未复制 Linux/GPL 源码或引入新外部 crate。
+
+2026-11-24 `readv`：通过 `search_web` 核对 [readv(2) - Linux manual page](https://man7.org/linux/man-pages/man2/readv.2.html) 的 `IOV_MAX`、`ssize_t` 溢出、`EBADF`/`EINVAL`/`EFAULT`/`EISDIR`/`EAGAIN` 语义及零长度 `iovec` 不访问缓冲区约束；结合 Linux v6.12 `fs/read_write.c`（`do_readv` / `vfs_readv`）、`lib/iov_iter.c`（`import_iovec`）与 `fs/pipe.c`（`pipe_read`）设计机制与状态转移，独立在仓库现有 `FileRequest`、`pipe::Endpoint` 与 `UserAddressSpace` 上实现，未复制任何 GPL 代码或引入新依赖；同时检索参考 LTP `testcases/kernel/syscalls/readv/readv01.c` 与 `readv02.c` 用途以解释 `pre-20250615` 原镜像中未改动原 ELF 的串口实测输出。
+
+
+2026-11-24 positioned IO：网页工具连接失败后curl取得维护者[pread/pwrite(2)](https://man7.org/linux/man-pages/man2/pread.2.html)（忽略副本SHA256 3d9740210005988936aca69df7e8e233a91317def9f9d32e0135f32bec25d493），核对显式位置/f_pos不变与Linux O_APPEND区别。直接读[Linux v6.12 fs/read_write.c](https://github.com/torvalds/linux/blob/v6.12/fs/read_write.c)（81883d53d3c5fc03f6bc96c3dc9ca85418f792f3aee698e8452c1da56753dbfc）ksys_pread64/pwrite64与rw_verify_area，确认负offset在fd lookup前、stream能力在访问模式前、signed offset+count溢出EINVAL。只参考语义，独立复用本项目read_at/write_at及原write_file，没有复制GPL代码。
+
+读取LTP官方[20240524 pread](https://github.com/linux-test-project/ltp/tree/20240524/testcases/kernel/syscalls/pread)与[pwrite](https://github.com/linux-test-project/ltp/tree/20240524/testcases/kernel/syscalls/pwrite)01/02源码解释原ELF日志。四源忽略副本SHA：pread01 53b0edf876b0e4f05f5225b51fca5b90082c6f774ea6cd6ba88e00d2f065f091，pread02 fcd13461901dad93a1ef8dc440430baa178380704d984233d990b091e89ff28e，pwrite01 971bfb478c42f77405c32a932fbb693c9029cf3c68c7ee661031a2c0bb0c4f11，pwrite02 08b1a24989164b71ff3c942f3e540200dd04938d39e227846f5c1350fa4e28de。未重编/改写原测试，也不声明此tag足以逐字节重建发布ELF。
+
+
 2026-11-24 提交整理 13/13（用户已明确授权commit，未授权push）：功能代码取自历史dirty归档 run.062bb344 / SHA256 651707faa7dd0a00de6aca2fa97f4878080b080731534ea6c2209f05b2a272d4；提交不倒填历史日期。本次实际验证：make check (282 host tests, default RV/LA Clippy), contest RV/LA Clippy and make all；日志 logs/commit-split/validation/13.log。 AI范围：原功能实际贡献按原AI/来源/阶段文档保留；本次提取、审查、验证与提交说明由Codex完成。下文dirty/未授权/旧HEAD均是功能开发当时的历史记录，不描述本次发布状态。
 
 2026-11-24 times/CPU记账：网页工具连接失败后curl取得维护者[times(2)](https://man7.org/linux/man-pages/man2/times.2.html)，忽略副本logs/times-man7.html SHA256 59c25c75027313a30b187caa90c1e612a60c6340a8298371181db75b0ca32153；核对tms四字段、wait过的子/孙累计、USER_HZ、任意过去的返回原点、NULL与EFAULT。直接读已存[Linux v6.12 sys.c](https://github.com/torvalds/linux/blob/v6.12/kernel/sys.c)的do_sys_times/SYSCALL_DEFINE1(times)（源码SHA e43eb875410d607ccf91ca00d88433052b58fdae4e4ccdd12c53c458f1ce1d69），确认自身/子时间分别换算、可NULL、copy_to_user错误不阻止未来查询；不复制Linux实现。采样/账本独立使用本项目已有Frame/Task/Clock/事件机制，无新依赖。原basic源/checker来源沿固定pre-20250615，自己的times.c另列，不替代官方ELF。
@@ -194,3 +210,95 @@ LTP早期来源盘点：同一固定官方套件ref `8b58dd16d26d30f7c74d48d5832
 既有rsext4 0.1.0-pre.0/VCS4723849d…/包32c9e89b…仅放忽略的tests-artifacts/fs-candidate作宿主实验，原始包许可声明与缺文本记录见design/ext4-ro.md。Codex直接阅读mount/只读后端/错误输出后拒绝其未修订集成；它的overlay读取与缓存算法没有复制到本内核。后续自有只读格式解析须在代码注明实际格式资料来源，不能写作来源不明的自研完整ext4。
 
 ext4格式常量的可用本地定义：既有../ax-pci/vendor/lwext4_rust/c/lwext4/include/ext4_types.h（外层包0.2.0/VCS0422ace7c91ca6639beec21c67819db8a14a324b），例如EXT4_FINCOM_FILETYPE/EXTENTS/64BIT/FLEX_BG与DIRDATA。Codex实际读该头定义纠正特性语义；只参考格式接口，不复制C文件系统算法、不引入该GPL库。镜像没有完整e2fsprogs结构头时，工具差分只能证明实际变化的位，不能证明未测试位或全部布局。新解析代码具体引用随修正补齐。
+
+## 2026-11-24 定位向量 IO
+
+- ABI/错误顺序核对 [Linux v6.12 fs/read_write.c](https://github.com/torvalds/linux/blob/v6.12/fs/read_write.c)：pos_from_hilo、do_preadv/do_pwritev、vfs_readv/vfs_writev。ignored logs/linux-v6.12-read_write.c SHA256 81883d53d3c5fc03f6bc96c3dc9ca85418f792f3aee698e8452c1da56753dbfc。仅行为核对，未复制GPL实现，内核为Codex自主代码；Web检索连接失败，直接下载固定tag primary源码核对。
+- LTP行为参考固定 [20240524 preadv目录](https://github.com/linux-test-project/ltp/tree/20240524/testcases/kernel/syscalls/preadv) / [pwritev目录](https://github.com/linux-test-project/ltp/tree/20240524/testcases/kernel/syscalls/pwritev)，GPL-2.0-or-later，仅审阅而未移植到内核或替换被测二进制。ignored logs/ltp-preadv01.c SHA2393d05543ec0670bca476fcdc60140e3e91cce033f06b4ee31175b73edb9c5f、preadv02 b2a489c7cf6504f8870305d78b25a90ff579d064636621637044d6315f6f0a72、pwritev01 11f35c3f5f8d4c3ed4a3319961020808e54867bcff624929d6a97e0a5273437b、pwritev02 ecc1388f7659c8b5c97ec3572c333622111d4ab8b1ce4e177fc5863a4c1e058c。这些参考源码tag不冒充实际release二进制构建版本。
+- 实际被测ELF/运行库仍来自pre-20250615原盘，原release/source_ref/输入hash与probe库映射适配逐run记录；未重编LTP。自有positioned-vector.c从本项目positioned.c扩展，不是官方计分测试。详见[阶段](stages/2026-11-24-positioned-vector-io.md)。
+
+## 2026-11-24 LA FCC与官方LA原盘
+
+[Linux v6.12 arch/loongarch/kernel/fpu.S](https://github.com/torvalds/linux/blob/v6.12/arch/loongarch/kernel/fpu.S)的sc_save_fcc/sc_restore_fcc证明FCC独立于FCSR。Web工具连接失败，raw站429，改用公开GitHub contents API取得固定tag源码，忽略副本logs/linux-la-fpu.S SHA03ae1ea0d9cee65dbf329924ea67df3157ab6543856046b90266bec87900c69a。仅核对指令/状态行为，不复制GPL宏；本项目自有内部8bit布局不同于Linux信号ABI8byte，未改vendor或宣称信号帧兼容。
+
+[官方pre-20250615 release](https://github.com/oscomp/testsuits-for-oskernel/releases/tag/pre-20250615)的LA资产id264111425、293268140B、发布digest sha256:3cbeae1095d788cd8255e4929bcc6dace96dbe4999b6eaec003ae6fe2cdba42b；API原文保留logs/la-fcc-local/release-pre-20250615.json。原盘/ELF是外部测试资产而非项目原创，不入Git、不改写；文件取得与实际运行结果按[FCC阶段](stages/2026-11-24-la64-fcc.md)记录，不能仅凭release元数据宣称校验或原basic通过。
+
+## 2026-11-24 LA64 原盘基线
+
+LA 原 loader 取自[pre-20250615 发布盘](https://github.com/oscomp/testsuits-for-oskernel/releases/tag/pre-20250615)的 /glibc/lib，原字节和 readelf 摘要保存在忽略日志，未引入第三方内核源码。配套 checker 固定4b40ee92e8b594fb20e3957ebc2f79ad43aca538，核对内容无差异后离线执行。hash及镜像细目见[阶段](stages/2026-11-24-la64-release-basic.md)。
+
+## 2026-11-24 ELF 解释器分段读取
+
+解释器分段读取沿用本仓库 ELF64 验证、地址空间及 ext4 VFS 代码，无新第三方代码。真实输入和 checker 仍固定为 pre-20250615 发布及 4b40ee92…，未修改 ELF 或库。输入 SHA 和实测见[阶段](stages/2026-11-24-elf-interpreter-reads.md)。
+
+## 2026-11-24 FAT32 挂载
+
+MBR 字段按 [UEFI 2.10 §5.2.1](https://uefi.org/specs/UEFI/2.10/05_GUID_Partition_Table_Format.html#legacy-master-boot-record-mbr) 核对，原文 SHA256 `07cc611df2c9805e5f4d47a0004a831f1d8d52087d9375df81db2212f4d3d86c`。BPB、FAT32 簇分类和目录字段依据上游测例 fat32-info.md 引用的 [Microsoft FAT32 Specification](https://download.microsoft.com/download/1/6/1/161ba512-40e2-4cc9-843a-923143f3456c/fatgen103.doc)，下载文档 SHA256 `b17d66c796d9cd3070adf4ccbc00add5a8b6b6f5491fe8ea949df778fce60172`。未移植第三方实现。测例来源仍为 pre-20250615 盘及配套固定源，附加 FAT32 为独立自有夹具。[阶段](stages/2026-11-24-vfat-mount.md)
+
+## 2026-11-24 LA64 LTP 核心三项
+
+LA clone 槽核对 [Linux v6.12 fork.c](https://github.com/torvalds/linux/blob/v6.12/kernel/fork.c)、[LA Kconfig](https://github.com/torvalds/linux/blob/v6.12/arch/loongarch/Kconfig) 与 [RV Kconfig](https://github.com/torvalds/linux/blob/v6.12/arch/riscv/Kconfig)。后者选择 CLONE_BACKWARDS。下载的 Kconfig SHA256 分别 `2161025a6082955a7104280c5af90bcbefe3ca29a5879606a6a99cce8f3a3968`及 `f344838853cd008f9252d72a82b19a8e655d73d57431ae60fba71958f6e3c377`。仅核对 ABI，未移植源码。动态路径依据原发布 loader 字节，六 ELF 和实际库摘要在[阶段](stages/2026-11-24-la64-ltp-core.md)。
+
+## 2026-11-24 LA64 启动页预算
+
+只读提取 pre-20250615 LA 原 `/musl/lib/libc.so`，SHA256 `816cff1d1abbef3f1423bbce01a56f00c97b6ff8e20d49966c9d4b6d27e5e7be`，核对 `readelf` PT_LOAD 和发布夹具清单。未复制第三方实现。新测试只调整自有 ELF 的 BSS 段长度。[阶段](stages/2026-11-24-la64-startup-pages.md)
+
+## 2026-11-24 LA 单次 ITIMER_REAL
+
+用户态 timeout 路径参照 [LTP 20240524 tst_test.c](https://github.com/linux-test-project/ltp/blob/20240524/lib/tst_test.c)，SHA256 `455594f80df39dabf2c9d59b113ea6c25be0e0c2968d3b1b0e0442a9a98f2270`。ABI 原 [Linux v6.12 itimer.c](https://github.com/torvalds/linux/blob/v6.12/kernel/time/itimer.c) SHA `01bde7f9ac2916b6cb93b4c75de76295d648203737e378125da7c95c37afb1ac` 与 [asm-generic syscall](https://github.com/torvalds/linux/blob/v6.12/include/uapi/asm-generic/unistd.h) SHA `aec51e459e2b113bcf8e16c99be09d5384fe3f4fa4a16100dfe0e71dbc0e172a`。仅作行为核对，不移植源码。[阶段](stages/2026-11-24-la64-itimer.md)
+
+## 2026-11-24 msync
+
+[Linux v6.12 mm/msync.c](https://github.com/torvalds/linux/blob/v6.12/mm/msync.c) SHA256 `f9130e4357f1a7d05f342c2cda3b61efbb1c85367558a62189a4299b6a523c62` 用于 flags、区间、锁页及文件同步行为核对。结合 [LTP 20240524 cleanup_ipc](https://github.com/linux-test-project/ltp/blob/20240524/lib/tst_test.c) 与实际原 ELF 审计确认用途。独立实现，未复制源码。
+
+## 2026-11-24 wait4 资源统计
+
+[LTP 20240524 wait4](https://github.com/linux-test-project/ltp/tree/20240524/testcases/kernel/syscalls/wait4) 401/402/403 参照 SHA256 分别 `ae64933fbb1f551679d97eb75bdbd83776bc936054a5211901a6db4eebe27ca`、`61139b04b0a4d7778065f5383d7f60ad158628eb341effe80284169d1596749f`、`b98593090fba234d44037b1934098df9a4a2d2030b390bc74ea9926df7e5a4e2`。核对 [Linux v6.12 resource.h](https://github.com/torvalds/linux/blob/v6.12/include/uapi/linux/resource.h) SHA `42f158b8dbdb7ad125a7d8c294e58a7f1a0a14107522fbaa2bb7fd92f1ba1922`、[exit.c](https://github.com/torvalds/linux/blob/v6.12/kernel/exit.c) SHA `7c28bfc644117470b9cbe6d46c84580de98225755bbb227e61d638ea7104025d` 与 [sys.c](https://github.com/torvalds/linux/blob/v6.12/kernel/sys.c) SHA `e43eb875410d607ccf91ca00d88433052b58fdae4e4ccdd12c53c458f1ce1d69`。仅行为和 ABI 参照，未复制代码；实际来源和证据见[阶段](stages/2026-11-24-wait4-rusage.md)。
+
+## 2026-11-25 PID stat
+
+[Linux v6.12 fs/proc/array.c](https://github.com/torvalds/linux/blob/v6.12/fs/proc/array.c) 和 [LTP 20240524 tst_process_state.c](https://github.com/linux-test-project/ltp/blob/20240524/lib/tst_process_state.c) 用于 stat 字段顺序和扫描约定，参照内容 SHA 及实际原 wait401 指纹见[阶段](stages/2026-11-25-proc-pid-stat.md)。独立实现，未复制 GPL 代码。
+
+## 2026-11-25 clock_nanosleep
+
+参考 [Linux v6.12 posix-timers.c](https://github.com/torvalds/linux/blob/v6.12/kernel/time/posix-timers.c)（SHA256 `0fa1d351877b13d5df44d293f4418b567db37aac95822ae88c0573e2565b92a0`）及 [hrtimer.c](https://github.com/torvalds/linux/blob/v6.12/kernel/time/hrtimer.c)（`ea0dadccd9a97c82a03b498cd7595a5f87715fb0e90d92b7aaf2507a0c12f2dd`）的时钟 ID、flags、复制和相对/绝对模式。原 LTP `usleep` 参照上条同版源码，实际参数来自原 ELF 串口审计。独立实现，未引用第三方代码。[阶段](stages/2026-11-25-clock-sleep.md)
+
+## 2026-11-25 原时钟休眠小批
+
+对照 [LTP 20240524 clock_nanosleep](https://github.com/linux-test-project/ltp/tree/20240524/testcases/kernel/syscalls/clock_nanosleep)、[tst_virt.c](https://github.com/linux-test-project/ltp/blob/20240524/lib/tst_virt.c) 与 [tst_timer_test.c](https://github.com/linux-test-project/ltp/blob/20240524/lib/tst_timer_test.c) 核对样本分工、CPU 视图与采样预算。后两个 SHA256 分别为 `8458f2e65ef934a677dc5c26caba39638a75365634e5b69e94c622904b36426a` 和 `b3e96ebe1f93ed2a5ea230cfcede392308c113278308b609c652f6920248f41a`。Linux v6.12 `posix-timers.c` 用于核对 114 号查询的空指针和错误约定。独立实现，使用原发布 ELF 与原始运行库。[阶段](stages/2026-11-25-clock-probe-environment.md)
+
+## 2026-11-25 默认终止信号
+
+[Linux v6.12 signal.c](https://github.com/torvalds/linux/blob/v6.12/kernel/signal.c) SHA256 `e93c014e2354c8806dfe3504c4f274cab250df0251745e1fd9af9c60616e9326` 用于核对屏蔽期间的忽略信号和进程组发送汇总规则。[LTP 20240524 tst_sig_proc.c](https://github.com/linux-test-project/ltp/blob/20240524/lib/tst_sig_proc.c) SHA256 `313198e98aafcb98745a6d1bad24720d0fe777f37f1d5b0e964d320530b86973` 用于确认子进程发送失败会退出的路径。RV64 和 LA64 共用独立实现，未移植源码。[阶段](stages/2026-11-25-default-termination-signals.md)
+
+## 2026-11-25 信号帧和 sigreturn
+
+对照 Linux v6.12 [RV64 signal.c](https://github.com/torvalds/linux/blob/v6.12/arch/riscv/kernel/signal.c)（SHA256 `6f6601a6de02076878d7d1e8a3b08e99bc97dc3df0e5b92caea0a4634fb5672c`）和 [LA64 signal.c](https://github.com/torvalds/linux/blob/v6.12/arch/loongarch/kernel/signal.c)（`56d4512771330e2e8d76011c7e62169f77b960bde3b3c7dc1e5a1f9a2d640b4d`），以及 [RV UAPI ptrace](https://github.com/torvalds/linux/blob/v6.12/arch/riscv/include/uapi/asm/ptrace.h) 与 [LA UAPI sigcontext](https://github.com/torvalds/linux/blob/v6.12/arch/loongarch/include/uapi/asm/sigcontext.h)。相关 UAPI 用于验证实际布局，休眠 errno 与 rem 按本页此前记录的 posix-timers/hrtimer 行为确认。本项目独立编解码并保留各自的原始 trap 返回策略。
+
+复现旧 musl 超时时核对 [musl v1.2.5 clock_nanosleep.c](https://git.musl-libc.org/cgit/musl/tree/src/time/clock_nanosleep.c?h=v1.2.5) 和 [usleep.c](https://git.musl-libc.org/cgit/musl/tree/src/unistd/usleep.c?h=v1.2.5) 的分流逻辑，使用镜像中原 release ELF 判定修复结果。[阶段](stages/2026-11-25-caught-sigint.md)
+
+[原 nanosleep 小批](stages/2026-11-25-la-nanosleep.md)记录 LTP 20240524 三份参考源码的哈希及实跑镜像来源。使用原发布 ELF 与库，未移植 LTP 源码。
+
+## 2026-11-25 零描述符 ppoll
+
+核对 [LTP 20240524 kill](https://github.com/linux-test-project/ltp/tree/20240524/testcases/kernel/syscalls/kill) 的 03、06、08 子进程逻辑。[musl v1.2.5 pause.c](https://git.musl-libc.org/cgit/musl/tree/src/unistd/pause.c?h=v1.2.5)（SHA256 `ec1c62598b74d44d81c64ea475e031b7cb307cacc8f5a70ff7baef8474ee0fd6`）和 [glibc 2.39 pause.c](https://sourceware.org/git/?p=glibc.git;a=blob;f=sysdeps/unix/sysv/linux/pause.c;hb=glibc-2.39)（`0fd943a062ab90e69583e12570277f21f5b873c67ee05114f9811acfc503d1df`）均展示 asm-generic 的 ppoll 回退。[Linux v6.12 fs/select.c](https://github.com/torvalds/linux/blob/v6.12/fs/select.c)（`72c1bc009a59831c31af544cbc5f1aef0dde6e0b647522349bb08f7e1936de9c`）用于核对 mask、时间和 raw copyback 顺序。参考行为，内核代码独立实现。[阶段](stages/2026-11-25-empty-ppoll.md)
+
+## 2026-11-25 管道 ppoll
+
+[Linux v6.12 pipe.c](https://github.com/torvalds/linux/blob/v6.12/fs/pipe.c) SHA256 `a9c48d85993a1a5bc1c293f0dd8ea94e1f7cabe029d17e04a06faa60ade4ccf7` 用于确认读端 IN/HUP 与写端 OUT/ERR。对照 [vfs_poll 默认掩码](https://github.com/torvalds/linux/blob/v6.12/include/linux/poll.h) 和本页此前 select.c 的返回顺序。另查 [LTP 20240524 poll](https://github.com/linux-test-project/ltp/tree/20240524/testcases/kernel/syscalls/poll) 的 01/02（参考文件 SHA256 `7e298199a3c435e8fe7a2cbdaa4ed9bb9e6f78946919ac6e619e71621f812f81`、`12a958fbd5ee9120d05e1b935cc5941063ab036955810ab73ed7f97ccffb2345`）与 [ppoll01](https://github.com/linux-test-project/ltp/blob/20240524/testcases/kernel/syscalls/ppoll/ppoll01.c)（`5f01623f2e82265938b10543b6c6df777019e53b8ea83b52c75602e492ae6bfb`）。独立实现，实际运行原发布 ELF。[阶段](stages/2026-11-25-pipe-ppoll.md)
+
+## 2026-11-25 原生 pselect6
+
+[Linux v6.12 fs/select.c](https://github.com/torvalds/linux/blob/v6.12/fs/select.c)（同此前 hash）与 [asm-generic syscall 表](https://github.com/torvalds/linux/blob/v6.12/include/uapi/asm-generic/unistd.h) 核对原生 72、集合计数、HUP、EOF 和第六参数。对照 [LTP select_var.h](https://github.com/linux-test-project/ltp/blob/20240524/testcases/kernel/syscalls/select/select_var.h)（SHA256 `4cc5e9f195d4d4c497717f8ff78bf282d01191aa567f8875e267e26d88bd7a4c`）解释原 [select02/03/04](https://github.com/linux-test-project/ltp/tree/20240524/testcases/kernel/syscalls/select) 的变体。参考 [musl v1.2.5 select.c](https://git.musl-libc.org/cgit/musl/tree/src/select/select.c?h=v1.2.5)（`a52f8e60ae644a7cb5fc77ec6d5e339dcf27b41d1a46196dc7eaf10d6058105c`）和 [glibc 2.39 select.c](https://sourceware.org/git/?p=glibc.git;a=blob;f=sysdeps/unix/sysv/linux/select.c;hb=glibc-2.39)（`001cdd27975a88a858b4155e6adb3e33d1011a25240610fd12d99146b125a4fc`）的分流。以上用于核对行为，实际编号以原 ELF 串口审计为准，未复制实现。[阶段](stages/2026-11-25-pipe-pselect.md)
+
+## 2026-11-25 LA 原 pselect 小批
+
+只读提取 `pre-20250615` 官方 LA 盘（`3cbeae1095d788cd8255e4929bcc6dace96dbe4999b6eaec003ae6fe2cdba42b`）中 `/glibc/ltp/testcases/bin/pselect01..03`（及 `musl`/各 `_64` 变体，内含调试路径 `/code/ltp-full-20240524/testcases/kernel/syscalls/pselect/pselect0{1,2,3}.c`），通过 `readelf`/`llvm-objdump` 离线核对 `.rodata`、`.data.rel.ro` `test`/`tcases` 表及入口指令流，并检索公开 [LTP pselect 目录](https://github.com/linux-test-project/ltp/tree/20240524/testcases/kernel/syscalls/pselect) 用途；未修改任何官方 ELF/库/盘资产（`Restored vendor inputs: 0`），未新增第三方内核代码或外部 crate。[阶段](stages/2026-11-25-la-pselect.md)
+
+## 2026-11-25 LA 原 pipe-io 小批（`F_GETPIPE_SZ` / `FIONREAD`）
+
+对照本地容器/WSL Linux UAPI 头文件 `/usr/include/linux/fcntl.h`（`F_SETPIPE_SZ = (F_LINUX_SPECIFIC_BASE + 7)`、`F_GETPIPE_SZ = (F_LINUX_SPECIFIC_BASE + 8)` 即 `1032`）与 `/usr/include/asm-generic/ioctls.h`（`FIONREAD = 0x541B`），并核对 Linux `pipe_fcntl` 非管道 `-EBADF` 及 `pipe_ioctl` 对管道读写两端 `FIONREAD` 语义；只读查验 `pre-20250615` 原 LA 盘中 `/musl/ltp/testcases/bin/pipe{03,09,12}` 与 `/glibc/ltp/testcases/bin/pipe{03,09,12}` 的反汇编以确认 `pipe12` 的 `F_GETPIPE_SZ` 与写端 `FIONREAD` 调用，未改动原资产（`Restored vendor inputs: 0`）或复制 GPL 源码。[阶段](stages/2026-11-25-pipe-io.md)
+
+## 2026-11-25 LA 原 pipe-sig 小批（`futex` 与捕获 `SIGPIPE`）
+
+对照 Linux `<linux/futex.h>` 与 WSL 本地 Linux 实测行为核对 `FUTEX_WAIT`/`WAKE`/`WAIT_BITSET`/`WAKE_BITSET`、`FUTEX_PRIVATE_FLAG`、`FUTEX_CLOCK_REALTIME`（仅允许 `WAIT_BITSET`、否则 `-ENOSYS`）、零 bitset `-EINVAL`、负 `WAKE` 数量归零、`timeout` 先于 `*uaddr != val` 校验以及 `SA_RESTART` 下 `FUTEX_WAIT` 被捕获信号固定打断返回 `-EINTR`；依据 POSIX 与 Linux `signal(7)` / `sigaction(2)` 核对断管 `-EPIPE` 与 `SIGPIPE` 句柄/`SIG_IGN`/`SIG_DFL`/掩码推迟语义。只读反汇编 `pre-20250615` 原 LA 盘（`3cbeae1095d788cd8255e4929bcc6dace96dbe4999b6eaec003ae6fe2cdba42b`）中 `/musl` 与 `/glibc` `pipe02`/`08`/`11`/`13` 确认 `tst_checkpoint_*` `MAP_SHARED` `futex(98)` 调用模式；未改动原资产（`Restored vendor inputs: 0`）或复制 GPL 源码。[阶段](stages/2026-11-25-pipe-sig.md)

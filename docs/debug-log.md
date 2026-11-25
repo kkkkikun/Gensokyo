@@ -1,5 +1,19 @@
 # 验证与调试记录
 
+2026-11-25 LA 原 `futex-core`（共享匿名 `MAP_SHARED | MAP_ANONYMOUS`）：对官方 `pre-20250615` LA 盘反汇编 `futex_*` 二进制并固定 `"futex-core": ["futex_wait01", "futex_wait02", "futex_wait_bitset01", "futex_wake01"]`（排除依赖 `pthread_create` 的 `futex_wait03`/`futex_wake02` 与并发 `55` 子进程提前触达 `2 MiB` 固定堆上限的 `futex_wake03`）。原 ELF 基线 `run.mTLs7jTV`（归档 `b015dff1...`，`24 TPASS / 0 TFAIL / 2 TBROK / 0 TCONF`）证实 `futex_wait01`/`futex_wait_bitset01`/`futex_wake01` 两套 libc 已全过，唯 `musl`/`glibc` `futex_wait02` 均在 `mmap(..., PROT_READ|PROT_WRITE, 33 /* MAP_SHARED|MAP_ANONYMOUS */, -1, 0)` 返回 `-95 EOPNOTSUPP`；同时检查发现 [vm.c](file:///w:/home/kikun/Competition/core/Gensokyo/tests/user/vm.c#L25) 仍断言 `0x21 == -95`。在 [mm/user.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/mm/user.rs)、[mm/user_vm.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/mm/user_vm.rs) 与 [file.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/file.rs) 实现基于 `FramePool` + `Rc<OwnedFrames>` 的共享匿名页后，保留 `run.dsihui2j`（`fmt` `user_vm.rs:620` 折行）与 `run.neTiXJPD`（`user_vm.rs:511` 冗余 `FramePool` 导入）两次中间失败快照；最终同一冻结源码归档 **`6b51e92aaf60d2e666518396c14082aaba993da27f59ffd87ae3b315c2ce6df5`**（`Restored vendor inputs: 0`）串行通过全部八轮： **`run.zyMULZlj`**（`proc-stat-check`：`cargo fmt --check`、`304` 宿主单测含 2 项 `shared_anonymous_*`、4 组 Clippy `-D warnings`、RV64/LA64 `proc_stat_probe` `SHARED ANON ... OK` `children=29 reaped=30`、`wait-rusage`/`exec`/`abi` 与双构建）、**`run.Igl2uQgF`**（`vm-probe`：更新后 [vm.c](file:///w:/home/kikun/Competition/core/Gensokyo/tests/user/vm.c) 通过，`0x23 == -95` + `0x21` 往返，`children=8 reaped=9`）、**`run.EAjVZvdU`**（`ltp-la-futex-core`：`futex_wait01`/`02`/`futex_wait_bitset01`/`futex_wake01` ×2 共 `8` 项全 `exited=0`，`26 TPASS`、`0 TFAIL`/`TBROK`/`TCONF`、`unsupported = 0`、帧堆守恒）、以及 **`run.9dXBLxEx`**（`ltp-la-pipe-sig` `150 TPASS / 2 TBROK`）、**`run.yMNith6M`**（`ltp-la-pipe-io` `18 TPASS`）、**`run.cRwQYVY4`**（`ltp-la-pipe-poll` `58 TPASS`）、**`run.lhe0AzdC`**（`ltp-la-pipe-select` `68 TPASS / 60 TCONF`）与 **`run.ud9L1H5s`**（`ltp-la-pipe-pselect` `22 TPASS`）。默认 `kernel-rv`（`afef86de...`）与 `kernel-la`（`90cbd52c...`）跨全部八轮逐字节一致，远端 `round_runtime_left=0`、`total_runtime_left=0`（服务器 `560G used / 432G avail / 57%`）。详见[`futex-core` 阶段记录](stages/2026-11-25-futex-core.md)。
+
+2026-11-24 LA64 Stage 3（Gemini）：按[LA64 Stage 3 设计](design/la64-stage3.md)打通 LA64 标量 FP、核心定时器看门狗、`disk-elf`/`disk-suite`/`contest` 及 `SYS_statx` (`291`) 并留存全部 3 次中间失败快照于 `logs/remote/`：(1) `run.9e8d3447`（`Status: 1`）：LA64 FP 五项探针实跑均已完成且看门狗成功抢占 `02_fp_dirty_loop`，但串口中 `watchdog interrupt` 与 `watchdog disarmed` 在 `{:?}`/`{after}` 及 `\n` 前截断；反汇编 `kernel-la`（`Budget::drop` `802241cc..80224248`）定性为 `watchdog.rs` 对 **`csrwr {val}, 0x44`** 误用 `in(reg)` 违背了 LoongArch `csrwr` 将旧 CSR 写回 GPR 的语义（硬件写回 `$a1=0` 覆写了 `args.len() = 1`），随即将全部 `csrwr` 改为 `inout(reg) x => _` 并核查全内核其余 `csrwr` 均已符合；(2) `run.be9f2f5c`（`Status: 1`）：`make check`、`la-fp-probe`、`fp-probe` 与 LA64 `user-probe`/`trap-nested` 全过，`la64_initrd.elf` 报 `statx-root`，证实无磁盘 initrd 模式下 `filesystem == None` 导致 `statx("/")` 返回合理 `-ENODEV (-19)`，遂改以 `stdout`/管道 `AT_EMPTY_PATH` 与 `-ENODEV`/全套负例自检，磁盘文件 `statx` 由 `la-disk-suite` 的 `fstat` 覆盖；(3) `run.b10a8901`（`Status: 1`）：`la-disk-suite` 12 个测试（含 `code=0/ti` 抢占与全部 7 项 OSComp 自编译测试）已正确停机，`check-disk-suite.py` 漏算新增 `text.txt`（期望 `entries=17` 而实际 `entries=18`），对齐公式后本地/远端全过。最终同一稳定源码串行完成 **`run.354d7b4b`**（`la-fp-check`：`make check` 291 测试＋双 Clippy＋LA64/RV64 FP 探针＋`la-user-probe` 含 `statx`）、**`run.0b5819eb`**（`la-disk-suite`：LA64 7 项未改 upstream checker 通过＋`zero-sp`/`spinning`/`long-sleep` 抢占＋12 项帧/堆守恒＋无盘/坏盘）、**`run.cec5e798`**（`contest-boot`：RV64 两组×6＋LA64 `QEMU_CONTEST_DEVICES=1, readonly=0` `musl`/`glibc` 两组×7 与 `empty`/`no-disk`）、**`run.7936a8b8`**（RV64 `disk-suite` 回归）、**`run.a12878d7`**（`smoke`：`46 passed, 2 XFAIL`＋RV user/nested）与 **`run.ebae7e67`**（`la-pci-check`：292 `virtio-blk` 测试、14× Clippy、LA64/RV64 PCI/Block/Ext4 回归），恢复 `kernel-rv`（`d46d37f3...`）与 `kernel-la`（`9d564dff...`）跨六轮逐字节一致。详表见[LA64 Stage 3 阶段记录](stages/2026-11-24-la64-stage3.md)。
+
+2026-11-24 LA64 Stage 2（Gemini）：按[LA64 PCIe/VirtIO-PCI 设计](design/la64-pci.md)推进 LoongArch64 磁盘前置链路并留存全部 4 次中间失败快照于 `logs/remote/`：(1) `run.298e065a`（`Status: 2`）：`cargo fmt --all --check` 报 `mm/dma.rs`、`mm/paging.rs`、`arch/loongarch64/{block,mod,virtio}.rs`、`virtio_probe.rs` 格式差异，按 `rustfmt` 对齐；(2) `run.eef16052`（`Status: 101`）：`289`/`290` 宿主单测已过，`loongarch64 --features contest` Clippy 报 `arch/loongarch64/virtio.rs:271` `manual_range_contains` 与 `virtio_probe.rs:133` `uninlined_format_args`，修正语法；(3) `run.dcccbfbe`（`Status: 1`）：LA64 双盘负例 `block-multi-disk` 内核已按预期 panic `"the block probe failed: more than one slot of the platform holds a block device"`，而 `check-la-pci-probe.py` 最初只匹配枚举变体名 `"MoreThanOneBlock"`，更新检查脚本对齐实际输出；(4) `run.cfc7d5ec`（`Status: 1`）：LA64 `ext4-probe` 已读完 `505` 个根目录项（`56` 次请求），但 `la-pci-probe.sh` 生成 `ext4-root.meta` 漏写 `path:` 导致 `check-ext4-probe.py` 拒绝，补齐元数据行。同轮还证实容器内无 `dtc`（已保留原始 `.dtb` 并做字符串检索验证），以及现代 VirtIO-PCI 单队列占用 `2` 页与 `2` 条 `GensokyoHal` 分配记录（`block-budget` 接纳 `11` 个单页 lease 后拒绝第 12 个请求，不同于 RV64 Legacy MMIO 的 `1` 条记录/`12` lease）。最终同一源码跨 `run.5293d9ef`（`la-pci-check`）、`run.34a9a399`（`la-user-check`，与 `run.5293d9ef` 短暂并发但独立归档、`Status: 0`）、`run.7dad13db`（`smoke`：`46 passed, 2 known failures` + RV 探针）与 `run.bd4edba0`（`contest-boot`：`CONTEST BOOT OK`，LA64 无盘实测枚举网卡并打印 `LoongArch PCI/disk path is not implemented`）全过且默认恢复 `kernel-rv`/`kernel-la` 逐字节一致。详表见[LA64 Stage 2 阶段记录](stages/2026-11-24-la64-pci.md)。
+
+2026-11-24 LA64 Stage 1（Gemini）：按[LA64 设计](design/la64-user.md)推进 LoongArch64 用户态主线并留存全部中间失败快照于 `logs/remote/`：(1) `run.53d22b84`/`run.532dd2c6`/`run.cbf248d8`/`run.1b5343bb`/`run.b3244327` 依次暴露 `rustfmt`、RV `time.rs` 重复 `frequency`、`user_probe.rs` `unused_mut`、`RefillScratch`/`bindings` `dead_code` 并逐一修正；(2) `run.96fb5fba` 通过 `make check`（286 测试）与 6× Clippy `-D warnings` 后，揭示两项实际问题——LoongArch LLVM ASM 不接受 `user.S` `.size sym, . - sym`（`Size expression must be absolute`），以及此前通过 PowerShell 调 `wsl -- sed -i 's/\r$//'` 导致反斜杠被剥除从而误删 13 个文件行尾 `'r'` 字符，经全量复核修复；(3) `run.cf29d853` 首轮通过 LA64 release/debug `user-probe`（36/36＋2）与 `trap-nested`，但 `la64_initrd.elf` 被 `SegmentOutsideUserWindow` 拒绝，定位为 LoongArch GNU `ld` 默认 `MAXPAGESIZE=0x4000` 使 `. = 0x1000` 把 `vaddr=0` 折入 `PT_LOAD`，已改 `user-la64.ld` 为 `. = 0x4000;` 并传 `-Wl,-z,max-page-size=4096,-z,common-page-size=4096`；(4) `run.c0135445` 实际跑通 `la64_initrd.elf`（`LA64_WRITEV_OK`、`LA64_INITRD_OK`、`Exited(0)`、`unsupported=0`、`frames=1047393->1047393`、`after-family-free=2097152`），修复 `check-la-elf.py:49` 误将 `prepare_image` 后采样的 `before-family-free=2074368` 等同 `after-family-free` 的断言。最终同一代码在 `run.f4786b28`（`la-user-check`）、`run.b526782f`（`smoke`：`46 passed, 2 known failures`＋RV user/nested）与 `run.e5e87b74`（`contest-boot`）全数通过且恢复默认 `kernel-rv`/`kernel-la` SHA 一致。详表见[LA64 Stage 1 阶段记录](stages/2026-11-24-la64-user.md)。
+
+2026-11-24 `readv` 阶段（Gemini）：先复审 Codex 标量/向量定位 IO 源码与 `handoff` 清单并核实哈希一致，再跑未改内核基线 `run.a59a33fe`（4 原 `readv01`/`readv02` ELF 均因 `ENOSYS(38)` 报 5 条 `TFAIL`，共 20 失败、`unsupported=["8", "103", "227"]`）。在 `syscall.rs`/`file.rs`/`pipe.rs` 实现 `SYS_READV=65`、`IovSnapshot`（`FAST_IOV=8`）、管道零堆分配阻塞与 `discard(copied)` 前缀后，留存三轮中间失败快照（`run.46a4c39f` `fmt` Status 2、`run.35203371` Clippy `manual_range_patterns` Status 101、`run.747f3038` 用户探针已过而旧 checker 误判逐程序堆相等 Status 1），最终 `run.9bf82a9b` 通过 `readv-check`（283 host、4× Clippy、`readv-probe.eo0dRVLT`、`pipe-probe`、`positioned-vector-probe`、`fd-probe`、`make all`）；随后串行验证 `ltp-readv` `run.49e15cf1`（4 ELF 全 `exited=0`、共 30 `TPASS`、`unsupported=["3", "103", "227"]`）、`ltp-positioned-vector` `run.a2862ecd`（8 ELF 42 `TPASS`）与 `core` `ltp-probe` `run.79fbbc24`（6 ELF 全 `exited=0`/`TPASS`），4 组默认恢复 RV/LA ELF SHA256 逐字节一致。本轮未重跑 `basic`（历史 `run.c5e9e64b` 两组各 `30/32` 保留参考），且已完成 LA64 用户/PCI 优先级评估；完整细节见[readv 阶段](stages/2026-11-24-readv.md)。
+
+
+2026-11-24 positioned IO：原LTP8条路径baseline（run.114719ae）因缺67/68全部TFAIL/TBROK；pread01 setup连pwrite未完成。新增显式read_at位置与write_file Option位置参数，成功/失败均不动f_pos；源审Linux先capability后access和signed offset+count溢出次序，补反例并最终run.4efad126通过阶段门。run.fbf23279同8原ELF均主体TPASS/exit0，run.e3fe2182 core6保持，run.c5e9e64b/adjudication-8fbe08ac basic各30/2无回退；unknown103/227与vfat挂载缺口保留。原ELF/checker未改，完整SHA/日志/范围见[阶段记录](stages/2026-11-24-positioned-io.md)，不作官网成绩。
+
+
 2026-11-24 times：原basic raw153为ENOSYS，两libc失败。新增原始tick的Task own/children账本与单hartU/S Rust边界采样，时间仅在实际运行/完成服务期间累计；源审排除了失败等待poll不断计S的问题。wait-EFAULT沿先消费顺序转移一次，fork/exec/等待过的孙进程由真实用户反例验证；跨页输出先检查保证不部分写。run.8d468175通过282 host/四Clippy与times/exec/job/ABI生命周期/FP门，run.6fd90edc原盘adjudication-cd91456f两组各30/2，times新增通过；原basic自身很短字段0不表示常数实现，自有忙算和S轮询反例均要求非零增长。未实现精确vtime/SMP/线程/getrusage，CPU精度限制见[阶段记录](stages/2026-11-24-times.md)，非官网成绩。
 
 
@@ -406,3 +420,87 @@ ext4初版曾按记忆写错feature位，MiniMax用实际工具建盘差分纠�
 多块目录已实跑后，Codex最后定位普通rec_len能跳过预读tail的问题；49149bb0…收紧普通记录扫描limit并加3反例，run.qwm74zKo/158项与真实505目录通过。这个修复针对合法记录链覆盖，不以尾字节看起来存在替代结构检查。最终收口由Codex独立读源码/日志确认，不重跑与本阶段无关的旧回归。
 
 路径/文件首轮曾把读内偏移当文件绝对偏移，导致跨块/extent字节错误；另有probe长度、feature门禁、checker MULTILINE失败，最终run.l1FaGL4Z正常字节对照通过。Codex仍从源码定位'.'先continue绕过类型与Node跨卷重解释两个未覆盖问题，派ca78169c…先修。重读inode是数据来源策略，不能代替节点所属卷约束。
+
+## 2026-11-24 定位向量 IO
+
+原preadv01/02、pwritev01/02×2的run.71274b0a共42条TFAIL、8个Exited(1)，根因为raw69/70未分派（完整unknown串口保留）。补FileRequest和显式向量机制；审查额外发现输出可覆盖iov表，读取必须先snapshot。第一版run.cc6c0574自有门、run.08810d09原8项42TPASS/exit0；随后删去写侧不必要snapshot并补1024空表探针，最终证据见[阶段](stages/2026-11-24-positioned-vector-io.md)，不混淆版本。
+
+## 2026-11-24 LA FCC复审补正
+
+复审LA user/trap无FCC保存/恢复/清零，Linux primary源码核对为独立状态。本地旧实际内核fork检查99、故障后fresh检查99，不能用FCSR推断条件码。补FCC owned快照与两条resume/fresh/unwind；同盘修复后exit0、扩展5例与原FP5回归保持，详见[阶段](stages/2026-11-24-la64-fcc.md)。保留本地LLD VA0拒绝、PATH缺QEMU和远程自动审批拒绝，不计为机制通过。
+
+## 2026-11-24 LA64 原盘基线
+
+LA 原盘 66 项从解释器路径找不到推进到大于1 MiB的文件上限。已实测 loader 1,385,368 B、PT_LOAD 合计165,608 B，作为后续分段读取的设计依据。两次拒绝快照与资源证据见[阶段](stages/2026-11-24-la64-release-basic.md)。
+
+## 2026-11-24 ELF 解释器分段读取
+
+上一轮 LA 原盘 66 个 ELF 因解释器整文件超 1 MiB 拒绝。分段读取后同盘 66 个均进入原解释器，精确余项为 mount/umount 前置挂载缺口。保留拒绝快照，见[阶段](stages/2026-11-24-elf-interpreter-reads.md)。
+
+## 2026-11-24 FAT32 挂载
+
+LA 原盘的 MBR 槽及签名均为零，ext4 使用整盘。两项前置挂载缺少设备。新定向门发现并修复 /proc 包装未转发挂载调用，原失败快照保留。[阶段](stages/2026-11-24-vfat-mount.md)
+
+## 2026-11-24 LA64 LTP 核心三项
+
+LA 原始 LTP 六项首轮分别遇到地址窗与 glibc 成品默认库路径。补夹具 /usr/lib64 后 glibc 三项共同 fork TID EFAULT，修正 LA/RV 参数槽差异后三项原程序正常退出。musl 高地址检查消除，明确暴露总启动页预算。旧失败与 QEMU initrd 输入拒绝均保留。[阶段](stages/2026-11-24-la64-ltp-core.md)
+
+## 2026-11-24 LA64 启动页预算
+
+LA 原 musl 核心三项实际需 275–276 页，旧诊断省略了比较中的16页栈。明确分项诊断及有界 LA 288 页政策后，三项正常执行，旧拒绝日志保留。[阶段](stages/2026-11-24-la64-startup-pages.md)
+
+## 2026-11-24 LA 单次 ITIMER_REAL
+
+LTP 原四项未知序列确认 [103,103,227]，实际设置30秒单次计时再取消。长睡眠首轮曝出返回用户态的时序缺陷，改为先交回 Family 并保留失败日志。最终同批未知序列仅 [227]。[阶段](stages/2026-11-24-la64-itimer.md)
+
+## 2026-11-24 msync
+
+原 LA 四个 LTP ELF 的 227 确认为 4096 字节 MS_SYNC，实际属于 RAM 共享页。实现有效映射同步后，同六个 ELF 均未知0。旧拒绝及审计快照保留。[阶段](stages/2026-11-24-msync.md)
+
+## 2026-11-24 wait4 资源统计
+
+原 LA 两套 wait401/402 因 rusage 非空提前 ENOSYS。支持真实统计回写后回收不受输出指针故障影响。旧基线还分别暴露 wait401 `/proc/<pid>/stat` 和 wait403 `/proc/sys/kernel/tainted` 缺失。[阶段](stages/2026-11-24-wait4-rusage.md)
+
+## 2026-11-25 PID stat
+
+原 wait401 子程序读 `/proc/<ppid>/stat` ENOENT。新增真实槽位状态和 PID 身份读取后复跑，保留原失败证据。[阶段](stages/2026-11-25-proc-pid-stat.md)
+
+## 2026-11-25 clock_nanosleep
+
+glibc wait401 通过后仍记录 4 次 ENOSYS，实参审计确认每次均为 1 ms 的 REALTIME 相对睡眠，未请求剩余时间。改由 Family 挂起调用任务直到真实截止，同时保留对 SIGKILL 和 watchdog 的既有处理。相对、绝对和并发探针均执行，原审计归档保留。[阶段](stages/2026-11-25-clock-sleep.md)
+
+## 2026-11-25 时钟采样初始化
+
+两套原 clock_nanosleep02 首先因 cpuinfo ENOENT 提前结束。补齐只读视图后，114 ENOSYS 令测试读取未初始化的分辨率并继续采样，退出0不能接受。补齐基于硬件计数器的 clock_getres 后重新核对原阈值和原用例结果。[阶段](stages/2026-11-25-clock-probe-environment.md)
+
+## 2026-11-25 默认终止信号
+
+原 clock_nanosleep01 的子进程发送捕获的 SIGINT，父进程随后用 SIGTERM 清理。实现真实默认终止后两套原程序越过清理，分别记录 libc 变体的剩余时间 TFAIL 和直接变体的 15 s 超时。两个问题和原日志都留存。[阶段](stages/2026-11-25-default-termination-signals.md)
+
+## 2026-11-25 捕获 SIGINT
+
+初版信号帧通过 RV/LA 定向与 glibc 01。musl 在 syscall 边界触及预算。musl 对 REALTIME 相对休眠和 usleep 分流至原 trap 内 101，调度式 101 与 115 统一后原两个 01 各 12 TPASS/exit0，保留旧超时。[阶段](stages/2026-11-25-caught-sigint.md)
+
+## 2026-11-25 零描述符 ppoll
+
+原 kill06/08 的组 SIGKILL 断言成功，但两种 libc 的 pause 均触发 73 ENOSYS，每个 ELF 五次。新增真等待后同原小批未知调用清零。另核对到期恢复旧 mask 后的 pending 信号在恢复用户执行前交付。[阶段](stages/2026-11-25-empty-ppoll.md)
+
+## 2026-11-25 管道 ppoll
+
+原三个 ELF 的两种 libc 共六项复现带描述符 EOPNOTSUPP。补齐就绪后，glibc poll02 两轮在 100 ms 组超标；审计未复现超标，测到截止检测最大迟到 6.6 μs。去掉单 FD 的分配和重复读范围检查后，无诊断构建在原阈值下六项通过。保留原失败、审计和样本级数据。[阶段](stages/2026-11-25-pipe-ppoll.md)
+
+## 2026-11-25 原生 pselect6
+
+两套原 select 的 libc 与直接变体均走原生 72，基线为 ENOSYS。添加真实 FD 集合并复用等待后六项退出 0，无 72 未支持记录。旧变体 TCONF，原 poll/ppoll 的严格采样回归均保留。[阶段](stages/2026-11-25-pipe-pselect.md)
+
+## 2026-11-25 LA 原 pselect 小批
+
+核对原 LA 发布盘 `pselect01`/`02`/`03`（含 `_64` 对比与反汇编）后固定为 25 s 预算的 `pipe-pselect` 批，基线 `run.4rhUkKtL` 即全部退出 0、共 `22 TPASS`、0 故障或超时，未观测共同缺口；补充 `tests/user/proc-stat.c` 双架构 `>= nfds` 忽略与只读 `fd_set` 原子 `EFAULT` 探针后，同一最终快照串行通过 `run.CHYQo0p4`、`run.6AejzH6F`、`run.7rZfkbCF` 与 `run.N1KzvtVe`，保留 `pselect01` 既定可选调用记录与历史失败。[阶段](stages/2026-11-25-la-pselect.md)
+
+## 2026-11-25 LA 原 pipe-io 小批与运行器清理
+
+新增 15 s 固定小批 `pipe-io`（`pipe03`/`09`/`12`）。基线 `run.DZqqSQWO` 显示 `pipe03`/`09` 已通过而两套 `pipe12` 均 `Exited(2)` 阻塞于 `pipe12.c:97: TBROK: fcntl(4,F_GETPIPE_SZ,...) failed: EOPNOTSUPP (95)`；二进制反汇编同时确认后续对写端 `fds[1]` 调用 `ioctl(FIONREAD=0x541B)`。在 `pipe.rs`/`file.rs` 实现只读查询与指针验证并补充 `proc-stat.c` 双架构正反例后，中间快照（`run.tFa2Jakm`、`run.0cHVeeFK`、`run.RXak8LaI`）全过；另查明远端历史运行因容器内 root 权限临时目录未自动回收耗尽空间，用户清理旧目录并在 [ltp-probe.sh](../scripts/ltp-probe.sh)/[platform-probe.sh](../scripts/platform-probe.sh)/[platform-inspect.sh](../scripts/platform-inspect.sh) 加入 `EXIT` cleanup 后，同一冻结快照串行通过 `run.Ozt2fCJw`、`run.erztRlrP`、`run.gby6xQfo`、`run.aIdlSU8G` 与 `run.nNXSJUO8` 且 `runtime_left=0`。保留基线与中间失败/清理记录。[阶段](stages/2026-11-25-pipe-io.md)
+
+## 2026-11-25 LA 原 pipe-sig 小批（`futex` 与捕获 `SIGPIPE`）
+
+固定 `15 s` 小批 `pipe-sig`（`pipe02`/`08`/`11`/`13`）。基线 `run.6io3hMlz` 显示：`pipe11` ×2 已通过（`140 TPASS`），`pipe02` ×2 与 `pipe13` ×2 阻塞于 `tst_checkpoint_wait` `SYS_futex = 98` 返回 `-38 ENOSYS`（`10001` 与 `3` 次），`pipe08` ×2 因捕获 `SIGPIPE` 拒绝 `-95 EOPNOTSUPP` 报 `TFAIL`；反汇编确认 LTP 共享内存检查点等待时 `*uaddr == 0` 且依赖 `FUTEX_WAKE(..., INT_MAX)` 返回精确唤醒计数。实现 `futex.rs`、扩展 `CAUGHT_SIGNALS = [SIGINT, SIGPIPE]` 并扩充双架构探针后留存 3 份中间失败：`run.uu9TdWqF`（`Status: 2`，`cargo fmt` 在 `signal.rs`/`process.rs` 2 处换行差异）、`run.poCu0w5s`（`Status: 1`，`proc-stat` 新增捕获 `SIGPIPE` 一次通过，但未映射 `uaddr` 误用位于已映射 ELF 文本内的 `0x1000`，改为 `mmap`＋`munmap` 页后通过）与 `run.GFe0ywPk`（`Status: 1`，`abi_compat` 旧负例仍预期捕获 `SIGPIPE` 报 `-95`，迁往仍缺用户帧支持的 `SIGTERM`）。同一冻结快照串行跑通 `run.EQd0dtX4`、`run.EqvDs9FP`（`pipe02`/`08`/`11` ×2 全 `exited=0`，`pipe13` ×2 前 3 轮全过 `3 TPASS` 后在 `Creating 100 child processes` 实证既有 `2 MiB` 堆 `vm-metadata=1` 返回 `-ENOMEM`，共 `150 TPASS`/`2 TBROK`/`unsupported=0`）及 4 组既有小批回归（`run.RQS0M7uL`/`run.LzQzKVav`/`run.GKKTsmMo`/`run.CsmLnGms`），`runtime_left=0`。[阶段](stages/2026-11-25-pipe-sig.md)

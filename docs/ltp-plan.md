@@ -1,5 +1,13 @@
 # LTP 早期接入与定向修复
 
+2026-11-25 LA 原 `futex-core` 小批收口：在 [ltp-profiles.json](file:///w:/home/kikun/Competition/core/Gensokyo/tests/regression/ltp-profiles.json) 新增 `"futex-core": ["futex_wait01", "futex_wait02", "futex_wait_bitset01", "futex_wake01"]`（`15 s` 预算，清单 `feb2b4e1...`，排除 `pthread_create` 依赖的 `futex_wait03`/`futex_wake02` 与 `55` 并发子进程触及固定 `2 MiB` 堆的 `futex_wake03`）。原 ELF 基线 `run.mTLs7jTV` 显示 `futex_wait02` 两套 libc 因缺 `MAP_SHARED | MAP_ANONYMOUS` 报 `EOPNOTSUPP (95)`；补齐 `FramePool` + `Rc<OwnedFrames>` 共享匿名页后，同一冻结快照（`6b51e92a`）串行验证 `ltp-la-futex-core`（`run.EAjVZvdU`，8 项全 `exited=0`、共 `26 TPASS`、`0 TFAIL`/`TBROK`/`TCONF`、`unsupported = 0`、资源全平衡），并保持 `ltp-la-pipe-sig`（`run.9dXBLxEx` `150 TPASS / 2 TBROK`）、`ltp-la-pipe-io`（`run.yMNith6M` `18 TPASS`）、`ltp-la-pipe-poll`（`run.cRwQYVY4` `58 TPASS`）、`ltp-la-pipe-select`（`run.lhe0AzdC` `68 TPASS / 60 TCONF`）与 `ltp-la-pipe-pselect`（`run.ud9L1H5s` `22 TPASS`）零回退。均维持 `ltp_verdict = "not_adjudicated"`、`platform_score_confirmed = false`；`futex_wait03`/`wake02`/`wake03`、`pipe13` 100 子进程、`select01`（`mkfifo`）、两套 `wait403` 与 `/dev/vda2` 缺口保留。详见[`futex-core` 阶段](stages/2026-11-25-futex-core.md)。
+
+2026-11-24 `readv` 小批收口（Gemini）：新增 `"readv": ["readv01", "readv02"]` profile 与 `ltp-readv` 入口；基线 `run.a59a33fe` 4 原 ELF 全因 `ENOSYS(38)` 报 20 `TFAIL`，实现 `SYS_READV=65` 后 `run.49e15cf1` 全部 `exited=0` 且共 30 `TPASS`（`readv01` 各 10、`readv02` 各 5）；同快照复测 `preadv`/`pwritev` 8 ELF（`run.a2862ecd`，42 `TPASS`）与 `core` 6 ELF（`run.79fbbc24`）全通过，`unsupported=["3", "103", "227"]`（`exit01` `0`）保留。累计历史已观测 `36` 条不同原 ELF 路径（本轮复测 `18` 条），均维持 `not_adjudicated`/`platform_score_confirmed=false`。详见[readv 阶段](stages/2026-11-24-readv.md)。
+
+
+2026-11-24定位小批收口：新positioned profile的pread01/02、pwrite01/02×两libc在原baseline全部失败后，run.fbf23279全部主体TPASS/exit0；core6 run.e3fe2182保持，unknown103/227保留。累计历史24个不同ELF路径（core6+random10+positioned8），本轮只复测14，不冒充同一快照24全跑或LTP平台分数。[阶段证据](stages/2026-11-24-positioned-io.md)。
+
+
 2026-11-24 times收口：run.062bb344 core六原ELF保持主体TPASS/exit0，103/227 unknown保留；本轮未扩大完整LTP。原盘adjudication-cd91456f各30/32，不能据此称LTP计分结果。后续按真实机制扩少量原LTP再定方向，LA链单列；[本轮记录](stages/2026-11-24-times.md)。
 
 
@@ -69,3 +77,65 @@ build-oscomp.sh 分musl/glibc与RV/LA交叉工具链，RV musl有-march=rv64gc�
 修复循环：单失败/启动阻塞→同机制代表小组→稳定核心→关键共享机制/候选版本的广覆盖。结果至少按memory/process/file、架构/libc和BROK/CONF原因聚合；修复进程等待不重跑无关网络，改页表/用户拷贝则扩大关联组。重跑失败集合从上一份完整终态摘要选取，不能用运行中摘要或删除失败达到“全绿”。全套仅在候选里程碑和交付前、具备条件后运行，日志与源码快照不清理。
 
 下一实际工作为FD/exec与基本用户启动ABI、首个LTP真实ELF小批；不是已经完成自动选择或LTP判定器。当前已可用的basic循环见testing-cycle.md，日历目标见roadmap.md；Codex完成本次来源盘点和方案，未运行LTP，不描述成开发者已独立掌握。
+
+## 2026-11-24 定位向量 IO
+
+新增固定positioned-vector批：preadv01/02、pwritev01/02×两libc，最多4种case。baseline已实证ENOSYS，按[阶段](stages/2026-11-24-positioned-vector-io.md)做主体/退出/资源逐项观察；原始bytes不改。历史不同路径累加不等于同一快照全跑，更不等于平台通过数。
+
+## 2026-11-24 LA64 LTP 核心三项
+
+[LA 首批](stages/2026-11-24-la64-ltp-core.md)：glibc 三项原 ELF 主体 TPASS/exit0，musl 三项越过固定映像地址窗后仍受启动总页数限制，未进 U 态。只复测六个原 ELF，保持正式裁定为空。
+
+## 2026-11-24 LA64 启动页预算
+
+[LA 原六 ELF](stages/2026-11-24-la64-startup-pages.md)的 musl 和 glibc 均主体 TPASS/exit0，原拒绝及四项框架未支持调用保留。未实行正式 LTP 或平台裁定。
+
+## 2026-11-24 LA 单次 ITIMER_REAL
+
+[LA core 复验](stages/2026-11-24-la64-itimer.md)六个原 ELF 仍 TPASS/exit0，两组 getpid01/getppid01 的未知调用从各三次变为仅 227（msync）。保留正式裁定空值。
+
+## 2026-11-24 msync
+
+[LA core 六项](stages/2026-11-24-msync.md)原 ELF 均主体 TPASS/exit0/unknown0。msync 的审计和本轮修复已存证；全量与正式平台裁定仍未运行。
+
+## 2026-11-24 LA wait4 小批
+
+[新增原组六项](stages/2026-11-24-wait4-rusage.md)去掉 wait401/402 的 ENOSYS，两 wait402 主体 TPASS/exit0。wait401/403 的真实 procfs 缺口保留。原 core 六项再次 TPASS/exit0/unknown0，未跑全 LTP 或平台。
+
+## 2026-11-25 LA wait401
+
+[原 wait4 六项复验](stages/2026-11-25-proc-pid-stat.md)使用真实进程状态，两套 wait401 各 3 TPASS/exit0，两套 wait402 继续通过。glibc wait401 本次记录 4 次 clock_nanosleep(115) 未支持；两套 wait403 仍在 tainted 检查处 TBROK。原 core 六项合计 204 TPASS、全 exit0/unknown0。
+
+## 2026-11-25 LA wait401 时钟休眠
+
+[原 wait4 六项复验](stages/2026-11-25-clock-sleep.md)确认 glibc wait401 的相对 1 ms 休眠已实现，未支持调用从 4 次降为 0。两套 wait401/402 均 exit0，两套 wait403 保留 tainted 缺口。原 core 六项保持 exit0/unknown0，共 204 条 TPASS。
+
+## 2026-11-25 原时钟休眠小批
+
+[原 01/02/04 六项](stages/2026-11-25-clock-probe-environment.md)新增 02 的可用时钟采样环境，两个 libc 版本均在 10 ns 分辨率下测得 7 组达标。04 两项继续通过，01 两项保留信号打断与清理缺口。03 需要时间命名空间，未进入本批。
+
+## 2026-11-25 默认终止信号
+
+[原时钟六项复验](stages/2026-11-25-default-termination-signals.md)验证 01 两套越过 SIGTERM 清理，捕获信号和相对休眠剩余时间仍失败，直接变体超时。原 02/04 四个 ELF exit0，原 core 六项 204 TPASS。
+
+## 2026-11-25 捕获 SIGINT
+
+[原时钟六项](stages/2026-11-25-caught-sigint.md)两套 01 各 12 TPASS、2 TCONF、exit0，原 02/04 保持。两个 wait403 和原盘缺分区保持历史口径。
+
+[LA 原 nanosleep 01/02/04](stages/2026-11-25-la-nanosleep.md)六项 exit0、共24 TPASS，含真实 SIGINT/EINTR 与余量误差检查。两套 01 继续保留可选辅助调用记录。
+
+## 2026-11-25 LA 原进程组信号
+
+[kill03/06/08 小批](stages/2026-11-25-empty-ppoll.md)六项 exit0/unknown0。四个组测试的 pause 实际通过零描述符 ppoll 等待，保留同样的组终止和 wait 断言。等待 FD readiness 的 ppoll 仍需实现。
+
+## 2026-11-25 LA 原管道 ppoll
+
+[poll01/02、ppoll01 小批](stages/2026-11-25-pipe-ppoll.md)最终六项 exit0，共 58 TPASS。两套 poll02 的七组原样本通过，保留辅助调用记录与旧超标。原生探针另验证 HUP/EOF、末端引用和信号。
+
+[select02/03/04 小批](stages/2026-11-25-pipe-pselect.md)六项 exit0，共 68 TPASS。libc/原生 pselect6 两种变体均执行，保留其他架构变体 TCONF。原 poll/ppoll 小批六项继续通过。
+
+[pselect01/02/03 小批](stages/2026-11-25-la-pselect.md)纳入 `pipe-pselect` 固定 25 s 清单；基线 `run.4rhUkKtL` 与补充 `proc-stat.c` 双架构边界后的同快照复测 `run.6AejzH6F` 六项全部 `exited=0`、共 `22 TPASS`、`0 TFAIL`/`TBROK`/`TCONF`（`pselect02`/`03` 未知调用 0，`pselect01` 保留可选 `167`/`435`/`179`），同快照下 `select02/03/04`（`run.7rZfkbCF`）与 `poll01/02`/`ppoll01`（`run.N1KzvtVe`）全通过。仅代表服务器子集小批实证，`ltp_verdict = "not_adjudicated"`、`platform_score_confirmed = false`。
+
+[pipe03/09/12 小批](stages/2026-11-25-pipe-io.md)纳入 `pipe-io` 固定 15 s 清单；基线 `run.DZqqSQWO` 实证 `pipe03`/`09` 通过而两套 `pipe12` 均 `TBROK: fcntl(4,F_GETPIPE_SZ,...) failed: EOPNOTSUPP (95)`；接入 `F_GETPIPE_SZ (1032)`、`FIONREAD (0x541B)` 与探针运行时自动清理 trap 后，同一冻结快照串行完成 `run.Ozt2fCJw`、`run.erztRlrP`（`pipe03`/`09`/`12` ×2 六项全 `exited=0`、`18 TPASS`、`0 TFAIL`/`TBROK`/`TCONF`、`unsupported = 0`）、`run.gby6xQfo`（`poll01/02`/`ppoll01`，`58 TPASS`）、`run.aIdlSU8G`（`select02/03/04`，`68 TPASS`/`60 TCONF`）与 `run.nNXSJUO8`（`pselect01/02/03`，`22 TPASS`），远端运行时临时目录残留 `0`。仍保持 `ltp_verdict = "not_adjudicated"`、`platform_score_confirmed = false`。
+
+[pipe02/08/11/13 小批](stages/2026-11-25-pipe-sig.md)纳入 `pipe-sig` 固定 15 s 清单；基线 `run.6io3hMlz` 显示 `pipe11` ×2 已 `exited=0`（`140 TPASS`），而 `pipe02` ×2 与 `pipe13` ×2 阻塞于 `futex(98)` `ENOSYS`、`pipe08` ×2 因捕获 `SIGPIPE` 报 `-95 EOPNOTSUPP`；接入 `futex(98)`（`WAIT`/`WAKE`/`WAIT_BITSET`/`WAKE_BITSET` 与 `PRIVATE`/`CLOCK_REALTIME`）及捕获 `SIGPIPE` 信号帧投递后，同一冻结快照串行完成 `run.EQd0dtX4`、`run.EqvDs9FP`（`pipe02`/`08`/`11` ×2 六项全 `exited=0`，`pipe13` ×2 前 3 轮全过 `3 TPASS` 后在第 4 轮 `100` 并发子进程触达既有 `2 MiB` 堆 `vm-metadata=1` 返回 `ENOMEM`，合计 `150 TPASS`、`0 TFAIL`、`2 TBROK`、`unsupported = 0` 且资源平衡）及 `pipe-io`（`run.RQS0M7uL`，`18 TPASS`）、`pipe-poll`（`run.LzQzKVav`，`58 TPASS`）、`pipe-select`（`run.GKKTsmMo`，`68 TPASS`/`60 TCONF`）、`pipe-pselect`（`run.CsmLnGms`，`22 TPASS`）四批回归，远端 `runtime_left=0`。仍保持 `ltp_verdict = "not_adjudicated"`、`platform_score_confirmed = false`。

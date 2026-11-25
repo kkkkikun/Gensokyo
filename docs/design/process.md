@@ -1,5 +1,12 @@
 # RV 独立地址空间的进程族
 
+PID stat 的调度状态与身份快照见[进程视图](proc-pid-stat.md)。
+
+[时钟休眠](clock-sleep.md)通过保存的用户上下文和稳定计数器截止挂起单个任务，和 wait/pipe 使用同一个协作式调度器。
+
+后续 wait4 的非空 rusage 支持见[资源统计设计](wait4-rusage.md)。下文早期限制与证据按当时快照解释。
+
+
 2026-11-24新增[CPU记账](cpu-accounting.md)：Task原始tick账本，fork子零/exec留/zombie存/wait消费一次转移（含copyout EFAULT），阻塞与其他任务执行不计入该任务。Rust U/S切换边界采样精度有限，不意味着线程组或完整vtime支持。
 
 

@@ -1,5 +1,7 @@
 # 有界进程组、会话与内核监督者
 
+2026-11-25 增量见[默认终止信号](default-termination-signals.md)。SIGINT/SIGTERM 现通过真实进程动作和 mask 处理，捕获动作仍需信号帧。下文为进程组初版记录。
+
 2026-11-23，Codex。问题来自真实 LTP 框架 setpgid(0,0) ENOSYS；本设计不识别程序名，不以返回成功替代归属状态。测试与源码快照见同日 job-control 阶段记录。
 
 ## 选择与不变量

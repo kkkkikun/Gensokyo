@@ -1,5 +1,9 @@
 # RV 时钟、gettimeofday 与 nanosleep
 
+2026-11-25后续：[双架构 clock_nanosleep](clock-sleep.md)以真实截止在 Family 内阻塞和恢复。下文的 trap 内轮询描述 101 号 nanosleep 的历史机制。
+
+原 LTP 采样的 [CPU 信息和时钟分辨率](clock-probe-environment.md) 与上述硬件计数器共用数据来源。
+
 2026-11-19更新：可选suite可用SBI TIME限制用户执行，nanosleep轮询会合作检测预算并在释放借用后终止程序，见[watchdog](watchdog.md)。它不提供调度sleep或通用S态抢占；原无限预算适配器的睡眠语义不变。下文保留时钟阶段证据。
 
 ## 来源和软件时刻
