@@ -10,6 +10,11 @@ mkdir -p "$runtime_root"
 runtime=$(mktemp -d "$runtime_root/platform-runtime.XXXXXXXX")
 chmod 755 "$directory" "$runtime"
 arch=${1:-riscv64}
+layout=${2:-raw}
+if [[ "$layout" != raw && ! ( "$arch" == loongarch64 && "$layout" == vfat-fixture ) ]]; then
+    echo 'Expected a raw disk or a LoongArch vfat-fixture' >&2
+    exit 2
+fi
 case "$arch" in
     riscv64)
         asset=${GENSOKYO_PLATFORM_ASSET:-official-rv.img.xz}
@@ -57,14 +62,28 @@ for flavor in musl glibc; do
     done
 done
 sha256sum kernel-rv kernel-la "$asset" "$image" >"$directory/inputs.sha256"
-before=$(sha256sum "$image" | cut -d' ' -f1)
+boot_disk=$image
+if [[ "$layout" == vfat-fixture ]]; then
+    # Separate disk artifact: byte-identical official ext4 in slot 1 and
+    # original test FAT32 data in slot 2. Never write into the release image.
+    boot_disk="$runtime/partitioned-la.img"
+    python3 scripts/make-vfat-fixture.py "$image" "$boot_disk" >"$directory/partitions.log"
+    chmod 444 "$boot_disk"
+    root_bytes=$(stat -c %s "$image")
+    embedded_digest=$(dd if="$boot_disk" bs=1M skip=1 iflag=count_bytes count="$root_bytes" status=none | sha256sum | cut -d' ' -f1)
+    root_digest=$(sha256sum "$image" | cut -d' ' -f1)
+    [[ "$embedded_digest" == "$root_digest" ]]
+    printf '%s\n' "$embedded_digest" >"$directory/embedded-root.sha256"
+    sha256sum "$boot_disk" >>"$directory/inputs.sha256"
+fi
+before=$(sha256sum "$boot_disk" | cut -d' ' -f1)
 set +e
-env DISK="$image" INITRD= QEMU_CONTEST_DEVICES=1 QEMU_DISK_READONLY=1 \
+env DISK="$boot_disk" INITRD= QEMU_CONTEST_DEVICES=1 QEMU_DISK_READONLY=1 \
     timeout --foreground --kill-after=2s 400s bash scripts/run.sh "$arch" 2>&1 | tee "$directory/serial.log"
 pipeline_status=("${PIPESTATUS[@]}")
 set -e
 status=${pipeline_status[0]}
 if [[ "${pipeline_status[1]}" != 0 ]]; then status=${pipeline_status[1]}; fi
-after=$(sha256sum "$image" | cut -d' ' -f1)
-python3 scripts/report-platform-probe.py "$directory" "$status" "$before" "$after" "$arch" "$digest"
+after=$(sha256sum "$boot_disk" | cut -d' ' -f1)
+python3 scripts/report-platform-probe.py "$directory" "$status" "$before" "$after" "$arch" "$digest" "$layout"
 echo "OFFICIAL PLATFORM OBSERVATION COMPLETE ($directory; upstream verdicts not yet applied)"

@@ -21,6 +21,7 @@ pub enum Node {
     Disk(DiskNode),
     Memory(ramfs::Handle),
     Proc(ProcKind),
+    Fat(super::fat32::Node),
 }
 impl Node {
     pub fn is_directory(&self) -> bool {
@@ -28,6 +29,7 @@ impl Node {
             Self::Disk(n) => n.is_directory(),
             Self::Memory(n) => n.kind() == Kind::Directory,
             Self::Proc(k) => k.is_directory(),
+            Self::Fat(n) => n.is_directory(),
         }
     }
     pub fn is_regular(&self) -> bool {
@@ -35,12 +37,14 @@ impl Node {
             Self::Disk(n) => n.is_regular(),
             Self::Memory(n) => n.kind() == Kind::File,
             Self::Proc(k) => !k.is_directory(),
+            Self::Fat(n) => !n.is_directory(),
         }
     }
     pub fn mode(&self) -> u16 {
         match self {
             Self::Disk(n) => n.mode(),
             Self::Memory(n) => n.mode() as u16,
+            Self::Fat(n) => n.mode(),
             Self::Proc(kind) => {
                 if kind.is_directory() {
                     0o040555
@@ -75,6 +79,15 @@ pub trait FileSystem {
     fn metadata(&mut self, node: &Node) -> Result<(u64, Metadata), FsError>;
     /// Path is the caller's validated logical name, for namespace overlays.
     fn read_dir(&mut self, node: &Node, path: &[u8]) -> Result<Vec<Entry>, FsError>;
+    fn partition_disk(&mut self) -> Option<&mut dyn super::partition::PartitionDisk> {
+        None
+    }
+    fn mount_vfat(&mut self, _source: &[u8], _target: &[u8]) -> Result<(), FsError> {
+        Err(FsError::Unsupported("volume mounts in this namespace"))
+    }
+    fn umount(&mut self, _target: &[u8]) -> Result<(), FsError> {
+        Err(FsError::Unsupported("volume mounts in this namespace"))
+    }
     fn writable(&self, _node: &Node) -> bool {
         false
     }
@@ -141,6 +154,10 @@ impl<D: BlockRead> FileSystem for ReadOnlyVolume<D> {
     }
 }
 impl<D: BlockRead> FileSystem for ReadOnlyNamespace<'_, '_, D> {
+    fn partition_disk(&mut self) -> Option<&mut dyn super::partition::PartitionDisk> {
+        ReadOnlyNamespace::partition_disk(self)
+    }
+
     fn lookup(&mut self, path: &[u8]) -> Result<Node, FsError> {
         ReadOnlyNamespace::lookup(self, path).map(Node::Disk)
     }

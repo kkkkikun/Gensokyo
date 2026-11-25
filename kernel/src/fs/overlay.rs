@@ -9,15 +9,21 @@
 
 use super::{
     ext4_ro::FsError,
+    fat32,
     metadata::{Metadata, Timestamp},
     ramfs::{Handle, Kind, Limits, Usage},
     vfs::{Entry, FileSystem, MemoryVolume, Node},
 };
-use alloc::vec::Vec;
+use alloc::{rc::Rc, vec::Vec};
 
 struct Shadow {
     key: (u64, u64),
     directory: Handle,
+}
+
+struct FatMount {
+    mountpoint: (u64, u64),
+    volume: Rc<fat32::Volume>,
 }
 
 /// This owner holds only filesystem data, never user address spaces or FDs.
@@ -25,6 +31,7 @@ struct Shadow {
 pub struct RootState {
     memory: MemoryVolume,
     shadows: Vec<Shadow>,
+    fat: Option<FatMount>,
 }
 impl RootState {
     pub fn new() -> Result<Self, FsError> {
@@ -37,6 +44,7 @@ impl RootState {
                 Timestamp::default(),
             )?,
             shadows: Vec::new(),
+            fat: None,
         })
     }
     pub fn usage(&self) -> (Usage, usize) {
@@ -55,6 +63,11 @@ impl<'a> RootOverlay<'a> {
     fn own(&self, node: &Node) -> bool {
         matches!(node, Node::Memory(n) if self.state.memory.fs.owns(n))
     }
+    fn identity(&mut self, node: &Node) -> Result<(u64, u64), FsError> {
+        self.metadata(node)
+            .map(|(device, meta)| (device, meta.inode))
+    }
+
     fn shadow(&mut self, node: &Node) -> Result<Option<Handle>, FsError> {
         let (dev, meta) = self.lower.metadata(node)?;
         Ok(self
@@ -122,6 +135,52 @@ fn parent(path: &[u8]) -> Result<(&[u8], &[u8]), FsError> {
 }
 
 impl FileSystem for RootOverlay<'_> {
+    fn mount_vfat(&mut self, source: &[u8], target: &[u8]) -> Result<(), FsError> {
+        if self.state.fat.is_some() {
+            return Err(FsError::Busy);
+        }
+        // The first disk's primary slots retain their actual ordinal numbers.
+        // These are kernel device names, independent of ordinary files at /dev.
+        let index = match source.strip_prefix(b"/dev/vda") {
+            Some([slot @ b'1'..=b'4']) => usize::from(*slot - b'1'),
+            _ => return Err(FsError::NotFound),
+        };
+        let node = self.lookup(target)?;
+        if !node.is_directory() {
+            return Err(FsError::NotDirectory);
+        }
+        let mountpoint = self.identity(&node)?;
+        let root = self.lookup(b"/")?;
+        if mountpoint == self.identity(&root)? {
+            return Err(FsError::Busy);
+        }
+        let disk = self.lower.partition_disk().ok_or(FsError::NotFound)?;
+        let partition = disk.partition(index).ok_or(FsError::NotFound)?;
+        if !matches!(partition.kind, 0x0b | 0x0c | 0x1b | 0x1c) {
+            return Err(FsError::InvalidName);
+        }
+        // Publish only after both the target and the on-disk geometry validate.
+        let volume = fat32::Volume::open(disk, partition)?;
+        self.state.fat = Some(FatMount { mountpoint, volume });
+        Ok(())
+    }
+
+    fn umount(&mut self, target: &[u8]) -> Result<(), FsError> {
+        let Node::Fat(node) = self.lookup(target)? else {
+            return Err(FsError::InvalidName);
+        };
+        let mount = self.state.fat.as_ref().ok_or(FsError::ForeignNode)?;
+        if !mount.volume.is_root(&node) {
+            return Err(FsError::InvalidName);
+        }
+        drop(node);
+        if Rc::strong_count(&mount.volume) != 1 {
+            return Err(FsError::Busy);
+        }
+        self.state.fat = None;
+        Ok(())
+    }
+
     fn chmod(&mut self, node: &Node, mode: u32) -> Result<(), FsError> {
         if self.own(node) {
             self.state.memory.chmod(node, mode)
@@ -176,7 +235,11 @@ impl FileSystem for RootOverlay<'_> {
                 logical.push(b'/');
             }
             logical.extend_from_slice(part);
-            let node = if self.own(current) {
+            let mut node = if let Node::Fat(directory) = current {
+                let mount = self.state.fat.as_ref().ok_or(FsError::ForeignNode)?;
+                let disk = self.lower.partition_disk().ok_or(FsError::ForeignNode)?;
+                Node::Fat(mount.volume.child(disk, directory, part)?)
+            } else if self.own(current) {
                 let Node::Memory(handle) = current else {
                     unreachable!()
                 };
@@ -195,18 +258,34 @@ impl FileSystem for RootOverlay<'_> {
             } else {
                 self.lower.lookup(&logical)?
             };
+            if node.is_directory() && !matches!(node, Node::Fat(_)) {
+                if let Some(mountpoint) = self.state.fat.as_ref().map(|mount| mount.mountpoint) {
+                    if self.identity(&node)? == mountpoint {
+                        let mount = self.state.fat.as_ref().expect("mount remains borrowed");
+                        node = Node::Fat(mount.volume.root_node());
+                    }
+                }
+            }
             stack.push((node, logical.len()));
         }
         Ok(stack.pop().unwrap().0)
     }
     fn read_at(&mut self, node: &Node, offset: u64, out: &mut [u8]) -> Result<usize, FsError> {
-        if self.own(node) {
+        if let Node::Fat(node) = node {
+            let mount = self.state.fat.as_ref().ok_or(FsError::ForeignNode)?;
+            let disk = self.lower.partition_disk().ok_or(FsError::ForeignNode)?;
+            mount.volume.read_at(disk, node, offset, out)
+        } else if self.own(node) {
             self.state.memory.read_at(node, offset, out)
         } else {
             self.lower.read_at(node, offset, out)
         }
     }
     fn metadata(&mut self, node: &Node) -> Result<(u64, Metadata), FsError> {
+        if let Node::Fat(node) = node {
+            let mount = self.state.fat.as_ref().ok_or(FsError::ForeignNode)?;
+            return mount.volume.metadata(node);
+        }
         if self.own(node) {
             return self.state.memory.metadata(node);
         }
@@ -231,6 +310,11 @@ impl FileSystem for RootOverlay<'_> {
         Ok((dev, meta))
     }
     fn read_dir(&mut self, node: &Node, path: &[u8]) -> Result<Vec<Entry>, FsError> {
+        if let Node::Fat(node) = node {
+            let mount = self.state.fat.as_ref().ok_or(FsError::ForeignNode)?;
+            let disk = self.lower.partition_disk().ok_or(FsError::ForeignNode)?;
+            return mount.volume.read_dir(disk, node);
+        }
         if self.own(node) {
             let mut entries = self.state.memory.read_dir(node, path)?;
             if let Some(dotdot) = entries.iter_mut().find(|e| e.name() == b"..") {
@@ -278,7 +362,7 @@ impl FileSystem for RootOverlay<'_> {
         Ok(entries)
     }
     fn writable(&self, node: &Node) -> bool {
-        self.own(node) || node.is_directory()
+        self.own(node) || (node.is_directory() && !matches!(node, Node::Fat(_)))
     }
     fn write_at(&mut self, node: &Node, offset: u64, input: &[u8]) -> Result<usize, FsError> {
         if self.own(node) {
@@ -297,6 +381,9 @@ impl FileSystem for RootOverlay<'_> {
     fn create(&mut self, path: &[u8], kind: Kind, mode: u32) -> Result<Node, FsError> {
         let (base, name) = parent(path)?;
         let directory = self.lookup(base)?;
+        if matches!(directory, Node::Fat(_)) {
+            return Err(FsError::ReadOnly);
+        }
         match self.lookup(path) {
             Ok(_) => return Err(FsError::AlreadyExists),
             Err(FsError::NotFound) => {}
@@ -314,6 +401,14 @@ impl FileSystem for RootOverlay<'_> {
         let (base, name) = parent(path)?;
         let directory = self.lookup(base)?;
         let node = self.lookup(path)?;
+        if let Node::Fat(node) = &node {
+            let mount = self.state.fat.as_ref().ok_or(FsError::ForeignNode)?;
+            return Err(if mount.volume.is_root(node) {
+                FsError::Busy
+            } else {
+                FsError::ReadOnly
+            });
+        }
         if !self.own(&node) {
             return Err(FsError::ReadOnly);
         }

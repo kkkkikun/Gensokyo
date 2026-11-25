@@ -109,6 +109,10 @@ impl IdentityCounter {
 // Reserve the upper half of anonymous minors for writable memory mounts.
 static VOLUME_IDENTITIES: IdentityCounter = IdentityCounter::new(1 << 19);
 
+pub(super) fn take_volume_identity() -> Result<u64, FsError> {
+    VOLUME_IDENTITIES.take().map(|id| id as u64)
+}
+
 /// A file that a path of a volume names.
 ///
 /// The node holds the number of the inode and the values that the inode had
@@ -218,6 +222,10 @@ impl<D: BlockRead> ReadOnlyVolume<D> {
     /// The device of the volume.
     pub fn device(&self) -> &D {
         &self.device
+    }
+
+    pub(super) fn partition_disk(&mut self) -> Option<&mut dyn super::partition::PartitionDisk> {
+        self.device.partition_disk()
     }
 
     /// The node of the root directory of the volume.

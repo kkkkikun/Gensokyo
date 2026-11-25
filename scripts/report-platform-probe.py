@@ -15,6 +15,7 @@ directory=Path(sys.argv[1])
 qemu_status=int(sys.argv[2])
 before,after=sys.argv[3:5]
 arch=sys.argv[5] if len(sys.argv)>5 else 'riscv64'
+layout=sys.argv[7] if len(sys.argv)>7 else 'raw'
 asset_id,asset_sha256={
     'riscv64':(264113517,'2b59aee4d26681b2d78a8faa615ac216f723a8ea157544e7867bbc8c77aac087'),
     'loongarch64':(264111425,'3cbeae1095d788cd8255e4929bcc6dace96dbe4999b6eaec003ae6fe2cdba42b'),
@@ -65,12 +66,14 @@ for group in groups:
     if text.count(f'#### OS COMP TEST GROUP START {group} ####')!=1 or text.count(f'#### OS COMP TEST GROUP END {group} ####')!=1:
         problems.append('incomplete/duplicate group '+group)
 counts={state:sum(row['observation']==state for row in rows) for state in sorted({row['observation'] for row in rows})}
-result={'schema':1,'release':'pre-20250615','arch':arch,'asset_id':asset_id,
+result={'schema':1,'release':'pre-20250615','arch':arch,'asset_id':asset_id,'disk_layout':layout,
         'asset_sha256':asset_sha256,
         'raw_image_sha256_before':before,'raw_image_sha256_after':after,'qemu_status':qemu_status,
         'groups_observed':groups,'cases':rows,'observation_counts':counts,
         'integrity_problems':problems,'upstream_verdicts_applied':False,
         'serial_sha256':hashlib.sha256((directory/'serial.log').read_bytes()).hexdigest()}
+if layout=='vfat-fixture':
+    result['embedded_release_ext4_sha256']=(directory/'embedded-root.sha256').read_text().strip()
 (directory/'summary.json').write_text(json.dumps(result,indent=2)+'\n')
 print('OFFICIAL IMAGE OBSERVATIONS:',json.dumps(counts),'integrity problems:',json.dumps(problems))
 raise SystemExit(bool(problems))

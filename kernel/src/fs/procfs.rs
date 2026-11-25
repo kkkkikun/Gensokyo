@@ -277,6 +277,25 @@ impl<'a> ReadOnlyProc<'a> {
 }
 
 impl FileSystem for ReadOnlyProc<'_> {
+    fn mount_vfat(&mut self, source: &[u8], target: &[u8]) -> Result<(), FsError> {
+        let (node, target) = self.resolve_target(target)?;
+        if matches!(node, Node::Proc(_)) {
+            return Err(FsError::Busy);
+        }
+        drop(node);
+        self.lower.mount_vfat(source, &target)
+    }
+
+    fn umount(&mut self, target: &[u8]) -> Result<(), FsError> {
+        let (node, target) = self.resolve_target(target)?;
+        if matches!(node, Node::Proc(_)) {
+            return Err(FsError::Busy);
+        }
+        // The resolution itself must not hold a FAT lease during unmount.
+        drop(node);
+        self.lower.umount(&target)
+    }
+
     fn chmod(&mut self, node: &Node, mode: u32) -> Result<(), FsError> {
         if matches!(node, Node::Proc(_)) {
             Err(FsError::ReadOnly)

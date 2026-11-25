@@ -71,6 +71,7 @@ for flavor in ('musl','glibc'):
     groups[flavor]={'counts':{state:sum(row['status']==state for row in cases) for state in sorted({row['status'] for row in cases})},'upstream_full_passes':sum(row['upstream_passed'] for row in cases)}
 digest=lambda p:hashlib.sha256(p.read_bytes()).hexdigest()
 summary={'schema':1,'source_ref':ref,'release':'pre-20250615','input_observation_sha256':digest(observation),
+         'disk_layout':raw.get('disk_layout','raw'),
          'cases':rows,'groups':groups,'checker_sha256':{p.name:digest(p) for p in checker_dir.glob('*.py')},
          'adapter_sha256':digest(root/'scripts/official-check.py'),'adjudicator_sha256':script_digest,
          'manifest_sha256':digest(root/'tests/regression/basic.json'),'platform_score_confirmed':False}

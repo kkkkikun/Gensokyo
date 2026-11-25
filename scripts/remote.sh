@@ -85,8 +85,11 @@ case "${1:-smoke}" in
     resume-check) task='make check && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target riscv64imac-unknown-none-elf --features contest -- -D warnings && bash scripts/resume-probe.sh && python3 scripts/regression.py --group core && bash scripts/probe-user.sh && make all' ;;
     disk-suite) task='make check && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target riscv64imac-unknown-none-elf --features disk-suite -- -D warnings && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target loongarch64-unknown-none-softfloat --features disk-suite -- -D warnings && bash scripts/disk-suite.sh && make all' ;;
     la-disk-suite) task='make check && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target riscv64imac-unknown-none-elf --features disk-suite -- -D warnings && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target loongarch64-unknown-none-softfloat --features disk-suite -- -D warnings && bash scripts/la-disk-suite.sh && make all' ;;
-    la-platform-probe)
+    la-platform-probe|la-platform-vfat)
         task='env QEMU_SMP=1 MEMORY=1G bash scripts/platform-probe.sh loongarch64'
+        if [[ "$1" == la-platform-vfat ]]; then
+            task+=' vfat-fixture'
+        fi
         la_asset=tests-artifacts/platform/pre-20250615/sdcard-la.img.xz
         la_digest=3cbeae1095d788cd8255e4929bcc6dace96dbe4999b6eaec003ae6fe2cdba42b
         la_asset_run=${2:-}
@@ -99,6 +102,7 @@ case "${1:-smoke}" in
             printf '%s  %s\n' "$la_digest" "$la_asset" | sha256sum -c -
         fi
         ;;
+    vfat-mount-check) task='make check && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target riscv64imac-unknown-none-elf --features contest -- -D warnings && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target loongarch64-unknown-none-softfloat --features contest -- -D warnings && bash scripts/vfat-mount-probe.sh && bash scripts/contest-boot.sh' ;;
     la-fcc-probe) task='bash scripts/la-fcc-probe.sh && make all' ;;
     la-fcc-check) task='make check && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target loongarch64-unknown-none-softfloat --features contest -- -D warnings && bash scripts/la-fcc-probe.sh && bash scripts/la-fp-probe.sh && bash scripts/la-user-probe.sh && make all' ;;
     la-fp-probe) task='bash scripts/la-fp-probe.sh && make all' ;;

@@ -6,9 +6,11 @@
 
 pub mod ext4_file;
 pub mod ext4_ro;
+pub mod fat32;
 pub mod metadata;
 pub mod namespace;
 pub mod overlay;
+pub mod partition;
 pub mod procfs;
 pub mod ramfs;
 #[cfg(feature = "ramfs-probe")]

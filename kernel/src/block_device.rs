@@ -17,6 +17,7 @@ use virtio_drivers::device::blk::SECTOR_SIZE;
 
 use gensokyo::boot::BootInfo;
 use gensokyo::fs::ext4_ro::{BlockRead, FsError, BLOCK_SIZE, SECTORS_PER_BLOCK};
+use gensokyo::fs::partition::{parse_mbr, Partition, PartitionDisk, Sector};
 #[cfg(target_arch = "riscv64")]
 use gensokyo::mm::paging::PageError;
 
@@ -105,11 +106,44 @@ impl fmt::Display for DeviceFailure {
 /// file system is eight requests of the driver. The requests are not larger
 /// than the ones of the other probes.
 pub struct SectorDevice {
-    /// The driver of the platform.
-    pub device: BlockDevice,
+    device: BlockDevice,
+    root_start: u64,
+    root_len: u64,
+    partitions: [Option<Partition>; 4],
 }
 
 impl SectorDevice {
+    /// Root convention: whole-disk ext4 or ext4 in primary MBR slot one.
+    /// A whole-disk ext4 has no separately usable partition ranges.
+    pub fn new(mut device: BlockDevice) -> Result<Self, FsError> {
+        let capacity = device.capacity();
+        if capacity < SECTORS_PER_BLOCK {
+            return Err(FsError::OutsideDevice);
+        }
+        let mut sector = [0; SECTOR_SIZE];
+        device
+            .read_sector(2, &mut sector)
+            .map_err(|_| FsError::IoError)?;
+        let (root_start, root_len, partitions) = if sector[56..58] == [0x53, 0xef] {
+            (0, capacity, [None; 4])
+        } else {
+            device
+                .read_sector(0, &mut sector)
+                .map_err(|_| FsError::IoError)?;
+            let partitions = parse_mbr(&sector, capacity)?;
+            let root = partitions[0]
+                .filter(|p| p.kind == 0x83)
+                .ok_or(FsError::NotFound)?;
+            (root.start, root.len, partitions)
+        };
+        Ok(Self {
+            device,
+            root_start,
+            root_len,
+            partitions,
+        })
+    }
+
     /// The number of the requests that the driver of the platform received.
     pub fn submitted(&self) -> usize {
         self.device.submitted()
@@ -117,14 +151,19 @@ impl SectorDevice {
 }
 
 impl BlockRead for SectorDevice {
+    fn partition_disk(&mut self) -> Option<&mut dyn PartitionDisk> {
+        Some(self)
+    }
+
     fn block_count(&self) -> u64 {
-        self.device.capacity() / SECTORS_PER_BLOCK
+        self.root_len / SECTORS_PER_BLOCK
     }
 
     fn read_block(&mut self, block: u64, out: &mut [u8; BLOCK_SIZE]) -> Result<(), FsError> {
-        let first = block
-            .checked_mul(SECTORS_PER_BLOCK)
-            .ok_or(FsError::Overflow)?;
+        if block >= self.block_count() {
+            return Err(FsError::OutsideDevice);
+        }
+        let first = self.root_start + block * SECTORS_PER_BLOCK;
         for index in 0..SECTORS_PER_BLOCK {
             let sector = first + index;
             let start = index as usize * SECTOR_SIZE;
@@ -133,6 +172,21 @@ impl BlockRead for SectorDevice {
                 .map_err(|_| FsError::IoError)?;
         }
         Ok(())
+    }
+}
+
+impl PartitionDisk for SectorDevice {
+    fn partition(&self, index: usize) -> Option<Partition> {
+        self.partitions.get(index).copied().flatten()
+    }
+
+    fn read_sector(&mut self, lba: u64, out: &mut Sector) -> Result<(), FsError> {
+        if lba >= self.device.capacity() {
+            return Err(FsError::OutsideDevice);
+        }
+        self.device
+            .read_sector(lba, out)
+            .map_err(|_| FsError::IoError)
     }
 }
 

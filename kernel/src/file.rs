@@ -1192,6 +1192,37 @@ impl<'a> Files<'a> {
         let a = request.args;
         let descriptor = a[0] as u32 as i32 as usize;
         match request.number {
+            // asm-generic umount2 and mount. This boot namespace supports
+            // one read-only vfat mount with its default options.
+            39 => {
+                if a[1] != 0 {
+                    return Err(-22);
+                }
+                let target = self.path(fs, space, a[0], AT_FDCWD)?;
+                fs.as_deref_mut()
+                    .ok_or(-19)?
+                    .umount(&target)
+                    .map_err(fs_error)?;
+                Ok(0)
+            }
+            40 => {
+                if a[3] & !1 != 0 || a[4] != 0 {
+                    return Err(-95);
+                }
+                let source = self.path(fs, space, a[0], AT_FDCWD)?;
+                let target = self.path(fs, space, a[1], AT_FDCWD)?;
+                if self.read_user_path(space, a[2])? != b"vfat" {
+                    return Err(-19);
+                }
+                fs.as_deref_mut()
+                    .ok_or(-19)?
+                    .mount_vfat(&source, &target)
+                    .map_err(|error| match error {
+                        FsError::Corrupt(_) | FsError::OutsideDevice => -22,
+                        error => fs_error(error),
+                    })?;
+                Ok(0)
+            }
             65 => self.read_vector_file(fs, space, request),
             67 | 68 => self.positioned_io(fs, space, request),
             69 | 70 => self.positioned_vector_io(fs, space, request),

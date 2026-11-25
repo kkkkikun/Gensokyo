@@ -36,6 +36,10 @@ fn parent(path: &[u8]) -> &[u8] {
 }
 
 impl<'a, 'config, D: BlockRead> ReadOnlyNamespace<'a, 'config, D> {
+    pub(super) fn partition_disk(&mut self) -> Option<&mut dyn super::partition::PartitionDisk> {
+        self.volume.partition_disk()
+    }
+
     pub fn new(
         volume: &'a mut ReadOnlyVolume<D>,
         bindings: &'a [Binding<'config>],

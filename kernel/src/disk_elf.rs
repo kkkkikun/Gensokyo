@@ -121,7 +121,7 @@ pub fn open_volume(
 
     // The volume owns the device and the superblock that it checked, so that
     // every byte of the program comes from the file system of this device.
-    match ReadOnlyVolume::open(SectorDevice { device }) {
+    match SectorDevice::new(device).and_then(ReadOnlyVolume::open) {
         Ok(volume) => Ok(volume),
         Err(error) => {
             let failure = DeviceFailure::Format(error);

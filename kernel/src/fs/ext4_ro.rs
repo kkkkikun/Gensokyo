@@ -289,6 +289,11 @@ impl core::fmt::Display for FsError {
 
 /// A device of blocks that this reader can read.
 pub trait BlockRead {
+    /// Optional access to the validated primary partitions of the backing disk.
+    fn partition_disk(&mut self) -> Option<&mut dyn super::partition::PartitionDisk> {
+        None
+    }
+
     /// The number of the blocks of the device.
     fn block_count(&self) -> u64;
 
