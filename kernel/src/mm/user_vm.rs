@@ -24,6 +24,41 @@ impl UserPage<'_, '_> {
 }
 
 impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
+    /// Synchronize a byte range of existing user mappings at the inactive
+    /// root. Shared pages are the canonical RAM-file storage, so no writeback
+    /// or replacement of aliases is needed. Private pages never write back.
+    /// No other shared backend or locked mapping is supported by this VM.
+    pub fn sync_mapped_range(&self, address: usize, length: usize) -> Result<(), UserError> {
+        if address % PAGE_SIZE != 0 {
+            return Err(UserError::OutOfRange);
+        }
+        if length == 0 {
+            return Ok(());
+        }
+        let rounded = length
+            .checked_add(PAGE_SIZE - 1)
+            .ok_or(UserError::NotMapped)?
+            & !(PAGE_SIZE - 1);
+        validate_user_range(address, rounded).map_err(|_| UserError::NotMapped)?;
+        let end = address + rounded;
+        // Count owned virtual pages, not hardware leaves. PROT_NONE and
+        // whole-EOF reservations are mapped even without a present PTE.
+        // Scan existing records once, even for a very large sparse request.
+        let mapped = self
+            .pages
+            .iter()
+            .chain(self.heap.iter().flat_map(|heap| heap.pages.iter()))
+            .filter(|page| (address..end).contains(&page.address))
+            .count();
+        if mapped != rounded / PAGE_SIZE {
+            return Err(UserError::NotMapped);
+        }
+        // Order prior user stores before subsequent access to canonical RAM
+        // bytes. The sole hart has already stopped executing user code.
+        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    }
+
     fn data_pages(&self) -> usize {
         self.pages.len() + self.heap.as_ref().map_or(0, |h| h.pages.len())
     }

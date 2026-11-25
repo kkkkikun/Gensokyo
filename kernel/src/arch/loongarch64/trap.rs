@@ -188,20 +188,26 @@ fn handle_user_trap(frame: &mut TrapFrame) -> usize {
             address >= stack
                 && address + size_of::<TrapFrame>() <= stack + super::user::TRAP_STACK_SIZE
         );
-        crate::println!(
-            "Gensokyo: watchdog trap stack: frame={:#x} size={} low={:#x} high={:#x} interrupted-sp={:#x}",
-            address,
-            size_of::<TrapFrame>(),
-            stack,
-            stack + super::user::TRAP_STACK_SIZE,
-            frame.registers[3]
-        );
         return match super::watchdog::timer_interrupt() {
-            Some(outcome) => {
+            super::watchdog::TimerInterrupt::BudgetExpired(outcome) => {
+                crate::println!(
+                    "Gensokyo: watchdog trap stack: frame={:#x} size={} low={:#x} high={:#x} interrupted-sp={:#x}",
+                    address,
+                    size_of::<TrapFrame>(),
+                    stack,
+                    stack + super::user::TRAP_STACK_SIZE,
+                    frame.registers[3]
+                );
                 crate::user::record_outcome(outcome);
                 TERMINATE
             }
-            None => RESUME,
+            super::watchdog::TimerInterrupt::PollAlarms => {
+                // Keep the interrupted PC and all registers. This is a
+                // timer event, so there was no syscall to finish.
+                crate::user::record_yield(frame.to_user_context());
+                TERMINATE
+            }
+            super::watchdog::TimerInterrupt::Continue => RESUME,
         };
     }
     #[cfg(feature = "user-probe")]
@@ -260,6 +266,14 @@ fn handle_user_trap(frame: &mut TrapFrame) -> usize {
             SyscallOutcome::Return(value) => {
                 frame.registers[4] = value as usize;
                 frame.era += 4;
+                #[cfg(feature = "disk-suite")]
+                if super::watchdog::current_fatal_alarm_due() {
+                    // The timer may have elapsed with interrupts masked in
+                    // PLV0 (e.g. nanosleep). Do not expose even one user
+                    // instruction before the family applies default SIGALRM.
+                    crate::user::record_yield(frame.to_user_context());
+                    return TERMINATE;
+                }
                 RESUME
             }
             SyscallOutcome::Exit(code) => {

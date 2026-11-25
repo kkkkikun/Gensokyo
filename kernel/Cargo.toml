@@ -104,3 +104,4 @@ disk-elf = ["virtio-probe", "virtio-blk"]
 disk-suite = ["disk-elf"]
 # Use the explicit external boot plan rather than scanning every ELF on disk.
 contest = ["disk-suite", "writable-root"]
+syscall-audit-detail = []

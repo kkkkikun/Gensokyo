@@ -19,6 +19,8 @@ const CRMD_IE: usize = 1 << 2;
 const ECFG_TI: usize = 1 << 11;
 static OWNED: AtomicBool = AtomicBool::new(false);
 static DEADLINE: AtomicU64 = AtomicU64::new(0);
+static ALARM_DEADLINE: AtomicU64 = AtomicU64::new(0);
+static CURRENT_FATAL_ALARM: AtomicU64 = AtomicU64::new(0);
 
 /// Not `Send`/`Sync`: this guard owns the single hart's core timer.
 pub struct Budget {
@@ -127,9 +129,46 @@ pub fn expired() -> Option<UserEnd> {
     }
 }
 
+pub fn can_schedule_alarm() -> bool {
+    OWNED.load(Ordering::Acquire)
+}
+
+fn next_interrupt() -> u64 {
+    let budget = DEADLINE.load(Ordering::Relaxed);
+    let alarm = ALARM_DEADLINE.load(Ordering::Relaxed);
+    if alarm == 0 {
+        budget
+    } else {
+        budget.min(alarm)
+    }
+}
+
+/// The family publishes deadlines on the inactive kernel root, IRQs off.
+/// A task alarm cannot change the independent supervisor budget.
+pub fn publish_alarm(earliest: Option<u64>, current_fatal: Option<u64>) {
+    let previous = next_interrupt();
+    ALARM_DEADLINE.store(earliest.unwrap_or(0), Ordering::Relaxed);
+    CURRENT_FATAL_ALARM.store(current_fatal.unwrap_or(0), Ordering::Relaxed);
+    let next = next_interrupt();
+    if can_schedule_alarm() && previous != next {
+        program_oneshot(next);
+    }
+}
+
+pub fn current_fatal_alarm_due() -> bool {
+    let alarm = CURRENT_FATAL_ALARM.load(Ordering::Relaxed);
+    alarm != 0 && super::time::ticks() >= alarm
+}
+
+pub enum TimerInterrupt {
+    BudgetExpired(UserEnd),
+    PollAlarms,
+    Continue,
+}
+
 /// Handle `ESTAT.Ecode = 0 / IS[11]` (TI) on the trusted user trap stack.
 /// Early/capped intervals are rearmed and resume at the exact `ERA`.
-pub fn timer_interrupt() -> Option<UserEnd> {
+pub fn timer_interrupt() -> TimerInterrupt {
     clear_pending_timer();
     if !OWNED.load(Ordering::Acquire) {
         crate::println!("Gensokyo: watchdog invariant failed: unowned timer interrupt");
@@ -138,10 +177,18 @@ pub fn timer_interrupt() -> Option<UserEnd> {
     if let Some(outcome) = expired() {
         disable_timer();
         crate::println!("Gensokyo: watchdog interrupt: code=0/ti {:?}", outcome);
-        return Some(outcome);
+        return TimerInterrupt::BudgetExpired(outcome);
     }
-    program_oneshot(DEADLINE.load(Ordering::Acquire));
-    None
+    let alarm = ALARM_DEADLINE.load(Ordering::Relaxed);
+    if alarm != 0 && super::time::ticks() >= alarm {
+        // The kernel polls the affected tasks and republishes the next
+        // deadline before resuming any slice.
+        ALARM_DEADLINE.store(0, Ordering::Relaxed);
+        program_oneshot(DEADLINE.load(Ordering::Acquire));
+        return TimerInterrupt::PollAlarms;
+    }
+    program_oneshot(next_interrupt());
+    TimerInterrupt::Continue
 }
 
 impl Drop for Budget {
@@ -160,6 +207,8 @@ impl Drop for Budget {
         disable_timer();
         super::user::LOONGARCH64_USER_PRMD.store(super::user::USER_PRMD, Ordering::Release);
         DEADLINE.store(0, Ordering::Release);
+        ALARM_DEADLINE.store(0, Ordering::Relaxed);
+        CURRENT_FATAL_ALARM.store(0, Ordering::Relaxed);
         let prior = self.prior_ecfg;
         // SAFETY: `prior_ecfg` was zero and timer IRQ was cancelled above.
         unsafe {

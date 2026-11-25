@@ -45,6 +45,8 @@ struct Task<'pool, 'storage, 'files> {
     files: Option<crate::file::Files<'files>>,
     thread: gensokyo::task::thread::ThreadState,
     signals: gensokyo::task::signal::SignalState,
+    #[cfg(all(target_arch = "loongarch64", feature = "disk-suite"))]
+    real_timer: crate::itimer::RealTimer,
     nofile: gensokyo::task::resource::NoFile,
     usage: gensokyo::task::accounting::Usage,
 }
@@ -638,6 +640,12 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
                                             files: Some(files),
                                             thread,
                                             signals,
+                                            // Interval timers are not inherited by fork.
+                                            #[cfg(all(
+                                                target_arch = "loongarch64",
+                                                feature = "disk-suite"
+                                            ))]
+                                            real_timer: Default::default(),
                                             nofile: parent.nofile,
                                             usage: Default::default(),
                                         });
@@ -803,6 +811,8 @@ pub fn run<'pool, 'storage>(
         files: Some(files),
         thread: gensokyo::task::thread::ThreadState::new(),
         signals: gensokyo::task::signal::SignalState::new(),
+        #[cfg(all(target_arch = "loongarch64", feature = "disk-suite"))]
+        real_timer: Default::default(),
         nofile: Default::default(),
         usage: Default::default(),
     });
@@ -821,15 +831,22 @@ pub fn run<'pool, 'storage>(
         }
         family.wake_waiters();
         family.reap_orphans();
-        // Returning from sigprocmask/sigaction can unblock a previously queued
-        // default SIGPIPE. Deliver before the next U entry, never drop it when
-        // reporting EPIPE while blocked. No user borrow is alive here.
+        // Expire per-task wall timers and deliver default pending signals
+        // before the next U entry. No user address-space borrow is alive.
+        #[cfg(all(target_arch = "loongarch64", feature = "disk-suite"))]
+        let now = crate::arch::time::ticks();
         for index in 0..family.slots.len() {
             let signal = family.slots[index].as_mut().and_then(|task| {
                 if matches!(task.state, State::Zombie(_)) {
                     None
                 } else {
-                    task.signals.take_default_pipe()
+                    #[cfg(all(target_arch = "loongarch64", feature = "disk-suite"))]
+                    if task.real_timer.take_due(now) {
+                        task.signals.raise_alarm();
+                    }
+                    task.signals
+                        .take_default_pipe()
+                        .or_else(|| task.signals.take_default_alarm())
                 }
             });
             if let Some(signal) = signal {
@@ -908,6 +925,22 @@ pub fn run<'pool, 'storage>(
             continue;
         };
         cursor = (index + 1) % family.slots.len();
+        #[cfg(all(target_arch = "loongarch64", feature = "disk-suite"))]
+        {
+            let earliest = family
+                .slots
+                .iter()
+                .flatten()
+                .filter(|task| !matches!(task.state, State::Zombie(_)))
+                .filter_map(|task| task.real_timer.deadline())
+                .min();
+            let current = family.slots[index].as_ref().expect("ready task");
+            let current_fatal = current
+                .real_timer
+                .deadline()
+                .filter(|_| current.signals.alarm_terminates());
+            crate::arch::watchdog::publish_alarm(earliest, current_fatal);
+        }
         let (space_pointer, context, pid) = {
             let task = family.slots[index].as_mut().expect("ready task");
             let context = task.context.take();
@@ -1163,6 +1196,14 @@ pub fn run<'pool, 'storage>(
                                 8
                             }
                         }
+                    }
+                    #[cfg(all(target_arch = "loongarch64", feature = "disk-suite"))]
+                    102 | 103 => {
+                        let task = family.slots[index].as_mut().expect("timer caller");
+                        let space = task.space.as_ref().expect("live space");
+                        task.real_timer
+                            .dispatch(request, space)
+                            .map_or_else(|e| e, |_| 0)
                     }
                     163 | 164 | 261 => family.rlimit(index, request).map_or_else(|e| e, |_| 0),
                     _ => unreachable!("decoded thread request"),

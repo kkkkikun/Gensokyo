@@ -146,6 +146,21 @@ impl<'a> Files<'a> {
             }
         }
         let a = request.args;
+        if request.number == crate::syscall::SYS_MSYNC {
+            // Linux v6.12 mm/msync.c accepts zero flags and rejects a
+            // simultaneous MS_ASYNC and MS_SYNC. No locked VMAs exist here.
+            const MS_ASYNC: u32 = 1;
+            const MS_INVALIDATE: u32 = 2;
+            const MS_SYNC: u32 = 4;
+            let flags = a[2] as u32;
+            if flags & !(MS_ASYNC | MS_INVALIDATE | MS_SYNC) != 0
+                || (flags & (MS_ASYNC | MS_SYNC)) == (MS_ASYNC | MS_SYNC)
+            {
+                return Err(-22);
+            }
+            space.sync_mapped_range(a[0], a[1]).map_err(error)?;
+            return Ok(0);
+        }
         if request.number == 215 {
             // SAFETY: family invokes this service only at an inactive-root
             // boundary, with SIE=0 and all prior user TLB entries invalidated.

@@ -14,12 +14,21 @@ use gensokyo::mm::user::{HeapChange, UserAddressSpace};
 static UNKNOWN_COUNT: AtomicUsize = AtomicUsize::new(0);
 static UNKNOWN_FIRST: AtomicUsize = AtomicUsize::new(0);
 static UNKNOWN_LAST: AtomicUsize = AtomicUsize::new(0);
+const AUDIT_SLOTS: usize = 16;
+static UNKNOWN_SEQUENCE: [AtomicUsize; AUDIT_SLOTS] = [const { AtomicUsize::new(0) }; AUDIT_SLOTS];
+#[cfg(feature = "syscall-audit-detail")]
+static ITIMER_DETAILS: [[AtomicUsize; 7]; AUDIT_SLOTS] =
+    [const { [const { AtomicUsize::new(0) }; 7] }; AUDIT_SLOTS];
 
 #[cfg(any(feature = "user-elf", feature = "disk-elf"))]
 pub fn reset_audit() {
     UNKNOWN_COUNT.store(0, Ordering::Relaxed);
     UNKNOWN_FIRST.store(0, Ordering::Relaxed);
     UNKNOWN_LAST.store(0, Ordering::Relaxed);
+    #[cfg(feature = "syscall-audit-detail")]
+    for detail in &ITIMER_DETAILS {
+        detail[0].store(0, Ordering::Relaxed);
+    }
 }
 
 #[cfg(any(feature = "user-elf", feature = "disk-elf"))]
@@ -30,6 +39,27 @@ pub fn report_audit() {
         UNKNOWN_FIRST.load(Ordering::Relaxed),
         UNKNOWN_LAST.load(Ordering::Relaxed)
     );
+    let count = UNKNOWN_COUNT.load(Ordering::Relaxed);
+    if count != 0 {
+        let sequence: [usize; AUDIT_SLOTS] =
+            core::array::from_fn(|i| UNKNOWN_SEQUENCE[i].load(Ordering::Relaxed));
+        crate::println!(
+            "Gensokyo: user elf: unsupported sequence={:?} omitted={}",
+            &sequence[..count.min(AUDIT_SLOTS)],
+            count.saturating_sub(AUDIT_SLOTS)
+        );
+    }
+    #[cfg(feature = "syscall-audit-detail")]
+    for (index, detail) in ITIMER_DETAILS.iter().take(count).enumerate() {
+        let [kind, which, old, isec, iusec, sec, usec] =
+            core::array::from_fn(|i| detail[i].load(Ordering::Relaxed));
+        if kind != 0 {
+            crate::println!(
+                "Gensokyo: user elf: itimer audit index={index} which={which} old={old} input={kind} interval={}.{:06} value={}.{:06}",
+                isec as i64, iusec as i64, sec as i64, usec as i64
+            );
+        }
+    }
 }
 
 /// `write(2)`.
@@ -37,6 +67,7 @@ pub const SYS_WRITE: usize = 64;
 pub const SYS_READV: usize = 65;
 pub const SYS_WRITEV: usize = 66;
 pub const SYS_STATX: usize = 291;
+pub const SYS_MSYNC: usize = 227;
 /// `getpid(2)`.
 pub const SYS_GETPID: usize = 172;
 pub const SYS_GETPPID: usize = 173;
@@ -197,6 +228,11 @@ pub fn dispatch(request: &SyscallRequest, user: &mut UserAddressSpace<'_, '_>) -
                 ],
             })
         }
+        #[cfg(all(target_arch = "loongarch64", feature = "disk-suite"))]
+        102 | 103 => SyscallOutcome::Thread(ThreadRequest {
+            number: request.number,
+            args: [request.args[0], request.args[1], request.args[2], 0],
+        }),
         134 | 135 => SyscallOutcome::Signal(SignalRequest {
             number: request.number,
             args: [
@@ -207,7 +243,7 @@ pub fn dispatch(request: &SyscallRequest, user: &mut UserAddressSpace<'_, '_>) -
             ],
         }),
         178 => SyscallOutcome::Return(getpid()), // one thread per supported process.
-        215 | 222 | 226 => SyscallOutcome::Memory(MemoryRequest {
+        215 | 222 | 226 | SYS_MSYNC => SyscallOutcome::Memory(MemoryRequest {
             number: request.number,
             args: request.args,
         }),
@@ -281,6 +317,28 @@ pub fn dispatch(request: &SyscallRequest, user: &mut UserAddressSpace<'_, '_>) -
             }
         }
         _ => {
+            #[cfg(feature = "syscall-audit-detail")]
+            if request.number == 103 {
+                if let Some(detail) = ITIMER_DETAILS.get(UNKNOWN_COUNT.load(Ordering::Relaxed)) {
+                    let mut input = [0; 32];
+                    let kind = if request.args[1] == 0 {
+                        1 // null
+                    } else if user.copy_from_user(request.args[1], &mut input).is_ok() {
+                        2 // decoded
+                    } else {
+                        3 // bad address
+                    };
+                    detail[0].store(kind, Ordering::Relaxed);
+                    detail[1].store(request.args[0], Ordering::Relaxed);
+                    detail[2].store(usize::from(request.args[2] != 0), Ordering::Relaxed);
+                    for (slot, word) in detail[3..].iter().zip(input.chunks_exact(8)) {
+                        slot.store(
+                            u64::from_le_bytes(word.try_into().unwrap()) as usize,
+                            Ordering::Relaxed,
+                        );
+                    }
+                }
+            }
             record_unsupported(request.number);
             SyscallOutcome::Return(ERRNO_ENOSYS)
         }
@@ -288,11 +346,15 @@ pub fn dispatch(request: &SyscallRequest, user: &mut UserAddressSpace<'_, '_>) -
 }
 
 pub fn record_unsupported(number: usize) {
-    if UNKNOWN_COUNT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
+    if let Ok(index) = UNKNOWN_COUNT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
         count.checked_add(1)
-    }) == Ok(0)
-    {
-        UNKNOWN_FIRST.store(number, Ordering::Relaxed);
+    }) {
+        if index == 0 {
+            UNKNOWN_FIRST.store(number, Ordering::Relaxed);
+        }
+        if let Some(slot) = UNKNOWN_SEQUENCE.get(index) {
+            slot.store(number, Ordering::Relaxed);
+        }
     }
     UNKNOWN_LAST.store(number, Ordering::Relaxed);
 }
@@ -495,8 +557,8 @@ fn nanosleep(request: &SyscallRequest, user: &mut UserAddressSpace<'_, '_>) -> i
         Err(gensokyo::time::SleepError::Overflow) => return ERRNO_EOVERFLOW,
     };
     if !crate::arch::time::wait_until(deadline) {
-        // Internal budget interruption; the trap boundary records TimedOut
-        // after this function and its user-space borrow have returned.
+        // The trap/scheduler boundary handles the supervisor budget or a
+        // default terminating alarm after the user-space borrow ends.
         return -4; // Linux EINTR.
     }
     0

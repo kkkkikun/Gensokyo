@@ -116,7 +116,7 @@ pub static CLOCK: Clock = Clock::new();
 pub fn wait_until(deadline: u64) -> bool {
     while ticks() < deadline {
         #[cfg(feature = "disk-suite")]
-        if super::watchdog::expired().is_some() {
+        if super::watchdog::expired().is_some() || super::watchdog::current_fatal_alarm_due() {
             return false;
         }
         core::hint::spin_loop();

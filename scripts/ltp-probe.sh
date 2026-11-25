@@ -9,6 +9,12 @@ runtime=$(mktemp -d tests-artifacts/ltp-runtime.XXXXXXXX)
 chmod 755 "$directory" "$runtime"
 profile=${1:-core}
 arch=${2:-riscv64}
+mode=${3:-normal}
+case "$mode" in
+    normal) features=contest ;;
+    audit) features=contest,syscall-audit-detail ;;
+    *) echo 'Choose normal or audit' >&2; exit 2 ;;
+esac
 case "$arch" in
     riscv64)
         asset=${GENSOKYO_PLATFORM_ASSET:-official-rv.img.xz}
@@ -84,7 +90,7 @@ trap restore_plan EXIT
     printf 'group ltp-musl-probe /musl/ltp/testcases/bin 5\ngroup ltp-glibc-probe /glibc/ltp/testcases/bin 5\n'
 } >"$plan"
 cp "$plan" "$directory/boot-plan.probe"
-bash scripts/build.sh "$arch" release contest
+bash scripts/build.sh "$arch" release "$features"
 cp "$kernel" "$directory/$kernel.probe"
 sha256sum "$kernel" "$asset" "$original" "$image" "$directory/boot-plan.probe" "$directory/boot-plan.original" >"$directory/inputs.sha256"
 { "qemu-system-$arch" --version; rustc +nightly-2025-05-20 --version; } >"$directory/versions.log"
