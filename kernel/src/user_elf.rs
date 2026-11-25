@@ -1,7 +1,7 @@
 //! Load a user program and run it.
 //!
-//! This is the one loader of the kernel. It takes the bytes of a program,
-//! checks them with the static ELF validator, maps them into a fresh user
+//! This is the one loader of the kernel. It validates the main image and
+//! any interpreter, maps their segments into a fresh user
 //! address space and enters the program with the startup block that the
 //! upstream static CRT expects.
 //!
@@ -96,13 +96,10 @@ pub enum LoadOutcome {
     Ran(UserEnd),
 }
 
-fn read_interpreter(
-    filesystem: &mut Option<&mut dyn crate::file::FileSystem>,
+fn open_interpreter(
+    filesystem: &mut dyn crate::file::FileSystem,
     path: &[u8],
-) -> Result<Vec<u8>, &'static str> {
-    let filesystem = filesystem
-        .as_deref_mut()
-        .ok_or("interpreter needs a filesystem")?;
+) -> Result<(crate::file::Node, u64), &'static str> {
     let node = filesystem
         .lookup(path)
         .map_err(|error| match crate::file::fs_error(error) {
@@ -132,34 +129,28 @@ fn read_interpreter(
     if metadata.mode & 0o6000 != 0 {
         return Err("unsupported interpreter credentials");
     }
-    let file_size = metadata.size;
-    let size = usize::try_from(file_size).map_err(|_| "interpreter size overflow")?;
-    if size == 0 || size > MAX_PROGRAM_BYTES {
-        return Err("interpreter size outside bound");
-    }
-    let mut bytes = Vec::new();
-    bytes
-        .try_reserve_exact(size)
-        .map_err(|_| "no interpreter memory")?;
-    bytes.resize(size, 0);
-    let mut offset = 0;
-    while offset < size {
-        let end = size.min(offset + gensokyo::fs::ext4_file::MAX_READ);
-        let got = filesystem
-            .read_at(&node, offset as u64, &mut bytes[offset..end])
-            .map_err(|error| {
-                if crate::file::fs_error(error) == -12 {
-                    "no interpreter memory"
-                } else {
-                    "interpreter read failed"
-                }
-            })?;
-        if got != end - offset {
-            return Err("short interpreter read");
+    Ok((node, metadata.size))
+}
+
+/// Read one validated range from the same owned node. The loader runs on
+/// the kernel root without another user task running or mutating the file.
+fn read_interpreter_at(
+    filesystem: &mut dyn crate::file::FileSystem,
+    node: &crate::file::Node,
+    offset: u64,
+    out: &mut [u8],
+) -> Result<(), &'static str> {
+    let got = filesystem.read_at(node, offset, out).map_err(|error| {
+        if crate::file::fs_error(error) == -12 {
+            "no interpreter memory"
+        } else {
+            "interpreter read failed"
         }
-        offset = end;
+    })?;
+    if got != out.len() {
+        return Err("short interpreter read");
     }
-    Ok(bytes)
+    Ok(())
 }
 
 /// Load the initrd image and run it.
@@ -230,8 +221,8 @@ pub fn run(
 ///
 /// Both adapters hand owned [`Vec<u8>`] buffers by value so [`prepare_image`]
 /// drops the main ELF buffer immediately after copying its loadable segments
-/// and drops any dynamic interpreter buffer immediately after copying its own,
-/// before entering the process family runner.
+/// and releases the interpreter's scratch and node before entering the
+/// process family runner.
 pub fn run_bytes(
     pool: &FramePool<'_>,
     ram: &IdentityRam,
@@ -328,7 +319,9 @@ pub(crate) fn prepare_image<'pool, 'storage>(
         "no kernel half"
     })?;
     for segment in program.loads() {
-        if let Err(error) = map_segment(&mut space, ram, &bytes, segment) {
+        if let Err(error) =
+            map_segment(&mut space, ram, &mut SegmentSource::Memory(&bytes), segment)
+        {
             image_log!(
                 "Gensokyo: user elf: the segment at {:#x} was not mapped: {}",
                 segment.vaddr,
@@ -338,24 +331,35 @@ pub(crate) fn prepare_image<'pool, 'storage>(
         }
     }
     // Owned main ELF bytes are fully copied into physical frames above; drop
-    // them before reading any dynamic interpreter so both large buffers never
-    // have to stay resident in the fixed 2 MiB kernel heap together.
+    // them before reading any dynamic interpreter to keep the heap available
+    // for its metadata, scratch page and the eventual process family.
     drop(bytes);
 
     let (base, entry) = if let Some(path) = program.interpreter.as_deref() {
-        let image = read_interpreter(filesystem, path).inspect_err(|&reason| {
+        let fs = filesystem
+            .as_deref_mut()
+            .ok_or("interpreter needs a filesystem")?;
+        let (node, file_len) = open_interpreter(fs, path).inspect_err(|&reason| {
             image_log!("Gensokyo: user elf: interpreter refused: {}", reason);
         })?;
-        let parsed = gensokyo::elf::parse_image(
-            &image,
+        let mut read_failure = None;
+        let parsed = gensokyo::elf::parse_image_from(
+            file_len,
             &limits,
             ImageRole::Interpreter {
                 pie_bias: INTERPRETER_BIAS,
             },
+            |offset, out| {
+                read_interpreter_at(fs, &node, offset, out)
+                    .inspect_err(|&reason| read_failure = Some(reason))
+                    .map_err(|_| gensokyo::elf::ElfError::ReadFailed)
+            },
         )
         .map_err(|error| {
             image_log!("Gensokyo: user elf: interpreter ELF refused: {:?}", error);
-            if error == gensokyo::elf::ElfError::NoMemory {
+            if let Some(reason) = read_failure {
+                reason
+            } else if error == gensokyo::elf::ElfError::NoMemory {
                 "no ELF metadata memory"
             } else {
                 "invalid interpreter ELF"
@@ -385,8 +389,23 @@ pub(crate) fn prepare_image<'pool, 'storage>(
                 }
             }
         }
+        let mut scratch = Vec::new();
+        scratch
+            .try_reserve_exact(PAGE_SIZE as usize)
+            .map_err(|_| "no interpreter memory")?;
+        scratch.resize(PAGE_SIZE as usize, 0);
+        let mut source = SegmentSource::Interpreter {
+            filesystem: fs,
+            node: &node,
+            scratch: &mut scratch,
+        };
         for segment in parsed.loads() {
-            map_segment(&mut space, ram, &image, segment)?;
+            map_segment(&mut space, ram, &mut source, segment).inspect_err(|&reason| {
+                image_log!(
+                    "Gensokyo: user elf: interpreter segment refused: {}",
+                    reason
+                );
+            })?;
         }
         if let Some(low) = parsed
             .loads()
@@ -664,6 +683,39 @@ fn heap_start(program: &Program) -> Option<usize> {
     Some(end)
 }
 
+enum SegmentSource<'a> {
+    Memory(&'a [u8]),
+    Interpreter {
+        filesystem: &'a mut dyn crate::file::FileSystem,
+        node: &'a crate::file::Node,
+        scratch: &'a mut [u8],
+    },
+}
+
+impl SegmentSource<'_> {
+    /// At most one page after validating the complete segment and file range.
+    fn bytes(&mut self, offset: u64, count: usize) -> Result<&[u8], &'static str> {
+        match self {
+            Self::Memory(image) => {
+                let start = usize::try_from(offset).map_err(|_| "segment offset overflow")?;
+                let end = start.checked_add(count).ok_or("segment offset overflow")?;
+                image
+                    .get(start..end)
+                    .ok_or("the segment reaches outside the image")
+            }
+            Self::Interpreter {
+                filesystem,
+                node,
+                scratch,
+            } => {
+                let out = &mut scratch[..count];
+                read_interpreter_at(*filesystem, node, offset, out)?;
+                Ok(out)
+            }
+        }
+    }
+}
+
 /// Map the pages of one loadable segment and copy its file content.
 ///
 /// The permissions come from the segment itself. The file bytes are written
@@ -672,7 +724,7 @@ fn heap_start(program: &Program) -> Option<usize> {
 fn map_segment(
     space: &mut UserAddressSpace<'_, '_>,
     ram: &IdentityRam,
-    image: &[u8],
+    source: &mut SegmentSource<'_>,
     segment: &gensokyo::elf::Segment,
 ) -> Result<(), &'static str> {
     let permissions = Permissions {
@@ -698,16 +750,14 @@ fn map_segment(
         let low = core::cmp::max(address, file_low);
         let high = core::cmp::min(address + PAGE_SIZE, file_high);
         if low < high {
-            let offset = (segment.offset + (low - segment.vaddr)) as usize;
+            let offset = segment.offset + (low - segment.vaddr);
             let count = (high - low) as usize;
-            if offset + count > image.len() {
-                return Err("the segment reaches outside the image");
-            }
+            let bytes = source.bytes(offset, count)?;
             let destination = PhysAddr(frame.0 + (low - address) as usize);
             // SAFETY: the frame was just allocated by the space and is owned
             // by it, so it is exclusively ours to write. The copy touches only
             // the part of the page that belongs to the segment.
-            unsafe { phys::copy_to_identity(ram, destination, &image[offset..offset + count]) };
+            unsafe { phys::copy_to_identity(ram, destination, bytes) };
         }
         address += PAGE_SIZE;
     }

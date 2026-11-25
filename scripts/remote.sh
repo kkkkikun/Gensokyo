@@ -16,6 +16,8 @@ image=docker.educg.net/cg/os-contest@sha256:8d501be54f4d8391d53037ef4d0dba746311
 [[ "$root" =~ ^[a-zA-Z0-9_-]+(/[a-zA-Z0-9_-]+)*$ ]] || {
     echo 'Remote root must be a simple relative path without dot components' >&2; exit 2;
 }
+la_asset=
+la_asset_run=
 case "${1:-smoke}" in
     la-pci-check) task='make check && make check-virtio && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target riscv64imac-unknown-none-elf --features contest -- -D warnings && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target loongarch64-unknown-none-softfloat --features contest -- -D warnings && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target loongarch64-unknown-none-softfloat --features virtio-probe -- -D warnings && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target loongarch64-unknown-none-softfloat --features block-probe -- -D warnings && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target loongarch64-unknown-none-softfloat --features block-budget -- -D warnings && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target loongarch64-unknown-none-softfloat --features block-timeout -- -D warnings && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target loongarch64-unknown-none-softfloat --features ext4-probe -- -D warnings && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target loongarch64-unknown-none-softfloat --features ext4-file-probe -- -D warnings && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target riscv64imac-unknown-none-elf --features virtio-probe -- -D warnings && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target riscv64imac-unknown-none-elf --features block-budget -- -D warnings && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target riscv64imac-unknown-none-elf --features block-timeout -- -D warnings && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target riscv64imac-unknown-none-elf --features ext4-probe -- -D warnings && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target riscv64imac-unknown-none-elf --features ext4-file-probe -- -D warnings && bash scripts/la-pci-probe.sh && bash scripts/block-probe.sh && bash scripts/virtio-probe.sh && make all' ;;
     la-pci-probe) task='bash scripts/la-pci-probe.sh && make all' ;;
@@ -71,6 +73,7 @@ case "${1:-smoke}" in
     vm-probe) task='bash scripts/vm-probe.sh && make all' ;;
     vm-core) task='make check && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target riscv64imac-unknown-none-elf --features contest -- -D warnings && bash scripts/probe-user.sh && make all' ;;
     vm-check) task='make check && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target riscv64imac-unknown-none-elf --features contest -- -D warnings && bash scripts/probe-user.sh && bash scripts/vm-probe.sh && bash scripts/elf-chain-probe.sh && bash scripts/process-probe.sh && bash scripts/resume-probe.sh && bash scripts/metadata-probe.sh && bash scripts/fd-probe.sh && bash scripts/basic-baseline.sh' ;;
+    interpreter-check) task='make check && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target riscv64imac-unknown-none-elf --features contest -- -D warnings && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target loongarch64-unknown-none-softfloat --features contest -- -D warnings && bash scripts/elf-chain-probe.sh && bash scripts/exec-probe.sh && bash scripts/contest-boot.sh' ;;
     elf-chain) task='cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target riscv64imac-unknown-none-elf --features contest -- -D warnings && bash scripts/elf-chain-probe.sh && make all' ;;
     elf-check) task='make check && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target riscv64imac-unknown-none-elf --features contest -- -D warnings && bash scripts/elf-chain-probe.sh && bash scripts/process-probe.sh && bash scripts/resume-probe.sh && python3 scripts/regression.py --group core && bash scripts/metadata-probe.sh && bash scripts/fd-probe.sh && bash scripts/basic-baseline.sh' ;;
     metadata-probe) task='bash scripts/metadata-probe.sh && make all' ;;
@@ -82,6 +85,22 @@ case "${1:-smoke}" in
     resume-check) task='make check && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target riscv64imac-unknown-none-elf --features contest -- -D warnings && bash scripts/resume-probe.sh && python3 scripts/regression.py --group core && bash scripts/probe-user.sh && make all' ;;
     disk-suite) task='make check && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target riscv64imac-unknown-none-elf --features disk-suite -- -D warnings && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target loongarch64-unknown-none-softfloat --features disk-suite -- -D warnings && bash scripts/disk-suite.sh && make all' ;;
     la-disk-suite) task='make check && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target riscv64imac-unknown-none-elf --features disk-suite -- -D warnings && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target loongarch64-unknown-none-softfloat --features disk-suite -- -D warnings && bash scripts/la-disk-suite.sh && make all' ;;
+    la-platform-probe)
+        task='env QEMU_SMP=1 MEMORY=1G bash scripts/platform-probe.sh loongarch64'
+        la_asset=tests-artifacts/platform/pre-20250615/sdcard-la.img.xz
+        la_digest=3cbeae1095d788cd8255e4929bcc6dace96dbe4999b6eaec003ae6fe2cdba42b
+        la_asset_run=${2:-}
+        if [[ -n "$la_asset_run" ]]; then
+            [[ "$la_asset_run" =~ ^run\.[a-zA-Z0-9]{8}$ ]] || {
+                echo 'Expected a previous run.XXXXXXXX for LA asset reuse' >&2
+                exit 2
+            }
+        else
+            printf '%s  %s\n' "$la_digest" "$la_asset" | sha256sum -c -
+        fi
+        ;;
+    la-fcc-probe) task='bash scripts/la-fcc-probe.sh && make all' ;;
+    la-fcc-check) task='make check && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target loongarch64-unknown-none-softfloat --features contest -- -D warnings && bash scripts/la-fcc-probe.sh && bash scripts/la-fp-probe.sh && bash scripts/la-user-probe.sh && make all' ;;
     la-fp-probe) task='bash scripts/la-fp-probe.sh && make all' ;;
     la-fp-check) task='make check && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target riscv64imac-unknown-none-elf --features contest -- -D warnings && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target loongarch64-unknown-none-softfloat --features contest -- -D warnings && bash scripts/la-fp-probe.sh && bash scripts/fp-probe.sh && bash scripts/la-user-probe.sh && make all' ;;
     disk-compat) task='python3 scripts/regression.py --group core && bash scripts/disk-compat.sh && make all' ;;
@@ -212,6 +231,14 @@ tar --exclude=.git --exclude=target --exclude=logs \
 archive_sha256=$(sha256sum "$archive" | cut -d ' ' -f 1)
 ssh_run "cat > '$run_dir/source.tar.gz'" <"$archive"
 ssh_run "printf '%s  %s\n' '$archive_sha256' '$run_dir/source.tar.gz' | sha256sum -c - >/dev/null && tar -xzf '$run_dir/source.tar.gz' --touch -C '$run_dir'"
+if [[ -n "${la_asset:-}" ]]; then
+    if [[ -n "$la_asset_run" ]]; then
+        prior_asset="$remote_root/runs/$la_asset_run/official-la.img.xz"
+        ssh_run "test -f '$prior_asset' && test ! -L '$prior_asset' && printf '%s  %s\\n' '$la_digest' '$prior_asset' | sha256sum -c - >/dev/null && ln '$prior_asset' '$run_dir/official-la.img.xz'"
+    else
+        ssh_run "cat > '$run_dir/official-la.img.xz' && cd '$run_dir' && printf '%s  official-la.img.xz\\n' '$la_digest' | sha256sum -c - && chmod 444 official-la.img.xz" <"$la_asset"
+    fi
+fi
 
 status=0
 remote_task="docker run --rm --pull=never --network=none --cpus=$cpus --memory=$memory --pids-limit=512 -v '$run_dir:/work' -v '$remote_root/cache/target:/target' -e CARGO_TARGET_DIR=/target -w /work --entrypoint /bin/bash '$image' -lc '$task' 2>&1 | tee '$run_dir/task.log'"

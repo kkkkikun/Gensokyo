@@ -1,4 +1,4 @@
-//! Validation of RISC-V ELF64 images under explicit static/main/interpreter roles.
+//! Validation of ELF64 images under explicit static/main/interpreter roles.
 //!
 //! The validator reads the image bytes and nothing else. It never touches a
 //! physical address, never maps a page and never executes the program, so it
@@ -69,6 +69,8 @@ pub const USER_STACK_BYTES: u64 = 16 * PAGE_SIZE;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ElfError {
     NoMemory,
+    /// The source could not supply an exact read within its reported length.
+    ReadFailed,
     BadInterpreter,
     ProgramHeadersNotMapped,
     /// The file is shorter than an ELF64 file header.
@@ -268,9 +270,34 @@ pub enum ImageRole {
 }
 
 pub fn parse_image(bytes: &[u8], limits: &Limits, role: ImageRole) -> Result<Program, ElfError> {
-    if bytes.len() < ELF64_HEADER_SIZE {
+    parse_image_from(bytes.len() as u64, limits, role, |offset, out| {
+        let offset = usize::try_from(offset).map_err(|_| ElfError::ReadFailed)?;
+        let source = bytes
+            .get(offset..offset.checked_add(out.len()).ok_or(ElfError::ReadFailed)?)
+            .ok_or(ElfError::ReadFailed)?;
+        out.copy_from_slice(source);
+        Ok(())
+    })
+}
+
+/// Validate metadata against the actual file length without reading payloads.
+///
+/// The caller must keep the same file and bytes available through mapping.
+/// The reader fills the entire destination or reports an error. It is called
+/// only for the ELF header, the bounded program-header table and, for a main
+/// image, its optional interpreter pathname.
+pub fn parse_image_from(
+    file_len: u64,
+    limits: &Limits,
+    role: ImageRole,
+    mut read_exact: impl FnMut(u64, &mut [u8]) -> Result<(), ElfError>,
+) -> Result<Program, ElfError> {
+    if file_len < ELF64_HEADER_SIZE as u64 {
         return Err(ElfError::TruncatedHeader);
     }
+    let mut header = [0; ELF64_HEADER_SIZE];
+    read_exact(0, &mut header)?;
+    let bytes = &header;
     if bytes[..4] != ELF_MAGIC {
         return Err(ElfError::BadMagic);
     }
@@ -310,16 +337,16 @@ pub fn parse_image(bytes: &[u8], limits: &Limits, role: ImageRole) -> Result<Pro
     if count == 0 || count as usize > MAX_PROGRAM_HEADERS {
         return Err(ElfError::BadProgramHeaderCount);
     }
-    let table_start = usize::try_from(program_offset).map_err(|_| ElfError::ArithmeticOverflow)?;
-    let table_bytes = (count as usize)
-        .checked_mul(ELF64_PROGRAM_HEADER_SIZE)
+    let table_bytes = usize::from(count) * ELF64_PROGRAM_HEADER_SIZE;
+    let table_end = program_offset
+        .checked_add(table_bytes as u64)
         .ok_or(ElfError::ArithmeticOverflow)?;
-    let table_end = table_start
-        .checked_add(table_bytes)
-        .ok_or(ElfError::ArithmeticOverflow)?;
-    if table_end > bytes.len() {
+    if table_end > file_len {
         return Err(ElfError::ProgramHeadersOutOfFile);
     }
+    let mut table = [0; MAX_PROGRAM_HEADERS * ELF64_PROGRAM_HEADER_SIZE];
+    let bytes = &mut table[..table_bytes];
+    read_exact(program_offset, bytes)?;
 
     let mut segments = Vec::new();
     segments
@@ -328,7 +355,7 @@ pub fn parse_image(bytes: &[u8], limits: &Limits, role: ImageRole) -> Result<Pro
     let mut interpreter = None;
     let mut dynamic = false;
     for index in 0..count as usize {
-        let base = table_start + index * ELF64_PROGRAM_HEADER_SIZE;
+        let base = index * ELF64_PROGRAM_HEADER_SIZE;
         let segment = Segment {
             kind: u32_at(bytes, base).ok_or(ElfError::TruncatedHeader)?,
             flags: u32_at(bytes, base + 4).ok_or(ElfError::TruncatedHeader)?,
@@ -354,20 +381,19 @@ pub fn parse_image(bytes: &[u8], limits: &Limits, role: ImageRole) -> Result<Pro
                     .checked_add(segment.filesz)
                     .ok_or(ElfError::ArithmeticOverflow)?;
                 if !(2..=4096).contains(&segment.filesz)
-                    || end > bytes.len() as u64
+                    || end > file_len
                     || segment.filesz > segment.memsz
                 {
                     return Err(ElfError::BadInterpreter);
                 }
-                let name = &bytes[segment.offset as usize..end as usize];
-                if name[0] != b'/' || name.last() != Some(&0) || name[..name.len() - 1].contains(&0)
-                {
+                let mut path = Vec::new();
+                path.try_reserve_exact(segment.filesz as usize)
+                    .map_err(|_| ElfError::NoMemory)?;
+                path.resize(segment.filesz as usize, 0);
+                read_exact(segment.offset, &mut path)?;
+                if path[0] != b'/' || path.pop() != Some(0) || path.contains(&0) {
                     return Err(ElfError::BadInterpreter);
                 }
-                let mut path = Vec::new();
-                path.try_reserve_exact(name.len() - 1)
-                    .map_err(|_| ElfError::NoMemory)?;
-                path.extend_from_slice(&name[..name.len() - 1]);
                 interpreter = Some(path);
             }
             PT_DYNAMIC => {
@@ -376,7 +402,7 @@ pub fn parse_image(bytes: &[u8], limits: &Limits, role: ImageRole) -> Result<Pro
                 }
                 dynamic = true;
             }
-            PT_LOAD => check_load(segment, bytes, limits)?,
+            PT_LOAD => check_load(segment, file_len, limits)?,
             _ => {}
         }
         segments.push(segment);
@@ -397,7 +423,7 @@ pub fn parse_image(bytes: &[u8], limits: &Limits, role: ImageRole) -> Result<Pro
             .offset
             .checked_add(segment.filesz)
             .ok_or(ElfError::ArithmeticOverflow)?;
-        if program_offset >= segment.offset && table_end as u64 <= file_end {
+        if program_offset >= segment.offset && table_end <= file_end {
             let address = segment
                 .vaddr
                 .checked_add(program_offset - segment.offset)
@@ -432,7 +458,7 @@ pub fn parse_image(bytes: &[u8], limits: &Limits, role: ImageRole) -> Result<Pro
 }
 
 /// Check one loadable segment against the file and the address policy.
-fn check_load(segment: Segment, bytes: &[u8], limits: &Limits) -> Result<(), ElfError> {
+fn check_load(segment: Segment, file_len: u64, limits: &Limits) -> Result<(), ElfError> {
     if segment.filesz > segment.memsz {
         return Err(ElfError::FileSizeExceedsMemorySize);
     }
@@ -440,7 +466,7 @@ fn check_load(segment: Segment, bytes: &[u8], limits: &Limits) -> Result<(), Elf
         .offset
         .checked_add(segment.filesz)
         .ok_or(ElfError::ArithmeticOverflow)?;
-    if file_end > bytes.len() as u64 {
+    if file_end > file_len {
         return Err(ElfError::SegmentOutOfFile);
     }
     let memory_end = segment
@@ -705,6 +731,85 @@ mod tests {
             }
         )
         .is_ok());
+    }
+
+    #[test]
+    fn interpreter_metadata_uses_bounded_reads_even_with_a_distant_table() {
+        let mut bytes = build(
+            0x1000,
+            &[TestSegment::load(0, 0x2000, 0x2000, PF_R | PF_X)],
+            &[],
+        );
+        bytes[16..18].copy_from_slice(&ET_DYN.to_le_bytes());
+        let table_offset = 2 * 1024 * 1024u64;
+        bytes[32..40].copy_from_slice(&table_offset.to_le_bytes());
+        let mut reads = Vec::new();
+        let program = parse_image_from(
+            table_offset + ELF64_PROGRAM_HEADER_SIZE as u64,
+            &Limits::kernel_user_elf(),
+            ImageRole::Interpreter {
+                pie_bias: 0x2000_0000,
+            },
+            |offset, out| {
+                reads.push((offset, out.len()));
+                match offset {
+                    0 => out.copy_from_slice(&bytes[..ELF64_HEADER_SIZE]),
+                    n if n == table_offset => out.copy_from_slice(
+                        &bytes[ELF64_HEADER_SIZE..ELF64_HEADER_SIZE + ELF64_PROGRAM_HEADER_SIZE],
+                    ),
+                    _ => panic!("unexpected interpreter read"),
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            reads,
+            [
+                (0, ELF64_HEADER_SIZE),
+                (table_offset, ELF64_PROGRAM_HEADER_SIZE)
+            ]
+        );
+        assert_eq!(program.entry, 0x2000_1000);
+        assert_eq!(program.loads().next().unwrap().filesz, 0x2000);
+    }
+
+    #[test]
+    fn interpreter_checks_file_bounds_and_propagates_read_failure() {
+        let mut bytes = build(
+            0x1000,
+            &[TestSegment::load(0, 0x2000, 0x2000, PF_R | PF_X)],
+            &[],
+        );
+        bytes[16..18].copy_from_slice(&ET_DYN.to_le_bytes());
+        let role = ImageRole::Interpreter {
+            pie_bias: 0x2000_0000,
+        };
+        let limits = Limits::kernel_user_elf();
+        let metadata_len = ELF64_HEADER_SIZE + ELF64_PROGRAM_HEADER_SIZE;
+        assert_eq!(
+            parse_image(&bytes[..metadata_len], &limits, role),
+            Err(ElfError::SegmentOutOfFile)
+        );
+        assert_eq!(
+            parse_image_from(bytes.len() as u64, &limits, role, |offset, out| {
+                if offset != 0 {
+                    return Err(ElfError::ReadFailed);
+                }
+                out.copy_from_slice(&bytes[..ELF64_HEADER_SIZE]);
+                Ok(())
+            }),
+            Err(ElfError::ReadFailed)
+        );
+        bytes[32..40].copy_from_slice(&u64::MAX.to_le_bytes());
+        assert_eq!(
+            parse_image_from(u64::MAX, &limits, role, |offset, out| {
+                assert_eq!(offset, 0);
+                out.copy_from_slice(&bytes[..ELF64_HEADER_SIZE]);
+                Ok(())
+            }),
+            Err(ElfError::ArithmeticOverflow)
+        );
     }
 
     /// A segment description used by the test builder.

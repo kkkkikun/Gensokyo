@@ -18,7 +18,8 @@ import sys
 root = Path.cwd()
 destination = root / sys.argv[1] / 'source'
 destination.mkdir()
-inputs = ['Makefile', 'Cargo.toml', 'Cargo.lock', 'README.md', 'AGENTS.md', 'config/cargo.toml', 'config/boot-plan.conf', 'config/vendor-hidden',
+inputs = ['Makefile', 'Cargo.toml', 'Cargo.lock', 'README.md', 'AGENTS.md', 'config/cargo.toml',
+          'config/boot-plan.conf', 'config/boot-plan-la.conf', 'config/vendor-hidden',
           'kernel', 'scripts', 'vendor', 'docs', 'tests']
 for source in inputs:
     start = root / source

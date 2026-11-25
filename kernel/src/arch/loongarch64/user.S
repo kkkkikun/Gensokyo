@@ -30,6 +30,15 @@
 .macro zero_user_fp
     # Caller must have EUEN.FPE=1 set before executing FP/FCSR instructions;
     # PLV0 kernel code compiles soft-float (`loongarch64-unknown-none-softfloat`).
+    # FCC is independent of FCSR; scrub every bit on fresh entry and unwind.
+    movgr2cf $fcc0, $zero
+    movgr2cf $fcc1, $zero
+    movgr2cf $fcc2, $zero
+    movgr2cf $fcc3, $zero
+    movgr2cf $fcc4, $zero
+    movgr2cf $fcc5, $zero
+    movgr2cf $fcc6, $zero
+    movgr2cf $fcc7, $zero
     movgr2fcsr $fcsr0, $zero
     movgr2fr.d $f0, $zero
     movgr2fr.d $f1, $zero
@@ -136,6 +145,24 @@ loongarch64_resume_user:
     csrwr $t0, 0x1
     li.d $t0, {euen_fpe}
     csrwr $t0, 0x2
+    # All FCC slots are owned by the snapshot; t0/t1 are still scratch.
+    ld.d $t0, $r20, {user_fcc}
+    srli.d $t1, $t0, 0
+    movgr2cf $fcc0, $t1
+    srli.d $t1, $t0, 1
+    movgr2cf $fcc1, $t1
+    srli.d $t1, $t0, 2
+    movgr2cf $fcc2, $t1
+    srli.d $t1, $t0, 3
+    movgr2cf $fcc3, $t1
+    srli.d $t1, $t0, 4
+    movgr2cf $fcc4, $t1
+    srli.d $t1, $t0, 5
+    movgr2cf $fcc5, $t1
+    srli.d $t1, $t0, 6
+    movgr2cf $fcc6, $t1
+    srli.d $t1, $t0, 7
+    movgr2cf $fcc7, $t1
     ld.d $t0, $r20, {user_fcsr}
     movgr2fcsr $fcsr0, $t0
     fld.d $f0, $r20, {user_fregisters}+0*8

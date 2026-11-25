@@ -17,10 +17,13 @@ struct TrapFrame {
     crmd: usize,
     ecfg: usize,
     fcsr: usize,
+    fcc: usize,
 }
 
 const _: () = assert!(offset_of!(TrapFrame, registers) == 0);
 const _: () = assert!(offset_of!(TrapFrame, fregisters) == 32 * 8);
+const _: () = assert!(offset_of!(TrapFrame, fcc) == 71 * 8);
+const _: () = assert!(size_of::<TrapFrame>() == 576);
 const _: () = assert!(size_of::<TrapFrame>().is_multiple_of(16));
 
 impl TrapFrame {
@@ -31,6 +34,7 @@ impl TrapFrame {
             fregisters: self.fregisters,
             pc: self.era,
             fcsr: self.fcsr,
+            fcc: self.fcc,
         }
     }
 }
@@ -51,6 +55,7 @@ global_asm!(
     crmd = const offset_of!(TrapFrame, crmd),
     ecfg = const offset_of!(TrapFrame, ecfg),
     fcsr = const offset_of!(TrapFrame, fcsr),
+    fcc = const offset_of!(TrapFrame, fcc),
     euen_fpe = const super::user::CSR_EUEN_FPE,
     trap_stack_size = const super::user::TRAP_STACK_SIZE,
     kernel_r21 = const super::user::CONTEXT_R21_OFFSET,

@@ -21,7 +21,7 @@ assert text.count("QEMU command:") == 1
 assert "Gensokyo: PANIC:" not in text and "Gensokyo: TRAP " not in text
 assert f"Gensokyo: boot ok (arch={arch})" in text and "Gensokyo: shutdown" in text
 non_elf = 2 if arch == "riscv64" else 3
-entries = 15 if arch == "riscv64" else 17
+entries = len(programs) + (10 if arch == "riscv64" else 11)
 fault_cause = 2 if arch == "riscv64" else 13
 disarm_field = "sie-after=0" if arch == "riscv64" else "ecfg-after=0"
 irq_marker = "Gensokyo: watchdog interrupt: code=5 " if arch == "riscv64" else "Gensokyo: watchdog interrupt: code=0/ti "

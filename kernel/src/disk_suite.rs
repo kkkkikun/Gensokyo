@@ -98,7 +98,11 @@ pub fn run_plan(
     kernel: &mut KernelPaging<'_, '_>,
     boot: &BootInfo,
 ) {
-    let plan = match gensokyo::boot_plan::parse(include_bytes!("../../config/boot-plan.conf")) {
+    #[cfg(target_arch = "riscv64")]
+    let plan_bytes = include_bytes!("../../config/boot-plan.conf");
+    #[cfg(target_arch = "loongarch64")]
+    let plan_bytes = include_bytes!("../../config/boot-plan-la.conf");
+    let plan = match gensokyo::boot_plan::parse(plan_bytes) {
         Ok(plan) => plan,
         Err(error) => {
             crate::println!(

@@ -3,7 +3,7 @@
 //! Kernel builds keep `loongarch64-unknown-none-softfloat` (`CSR_EUEN = 0` in
 //! PLV0). Stage 3 enables hardware scalar floating-point (`CSR_EUEN.FPE = 1`,
 //! with `SXE = 0` and `ASXE = 0`) for PLV3 user contexts, eagerly zeroing,
-//! saving, restoring, fork-inheriting, and unwinding `$f0..$f31` plus `$fcsr0`.
+//! saving, restoring, fork-inheriting, and unwinding `$f0..$f31` plus `$fcsr0` and all eight independent `$fcc` condition bits.
 
 use core::{
     arch::global_asm,
@@ -46,13 +46,16 @@ pub struct UserContext {
     pub(crate) fregisters: [u64; 32],
     pub(crate) pc: usize,
     pub(crate) fcsr: usize,
+    /// FCC0..FCC7 packed into bits 0..7; remaining bits are always zero.
+    pub(crate) fcc: usize,
 }
 
 const _: () = assert!(offset_of!(UserContext, registers) == 0);
 const _: () = assert!(offset_of!(UserContext, fregisters) == 32 * 8);
 const _: () = assert!(offset_of!(UserContext, pc) == 64 * 8);
 const _: () = assert!(offset_of!(UserContext, fcsr) == 65 * 8);
-const _: () = assert!(size_of::<UserContext>() == 66 * 8);
+const _: () = assert!(offset_of!(UserContext, fcc) == 66 * 8);
+const _: () = assert!(size_of::<UserContext>() == 67 * 8);
 
 impl UserContext {
     /// Construct a fresh zeroed user context starting at `entry` with user stack `stack`.
@@ -65,6 +68,7 @@ impl UserContext {
             fregisters: [0; 32],
             pc: entry,
             fcsr: 0,
+            fcc: 0,
         }
     }
 
@@ -135,6 +139,7 @@ global_asm!(
     user_fregisters = const offset_of!(UserContext, fregisters),
     user_pc = const offset_of!(UserContext, pc),
     user_fcsr = const offset_of!(UserContext, fcsr),
+    user_fcc = const offset_of!(UserContext, fcc),
     euen_fpe = const CSR_EUEN_FPE,
 );
 

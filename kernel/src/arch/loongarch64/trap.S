@@ -97,6 +97,33 @@ loongarch64_trap_entry:
     movfcsr2gr $t0, $fcsr0
     bstrpick.d $t0, $t0, 31, 0
     st.d $t0, $sp, {fcsr}
+    # Independent FCC bits, packed 0..7. GPRs were saved before t0/t1 use.
+    move $t1, $zero
+    movcf2gr $t0, $fcc0
+    slli.d $t0, $t0, 0
+    or $t1, $t1, $t0
+    movcf2gr $t0, $fcc1
+    slli.d $t0, $t0, 1
+    or $t1, $t1, $t0
+    movcf2gr $t0, $fcc2
+    slli.d $t0, $t0, 2
+    or $t1, $t1, $t0
+    movcf2gr $t0, $fcc3
+    slli.d $t0, $t0, 3
+    or $t1, $t1, $t0
+    movcf2gr $t0, $fcc4
+    slli.d $t0, $t0, 4
+    or $t1, $t1, $t0
+    movcf2gr $t0, $fcc5
+    slli.d $t0, $t0, 5
+    or $t1, $t1, $t0
+    movcf2gr $t0, $fcc6
+    slli.d $t0, $t0, 6
+    or $t1, $t1, $t0
+    movcf2gr $t0, $fcc7
+    slli.d $t0, $t0, 7
+    or $t1, $t1, $t0
+    st.d $t1, $sp, {fcc}
     b .Lfp_save_done
 .Lskip_fp_save:
     st.d $zero, $sp, {fregisters}+0*8
@@ -132,6 +159,7 @@ loongarch64_trap_entry:
     st.d $zero, $sp, {fregisters}+30*8
     st.d $zero, $sp, {fregisters}+31*8
     st.d $zero, $sp, {fcsr}
+    st.d $zero, $sp, {fcc}
 .Lfp_save_done:
     csrwr $zero, 0x2
     # PRMD.PPLV (bits [1:0]) tells whether we trapped from PLV0 or PLV3.
@@ -167,6 +195,24 @@ loongarch64_trap_entry:
     csrwr $t0, 0x1
     li.d $t0, {euen_fpe}
     csrwr $t0, 0x2
+    # FPE is enabled; restore FCC before user GPR reload, including direct RESUME.
+    ld.d $t0, $sp, {fcc}
+    srli.d $t1, $t0, 0
+    movgr2cf $fcc0, $t1
+    srli.d $t1, $t0, 1
+    movgr2cf $fcc1, $t1
+    srli.d $t1, $t0, 2
+    movgr2cf $fcc2, $t1
+    srli.d $t1, $t0, 3
+    movgr2cf $fcc3, $t1
+    srli.d $t1, $t0, 4
+    movgr2cf $fcc4, $t1
+    srli.d $t1, $t0, 5
+    movgr2cf $fcc5, $t1
+    srli.d $t1, $t0, 6
+    movgr2cf $fcc6, $t1
+    srli.d $t1, $t0, 7
+    movgr2cf $fcc7, $t1
     ld.d $t0, $sp, {fcsr}
     movgr2fcsr $fcsr0, $t0
     fld.d $f0, $sp, {fregisters}+0*8

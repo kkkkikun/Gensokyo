@@ -14,6 +14,13 @@ import sys
 directory=Path(sys.argv[1])
 qemu_status=int(sys.argv[2])
 before,after=sys.argv[3:5]
+arch=sys.argv[5] if len(sys.argv)>5 else 'riscv64'
+asset_id,asset_sha256={
+    'riscv64':(264113517,'2b59aee4d26681b2d78a8faa615ac216f723a8ea157544e7867bbc8c77aac087'),
+    'loongarch64':(264111425,'3cbeae1095d788cd8255e4929bcc6dace96dbe4999b6eaec003ae6fe2cdba42b'),
+}[arch]
+if len(sys.argv)>6 and sys.argv[6]!=asset_sha256:
+    raise ValueError('Probe and report release digests disagree')
 text=(directory/'serial.log').read_text(errors='replace')
 namespace_heap_ok=namespace_heap_verified(text)
 starts=list(re.finditer(r'^Gensokyo: disk suite begin: (.+)$',text,re.M))
@@ -50,7 +57,7 @@ for index,start in enumerate(starts):
 if qemu_status!=0: problems.append(f'QEMU status={qemu_status}')
 if before!=after: problems.append('original image changed')
 if 'Gensokyo: PANIC:' in text or 'Gensokyo: TRAP ' in text: problems.append('fatal kernel diagnostic')
-if 'Gensokyo: boot ok (arch=riscv64)' not in text or 'Gensokyo: shutdown' not in text:
+if f'Gensokyo: boot ok (arch={arch})' not in text or 'Gensokyo: shutdown' not in text:
     problems.append('boot/shutdown incomplete')
 if not rows: problems.append('no ELF attempt reached the suite')
 groups=re.findall(r'^#### OS COMP TEST GROUP START (.+) ####$',text,re.M)
@@ -58,8 +65,8 @@ for group in groups:
     if text.count(f'#### OS COMP TEST GROUP START {group} ####')!=1 or text.count(f'#### OS COMP TEST GROUP END {group} ####')!=1:
         problems.append('incomplete/duplicate group '+group)
 counts={state:sum(row['observation']==state for row in rows) for state in sorted({row['observation'] for row in rows})}
-result={'schema':1,'release':'pre-20250615','asset_id':264113517,
-        'asset_sha256':'2b59aee4d26681b2d78a8faa615ac216f723a8ea157544e7867bbc8c77aac087',
+result={'schema':1,'release':'pre-20250615','arch':arch,'asset_id':asset_id,
+        'asset_sha256':asset_sha256,
         'raw_image_sha256_before':before,'raw_image_sha256_after':after,'qemu_status':qemu_status,
         'groups_observed':groups,'cases':rows,'observation_counts':counts,
         'integrity_problems':problems,'upstream_verdicts_applied':False,
