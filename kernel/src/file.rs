@@ -20,6 +20,10 @@ const AT_NO_AUTOMOUNT: u32 = 0x800;
 const AT_EMPTY_PATH: u32 = 0x1000;
 const AT_STATX_SYNC_TYPE: u32 = 0x6000;
 const STATX_RESERVED: u32 = 0x8000_0000;
+// Linux uapi <linux/fcntl.h> (F_LINUX_SPECIFIC_BASE + 8).
+const F_GETPIPE_SZ: i32 = 1032;
+// Linux uapi <asm-generic/ioctls.h>: FIONREAD / TIOCINQ.
+const FIONREAD: u32 = 0x541B;
 
 pub enum Target {
     Input,
@@ -1340,6 +1344,14 @@ impl<'a> Files<'a> {
                             (description.status_flags & !mask) | (a[2] as u32 & mask);
                         Ok(0)
                     }
+                    F_GETPIPE_SZ => {
+                        let description = self.table.description(descriptor).map_err(fd_error)?;
+                        match &description.object {
+                            Target::Pipe(pipe) => Ok(pipe.capacity() as i64),
+                            // Linux fs/pipe.c pipe_fcntl() returns -EBADF for non-pipes.
+                            _ => Err(-9),
+                        }
+                    }
                     _ => {
                         let _fd = self.table.description(descriptor).map_err(fd_error)?;
                         Err(-95)
@@ -1461,9 +1473,19 @@ impl<'a> Files<'a> {
                 Ok(0)
             }
             29 => {
-                let _description = self.table.description(descriptor).map_err(fd_error)?;
-                // No terminal or device-specific ioctls exist for pipes, files, or console.
-                Err(-25)
+                let description = self.table.description(descriptor).map_err(fd_error)?;
+                match (a[1] as u32, &description.object) {
+                    (FIONREAD, Target::Pipe(pipe)) => {
+                        let count = i32::try_from(pipe.readable_bytes()).unwrap_or(i32::MAX);
+                        space.check_writable(a[2], 4).map_err(|_| -14)?;
+                        space
+                            .copy_to_user(a[2], &count.to_le_bytes())
+                            .map_err(|_| -14)?;
+                        Ok(0)
+                    }
+                    // No terminal or other device ioctls exist for pipes, files, or console.
+                    _ => Err(-25),
+                }
             }
             80 => {
                 let description = self.table.description(descriptor).map_err(fd_error)?;

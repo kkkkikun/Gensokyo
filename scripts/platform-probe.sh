@@ -9,6 +9,11 @@ runtime_root=${GENSOKYO_PLATFORM_RUNTIME_ROOT:-tests-artifacts}
 mkdir -p "$runtime_root"
 runtime=$(mktemp -d "$runtime_root/platform-runtime.XXXXXXXX")
 chmod 755 "$directory" "$runtime"
+cleanup() {
+    chmod -R u+w "$runtime" 2>/dev/null || true
+    rm -rf -- "$runtime"
+}
+trap cleanup EXIT
 arch=${1:-riscv64}
 layout=${2:-raw}
 if [[ "$layout" != raw && ! ( "$arch" == loongarch64 && "$layout" == vfat-fixture ) ]]; then

@@ -743,6 +743,116 @@ static void test_pselect_wait(long me, long parent)
     out("PSELECT SETS EOF TIMEOUT AND SIGNAL MASK OK\n");
 }
 
+static void test_pipe_fcntl_ioctl(long me)
+{
+    int fds[2];
+    empty_pipe(fds);
+
+    long cap = call(25, fds[0], 1032, 0, 0);
+    require(cap == 4096 && call(25, fds[1], 1032, 0, 0) == cap
+            && call(25, fds[0], 0x100000408L, 0, 0) == cap,
+            "F_GETPIPE_SZ on both pipe ends");
+    require(call(25, fds[1], 1031, 8192, 0) == -95, "F_SETPIPE_SZ remains unsupported");
+    require(call(25, -1, 1032, 0, 0) == -9 && call(25, -1, 1031, 4096, 0) == -9,
+            "pipe fcntl badfd EBADF");
+    require(call(25, 1, 1032, 0, 0) == -9, "stdout F_GETPIPE_SZ EBADF");
+
+    long proc_fd = open_stat(me, 0);
+    require(proc_fd >= 0 && call(25, proc_fd, 1032, 0, 0) == -9,
+            "proc file F_GETPIPE_SZ EBADF");
+    close(proc_fd);
+    const char *path = "/tmp/pipe_query_probe_file";
+    long reg = call(56, -100, (long)path, 0x42, 0600);
+    require(reg >= 0 && call(25, reg, 1032, 0, 0) == -9,
+            "regular file F_GETPIPE_SZ EBADF");
+    long dir = call(56, -100, (long)"/tmp", 0x10000, 0);
+    require(dir >= 0 && call(25, dir, 1032, 0, 0) == -9,
+            "directory F_GETPIPE_SZ EBADF");
+
+    int unread = -1;
+    require(call(29, fds[0], 0x541B, (long)&unread, 0) == 0 && unread == 0,
+            "empty pipe FIONREAD read end");
+    unread = -1;
+    require(call(29, fds[1], 0x10000541BL, (long)&unread, 0) == 0 && unread == 0,
+            "empty pipe FIONREAD write end");
+
+    require(call(29, -1, 0x541B, 1, 0) == -9, "ioctl FIONREAD badfd before EFAULT");
+    require(call(29, fds[0], 0x5413, 1, 0) == -25, "unsupported pipe ioctl ENOTTY before EFAULT");
+    require(call(29, 1, 0x541B, (long)&unread, 0) == -25, "stdout FIONREAD ENOTTY");
+    require(call(29, reg, 0x541B, (long)&unread, 0) == -25, "regular file FIONREAD ENOTTY");
+    require(call(29, dir, 0x541B, (long)&unread, 0) == -25, "directory FIONREAD ENOTTY");
+    close(reg);
+    close(dir);
+    require(call(35, -100, (long)path, 0, 0) == 0, "unlink pipe probe temporary file");
+
+    require(call(29, fds[0], 0x541B, 0, 0) == -14 && call(29, fds[1], 0x541B, 1, 0) == -14,
+            "pipe FIONREAD bad user pointer EFAULT");
+    long ro_page = call6(222, 0, 4096, 1, 0x22, -1, 0);
+    require(ro_page > 0, "map read-only ioctl arg page");
+    require(call(29, fds[0], 0x541B, ro_page, 0) == -14,
+            "pipe FIONREAD read-only user pointer EFAULT");
+    require(call(215, ro_page, 4096, 0, 0) == 0, "unmap read-only ioctl arg page");
+
+    static char payload[4097];
+    static char sink[4096];
+    for (long i = 0; i < (long)sizeof(payload); ++i) {
+        payload[i] = (char)('a' + (i % 23));
+    }
+    require(call(64, fds[1], (long)payload, 100, 0) == 100, "pipe seed write");
+    unread = -1;
+    require(call(29, fds[0], 0x541B, (long)&unread, 0) == 0 && unread == 100,
+            "pipe FIONREAD read end after write");
+    unread = -1;
+    require(call(29, fds[1], 0x541B, (long)&unread, 0) == 0 && unread == 100,
+            "pipe FIONREAD write end after write");
+    require(call(63, fds[0], (long)sink, 40, 0) == 40, "pipe partial drain");
+    unread = -1;
+    require(call(29, fds[0], 0x541B, (long)&unread, 0) == 0 && unread == 60,
+            "pipe FIONREAD after partial read");
+
+    long dup_w = call(23, fds[1], 0, 0, 0);
+    require(dup_w >= 0 && call(25, dup_w, 1032, 0, 0) == cap, "dup pipe F_GETPIPE_SZ");
+    unread = -1;
+    require(call(29, dup_w, 0x541B, (long)&unread, 0) == 0 && unread == 60,
+            "dup pipe FIONREAD");
+
+    require(call(25, fds[1], 4, 0x800, 0) == 0, "set O_NONBLOCK on pipe write end");
+    require(call(64, fds[1], (long)payload, 4096, 0) == -11,
+            "atomic PIPE_BUF write EAGAIN when less free space remains");
+    unread = -1;
+    require(call(29, fds[1], 0x541B, (long)&unread, 0) == 0 && unread == 60,
+            "pipe occupancy unchanged after atomic EAGAIN");
+    require(call(64, fds[1], (long)payload, 4097, 0) == cap - 60,
+            "non-atomic oversized write fills remaining pipe capacity");
+    unread = -1;
+    require(call(29, dup_w, 0x541B, (long)&unread, 0) == 0 && unread == cap,
+            "full pipe FIONREAD matches capacity");
+    require(call(64, fds[1], (long)payload, 1, 0) == -11, "write to full nonblock pipe EAGAIN");
+
+    close(fds[1]);
+    close(dup_w);
+    require(call(63, fds[0], (long)sink, 1000, 0) == 1000, "drain after writers closed");
+    unread = -1;
+    require(call(29, fds[0], 0x541B, (long)&unread, 0) == 0 && unread == cap - 1000,
+            "FIONREAD tracks remaining buffered bytes after EOF");
+    for (long i = 0; i < 60; ++i) {
+        require(sink[i] == (char)('a' + ((40 + i) % 23)), "first tail bytes match");
+    }
+    for (long i = 60; i < 1000; ++i) {
+        require(sink[i] == (char)('a' + ((i - 60) % 23)), "wrapped prefix bytes match");
+    }
+    require(call(63, fds[0], (long)sink, cap, 0) == cap - 1000, "drain remaining wrapped bytes");
+    for (long i = 0; i < cap - 1000; ++i) {
+        require(sink[i] == (char)('a' + ((940 + i) % 23)), "wrapped tail bytes match");
+    }
+    unread = -1;
+    require(call(29, fds[0], 0x541B, (long)&unread, 0) == 0 && unread == 0,
+            "FIONREAD zero at pipe EOF");
+    require(call(63, fds[0], (long)sink, 1, 0) == 0, "pipe EOF after drain");
+    close(fds[0]);
+    out("PIPE F_GETPIPE_SZ AND FIONREAD OK\n");
+}
+
 __attribute__((noreturn)) void _start(void)
 {
     long me = call(172, 0, 0, 0, 0);
@@ -791,5 +901,6 @@ __attribute__((noreturn)) void _start(void)
     test_pipe_poll_wait(me, parent);
     test_pselect_sets();
     test_pselect_wait(me, parent);
+    test_pipe_fcntl_ioctl(me);
     end(0);
 }

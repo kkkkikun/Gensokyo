@@ -7,6 +7,14 @@ mkdir -p logs tests-artifacts
 directory=$(mktemp -d logs/ltp-probe.XXXXXXXX)
 runtime=$(mktemp -d tests-artifacts/ltp-runtime.XXXXXXXX)
 chmod 755 "$directory" "$runtime"
+cleanup() {
+    if [[ -f "$directory/boot-plan.original" ]]; then
+        cp "$directory/boot-plan.original" "$plan"
+    fi
+    chmod -R u+w "$runtime" 2>/dev/null || true
+    rm -rf -- "$runtime"
+}
+trap cleanup EXIT
 profile=${1:-core}
 arch=${2:-riscv64}
 mode=${3:-normal}
@@ -83,8 +91,6 @@ image="$PWD/$runtime/subset.img"
 dd if=/dev/zero of="$image" bs=1M count=128 status=none
 mke2fs -t ext4 -b 4096 -F -d "$tree" "$image" >"$directory/mkfs.log" 2>&1
 cp "$plan" "$directory/boot-plan.original"
-restore_plan() { cp "$directory/boot-plan.original" "$plan"; }
-trap restore_plan EXIT
 {
     if [[ "$arch" == loongarch64 ]]; then
         printf 'bind /lib /glibc/lib\nbind /usr/lib64 /glibc/lib\n'
@@ -102,7 +108,7 @@ status=0
 env DISK="$image" INITRD= QEMU_DISK_READONLY=1 timeout --foreground --kill-after=2s 120s bash scripts/run.sh "$arch" >"$directory/serial.log" 2>&1 || status=$?
 after=$(sha256sum "$image" | cut -d' ' -f1)
 python3 scripts/report-ltp-probe.py "$directory" "$status" "$before" "$after" "$arch" "$compressed_sha"
-restore_plan
+cleanup
 trap - EXIT
 make all
 echo "LTP SMALL-PROBE OBSERVATIONS COMPLETE ($directory; no LTP/platform pass claim)"

@@ -6,6 +6,11 @@ mkdir -p logs tests-artifacts
 directory=$(mktemp -d logs/platform-inspect.XXXXXXXX)
 runtime=$(mktemp -d tests-artifacts/platform-runtime.XXXXXXXX)
 chmod 755 "$directory" "$runtime"
+cleanup() {
+    chmod -R u+w "$runtime" 2>/dev/null || true
+    rm -rf -- "$runtime"
+}
+trap cleanup EXIT
 printf '%s  official-rv.img.xz\n' 2b59aee4d26681b2d78a8faa615ac216f723a8ea157544e7867bbc8c77aac087 | sha256sum -c - >"$directory/input-check.log"
 image="$runtime/official.img"
 xz --decompress --stdout official-rv.img.xz >"$image"

@@ -104,6 +104,14 @@ impl Endpoint {
     pub fn is_reader(&self) -> bool {
         self.reader
     }
+    /// Fixed byte capacity of this anonymous pipe ring buffer.
+    pub fn capacity(&self) -> usize {
+        CAPACITY
+    }
+    /// Number of unread bytes currently buffered in this pipe.
+    pub fn readable_bytes(&self) -> usize {
+        self.shared.ring.borrow().length
+    }
     /// Peek never consumes bytes. Publish to the inactive user's checked
     /// buffer before discard; do not schedule or change the pipe in between.
     pub fn peek(&self, out: &mut [u8]) -> Result<usize, Error> {
@@ -224,7 +232,29 @@ mod tests {
     fn endpoints_have_one_identity_and_enforce_direction() {
         let (read, write) = pair().unwrap();
         assert_eq!(read.inode(), write.inode());
+        assert_eq!(read.capacity(), CAPACITY);
+        assert_eq!(write.capacity(), CAPACITY);
         assert_eq!(read.write(b"x", true), Err(Error::BadEnd));
         assert_eq!(write.peek(&mut [0]), Err(Error::BadEnd));
+    }
+    #[test]
+    fn capacity_and_readable_bytes_track_ring_occupancy_across_wrap() {
+        let (read, write) = pair().unwrap();
+        assert_eq!(read.readable_bytes(), 0);
+        assert_eq!(write.readable_bytes(), 0);
+        assert_eq!(write.write(&[b'a'; CAPACITY - 10], true), Ok(CAPACITY - 10));
+        assert_eq!(read.readable_bytes(), CAPACITY - 10);
+        assert_eq!(write.readable_bytes(), CAPACITY - 10);
+        let mut out = [0; CAPACITY];
+        assert_eq!(read.peek(&mut out[..CAPACITY - 100]), Ok(CAPACITY - 100));
+        read.discard(CAPACITY - 100).unwrap();
+        assert_eq!(read.readable_bytes(), 90);
+        assert_eq!(write.write(b"wrap", true), Ok(4));
+        assert_eq!(write.readable_bytes(), 94);
+        assert_eq!(read.readable_bytes(), 94);
+        assert_eq!(read.peek(&mut out[..94]), Ok(94));
+        read.discard(94).unwrap();
+        drop(write);
+        assert_eq!(read.readable_bytes(), 0);
     }
 }

@@ -5,7 +5,8 @@
     "nanosleep": 15,
     "pipe-poll": 15,
     "pipe-select": 25,
-    "pipe-pselect": 25
+    "pipe-pselect": 25,
+    "pipe-io": 15
   },
   "profiles": {
     "core": [
@@ -73,6 +74,11 @@
       "pselect01",
       "pselect02",
       "pselect03"
+    ],
+    "pipe-io": [
+      "pipe03",
+      "pipe09",
+      "pipe12"
     ]
   }
 }
