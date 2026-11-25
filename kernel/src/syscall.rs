@@ -245,11 +245,17 @@ pub fn dispatch(request: &SyscallRequest, user: &mut UserAddressSpace<'_, '_>) -
             if (flags & !ALLOWED_FORK_TID_FLAGS) != CLONE_SIGCHLD {
                 return SyscallOutcome::Return(ERRNO_EINVAL);
             }
+            // Linux v6.12 kernel/fork.c: LoongArch uses (ptid, ctid, tls).
+            // RISC-V selects CLONE_BACKWARDS and uses (ptid, tls, ctid).
+            #[cfg(target_arch = "loongarch64")]
+            let child_tid = request.args[3];
+            #[cfg(not(target_arch = "loongarch64"))]
+            let child_tid = request.args[4];
             SyscallOutcome::Fork {
                 stack: request.args[1],
                 flags,
                 parent_tid: request.args[2],
-                child_tid: request.args[4],
+                child_tid,
             }
         }
         SYS_WAIT4 => {

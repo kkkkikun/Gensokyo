@@ -98,14 +98,13 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
             .checked_add(PAGE_SIZE - 1)
             .ok_or(UserError::Overflow)?
             & !(PAGE_SIZE - 1);
-        if address >= USER_VA_END
-            || address
-                .checked_add(rounded)
-                .is_none_or(|end| end > USER_VA_END)
-        {
-            return Err(UserError::OutOfRange);
+        let end = address.checked_add(rounded).ok_or(UserError::OutOfRange)?;
+        // Keep the old low-window queries for unmap/protect, including a
+        // page-zero hole. Publishing a mapping separately forbids page zero.
+        if end > USER_VA_END {
+            validate_user_range(address, rounded)?;
         }
-        address.checked_add(rounded).ok_or(UserError::Overflow)
+        Ok(end)
     }
     /// Check both ownership records (including PROT_NONE) and kernel leaves.
     /// The entire future brk reservation is excluded from nonfixed placement.
@@ -173,7 +172,7 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
         mut initialize: impl FnMut(usize, &mut [u8; PAGE_SIZE]) -> Result<MemoryBacking, UserError>,
     ) -> Result<(), UserError> {
         let end = Self::vm_range(address, length)?;
-        validate_user_range(address, end - address)?; // Never publish a mapping at page zero.
+        validate_user_range(address, end - address)?;
         if length > MAX_MAP_BYTES {
             return Err(UserError::OutOfRange);
         }

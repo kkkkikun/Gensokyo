@@ -10,6 +10,13 @@ from resource_accounting import namespace_heap_verified
 directory = Path(sys.argv[1])
 qemu_status = int(sys.argv[2])
 before, after = sys.argv[3:5]
+arch = sys.argv[5] if len(sys.argv) > 5 else "riscv64"
+asset_sha256 = {
+    "riscv64": "2b59aee4d26681b2d78a8faa615ac216f723a8ea157544e7867bbc8c77aac087",
+    "loongarch64": "3cbeae1095d788cd8255e4929bcc6dace96dbe4999b6eaec003ae6fe2cdba42b",
+}[arch]
+if len(sys.argv) > 6 and sys.argv[6] != asset_sha256:
+    raise ValueError("Probe and report release digests disagree")
 text = (directory / "serial.log").read_text(encoding="utf-8", errors="replace")
 selection_path = directory / "selection.json"
 selection = json.loads(selection_path.read_text(encoding="utf-8")) if selection_path.exists() else {"profile": "core", "programs": ["exit01", "getpid01", "getppid01"]}
@@ -51,12 +58,14 @@ for flavor in ("musl", "glibc"):
 if qemu_status or before != after: problems.append("QEMU status/subset image integrity")
 if not starts: problems.append("no actual ELF attempt")
 if any(s in text for s in ("Gensokyo: PANIC:", "Gensokyo: TRAP ")): problems.append("fatal kernel diagnostic")
-if "Gensokyo: boot ok" not in text or "Gensokyo: shutdown" not in text: problems.append("incomplete boot/shutdown")
+# Existing replay fixtures for the original RV report predate the arch marker.
+boot_marker = f"Gensokyo: boot ok (arch={arch})" if len(sys.argv) > 5 else "Gensokyo: boot ok"
+if boot_marker not in text or "Gensokyo: shutdown" not in text: problems.append("incomplete boot/shutdown")
 summary = {"schema": 1, "selection": selection, "scope": "selected original release LTP ELFs on subset filesystem; not platform environment", "cases": rows,
            "runtime_adaptation": (directory / "runtime-adaptation.txt").read_text(encoding="utf-8") if (directory / "runtime-adaptation.txt").exists() else None,
            "qemu_status": qemu_status, "subset_image_sha256_before": before, "subset_image_sha256_after": after,
            "release": "pre-20250615", "release_source_ref": "4b40ee92e8b594fb20e3957ebc2f79ad43aca538",
-           "original_asset_sha256": "2b59aee4d26681b2d78a8faa615ac216f723a8ea157544e7867bbc8c77aac087",
+           "arch": arch, "original_asset_sha256": asset_sha256,
            "serial_sha256": hashlib.sha256((directory / "serial.log").read_bytes()).hexdigest(), "integrity_problems": problems,
            "ltp_pass_count": None, "platform_score_confirmed": False}
 (directory / "summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")

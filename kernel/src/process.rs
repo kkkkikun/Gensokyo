@@ -75,6 +75,23 @@ pub struct ForkFailures {
     pub last_fail_frames: usize,
 }
 
+/// Samples taken after successful child publication, with the parent frozen.
+#[derive(Clone, Copy, Default)]
+pub struct ForkFrames {
+    pub max_child_charge: usize,
+    pub min_free_after_publication: Option<usize>,
+}
+
+impl ForkFrames {
+    fn record(&mut self, before: usize, after: usize) {
+        self.max_child_charge = self.max_child_charge.max(before.saturating_sub(after));
+        self.min_free_after_publication = Some(
+            self.min_free_after_publication
+                .map_or(after, |previous| previous.min(after)),
+        );
+    }
+}
+
 pub struct FamilyResult {
     pub end: UserEnd,
     pub resumptions: usize,
@@ -83,6 +100,7 @@ pub struct FamilyResult {
     pub reaped: usize,
     pub file_blocks: usize,
     pub fork_failures: ForkFailures,
+    pub fork_frames: ForkFrames,
 }
 
 struct Family<'pool, 'storage, 'table, 'files> {
@@ -96,6 +114,7 @@ struct Family<'pool, 'storage, 'table, 'files> {
     reaped: usize,
     file_blocks: usize,
     fork_failures: ForkFailures,
+    fork_frames: ForkFrames,
 }
 
 impl Drop for Family<'_, '_, '_, '_> {
@@ -170,6 +189,7 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
             reaped: self.reaped.saturating_add(pending),
             file_blocks: self.file_blocks,
             fork_failures: self.fork_failures,
+            fork_frames: self.fork_frames,
         }
     }
     fn reap(&mut self, index: usize) {
@@ -608,6 +628,7 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
                                             thread.set_tid_address(child_tid);
                                         }
                                         crate::arch::paging::flush_instructions();
+                                        let free_after = space.pool_free_frames();
                                         self.slots[index] = Some(Task {
                                             pid: identity.pid(),
                                             space: Some(space),
@@ -621,6 +642,7 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
                                             usage: Default::default(),
                                         });
                                         self.children += 1;
+                                        self.fork_frames.record(parent_frames, free_after);
                                         (identity.pid().get() as i64, None)
                                     }
                                 }
@@ -765,6 +787,7 @@ pub fn run<'pool, 'storage>(
         reaped: 0,
         file_blocks: 0,
         fork_failures: ForkFailures::default(),
+        fork_frames: ForkFrames::default(),
     };
     family
         .slots

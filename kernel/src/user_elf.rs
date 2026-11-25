@@ -42,11 +42,15 @@ const PAGE_SIZE: u64 = 4096;
 /// initrd and the adapter of the disk both go through it, so that no source
 /// of a program can hand more bytes to the loader than it accepts.
 pub const MAX_PROGRAM_BYTES: usize = 1024 * 1024;
-/// Largest number of user pages a program may map, including the stack.
-// Initial resident image+interpreter+stack budget, separate from the checked
-// user VA window and later mmap/brk limits. Real release LTP images need up
-// to 237 load pages plus the 16-page stack; retain a bounded 1MiB startup cap.
-const MAX_USER_PAGES: usize = 256;
+/// Initial private pages for the main image, interpreter and stack. Runtime
+/// VM has its own limits. The LA64 musl images take at most 276 initial pages
+/// (81 main + 179 interpreter + 16 stack), so allow 1 MiB plus 128 KiB there.
+/// RISC-V keeps the original 1 MiB initial budget.
+const MAX_STARTUP_PAGES: usize = if cfg!(target_arch = "loongarch64") {
+    288
+} else {
+    256
+};
 // Deterministic placement inside the restricted user window, not ASLR.
 const MAIN_PIE_BIAS: u64 = 0x0100_0000;
 const INTERPRETER_BIAS: u64 = 0x2000_0000;
@@ -288,24 +292,32 @@ pub(crate) fn prepare_image<'pool, 'storage>(
         "image too large"
     })?;
     let stack_pages = (USER_STACK_BYTES / PAGE_SIZE) as usize;
-    if main_pages + stack_pages > MAX_USER_PAGES {
-        image_log!(
-            "Gensokyo: user elf: the image needs {} pages, the limit is {}",
-            main_pages,
-            MAX_USER_PAGES
-        );
-        return Err("too many pages");
-    }
+    let admit = |interpreter_pages| {
+        let total = main_pages
+            .checked_add(interpreter_pages)
+            .and_then(|images| images.checked_add(stack_pages))
+            .ok_or("page count overflow")?;
+        if total > MAX_STARTUP_PAGES {
+            image_log!(
+                "Gensokyo: user elf: startup budget refused: main={main_pages} interpreter={interpreter_pages} stack={stack_pages} total={total} limit={MAX_STARTUP_PAGES}"
+            );
+            return Err("too many pages");
+        }
+        Ok(total)
+    };
+    let main_and_stack = admit(0)?;
     let heap_start = heap_start(&program).ok_or_else(|| {
         image_log!("Gensokyo: user elf: the image has no room for a heap");
         "no room for a heap"
     })?;
-    let mut heap_limit = gensokyo::mm::user::heap_limit(heap_start)
-        .ok_or_else(|| {
-            image_log!("Gensokyo: user elf: the heap has no room");
-            "no room for a heap"
-        })?
-        .min(USER_VA_END - USER_STACK_BYTES as usize);
+    let mut heap_limit = gensokyo::mm::user::heap_limit(heap_start).ok_or_else(|| {
+        image_log!("Gensokyo: user elf: the heap has no room");
+        "no room for a heap"
+    })?;
+    // The initial stack stays in the low window even for a high-address ELF.
+    if heap_start < USER_VA_END {
+        heap_limit = heap_limit.min(USER_VA_END - USER_STACK_BYTES as usize);
+    }
 
     let (tables, store) = kernel.kernel_half();
     let free_before = pool.free_frames();
@@ -335,90 +347,86 @@ pub(crate) fn prepare_image<'pool, 'storage>(
     // for its metadata, scratch page and the eventual process family.
     drop(bytes);
 
-    let (base, entry) = if let Some(path) = program.interpreter.as_deref() {
-        let fs = filesystem
-            .as_deref_mut()
-            .ok_or("interpreter needs a filesystem")?;
-        let (node, file_len) = open_interpreter(fs, path).inspect_err(|&reason| {
-            image_log!("Gensokyo: user elf: interpreter refused: {}", reason);
-        })?;
-        let mut read_failure = None;
-        let parsed = gensokyo::elf::parse_image_from(
-            file_len,
-            &limits,
-            ImageRole::Interpreter {
-                pie_bias: INTERPRETER_BIAS,
-            },
-            |offset, out| {
-                read_interpreter_at(fs, &node, offset, out)
-                    .inspect_err(|&reason| read_failure = Some(reason))
-                    .map_err(|_| gensokyo::elf::ElfError::ReadFailed)
-            },
-        )
-        .map_err(|error| {
-            image_log!("Gensokyo: user elf: interpreter ELF refused: {:?}", error);
-            if let Some(reason) = read_failure {
-                reason
-            } else if error == gensokyo::elf::ElfError::NoMemory {
-                "no ELF metadata memory"
-            } else {
-                "invalid interpreter ELF"
+    let (base, entry, interpreter_pages, total_pages) =
+        if let Some(path) = program.interpreter.as_deref() {
+            let fs = filesystem
+                .as_deref_mut()
+                .ok_or("interpreter needs a filesystem")?;
+            let (node, file_len) = open_interpreter(fs, path).inspect_err(|&reason| {
+                image_log!("Gensokyo: user elf: interpreter refused: {}", reason);
+            })?;
+            let mut read_failure = None;
+            let parsed = gensokyo::elf::parse_image_from(
+                file_len,
+                &limits,
+                ImageRole::Interpreter {
+                    pie_bias: INTERPRETER_BIAS,
+                },
+                |offset, out| {
+                    read_interpreter_at(fs, &node, offset, out)
+                        .inspect_err(|&reason| read_failure = Some(reason))
+                        .map_err(|_| gensokyo::elf::ElfError::ReadFailed)
+                },
+            )
+            .map_err(|error| {
+                image_log!("Gensokyo: user elf: interpreter ELF refused: {:?}", error);
+                if let Some(reason) = read_failure {
+                    reason
+                } else if error == gensokyo::elf::ElfError::NoMemory {
+                    "no ELF metadata memory"
+                } else {
+                    "invalid interpreter ELF"
+                }
+            })?;
+            if reject_shared_pages(&parsed).is_err() {
+                return Err("interpreter shares segment pages");
             }
-        })?;
-        if reject_shared_pages(&parsed).is_err() {
-            return Err("interpreter shares segment pages");
-        }
-        let other_pages = count_pages(&parsed)?;
-        let pages = main_pages
-            .checked_add(other_pages)
-            .ok_or("page count overflow")?;
-        if pages + stack_pages > MAX_USER_PAGES {
-            image_log!(
-                "Gensokyo: user elf: the image needs {} pages, the limit is {}",
-                pages,
-                MAX_USER_PAGES
-            );
-            return Err("too many pages");
-        }
-        for a in program.loads() {
-            for b in parsed.loads() {
-                let (al, ah) = segment_page_range(a).expect("validated image range");
-                let (bl, bh) = segment_page_range(b).expect("validated interpreter range");
-                if al < bh && bl < ah {
-                    return Err("image and interpreter overlap");
+            let interpreter_pages = count_pages(&parsed)?;
+            let total_pages = admit(interpreter_pages)?;
+            for a in program.loads() {
+                for b in parsed.loads() {
+                    let (al, ah) = segment_page_range(a).expect("validated image range");
+                    let (bl, bh) = segment_page_range(b).expect("validated interpreter range");
+                    if al < bh && bl < ah {
+                        return Err("image and interpreter overlap");
+                    }
                 }
             }
-        }
-        let mut scratch = Vec::new();
-        scratch
-            .try_reserve_exact(PAGE_SIZE as usize)
-            .map_err(|_| "no interpreter memory")?;
-        scratch.resize(PAGE_SIZE as usize, 0);
-        let mut source = SegmentSource::Interpreter {
-            filesystem: fs,
-            node: &node,
-            scratch: &mut scratch,
+            let mut scratch = Vec::new();
+            scratch
+                .try_reserve_exact(PAGE_SIZE as usize)
+                .map_err(|_| "no interpreter memory")?;
+            scratch.resize(PAGE_SIZE as usize, 0);
+            let mut source = SegmentSource::Interpreter {
+                filesystem: fs,
+                node: &node,
+                scratch: &mut scratch,
+            };
+            for segment in parsed.loads() {
+                map_segment(&mut space, ram, &mut source, segment).inspect_err(|&reason| {
+                    image_log!(
+                        "Gensokyo: user elf: interpreter segment refused: {}",
+                        reason
+                    );
+                })?;
+            }
+            if let Some(low) = parsed
+                .loads()
+                .filter_map(|s| segment_page_range(s).map(|r| r.0 as usize))
+                .filter(|&low| low >= heap_start)
+                .min()
+            {
+                heap_limit = heap_limit.min(low);
+            }
+            (
+                parsed.load_bias,
+                parsed.entry,
+                interpreter_pages,
+                total_pages,
+            )
+        } else {
+            (0, program.entry, 0, main_and_stack)
         };
-        for segment in parsed.loads() {
-            map_segment(&mut space, ram, &mut source, segment).inspect_err(|&reason| {
-                image_log!(
-                    "Gensokyo: user elf: interpreter segment refused: {}",
-                    reason
-                );
-            })?;
-        }
-        if let Some(low) = parsed
-            .loads()
-            .filter_map(|s| segment_page_range(s).map(|r| r.0 as usize))
-            .filter(|&low| low >= heap_start)
-            .min()
-        {
-            heap_limit = heap_limit.min(low);
-        }
-        (parsed.load_bias, parsed.entry)
-    } else {
-        (0, program.entry)
-    };
     crate::arch::paging::flush_instructions();
     image_log!(
         "Gensokyo: user elf: the image is valid, entry={:#x}, {} loadable segments",
@@ -449,6 +457,9 @@ pub(crate) fn prepare_image<'pool, 'storage>(
             image_log!("Gensokyo: user elf: no user stack: {}", reason);
         },
     )?;
+    image_log!(
+        "Gensokyo: user elf: startup pages main={main_pages} interpreter={interpreter_pages} stack={stack_pages} total={total_pages} limit={MAX_STARTUP_PAGES}"
+    );
     drop(program);
     Ok(PreparedImage {
         space,
@@ -578,6 +589,13 @@ fn run_image(
         heap_before_family.largest_free,
         heap_after_family.free
     );
+    if let Some(free) = family.fork_frames.min_free_after_publication {
+        crate::println!(
+            "Gensokyo: user elf: fork frames max-child-charge={} min-free-after-publication={}",
+            family.fork_frames.max_child_charge,
+            free
+        );
+    }
     let ff = family.fork_failures;
     if ff.signal
         + ff.files

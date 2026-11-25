@@ -2,9 +2,8 @@
 //!
 //! Each process owns its mapping records; eager fork copies private memory
 //! while the parent is inactive. Scheduling and files belong elsewhere.
-//! The user window is a fixed hole in the low half
-//! of the virtual address space, so the kernel half can stay at its current
-//! identity-mapped addresses until the high-address migration lands.
+//! User windows occupy disjoint ranges of the low half. Admission to a window
+//! does not let user mappings replace any copied kernel leaf.
 //!
 //! Invariants:
 //!
@@ -40,11 +39,26 @@ pub use vm::{MemoryBacking, MAX_MAP_BYTES, MMAP_BASE};
 /// of silently reading the program image.
 pub const USER_VA_START: usize = 0x1000;
 
-/// Exclusive upper bound of the user window.
-///
-/// The window ends far below the kernel's identity-mapped RAM, so user and
-/// kernel mappings cannot overlap in the current transitional layout.
+/// Exclusive upper bound of the low user window and the initial stack top.
 pub const USER_VA_END: usize = 0x4000_0000;
+
+/// Fixed-address LoongArch ELF code and data can use this second window.
+/// The gap containing the kernel image and MMIO remains outside user ranges.
+pub const EXTRA_USER_WINDOW: Option<(usize, usize)> = if cfg!(target_arch = "loongarch64") {
+    Some((0x1_0000_0000, 0x1_4000_0000))
+} else {
+    None
+};
+
+fn user_window_end(address: usize) -> Option<usize> {
+    if (USER_VA_START..USER_VA_END).contains(&address) {
+        Some(USER_VA_END)
+    } else {
+        EXTRA_USER_WINDOW
+            .filter(|&(start, end)| (start..end).contains(&address))
+            .map(|(_, end)| end)
+    }
+}
 
 /// The largest number of bytes that the heap of a user program may hold.
 ///
@@ -62,9 +76,14 @@ pub const MAX_HEAP_PAGES: usize = MAX_HEAP_BYTES / PAGE_SIZE;
 /// The heap ends below the page of the user stack, so the heap and the stack
 /// can never overlap, and it ends at most [`MAX_HEAP_BYTES`] above its start.
 pub fn heap_limit(start: usize) -> Option<usize> {
-    let stack_page = USER_VA_END.checked_sub(PAGE_SIZE)?;
+    let window_end = user_window_end(start)?;
+    let heap_end = if window_end == USER_VA_END {
+        USER_VA_END - PAGE_SIZE
+    } else {
+        window_end
+    };
     let wanted = start.checked_add(MAX_HEAP_BYTES)?;
-    Some(wanted.min(stack_page))
+    Some(wanted.min(heap_end))
 }
 
 /// Reasons a user address or range can be rejected.
@@ -108,16 +127,14 @@ fn page_ceil(address: usize) -> usize {
     address.next_multiple_of(PAGE_SIZE)
 }
 
-/// Check that `[address, address + length)` lies inside the user window.
+/// Check that `[address, address + length)` lies inside one user window.
 ///
 /// A zero length is accepted as long as the address itself is inside the
 /// window; the caller decides separately whether a zero length touches memory.
 pub fn validate_user_range(address: usize, length: usize) -> Result<(), UserError> {
-    if !(USER_VA_START..USER_VA_END).contains(&address) {
-        return Err(UserError::OutOfRange);
-    }
+    let window_end = user_window_end(address).ok_or(UserError::OutOfRange)?;
     let end = address.checked_add(length).ok_or(UserError::Overflow)?;
-    if end > USER_VA_END {
+    if end > window_end {
         return Err(UserError::OutOfRange);
     }
     Ok(())
@@ -335,7 +352,7 @@ impl<'pool, 'storage> UserHeap<'pool, 'storage> {
         let stack_page = USER_VA_END
             .checked_sub(PAGE_SIZE)
             .ok_or(UserError::OutOfRange)?;
-        if limit > stack_page {
+        if start < USER_VA_END && limit > stack_page {
             return Err(UserError::OutOfRange);
         }
         let length = limit - start;

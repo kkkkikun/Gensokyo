@@ -49,7 +49,9 @@ def write_fat(stream, start, cyclic):
     put(6, boot)
     info = bytearray(SECTOR)
     struct.pack_into("<I", info, 0, 0x41615252)
-    struct.pack_into("<IIII", info, 484, 0x61417272, 0xFFFFFFFF, 0xFFFFFFFF, 0xAA550000)
+    struct.pack_into("<III", info, 484, 0x61417272,
+                     FAT_TOTAL - DATA - (8 if cyclic else 7), 10 if cyclic else 8)
+    struct.pack_into("<I", info, 508, 0xAA550000)
     put(1, info)
     put(7, info)
     end = 0x0FFFFFFF
@@ -60,7 +62,8 @@ def write_fat(stream, start, cyclic):
         put(start_fat, table)
     data = bytes(65 + i % 23 for i in range(1123))
     root = (
-        entry(b"HELLO   TXT", 0x20, 3, len(data))
+        entry(b"GNSKTEST   ", 0x08, 0)
+        + entry(b"HELLO   TXT", 0x20, 3, len(data))
         + entry(b"SUBDIR     ", 0x10, 5)
         + entry(b"LONGFI~1TXT", 0x20, 9, 6)
     )

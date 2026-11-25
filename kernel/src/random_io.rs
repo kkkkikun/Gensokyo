@@ -1,7 +1,7 @@
 //! Bounded getrandom user-copy policy, independent of architecture and global
 //! seed storage. There is no file descriptor, per-process PRNG or user pointer
 //! reference. Caller runs on the inactive kernel root, sole hart, SIE=0.
-use crate::mm::user::{UserAddressSpace, USER_VA_END, USER_VA_START};
+use crate::mm::user::{validate_user_range, UserAddressSpace};
 pub const NONBLOCK: u32 = 1;
 pub const RANDOM: u32 = 2;
 pub const INSECURE: u32 = 4;
@@ -26,10 +26,7 @@ pub trait Memory {
 }
 impl Memory for UserAddressSpace<'_, '_> {
     fn valid_range(&self, address: usize, length: usize) -> bool {
-        address >= USER_VA_START
-            && address
-                .checked_add(length)
-                .is_some_and(|e| e <= USER_VA_END)
+        validate_user_range(address, length).is_ok()
     }
     fn writable(&self, address: usize, length: usize) -> bool {
         self.check_writable(address, length).is_ok()

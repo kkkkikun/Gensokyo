@@ -15,7 +15,7 @@
 
 use alloc::vec::Vec;
 
-use crate::mm::user::{USER_VA_END, USER_VA_START};
+use crate::mm::user::{EXTRA_USER_WINDOW, USER_VA_END, USER_VA_START};
 
 /// Magic bytes at the start of every ELF file.
 pub const ELF_MAGIC: [u8; 4] = [0x7f, b'E', b'L', b'F'];
@@ -187,6 +187,8 @@ pub struct Limits {
     pub window_start: u64,
     /// Highest user virtual address the image may use.
     pub window_end: u64,
+    /// Optional disjoint window for fixed-address LoongArch binaries.
+    pub extra_window: Option<(u64, u64)>,
     /// The memory reserved for the initial user stack; the image must not use it.
     pub reserved_stack: (u64, u64),
     /// Whether a loadable segment may be writable and executable at the same
@@ -209,6 +211,10 @@ impl Limits {
         Limits {
             window_start: USER_VA_START as u64,
             window_end: USER_VA_END as u64,
+            extra_window: match EXTRA_USER_WINDOW {
+                Some((start, end)) => Some((start as u64, end as u64)),
+                None => None,
+            },
             reserved_stack: (USER_VA_END as u64 - USER_STACK_BYTES, USER_VA_END as u64),
             allow_writable_executable: false,
             machine: TARGET_MACHINE,
@@ -473,7 +479,12 @@ fn check_load(segment: Segment, file_len: u64, limits: &Limits) -> Result<(), El
         .vaddr
         .checked_add(segment.memsz)
         .ok_or(ElfError::ArithmeticOverflow)?;
-    if segment.vaddr < limits.window_start || memory_end > limits.window_end {
+    let fits = |start, end| segment.vaddr >= start && memory_end <= end;
+    if !fits(limits.window_start, limits.window_end)
+        && !limits
+            .extra_window
+            .is_some_and(|(start, end)| fits(start, end))
+    {
         return Err(ElfError::SegmentOutsideUserWindow);
     }
     let (stack_low, stack_high) = limits.reserved_stack;
@@ -902,6 +913,7 @@ mod tests {
         Limits {
             window_start: 0x1000,
             window_end: 0x10000,
+            extra_window: None,
             reserved_stack: (0xf000, 0x10000),
             allow_writable_executable: false,
             machine: EM_RISCV,
@@ -925,6 +937,29 @@ mod tests {
         assert_eq!(
             parse(&la_image, &test_limits()),
             Err(ElfError::WrongArchitecture)
+        );
+    }
+
+    #[test]
+    fn fixed_high_elf_must_fit_one_window() {
+        let high = 0x1_2000_0000u64;
+        let mut bytes = valid_image();
+        bytes[18..20].copy_from_slice(&EM_LOONGARCH.to_le_bytes());
+        bytes[24..32].copy_from_slice(&high.to_le_bytes());
+        bytes[ELF64_HEADER_SIZE + 16..ELF64_HEADER_SIZE + 24].copy_from_slice(&high.to_le_bytes());
+        let mut limits = test_limits();
+        limits.machine = EM_LOONGARCH;
+        assert_eq!(
+            parse(&bytes, &limits),
+            Err(ElfError::SegmentOutsideUserWindow)
+        );
+        limits.extra_window = Some((high, high + 0x1000));
+        assert_eq!(parse(&bytes, &limits).unwrap().entry, high);
+        bytes[ELF64_HEADER_SIZE + 40..ELF64_HEADER_SIZE + 48]
+            .copy_from_slice(&0x1001u64.to_le_bytes());
+        assert_eq!(
+            parse(&bytes, &limits),
+            Err(ElfError::SegmentOutsideUserWindow)
         );
     }
 

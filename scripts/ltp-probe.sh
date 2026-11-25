@@ -8,13 +8,30 @@ directory=$(mktemp -d logs/ltp-probe.XXXXXXXX)
 runtime=$(mktemp -d tests-artifacts/ltp-runtime.XXXXXXXX)
 chmod 755 "$directory" "$runtime"
 profile=${1:-core}
+arch=${2:-riscv64}
+case "$arch" in
+    riscv64)
+        asset=${GENSOKYO_PLATFORM_ASSET:-official-rv.img.xz}
+        compressed_sha=2b59aee4d26681b2d78a8faa615ac216f723a8ea157544e7867bbc8c77aac087
+        raw_sha=95973543db6b84a9a5e70f30da466ce292867aff5b689fb14c88dc9406e378b8
+        kernel=kernel-rv
+        plan=config/boot-plan.conf
+        ;;
+    loongarch64)
+        asset=${GENSOKYO_PLATFORM_ASSET:-official-la.img.xz}
+        compressed_sha=3cbeae1095d788cd8255e4929bcc6dace96dbe4999b6eaec003ae6fe2cdba42b
+        raw_sha=1aa79d03cf41e2a80ae4ed43771101c1e67ec8db41c3c20b77792fe6b1b85b50
+        kernel=kernel-la
+        plan=config/boot-plan-la.conf
+        ;;
+    *) echo 'Choose riscv64 or loongarch64' >&2; exit 2 ;;
+esac
 python3 scripts/ltp-profile.py "$profile" "$directory/selection.json" >"$directory/programs.txt"
 mapfile -t programs <"$directory/programs.txt"
-asset=${GENSOKYO_PLATFORM_ASSET:-official-rv.img.xz}
-printf '%s  %s\n' 2b59aee4d26681b2d78a8faa615ac216f723a8ea157544e7867bbc8c77aac087 "$asset" | sha256sum -c - >"$directory/asset-check.log"
+printf '%s  %s\n' "$compressed_sha" "$asset" | sha256sum -c - >"$directory/asset-check.log"
 original="$PWD/$runtime/original.img"
 xz --decompress --stdout "$asset" >"$original"
-printf '%s  %s\n' 95973543db6b84a9a5e70f30da466ce292867aff5b689fb14c88dc9406e378b8 "$original" | sha256sum -c - >"$directory/raw-check.log"
+printf '%s  %s\n' "$raw_sha" "$original" | sha256sum -c - >"$directory/raw-check.log"
 chmod 444 "$original"
 tree="$PWD/$runtime/tree"
 mkdir -p "$tree"
@@ -34,7 +51,7 @@ for flavor in musl glibc; do
         fi
         sha256sum "$destination" >>"$directory/elf-inputs.sha256"
         stat -c '%s %n' "$destination" >>"$directory/elf-sizes.txt"
-        riscv64-linux-gnu-readelf -h -l -A "$destination" >"$directory/$flavor-$name.readelf.log"
+        "${arch}-linux-gnu-readelf" -h -l -d -A -W "$destination" >"$directory/$flavor-$name.readelf.log"
     done
 done
 [[ -s "$directory/elf-inputs.sha256" ]] || { echo 'No selected original LTP ELF found; inspect inventory'; exit 2; }
@@ -42,27 +59,40 @@ done
 # Build an explicit probe runtime directory. Preserve glibc bytes and expose
 # the original musl libc under the PT_INTERP spelling, without changing any ELF.
 # This is a documented fixture adaptation, not a claim about platform setup.
-cp -a "$tree/glibc/lib" "$tree/lib"
-cp "$tree/musl/lib/libc.so" "$tree/lib/ld-musl-riscv64.so.1"
-printf 'derived /lib from original /glibc/lib; /lib/ld-musl-riscv64.so.1 is byte copy of original /musl/lib/libc.so\n' >"$directory/runtime-adaptation.txt"
-find "$tree" -type f -print0 | sort -z | xargs -0 sha256sum >"$directory/runtime-files.sha256"
-find "$tree" -type l -printf '%p -> %l\n' >"$directory/runtime-symlinks.txt"
+if [[ "$arch" == loongarch64 ]]; then
+    cp -a "$tree/glibc/lib" "$tree/lib64"
+    cp "$tree/musl/lib/libc.so" "$tree/lib64/ld-musl-loongarch-lp64d.so.1"
+    mkdir -p "$tree/usr"
+    printf 'derived /lib64 from original /glibc/lib; /lib64/ld-musl-loongarch-lp64d.so.1 is a byte copy of original /musl/lib/libc.so; /lib and /usr/lib64 are read-only bindings to /glibc/lib\n' >"$directory/runtime-adaptation.txt"
+else
+    cp -a "$tree/glibc/lib" "$tree/lib"
+    cp "$tree/musl/lib/libc.so" "$tree/lib/ld-musl-riscv64.so.1"
+    printf 'derived /lib from original /glibc/lib; /lib/ld-musl-riscv64.so.1 is byte copy of original /musl/lib/libc.so\n' >"$directory/runtime-adaptation.txt"
+fi
+(cd "$tree"; find . -type f -print0 | sort -z | xargs -0 sha256sum) >"$directory/runtime-files.sha256"
+(cd "$tree"; find . -type l -printf '%p -> %l\n' | sort) >"$directory/runtime-symlinks.txt"
 image="$PWD/$runtime/subset.img"
 dd if=/dev/zero of="$image" bs=1M count=128 status=none
 mke2fs -t ext4 -b 4096 -F -d "$tree" "$image" >"$directory/mkfs.log" 2>&1
-cp config/boot-plan.conf "$directory/boot-plan.original"
-restore_plan() { cp "$directory/boot-plan.original" config/boot-plan.conf; }
+cp "$plan" "$directory/boot-plan.original"
+restore_plan() { cp "$directory/boot-plan.original" "$plan"; }
 trap restore_plan EXIT
-printf 'group ltp-musl-probe /musl/ltp/testcases/bin 5\ngroup ltp-glibc-probe /glibc/ltp/testcases/bin 5\n' >config/boot-plan.conf
-cp config/boot-plan.conf "$directory/boot-plan.probe"
-bash scripts/build.sh riscv64 release contest
-cp kernel-rv "$directory/kernel-rv.probe"
-sha256sum kernel-rv "$image" "$directory/boot-plan.probe" "$directory/boot-plan.original" >"$directory/inputs.sha256"
+{
+    if [[ "$arch" == loongarch64 ]]; then
+        printf 'bind /lib /glibc/lib\nbind /usr/lib64 /glibc/lib\n'
+    fi
+    printf 'group ltp-musl-probe /musl/ltp/testcases/bin 5\ngroup ltp-glibc-probe /glibc/ltp/testcases/bin 5\n'
+} >"$plan"
+cp "$plan" "$directory/boot-plan.probe"
+bash scripts/build.sh "$arch" release contest
+cp "$kernel" "$directory/$kernel.probe"
+sha256sum "$kernel" "$asset" "$original" "$image" "$directory/boot-plan.probe" "$directory/boot-plan.original" >"$directory/inputs.sha256"
+{ "qemu-system-$arch" --version; rustc +nightly-2025-05-20 --version; } >"$directory/versions.log"
 before=$(sha256sum "$image" | cut -d' ' -f1)
 status=0
-env DISK="$image" INITRD= timeout --foreground --kill-after=2s 120s bash scripts/run.sh riscv64 >"$directory/serial.log" 2>&1 || status=$?
+env DISK="$image" INITRD= QEMU_DISK_READONLY=1 timeout --foreground --kill-after=2s 120s bash scripts/run.sh "$arch" >"$directory/serial.log" 2>&1 || status=$?
 after=$(sha256sum "$image" | cut -d' ' -f1)
-python3 scripts/report-ltp-probe.py "$directory" "$status" "$before" "$after"
+python3 scripts/report-ltp-probe.py "$directory" "$status" "$before" "$after" "$arch" "$compressed_sha"
 restore_plan
 trap - EXIT
 make all
