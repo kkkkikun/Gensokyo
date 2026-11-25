@@ -27,6 +27,7 @@ use super::paging::{
 };
 use super::phys::{self, IdentityRam};
 use super::PhysAddr;
+use alloc::rc::Rc;
 use alloc::vec::Vec;
 
 #[path = "user_vm.rs"]
@@ -270,10 +271,12 @@ pub enum HeapChange {
 }
 
 /// Data ownership is explicit: private pool frames copy on fork; canonical
-/// file pages clone their lease and keep the same bytes. No lifetime erasure.
+/// file pages clone their lease and shared anonymous pages clone their `Rc`
+/// handle to the same pool frame. No lifetime erasure.
 enum UserFrame<'pool, 'storage> {
     Private(OwnedFrames<'pool, 'storage>),
     Shared(crate::fs::ramfs::SharedFilePage),
+    SharedAnon(Rc<OwnedFrames<'pool, 'storage>>),
 }
 impl UserFrame<'_, '_> {
     fn address(&self) -> PhysAddr {
@@ -282,11 +285,12 @@ impl UserFrame<'_, '_> {
             // SAFETY: only unsafe map_region creates this variant after its
             // identity-heap guarantee. Owner stays alive with this record.
             Self::Shared(p) => unsafe { p.identity_address() },
+            Self::SharedAnon(f) => f.address(),
         }
     }
     fn may_write(&self) -> bool {
         match self {
-            Self::Private(_) => true,
+            Self::Private(_) | Self::SharedAnon(_) => true,
             Self::Shared(p) => p.writable,
         }
     }
@@ -296,7 +300,7 @@ impl UserFrame<'_, '_> {
 struct UserPage<'pool, 'storage> {
     /// The virtual address of the page.
     address: usize,
-    /// A private frame or shared-file owner; never a bare physical pointer.
+    /// A private frame, shared-file owner, or shared-anonymous owner; never a bare physical pointer.
     frame: UserFrame<'pool, 'storage>,
     /// Desired access, retained even when PROT_NONE has no hardware leaf.
     permissions: Permissions,
@@ -587,6 +591,7 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
             self.verify_owned_page(page)?;
             let frame = match &page.frame {
                 UserFrame::Shared(shared) => UserFrame::Shared(shared.clone()),
+                UserFrame::SharedAnon(shared) => UserFrame::SharedAnon(shared.clone()),
                 UserFrame::Private(_) => {
                     let owned = child.allocate_user_frame()?;
                     // SAFETY: frozen parent, distinct new initialized frame,
@@ -622,6 +627,7 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
                 self.verify_owned_page(page)?;
                 let frame = match &page.frame {
                     UserFrame::Shared(shared) => UserFrame::Shared(shared.clone()),
+                    UserFrame::SharedAnon(shared) => UserFrame::SharedAnon(shared.clone()),
                     UserFrame::Private(_) => {
                         let owned = child.allocate_user_frame()?;
                         // SAFETY: frozen private source, distinct fresh page.

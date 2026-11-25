@@ -22,7 +22,9 @@ __attribute__((noreturn)) void _start(void){
     require(map(0,0,3,0x22,-1,0)==-22,"VM FAIL zero length\n");
     require(map(0,4096,8,0x22,-1,0)==-22,"VM FAIL invalid prot\n");
     require(map(0,4096,3,0x22,-1,1)==-22,"VM FAIL offset alignment\n");
-    require(map(0,4096,3,0x21,-1,0)==-95,"VM FAIL no fake shared mapping\n");
+    require(map(0,4096,3,0x23,-1,0)==-95,"VM FAIL unsupported shared validate\n");
+    long shared_anon=map(0,4096,3,0x21,-1,0);
+    require(shared_anon>0 && *(volatile unsigned char *)shared_anon==0 && unmap(shared_anon,4096)==0,"VM FAIL shared anonymous roundtrip\n");
     long address=map(0,3*4096,3,0x22,-1,0);
     require(address>0 && address%4096==0,"VM FAIL anonymous allocation\n");
     volatile unsigned char *p=(void *)address;

@@ -250,14 +250,16 @@ impl<'a> Files<'a> {
         };
         let replace = flags & 0x10 != 0 && flags & 0x100000 == 0;
         if flags & 0x20 != 0 {
-            if flags & 3 == 1 {
-                return Err(-95);
-            } // No shared-anonymous backend yet.
-              // SAFETY: inactive-root boundary; zeroed anonymous data has no
-              // backing or external references. The VM owns every new frame.
+            let shared = flags & 3 == 1;
+            // SAFETY: inactive-root boundary; zeroed anonymous data owns private
+            // or reference-counted physical pool frames with no external backing.
             unsafe {
                 space.map_region(address, a[1], permissions, replace, |_, _| {
-                    Ok(MemoryBacking::Anonymous)
+                    Ok(if shared {
+                        MemoryBacking::SharedAnonymous
+                    } else {
+                        MemoryBacking::Anonymous
+                    })
                 })
             }
             .map_err(error)?;

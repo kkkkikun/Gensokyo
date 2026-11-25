@@ -56,8 +56,9 @@ assert text.count("PSELECT SETS EOF TIMEOUT AND SIGNAL MASK OK\n") == 1
 assert text.count("PIPE F_GETPIPE_SZ AND FIONREAD OK\n") == 1
 assert text.count("CAUGHT SIGPIPE WRITE BLOCK UNBLOCK IGN AND DFL OK\n") == 1
 assert text.count("FUTEX SHARED PRIVATE BITSET TIMEOUT EINTR AND ERRORS OK\n") == 1
+assert text.count("SHARED ANON MMAP FORK MPROTECT AND FUTEX OK\n") == 1
 assert "disk suite result: /musl/basic/proc_stat_probe: exited=0" in text
-assert "process family children=27 reaped=28" in text
+assert "process family children=29 reaped=30" in text
 assert "unsupported syscalls count=0 first=0 last=0" in text
 assert namespace_heap_verified(text)
 accounts = re.findall(r"frames=(\d+)->(\d+) live=(\d+) heap=(.+)->(.+)$", text, re.M)

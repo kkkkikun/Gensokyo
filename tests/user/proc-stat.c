@@ -1058,6 +1058,84 @@ static void test_futex_shared_and_errors(long me)
     out("FUTEX SHARED PRIVATE BITSET TIMEOUT EINTR AND ERRORS OK\n");
 }
 
+static void test_shared_anon_mmap_and_futex(long me)
+{
+    require(call6(222, 0, 0, 3, 0x21, -1, 0) == -22, "shared anon zero length EINVAL");
+    require(call6(222, 0, 4096, 3, 0x21, -1, 1) == -22, "shared anon unaligned offset EINVAL");
+    require(call6(222, 0, 4096, 8, 0x21, -1, 0) == -22, "shared anon invalid prot EINVAL");
+    require(call6(222, 0, 4096, 3, 0x23, -1, 0) == -95,
+            "MAP_SHARED_VALIDATE | MAP_ANONYMOUS EOPNOTSUPP");
+
+    long map_addr = call6(222, 0, 8192, 3, 0x21, -1, 0);
+    require(map_addr > 0 && (map_addr & 4095) == 0, "mmap MAP_SHARED|MAP_ANONYMOUS");
+    long ctrl_addr = call6(222, 0, 4096, 3, 0x22, -1, 0);
+    require(ctrl_addr > 0 && (ctrl_addr & 4095) == 0, "mmap MAP_PRIVATE control page");
+    volatile unsigned int *shmem = (volatile unsigned int *)map_addr;
+    volatile unsigned int *ctrl = (volatile unsigned int *)ctrl_addr;
+    require(shmem[0] == 0 && shmem[1] == 0 && shmem[1024] == 0 && ctrl[0] == 0,
+            "shared anon pages zero-initialized");
+
+    shmem[0] = 0x11223344U;
+    shmem[1] = 0U;
+    shmem[2] = 0U;
+    shmem[3] = 0U;
+    shmem[1024] = 0x55667788U;
+    ctrl[0] = 0x55U;
+
+    require(call(227, map_addr, 8192, 4, 0) == 0, "msync shared anon region");
+    require(call(226, map_addr + 4096, 4096, 0, 0) == 0, "mprotect shared anon PROT_NONE");
+    require(call(226, map_addr + 4096, 4096, 3, 0) == 0, "mprotect shared anon restore RW");
+    require(shmem[1024] == 0x55667788U, "shared anon retained contents across PROT_NONE");
+
+    long child_sync = fork();
+    if (child_sync == 0) {
+        require(shmem[0] == 0x11223344U && shmem[1024] == 0x55667788U && ctrl[0] == 0x55U,
+                "child inherited shared anon and private pages");
+        shmem[2] = 0xCAFEBABEU;
+        ctrl[0] = 0x99U;
+        require(call(226, map_addr + 4096, 4096, 1, 0) == 0, "child mprotect page2 PROT_READ");
+        require(call6(98, (long)&shmem[1], 0, 0, 0, 0, 0) == 0,
+                "child shared anon FUTEX_WAIT woken");
+        require(shmem[1] == 1U && shmem[1024] == 0x99AABBCCU,
+                "parent writes visible to child after fork");
+        require(call(215, map_addr, 8192, 0, 0) == 0, "child munmap shared anon");
+        end(41);
+    }
+    close(await_state(child_sync, me, 'S'));
+    require(shmem[2] == 0xCAFEBABEU && ctrl[0] == 0x55U,
+            "child shared anon write visible, private control isolated");
+    shmem[1] = 1U;
+    shmem[1024] = 0x99AABBCCU;
+    require(call6(98, (long)&shmem[1], 1, 1, 0, 0, 0) == 1,
+            "parent shared anon FUTEX_WAKE wakes child");
+    int status = -1;
+    require(call(260, child_sync, (long)&status, 0, 0) == child_sync && status == (41 << 8),
+            "shared anon futex child reaped");
+    require(shmem[1] == 1U && shmem[2] == 0xCAFEBABEU,
+            "parent retains shared anon mapping after child munmap and exit");
+
+    long child_bit = fork();
+    if (child_bit == 0) {
+        require(call6(98, (long)&shmem[3], 9, 0, 0, 0, 0x4) == 0,
+                "child shared anon FUTEX_WAIT_BITSET woken");
+        end(42);
+    }
+    close(await_state(child_bit, me, 'S'));
+    require(call6(98, (long)&shmem[3], 10, 1, 0, 0, 0x2) == 0,
+            "shared anon bitset non-matching wake returns 0");
+    require(call6(98, (long)&shmem[3], 10, 1, 0, 0, 0x4) == 1,
+            "shared anon bitset matching wake returns 1");
+    require(call(260, child_bit, (long)&status, 0, 0) == child_bit && status == (42 << 8),
+            "shared anon bitset child reaped");
+
+    require(call(215, map_addr, 4096, 0, 0) == 0, "partial munmap shared anon page 1");
+    require(call(227, map_addr, 8192, 4, 0) == -12, "msync after partial unmap ENOMEM");
+    require(shmem[1024] == 0x99AABBCCU, "page 2 intact after page 1 partial unmap");
+    require(call(215, map_addr + 4096, 4096, 0, 0) == 0, "munmap shared anon page 2");
+    require(call(215, ctrl_addr, 4096, 0, 0) == 0, "munmap private control page");
+    out("SHARED ANON MMAP FORK MPROTECT AND FUTEX OK\n");
+}
+
 __attribute__((noreturn)) void _start(void)
 {
     long me = call(172, 0, 0, 0, 0);
@@ -1109,5 +1187,6 @@ __attribute__((noreturn)) void _start(void)
     test_pipe_fcntl_ioctl(me);
     test_caught_sigpipe(me);
     test_futex_shared_and_errors(me);
+    test_shared_anon_mmap_and_futex(me);
     end(0);
 }

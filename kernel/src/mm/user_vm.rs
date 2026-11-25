@@ -1,5 +1,6 @@
 //! Inactive-space VM transactions. Private frames own their storage; shared
-//! file pages retain canonical inode leases. Both use the same atomic table swap; page
+//! anonymous pages share reference-counted pool frames across fork; shared file
+//! pages retain canonical inode leases. All use the same atomic table swap; page
 //! tables are copied into a private candidate, mutated, then swapped only
 //! after every fallible step succeeded. This favors rollback clarity over
 //! fine-grained page-table journals at the current bounded scale.
@@ -12,6 +13,7 @@ const MAX_VM_PAGES: usize = 8192;
 
 pub enum MemoryBacking {
     Anonymous,
+    SharedAnonymous,
     FileShared(crate::fs::ramfs::SharedFilePage),
     FilePrivate { beyond_eof: bool },
 }
@@ -54,9 +56,10 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
     }
 
     /// Synchronize a byte range of existing user mappings at the inactive
-    /// root. Shared pages are the canonical RAM-file storage, so no writeback
-    /// or replacement of aliases is needed. Private pages never write back.
-    /// No other shared backend or locked mapping is supported by this VM.
+    /// root. Shared file and shared anonymous pages are already backed by the
+    /// canonical physical page, so no writeback or alias sync is needed.
+    /// Private pages never write back. No other shared backend or locked
+    /// mapping is supported by this VM.
     pub fn sync_mapped_range(&self, address: usize, length: usize) -> Result<(), UserError> {
         if address % PAGE_SIZE != 0 {
             return Err(UserError::OutOfRange);
@@ -295,7 +298,7 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
             let beyond_eof = match &backing {
                 MemoryBacking::FilePrivate { beyond_eof } => *beyond_eof,
                 MemoryBacking::FileShared(p) => p.beyond_eof(),
-                MemoryBacking::Anonymous => false,
+                MemoryBacking::Anonymous | MemoryBacking::SharedAnonymous => false,
             };
             let frame = match backing {
                 MemoryBacking::FileShared(p) => {
@@ -304,14 +307,22 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
                     }
                     UserFrame::Shared(p)
                 }
-                _ => {
+                MemoryBacking::Anonymous
+                | MemoryBacking::SharedAnonymous
+                | MemoryBacking::FilePrivate { .. } => {
                     let frame = self.allocate_user_frame()?;
                     // SAFETY: new unique full aligned initialized RAM page,
                     // separate kernel buffer; inactive-root contract holds.
                     unsafe {
                         phys::copy_to_identity(self.store.ram, frame.address(), &buffer);
                     }
-                    UserFrame::Private(frame)
+                    if matches!(backing, MemoryBacking::SharedAnonymous) {
+                        UserFrame::SharedAnon(
+                            Rc::try_new(frame).map_err(|_| UserError::OutOfMemory)?,
+                        )
+                    } else {
+                        UserFrame::Private(frame)
+                    }
                 }
             };
             fresh.push(UserPage {
@@ -490,5 +501,176 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
     #[cfg(feature = "user-probe")]
     pub fn probe_vm_table_budget(&mut self, budget: usize) {
         self.vm_table_budget = Some(budget);
+    }
+}
+
+#[cfg(all(test, not(target_arch = "loongarch64")))]
+mod tests {
+    use super::*;
+    use crate::boot::{Region, Regions};
+    use crate::mm::FrameAllocator;
+    use alloc::vec;
+
+    #[repr(C, align(4096))]
+    #[derive(Clone, Copy)]
+    struct AlignedPage([u8; PAGE_SIZE]);
+
+    fn with_test_arena(
+        page_count: usize,
+        bitmap: &mut [u64],
+        f: impl FnOnce(&FramePool<'_>, &IdentityRam, &PageTables, &OwnedTableStore<'_, '_>),
+    ) {
+        let backing = vec![AlignedPage([0; PAGE_SIZE]); page_count];
+        let start = backing.as_ptr() as usize;
+        let end = start + page_count * PAGE_SIZE;
+        let mut regions = Regions::default();
+        regions.push(Region { start, end }).unwrap();
+        let allocator = FrameAllocator::new(regions, bitmap).unwrap();
+        let pool = FramePool::new(allocator);
+        // SAFETY: `backing` is page-aligned host RAM with `DIRECT_MAP_BASE == 0`
+        // that outlives the callback and all `UserAddressSpace` instances.
+        let ram = unsafe { IdentityRam::new() };
+        let mut kstore = OwnedTableStore::new(&pool, &ram);
+        let mut ktables = PageTables::new(Format::Sv39, &mut kstore).unwrap();
+        ktables
+            .map(
+                &mut kstore,
+                VirtAddr(0xffff_ffc0_8000_0000),
+                PhysAddr(0x8020_0000),
+                PAGE_SIZE,
+                Permissions::RW,
+            )
+            .unwrap();
+        f(&pool, &ram, &ktables, &kstore);
+        drop(ktables);
+        drop(kstore);
+        assert_eq!(pool.free_frames(), page_count);
+    }
+
+    #[test]
+    fn shared_anonymous_shares_across_fork_and_reclaims_on_last_drop() {
+        let mut bitmap = [0u64; 2];
+        with_test_arena(96, &mut bitmap, |pool, ram, ktables, kstore| {
+            let baseline = pool.free_frames();
+            {
+                let mut parent = UserAddressSpace::new(Format::Sv39, pool, ram).unwrap();
+                parent.share_kernel_half(ktables, kstore).unwrap();
+                // SAFETY: host test operates offline with no active hardware tables.
+                unsafe {
+                    parent
+                        .map_region(MMAP_BASE, 2 * PAGE_SIZE, Permissions::RW, false, |_, _| {
+                            Ok(MemoryBacking::SharedAnonymous)
+                        })
+                        .unwrap();
+                }
+                let paddr0 = parent.mapping_at(MMAP_BASE).unwrap().physical;
+                let paddr1 = parent.mapping_at(MMAP_BASE + PAGE_SIZE).unwrap().physical;
+                let mut buf = [0u8; 6];
+                parent.copy_from_user(MMAP_BASE, &mut buf).unwrap();
+                assert_eq!(buf, [0; 6]);
+                parent.copy_to_user(MMAP_BASE, b"parent").unwrap();
+
+                let mut child = parent.fork_copy(ktables, kstore).unwrap();
+                assert_eq!(child.mapping_at(MMAP_BASE).unwrap().physical, paddr0);
+                assert_eq!(
+                    child.mapping_at(MMAP_BASE + PAGE_SIZE).unwrap().physical,
+                    paddr1
+                );
+                child.copy_from_user(MMAP_BASE, &mut buf).unwrap();
+                assert_eq!(&buf, b"parent");
+                child.copy_to_user(MMAP_BASE, b"child!").unwrap();
+                parent.copy_from_user(MMAP_BASE, &mut buf).unwrap();
+                assert_eq!(&buf, b"child!");
+
+                // SAFETY: offline test space, no hardware TLB active.
+                unsafe {
+                    child.unmap_region(MMAP_BASE, PAGE_SIZE).unwrap();
+                }
+                assert_eq!(parent.mapping_at(MMAP_BASE).unwrap().physical, paddr0);
+                parent.copy_from_user(MMAP_BASE, &mut buf).unwrap();
+                assert_eq!(&buf, b"child!");
+
+                drop(child);
+                assert!(pool.free_frames() < baseline);
+            }
+            assert_eq!(pool.free_frames(), baseline);
+        });
+    }
+
+    #[test]
+    fn shared_anonymous_protections_and_allocation_rollback() {
+        let mut bitmap = [0u64; 1];
+        with_test_arena(24, &mut bitmap, |pool, ram, ktables, kstore| {
+            let baseline = pool.free_frames();
+            {
+                let mut parent = UserAddressSpace::new(Format::Sv39, pool, ram).unwrap();
+                parent.share_kernel_half(ktables, kstore).unwrap();
+                let no_access = Permissions {
+                    read: false,
+                    write: false,
+                    execute: false,
+                    user: true,
+                    device: false,
+                };
+                // SAFETY: host test operates offline with no active hardware tables.
+                unsafe {
+                    parent
+                        .map_region(MMAP_BASE, PAGE_SIZE, no_access, false, |_, _| {
+                            Ok(MemoryBacking::SharedAnonymous)
+                        })
+                        .unwrap();
+                }
+                assert_eq!(
+                    parent.check_readable(MMAP_BASE, 4),
+                    Err(UserError::NotMapped)
+                );
+                // SAFETY: host test operates offline.
+                unsafe {
+                    parent
+                        .protect_region(MMAP_BASE, PAGE_SIZE, Permissions::RW)
+                        .unwrap();
+                }
+                parent.copy_to_user(MMAP_BASE, b"ok").unwrap();
+                assert_eq!(parent.sync_mapped_range(MMAP_BASE, PAGE_SIZE), Ok(()));
+
+                let mut child = parent.fork_copy(ktables, kstore).unwrap();
+                // SAFETY: host test operates offline.
+                unsafe {
+                    child
+                        .protect_region(MMAP_BASE, PAGE_SIZE, Permissions::READ)
+                        .unwrap();
+                }
+                assert_eq!(
+                    child.copy_to_user(MMAP_BASE, b"no"),
+                    Err(UserError::NotWritable)
+                );
+                parent.copy_to_user(MMAP_BASE, b"hi").unwrap();
+                let mut got = [0u8; 2];
+                child.copy_from_user(MMAP_BASE, &mut got).unwrap();
+                assert_eq!(&got, b"hi");
+                drop(child);
+
+                // Force allocation exhaustion partway through a multi-page shared map:
+                // remaining frames are below 32 pages, so NoFrames must roll back.
+                let frames_before = pool.free_frames();
+                let too_many = (frames_before + 4) * PAGE_SIZE;
+                assert_eq!(
+                    // SAFETY: host test operates offline.
+                    unsafe {
+                        parent.map_region(
+                            MMAP_BASE + PAGE_SIZE,
+                            too_many,
+                            Permissions::RW,
+                            false,
+                            |_, _| Ok(MemoryBacking::SharedAnonymous),
+                        )
+                    },
+                    Err(UserError::NoFrames)
+                );
+                assert_eq!(pool.free_frames(), frames_before);
+                assert_eq!(parent.mapping_at(MMAP_BASE + PAGE_SIZE), None);
+            }
+            assert_eq!(pool.free_frames(), baseline);
+        });
     }
 }
