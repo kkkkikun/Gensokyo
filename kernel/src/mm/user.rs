@@ -405,6 +405,7 @@ pub struct UserAddressSpace<'pool, 'storage> {
     pages: Vec<UserPage<'pool, 'storage>>,
     /// High-water mark of resident user pages at committed mapping boundaries.
     peak_resident_pages: usize,
+    signal_restorer: Option<usize>,
     /// The heap of the program, if it has one.
     heap: Option<UserHeap<'pool, 'storage>>,
     /// How many heap requests were refused.
@@ -444,6 +445,7 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
             store,
             pages: Vec::new(),
             peak_resident_pages: 0,
+            signal_restorer: None,
             heap: None,
             refused_breaks: 0,
             #[cfg(feature = "user-probe")]
@@ -659,6 +661,7 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
                 .ok_or(UserError::HeapInvariant)?
                 .break_address = heap.break_address;
         }
+        child.signal_restorer = self.signal_restorer;
         child.record_resident_peak();
         Ok(child)
     }

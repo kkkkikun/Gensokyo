@@ -47,14 +47,17 @@ assert text.count("PROC STAT R S Z AND REAP OK\n") == 1
 assert text.count("PROC PARENT WAIT S OK\n") == 1
 assert text.count("CLOCK SLEEP RELATIVE ABSOLUTE CONCURRENT AND KILL OK\n") == 1
 assert text.count("CPUINFO AND CLOCK RESOLUTION OK\n") == 1
+assert text.count("MASKED TERM REACHED UNBLOCK\n") == 1
+assert text.count("DEFAULT TERM INT MASK IGNORE REAP OK\n") == 1
+assert text.count("SIGINT FRAME SIGRETURN EINTR REMAINDER AND BAD FRAME OK\n") == 1
 assert "disk suite result: /musl/basic/proc_stat_probe: exited=0" in text
-assert "process family children=4 reaped=5" in text
+assert "process family children=13 reaped=14" in text
 assert "unsupported syscalls count=0 first=0 last=0" in text
 assert namespace_heap_verified(text)
 accounts = re.findall(r"frames=(\d+)->(\d+) live=(\d+) heap=(.+)->(.+)$", text, re.M)
 assert len(accounts) == 1 and accounts[0][0] == accounts[0][1] and accounts[0][2] == "0"
 assert f"boot ok (arch={arch})" in text and "Gensokyo: shutdown" in text
-print(f"PASS: {arch} proc stat, cpuinfo, clock resolution, timed sleep and reap")
+print(f"PASS: {arch} signal frame, sigreturn, interrupted sleeps and reap")
 PY
 done
 echo "PROC STAT PROBE OK ($directory)"

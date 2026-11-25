@@ -224,6 +224,169 @@ static void test_clock_sleep(long me)
     out("CLOCK SLEEP RELATIVE ABSOLUTE CONCURRENT AND KILL OK\n");
 }
 
+static void set_action(long number, long handler)
+{
+    const long action[3] = {handler, 0, 0};
+    require(call(134, number, (long)action, 0, 8) == 0, "signal disposition");
+}
+
+static void test_default_signals(long me, long supervisor)
+{
+    const long sigint = 2, sigterm = 15;
+    const long term_bit = 1L << (sigterm - 1);
+    require(call(129, supervisor, sigterm, 0, 0) == -1, "supervisor protected");
+    long child = fork();
+    if (child == 0) {
+        const struct timespec delay = {10, 0};
+        require(call(154, 0, 0, 0, 0) == 0, "sleeping child leads a group");
+        clock_sleep(1, 0, &delay, 0);
+        require(0, "terminated sleep returned");
+    }
+    close(await_state(child, me, 'S'));
+    require(call(129, -child, sigterm, 0, 0) == 0, "TERM sent to sleeping group");
+    int status = -1;
+    require(call(260, child, (long)&status, 0, 0) == child && status == sigterm,
+            "TERM sleep wait status");
+
+    int pipefd[2];
+    require(call(59, (long)pipefd, 0, 0, 0) == 0, "signal test pipe");
+    child = fork();
+    if (child == 0) {
+        set_action(sigint, 1);
+        require(call(135, 0, (long)&term_bit, 0, 8) == 0, "block TERM");
+        char byte = 0;
+        require(call(63, pipefd[0], (long)&byte, 1, 0) == 1 && byte == 'p',
+                "masked target completes pipe read");
+        out("MASKED TERM REACHED UNBLOCK\n");
+        call(135, 1, (long)&term_bit, 0, 8);
+        require(0, "unmasking pending TERM returned to user");
+    }
+    close(await_state(child, me, 'S'));
+    require(call(129, child, sigint, 0, 0) == 0, "ignored INT");
+    require(call(129, child, sigterm, 0, 0) == 0, "blocked TERM");
+    require(call(260, child, 0, 1, 0) == 0, "masked child remains alive");
+    require(call(64, pipefd[1], (long)"p", 1, 0) == 1, "resume masked child");
+    require(call(260, child, (long)&status, 0, 0) == child && status == sigterm,
+            "pending TERM wait status");
+    close(pipefd[0]);
+    close(pipefd[1]);
+
+    child = fork();
+    if (child == 0) {
+        call(129, call(172, 0, 0, 0, 0), sigint, 0, 0);
+        require(0, "self SIGINT returned");
+    }
+    close(await_state(child, me, 'Z'));
+    require(call(129, child, sigterm, 0, 0) == 0, "zombie PID accepts signal send");
+    require(call(260, child, (long)&status, 0, 0) == child && status == sigint,
+            "zombie wait status stays SIGINT");
+    require(call(129, child, sigterm, 0, 0) == -3, "reaped PID gone");
+    out("DEFAULT TERM INT MASK IGNORE REAP OK\n");
+}
+
+static volatile long signal_count, signal_sender;
+static volatile int corrupt_signal_pc;
+static const long handler_mask = 1L << (15 - 1);
+
+static void set_f0(unsigned long value)
+{
+#if defined(__loongarch__)
+    asm volatile("movgr2fr.d $f0, %0" :: "r"(value));
+#else
+    asm volatile(".option push\n.option arch,+d\nfmv.d.x f0,%0\n.option pop" :: "r"(value));
+#endif
+}
+
+static unsigned long get_f0(void)
+{
+    unsigned long value;
+#if defined(__loongarch__)
+    asm volatile("movfr2gr.d %0, $f0" : "=r"(value));
+#else
+    asm volatile(".option push\n.option arch,+d\nfmv.x.d %0,f0\n.option pop" : "=r"(value));
+#endif
+    return value;
+}
+
+static void catch_int(int signal, const int *info, unsigned char *ucontext)
+{
+    require(signal == 2 && info[0] == 2 && info[2] == 0 && info[5] == 0,
+            "SIGINT siginfo");
+    require((const unsigned char *)info + 128 == ucontext && !((long)info & 15),
+            "siginfo and ucontext frame alignment");
+    long mask = 0;
+    require(call(135, 0, 0, (long)&mask, 8) == 0
+            && mask == (handler_mask | (1L << (2 - 1))), "handler mask");
+    long restorer = (long)__builtin_return_address(0);
+    require(call(226, restorer & -4096L, 4096, 3, 0) == -13, "RX restorer protected");
+    signal_sender = info[4];
+    ++signal_count;
+    set_f0(0);
+    if (corrupt_signal_pc) {
+        // Both Linux ucontexts align mcontext to offset 176. Its first
+        // machine word is PC. An unmapped address must never be resumed.
+        *(unsigned long *)(ucontext + 176) = 0;
+    }
+}
+
+static void test_caught_sigint(long me, long parent)
+{
+    // SA_SIGINFO | SA_RESTART: clock_nanosleep must never restart.
+    const long action[3] = {(long)catch_int, 0x10000004, handler_mask};
+    require(call(134, 2, (long)action, 0, 8) == 0, "register captured INT");
+    for (long mode = 0; mode < 4; ++mode) {
+        long child = fork();
+        if (child == 0) {
+            close(await_state(me, parent, 'S'));
+            require(call(129, me, 2, 0, 0) == 0, "send caught INT");
+            end(0);
+        }
+        const long start = clock_ns(1);
+        const long target = start + 3000000000L;
+        const struct timespec request = mode == 1
+            ? (struct timespec){target / 1000000000L, target % 1000000000L}
+            : (struct timespec){3, 0};
+        struct timespec remain = {99, 99};
+        struct timespec *output = mode == 2 ? (struct timespec *)1 : &remain;
+        const unsigned long fp = 0x3ff0000000000000UL;
+        set_f0(fp);
+        long result = mode == 3
+            ? call(101, (long)&request, (long)output, 0, 0)
+            : clock_sleep(1, mode == 1, &request, output);
+        require(get_f0() == fp, "sigreturn preserves scalar FP");
+        require(result == (mode == 2 ? -14 : -4), "interrupted sleep return");
+        require(clock_ns(1) < target, "caught INT interrupts before deadline");
+        require(signal_count == mode + 1 && signal_sender == child, "handler ran with actual sender");
+        if (mode == 0 || mode == 3) {
+            long ns = remain.sec * 1000000000L + remain.nsec;
+            require(ns > 0 && ns <= 3000000000L && remain.nsec < 1000000000L,
+                    "relative remainder");
+        } else if (mode == 1) {
+            require(remain.sec == 99 && remain.nsec == 99, "absolute remainder untouched");
+        }
+        long mask = -1;
+        require(call(135, 0, 0, (long)&mask, 8) == 0 && mask == 0, "sigreturn restores mask");
+        int status = -1;
+        require(call(260, child, (long)&status, 0, 0) == child && !status, "signal sender reaped");
+    }
+    for (int kind = 0; kind < 2; ++kind) {
+        long child = fork();
+        if (!child) {
+            if (kind == 0) {
+                call(139, 0, 0, 0, 0);
+            } else {
+                corrupt_signal_pc = 1;
+                call(129, call(172, 0, 0, 0, 0), 2, 0, 0);
+            }
+            require(0, "bad sigreturn resumed");
+        }
+        int status = -1;
+        require(call(260, child, (long)&status, 0, 0) == child && status == 11,
+                "malformed signal frame SIGSEGV");
+    }
+    out("SIGINT FRAME SIGRETURN EINTR REMAINDER AND BAD FRAME OK\n");
+}
+
 __attribute__((noreturn)) void _start(void)
 {
     long me = call(172, 0, 0, 0, 0);
@@ -265,5 +428,7 @@ __attribute__((noreturn)) void _start(void)
     out("PROC STAT R S Z AND REAP OK\n");
     test_clock_environment();
     test_clock_sleep(me);
+    test_default_signals(me, parent);
+    test_caught_sigint(me, parent);
     end(0);
 }

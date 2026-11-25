@@ -1,11 +1,9 @@
-//! Per-task Linux signal mask and action registration (RV64 kernel ABI).
+//! Per-task Linux signal mask, pending bits, and action registration.
 //!
 //! Each single-threaded process owns its `sigmask` and lazy-allocated
 //! `[SigAction; 64]` table, inherited across `fork()` and released on stop.
-//! Asynchronous handler delivery / `rt_sigreturn` trampolines are not yet
-//! implemented: user-installed handlers are stored and returned accurately,
-//! `SIGPIPE` honors `SIG_IGN` or blocked mask by returning `-EPIPE`, and
-//! non-ignored/non-blocked fatal signals terminate cleanly as `Signaled`.
+//! SIGINT can enter a user handler. Other caught actions are recorded;
+//! default fatal SIGINT/SIGTERM, SIGPIPE and SIGALRM terminate as `Signaled`.
 
 use alloc::{boxed::Box, vec::Vec};
 
@@ -15,9 +13,12 @@ pub const SIGACTION_BYTES: usize = 24;
 
 pub const SIG_DFL: u64 = 0;
 pub const SIG_IGN: u64 = 1;
+pub const SIGINT: u8 = 2;
 pub const SIGKILL: u8 = 9;
+pub const SIGSEGV: u8 = 11;
 pub const SIGPIPE: u8 = 13;
 pub const SIGALRM: u8 = 14;
+pub const SIGTERM: u8 = 15;
 pub const SIGSTOP: u8 = 19;
 
 pub const SIG_BLOCK: i32 = 0;
@@ -25,6 +26,11 @@ pub const SIG_UNBLOCK: i32 = 1;
 pub const SIG_SETMASK: i32 = 2;
 
 const UNMASKABLE_MASK: u64 = (1u64 << (SIGKILL - 1)) | (1u64 << (SIGSTOP - 1));
+const DEFAULT_FATAL: [u8; 4] = [SIGINT, SIGPIPE, SIGALRM, SIGTERM];
+// Linux asm-generic signal flags, common to RV64 and LA64.
+const SA_NODEFER: u64 = 0x4000_0000;
+const SA_RESETHAND: u64 = 0x8000_0000;
+const SIGINT_BIT: u64 = 1 << (SIGINT - 1);
 
 pub trait SignalMemory {
     fn check_writable(&self, address: usize, length: usize) -> bool;
@@ -87,6 +93,7 @@ fn alloc_table() -> Result<Box<[SigAction; MAX_SIGNALS]>, i64> {
 pub struct SignalState {
     mask: u64,
     pending: u64,
+    int_sender: u32,
     actions: Option<Box<[SigAction; MAX_SIGNALS]>>,
 }
 
@@ -95,6 +102,7 @@ impl SignalState {
         Self {
             mask: 0,
             pending: 0,
+            int_sender: 0,
             actions: None,
         }
     }
@@ -112,6 +120,7 @@ impl SignalState {
             mask: self.mask,
             // POSIX fork inherits dispositions/mask, never pending signals.
             pending: 0,
+            int_sender: 0,
             actions,
         })
     }
@@ -131,6 +140,7 @@ impl SignalState {
     pub fn clear(&mut self) {
         self.mask = 0;
         self.pending = 0;
+        self.int_sender = 0;
         self.actions = None;
     }
 
@@ -161,10 +171,62 @@ impl SignalState {
         }
     }
 
-    /// A caught alarm stays pending until disposition changes. There is no
-    /// user signal-frame delivery in the current signal implementation.
-    pub fn take_default_alarm(&mut self) -> Option<u8> {
-        self.take_default(SIGALRM)
+    /// Accept an external SIGINT or a default/ignored SIGTERM.
+    /// Standard signals coalesce in the existing bitset. Linux keeps a
+    /// blocked signal pending even when its action is currently SIG_IGN,
+    /// because the action may change before unmasking (v6.12 kernel/signal.c).
+    pub fn queue_termination(&mut self, signal: u8, sender: u32) -> Result<(), i64> {
+        if !matches!(signal, SIGINT | SIGTERM) {
+            return Err(-95);
+        }
+        let action = self.action(signal).handler;
+        if signal != SIGINT && action != SIG_DFL && action != SIG_IGN {
+            return Err(-95); // Delivering a caught signal needs a user frame.
+        }
+        if action != SIG_IGN || self.is_blocked(signal) {
+            let bit = 1u64 << (signal - 1);
+            if signal == SIGINT && self.pending & bit == 0 {
+                self.int_sender = sender;
+            }
+            self.pending |= bit;
+        }
+        Ok(())
+    }
+
+    /// Snapshot an unmasked caught SIGINT before frame construction. For a
+    /// coalesced standard signal, keep the original sender.
+    pub fn caught_int(&self) -> Option<(SigAction, u32)> {
+        if self.pending & SIGINT_BIT == 0 || self.is_blocked(SIGINT) {
+            return None;
+        }
+        let action = self.action(SIGINT);
+        (!matches!(action.handler, SIG_DFL | SIG_IGN)).then_some((action, self.int_sender))
+    }
+
+    /// Commit the saved action only after writing the complete user frame.
+    pub fn enter_int_handler(&mut self, action: SigAction) {
+        self.pending &= !SIGINT_BIT;
+        self.int_sender = 0;
+        self.mask |= action.mask;
+        if action.flags & SA_NODEFER == 0 {
+            self.mask |= SIGINT_BIT;
+        }
+        if action.flags & SA_RESETHAND != 0 {
+            self.actions.as_mut().expect("caught action table")[usize::from(SIGINT - 1)] =
+                SigAction::default();
+        }
+    }
+
+    pub fn restore_mask(&mut self, mask: u64) {
+        self.mask = mask & !UNMASKABLE_MASK;
+    }
+
+    /// Consume a pending default fatal disposition at the family boundary.
+    /// Caught signals retained by a timer or pipe still need signal frames.
+    pub fn take_default_fatal(&mut self) -> Option<u8> {
+        DEFAULT_FATAL
+            .into_iter()
+            .find_map(|signal| self.take_default(signal))
     }
 
     pub fn alarm_terminates(&self) -> bool {
@@ -173,18 +235,14 @@ impl SignalState {
 
     fn take_default(&mut self, signal: u8) -> Option<u8> {
         let bit = 1u64 << (signal - 1);
-        if self.is_ignored(signal) {
+        if (self.pending & bit == 0) || self.is_blocked(signal) {
+            return None;
+        }
+        let action = self.action(signal).handler;
+        if matches!(action, SIG_DFL | SIG_IGN) {
             self.pending &= !bit;
         }
-        if self.pending & bit != 0
-            && !self.is_blocked(signal)
-            && self.action(signal).handler == SIG_DFL
-        {
-            self.pending &= !bit;
-            Some(signal)
-        } else {
-            None
-        }
+        (action == SIG_DFL).then_some(signal)
     }
 
     pub fn action(&self, signum: u8) -> SigAction {
@@ -238,7 +296,7 @@ impl SignalState {
             None
         };
         if let Some(mask) = next_mask {
-            for signal in [SIGPIPE, SIGALRM] {
+            for signal in [SIGPIPE, SIGALRM, SIGTERM] {
                 let bit = 1u64 << (signal - 1);
                 let handler = self.action(signal).handler;
                 if self.pending & bit != 0
@@ -319,6 +377,39 @@ impl SignalState {
 mod tests {
     use super::*;
     use alloc::vec;
+
+    #[test]
+    fn blocked_ignored_term_becomes_fatal_if_defaulted_before_unmasking() {
+        let mut mem = VecMemory::new(256);
+        let bit = 1u64 << (SIGTERM - 1);
+        mem.data[16..24].copy_from_slice(&bit.to_le_bytes());
+        mem.data[32..56].copy_from_slice(
+            &SigAction {
+                handler: SIG_IGN,
+                ..SigAction::default()
+            }
+            .to_bytes(),
+        );
+        let mut task = SignalState::new();
+        assert_eq!(task.rt_sigaction(&mut mem, i32::from(SIGTERM), 32, 0, 8), 0);
+        assert_eq!(task.queue_termination(SIGTERM, 1), Ok(()));
+        assert_eq!(task.pending, 0);
+
+        assert_eq!(task.rt_sigprocmask(&mut mem, SIG_BLOCK, 16, 0, 8), 0);
+        assert_eq!(task.queue_termination(SIGTERM, 1), Ok(()));
+        assert_eq!(task.queue_termination(SIGTERM, 2), Ok(()));
+        assert_eq!(task.take_default_fatal(), None);
+        assert_eq!(task.pending, bit);
+
+        mem.data[32..56].copy_from_slice(&SigAction::default().to_bytes());
+        assert_eq!(task.rt_sigaction(&mut mem, i32::from(SIGTERM), 32, 0, 8), 0);
+        let mut child = task.fork_copy().unwrap();
+        assert_eq!(child.rt_sigprocmask(&mut mem, SIG_UNBLOCK, 16, 0, 8), 0);
+        assert_eq!(child.take_default_fatal(), None);
+        assert_eq!(task.rt_sigprocmask(&mut mem, SIG_UNBLOCK, 16, 0, 8), 0);
+        assert_eq!(task.take_default_fatal(), Some(SIGTERM));
+        assert_eq!(task.take_default_fatal(), None);
+    }
 
     #[test]
     fn exec_resets_caught_but_preserves_ignored_mask_and_pending() {

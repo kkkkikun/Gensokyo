@@ -9,7 +9,10 @@ use alloc::vec::Vec;
 
 use gensokyo::fs::procfs::{ProcComm, ProcKey, ProcState, ProcTask, ReadOnlyProc};
 use gensokyo::mm::user::UserAddressSpace;
-use gensokyo::task::{ProcessId, TaskTable, MAX_LIVE_PROCESSES};
+use gensokyo::task::{
+    signal::{SIGINT, SIGSEGV},
+    ProcessId, TaskTable, MAX_LIVE_PROCESSES,
+};
 
 use crate::arch::user::UserContext;
 use crate::paging::KernelPaging;
@@ -35,7 +38,7 @@ enum State {
     Waiting(Wait),
     FileWaiting(crate::syscall::FileRequest),
     RandomWaiting(crate::syscall::ThreadRequest),
-    ClockSleeping(u64),
+    ClockSleeping(crate::syscall::ClockSleep),
     Zombie(i32),
 }
 
@@ -50,6 +53,9 @@ struct Task<'pool, 'storage, 'files> {
     files: Option<crate::file::Files<'files>>,
     thread: gensokyo::task::thread::ThreadState,
     signals: gensokyo::task::signal::SignalState,
+    /// Bounds nested delivery and ties sigreturn to this task's live frames.
+    /// Zero is a vacant slot, never a valid user frame address.
+    signal_frames: [usize; 4],
     #[cfg(all(target_arch = "loongarch64", feature = "disk-suite"))]
     real_timer: crate::itimer::RealTimer,
     nofile: gensokyo::task::resource::NoFile,
@@ -57,6 +63,61 @@ struct Task<'pool, 'storage, 'files> {
 }
 
 impl Task<'_, '_, '_> {
+    fn deliver_caught_int(&mut self, now: u64) -> Result<(), ()> {
+        let Some((action, sender)) = self.signals.caught_int() else {
+            return Ok(());
+        };
+        let slot = self
+            .signal_frames
+            .iter_mut()
+            .find(|base| **base == 0)
+            .ok_or(())?;
+        let mut context = self.context.ok_or(())?;
+        let space = self.space.as_mut().ok_or(())?;
+        // Past deadlines already completed at the scheduler boundary.
+        // Discard an interrupted continuation before exposing the handler.
+        let result = match self.state {
+            State::Ready => None,
+            State::ClockSleeping(sleep) => Some(sleep.interrupt(now, space)),
+            State::Waiting(_) | State::FileWaiting(_) | State::RandomWaiting(_) => Some(-4),
+            State::Zombie(_) => unreachable!("caught signal on zombie"),
+        };
+        if let Some(value) = result {
+            context.set_return(value as usize);
+        }
+        let (base, handler) = crate::signal_frame::enter(
+            space,
+            context,
+            action.handler as usize,
+            SIGINT,
+            sender,
+            self.signals.mask(),
+        )
+        .ok_or(())?;
+        *slot = base;
+        self.context = Some(handler);
+        self.state = State::Ready;
+        self.signals.enter_int_handler(action);
+        Ok(())
+    }
+
+    fn sigreturn(&mut self, sp: usize) -> Result<(), ()> {
+        let top = self
+            .signal_frames
+            .iter_mut()
+            .rfind(|base| **base != 0)
+            .ok_or(())?;
+        if *top != sp {
+            return Err(());
+        }
+        let (context, mask) =
+            crate::signal_frame::restore(self.space.as_ref().ok_or(())?, sp).ok_or(())?;
+        *top = 0;
+        self.signals.restore_mask(mask);
+        self.context = Some(context);
+        Ok(())
+    }
+
     fn finish_thread(&mut self) {
         if let Some(space) = self.space.as_mut() {
             // CLONE_VM is rejected. MAP_SHARED pages do not share an mm, so mm_users is
@@ -293,14 +354,16 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
         }
     }
 
-    /// Existence probes and unmaskable SIGKILL only. Normal handlers, stopped
-    /// tasks and async signal frames remain unsupported; never fake delivery.
-    /// Every selected user is stopped on the inactive kernel root, including
-    /// blocked calls; no continuation is republished for a killed caller.
+    /// Resolve user targets before changing the family. SIGKILL tears down
+    /// immediately; accepted SIGINT/SIGTERM use per-task pending dispositions
+    /// and are inspected before the next user entry. Group calls succeed when
+    /// at least one selected user accepts the signal.
     fn kill(&mut self, caller: ProcessId, selector: i32, signal: i32) -> i64 {
+        use gensokyo::task::signal::{SIGKILL, SIGTERM};
         if !(0..=64).contains(&signal) {
             return -22;
         }
+        let signal = signal as u8;
         let group = self.table.lookup(caller).expect("kill caller").group();
         let selects = |id: &gensokyo::task::ProcessIdentity| match selector {
             0 => id.group() == group,
@@ -330,19 +393,34 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
         if !user_found {
             return -1;
         } // A user cannot stop the kernel supervisor.
-        if signal != 9 {
+        if !matches!(signal, SIGKILL | SIGINT | SIGTERM) {
             return -95;
         }
+        let mut accepted = false;
         for (index, selected) in targets.into_iter().enumerate() {
-            if selected
-                && self.slots[index]
-                    .as_ref()
-                    .is_some_and(|t| !matches!(t.state, State::Zombie(_)))
-            {
-                self.stop(index, UserEnd::Signaled(9));
+            if !selected {
+                continue;
+            }
+            let target = self.slots[index].as_mut().expect("selected user target");
+            // A zombie retains its PID for existence and successful signal
+            // sends, but no continuation or signal state can survive there.
+            if matches!(target.state, State::Zombie(_)) {
+                accepted = true;
+            } else if signal == SIGKILL {
+                self.stop(index, UserEnd::Signaled(signal));
+                accepted = true;
+            } else {
+                accepted |= target
+                    .signals
+                    .queue_termination(signal, caller.get())
+                    .is_ok();
             }
         }
-        0
+        if accepted {
+            0
+        } else {
+            -95
+        }
     }
 
     /// Linux applies a valid new limit before copying the old value out.
@@ -684,6 +762,7 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
                                             files: Some(files),
                                             thread,
                                             signals,
+                                            signal_frames: parent.signal_frames,
                                             // Interval timers are not inherited by fork.
                                             #[cfg(all(
                                                 target_arch = "loongarch64",
@@ -763,6 +842,7 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
             drop(space);
         }
         task.context = None;
+        task.signal_frames = [0; 4];
         task.signals.clear();
         drop(task.files.take());
         task.state = State::Zombie(status);
@@ -872,6 +952,7 @@ pub fn run<'pool, 'storage>(
         files: Some(files),
         thread: gensokyo::task::thread::ThreadState::new(),
         signals: gensokyo::task::signal::SignalState::new(),
+        signal_frames: [0; 4],
         #[cfg(all(target_arch = "loongarch64", feature = "disk-suite"))]
         real_timer: Default::default(),
         nofile: Default::default(),
@@ -904,12 +985,12 @@ pub fn run<'pool, 'storage>(
                     if task.real_timer.take_due(now) {
                         task.signals.raise_alarm();
                     }
-                    if matches!(task.state, State::ClockSleeping(deadline) if now >= deadline) {
+                    if matches!(task.state, State::ClockSleeping(sleep) if now >= sleep.deadline) {
                         task.state = State::Ready;
                     }
                     task.signals
-                        .take_default_pipe()
-                        .or_else(|| task.signals.take_default_alarm())
+                        .take_default_fatal()
+                        .or_else(|| task.deliver_caught_int(now).err().map(|()| SIGSEGV))
                 }
             });
             if let Some(signal) = signal {
@@ -1082,20 +1163,24 @@ pub fn run<'pool, 'storage>(
             UserEvent::Thread {
                 mut context,
                 request,
-            } if request.number == crate::syscall::SYS_CLOCK_NANOSLEEP => {
+            } if matches!(
+                request.number,
+                crate::syscall::SYS_NANOSLEEP | crate::syscall::SYS_CLOCK_NANOSLEEP
+            ) =>
+            {
                 let task = family.slots[index].as_mut().expect("clock sleep caller");
                 let space = task.space.as_ref().expect("live space");
-                let value = match crate::syscall::clock_sleep_deadline(request, space) {
-                    Ok(deadline) => {
-                        if deadline > crate::arch::time::ticks() {
-                            task.state = State::ClockSleeping(deadline);
+                let value = match crate::syscall::sleep_request(request, space) {
+                    Ok(sleep) => {
+                        if sleep.deadline > crate::arch::time::ticks() {
+                            task.state = State::ClockSleeping(sleep);
                         }
                         0
                     }
                     Err(error) => error,
                 };
-                // The saved PC is already past the syscall. A future
-                // deadline owns only this context and the scalar tick value.
+                // The saved PC is already past the syscall. A future sleep
+                // retains an owned deadline and optional user address only.
                 context.set_return(value as usize);
                 task.context = Some(context);
             }
@@ -1145,6 +1230,7 @@ pub fn run<'pool, 'storage>(
                         task.thread = gensokyo::task::thread::ThreadState::new();
                         task.files.as_mut().expect("exec files").close_exec();
                         task.signals.exec_reset();
+                        task.signal_frames = [0; 4];
                         let old = task.space.replace(image.space).expect("old exec mm");
                         task.usage.observe_resident_peak(old.peak_resident_pages());
                         family.refused_breaks =
@@ -1300,6 +1386,14 @@ pub fn run<'pool, 'storage>(
                     .as_mut()
                     .expect("thread continuation")
                     .context = Some(context);
+            }
+            UserEvent::Signal { context, request }
+                if request.number == crate::syscall::SYS_RT_SIGRETURN =>
+            {
+                let task = family.slots[index].as_mut().expect("sigreturn caller");
+                if task.sigreturn(context.stack_pointer()).is_err() {
+                    family.stop(index, UserEnd::Signaled(SIGSEGV));
+                }
             }
             UserEvent::Signal {
                 mut context,

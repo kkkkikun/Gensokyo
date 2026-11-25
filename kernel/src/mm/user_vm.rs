@@ -24,6 +24,35 @@ impl UserPage<'_, '_> {
 }
 
 impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
+    /// Install one private RX page at a free VA. VM replacement and
+    /// protection operations leave this mapping intact until exec or drop.
+    ///
+    /// # Safety
+    /// Call with the user root inactive and translations flushed on the
+    /// only hart. Synchronize instruction fetch before reentry.
+    pub unsafe fn install_signal_restorer(&mut self, code: &[u8; 8]) -> Result<usize, UserError> {
+        if let Some(address) = self.signal_restorer {
+            return Ok(address);
+        }
+        let address = self.find_mapping(0, PAGE_SIZE)?;
+        let frame = self.map_user_page(address, Permissions::RX)?;
+        // SAFETY: this is a newly allocated private RAM frame in the inactive
+        // address space. The copy initializes only its first eight bytes.
+        unsafe { phys::copy_to_identity(self.store.ram, frame, code) };
+        self.signal_restorer = Some(address);
+        Ok(address)
+    }
+
+    fn check_restorer_overlap(&self, start: usize, end: usize) -> Result<(), UserError> {
+        if self
+            .signal_restorer
+            .is_some_and(|page| (start..end).contains(&page))
+        {
+            return Err(UserError::AccessDenied);
+        }
+        Ok(())
+    }
+
     /// Synchronize a byte range of existing user mappings at the inactive
     /// root. Shared pages are the canonical RAM-file storage, so no writeback
     /// or replacement of aliases is needed. Private pages never write back.
@@ -207,6 +236,7 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
         mut initialize: impl FnMut(usize, &mut [u8; PAGE_SIZE]) -> Result<MemoryBacking, UserError>,
     ) -> Result<(), UserError> {
         let end = Self::vm_range(address, length)?;
+        self.check_restorer_overlap(address, end)?;
         validate_user_range(address, end - address)?;
         if length > MAX_MAP_BYTES {
             return Err(UserError::OutOfRange);
@@ -341,6 +371,7 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
     /// harmless; only owned user frames are removed, never kernel leaves.
     pub unsafe fn unmap_region(&mut self, address: usize, length: usize) -> Result<(), UserError> {
         let end = Self::vm_range(address, length)?;
+        self.check_restorer_overlap(address, end)?;
         for p in self
             .pages
             .iter()
@@ -398,6 +429,7 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
             return Ok(());
         }
         let end = Self::vm_range(address, length)?;
+        self.check_restorer_overlap(address, end)?;
         if (end - address) / PAGE_SIZE > self.data_pages() {
             return Err(UserError::NotMapped);
         }

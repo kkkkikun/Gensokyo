@@ -28,6 +28,8 @@ mod file;
 #[cfg(any(feature = "user-elf", feature = "disk-elf"))]
 mod process;
 #[cfg(any(feature = "user-elf", feature = "disk-elf"))]
+mod signal_frame;
+#[cfg(any(feature = "user-elf", feature = "disk-elf"))]
 mod user_elf;
 // The block device of the platform as a device of blocks.
 //

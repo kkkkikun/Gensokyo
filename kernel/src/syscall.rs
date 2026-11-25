@@ -85,6 +85,7 @@ pub const SYS_CLOCK_GETTIME: usize = 113;
 pub const SYS_CLOCK_GETRES: usize = 114;
 /// `clock_nanosleep(2)` on the shared 64-bit asm-generic ABI.
 pub const SYS_CLOCK_NANOSLEEP: usize = 115;
+pub const SYS_RT_SIGRETURN: usize = 139;
 /// `exit(2)`; the official basic user library terminates with this number.
 pub const SYS_EXIT: usize = 93;
 /// A process has one thread in the current CLONE_VM-free model.
@@ -238,7 +239,7 @@ pub fn dispatch(request: &SyscallRequest, user: &mut UserAddressSpace<'_, '_>) -
             number: request.number,
             args: [request.args[0], request.args[1], request.args[2], 0],
         }),
-        134 | 135 => SyscallOutcome::Signal(SignalRequest {
+        134 | 135 | SYS_RT_SIGRETURN => SyscallOutcome::Signal(SignalRequest {
             number: request.number,
             args: [
                 request.args[0],
@@ -275,6 +276,12 @@ pub fn dispatch(request: &SyscallRequest, user: &mut UserAddressSpace<'_, '_>) -
         SYS_UNAME => SyscallOutcome::Return(uname(request, user)),
         SYS_BRK => SyscallOutcome::Return(brk(request, user)),
         SYS_GETTIMEOFDAY => SyscallOutcome::Return(gettimeofday(request, user)),
+        SYS_NANOSLEEP if gensokyo::task::current::identity().is_some() => {
+            SyscallOutcome::Thread(ThreadRequest {
+                number: request.number,
+                args: [request.args[0], request.args[1], 0, 0],
+            })
+        }
         SYS_NANOSLEEP => SyscallOutcome::Return(nanosleep(request, user)),
         SYS_CLOCK_GETTIME | SYS_CLOCK_GETRES => SyscallOutcome::Return(clock_query(request, user)),
         SYS_EXIT | SYS_EXIT_GROUP => SyscallOutcome::Exit(request.args[0] as i32),
@@ -500,7 +507,7 @@ fn gettimeofday(request: &SyscallRequest, user: &mut UserAddressSpace<'_, '_>) -
     0
 }
 
-/// `nanosleep(2)`: sleep for a duration.
+/// `nanosleep(2)` on the standalone architecture probes, without a Family.
 ///
 /// The request is the `timespec` structure of the raw call: the seconds and
 /// the nanoseconds that belong to the second. The structure is read from the
@@ -560,35 +567,77 @@ fn sleep_error(error: gensokyo::time::SleepError) -> i64 {
     }
 }
 
-/// Copy the request on the inactive kernel root and return an owned deadline.
+#[derive(Clone, Copy)]
+#[cfg(any(feature = "user-elf", feature = "disk-elf"))]
+pub struct ClockSleep {
+    pub deadline: u64,
+    remaining: usize,
+    requested: gensokyo::time::Timespec,
+}
+
+#[cfg(any(feature = "user-elf", feature = "disk-elf"))]
+impl ClockSleep {
+    /// A caught signal ends the call even if the relative remainder copy
+    /// fails. An absolute sleep never touches the optional pointer.
+    pub fn interrupt(self, now: u64, user: &UserAddressSpace<'_, '_>) -> i64 {
+        if self.remaining != 0 {
+            let clock = crate::arch::time::CLOCK
+                .timebase()
+                .expect("live sleep timebase");
+            let nanos = (u128::from(self.deadline.saturating_sub(now)) * 1_000_000_000)
+                .div_ceil(u128::from(clock.frequency()))
+                .min(self.requested.total_nanoseconds());
+            let mut bytes = [0; gensokyo::time::TIMESPEC_SIZE];
+            bytes[..8].copy_from_slice(&((nanos / 1_000_000_000) as i64).to_le_bytes());
+            bytes[8..].copy_from_slice(&((nanos % 1_000_000_000) as i64).to_le_bytes());
+            if user.copy_to_user(self.remaining, &bytes).is_err() {
+                return ERRNO_EFAULT;
+            }
+        }
+        -4 // EINTR
+    }
+}
+
+/// Copy the request on the inactive kernel root and construct a sleep.
 /// Linux v6.12 hrtimer-backed clocks select absolute time with flag bit 0.
 /// Realtime, monotonic and boottime use the existing boot-origin timebase here.
-/// Successful sleeps leave rem untouched. Delivering caught handlers requires
-/// signal frames and remains outside the family scheduler's current support.
+/// Successful sleeps leave rem untouched; absolute sleeps discard the pointer.
 #[cfg(any(feature = "user-elf", feature = "disk-elf"))]
-pub fn clock_sleep_deadline(
+pub fn sleep_request(
     request: ThreadRequest,
     user: &UserAddressSpace<'_, '_>,
-) -> Result<u64, i64> {
+) -> Result<ClockSleep, i64> {
     const TIMER_ABSTIME: u32 = 1;
-    match request.args[0] as i32 {
-        0 | 1 | 7 => {}
-        2..=6 | 8..=9 | 11 => return Err(-95), // Other known clocks are unsupported.
-        _ => return Err(ERRNO_EINVAL),
-    }
-    let time = read_sleep_time(request.args[2], user)?;
-    if request.args[1] as u32 & TIMER_ABSTIME == 0 {
-        return crate::arch::time::CLOCK
+    let args = request.args;
+    let (address, remaining, absolute) = if request.number == SYS_NANOSLEEP {
+        (args[0], args[1], false)
+    } else {
+        match args[0] as i32 {
+            0 | 1 | 7 => {}
+            2..=6 | 8..=9 | 11 => return Err(-95), // Other known clocks are unsupported.
+            _ => return Err(ERRNO_EINVAL),
+        }
+        (args[2], args[3], args[1] as u32 & TIMER_ABSTIME != 0)
+    };
+    let time = read_sleep_time(address, user)?;
+    let deadline = if absolute {
+        let clock = crate::arch::time::CLOCK.timebase().map_err(clock_error)?;
+        let ticks =
+            gensokyo::time::ticks_for_duration(clock.frequency(), &time).map_err(sleep_error)?;
+        clock
+            .origin_ticks()
+            .checked_add(ticks)
+            .ok_or(ERRNO_EOVERFLOW)?
+    } else {
+        crate::arch::time::CLOCK
             .deadline(&time)
-            .map_err(sleep_error);
-    }
-    let clock = crate::arch::time::CLOCK.timebase().map_err(clock_error)?;
-    let ticks =
-        gensokyo::time::ticks_for_duration(clock.frequency(), &time).map_err(sleep_error)?;
-    clock
-        .origin_ticks()
-        .checked_add(ticks)
-        .ok_or(ERRNO_EOVERFLOW)
+            .map_err(sleep_error)?
+    };
+    Ok(ClockSleep {
+        deadline,
+        remaining: if absolute { 0 } else { remaining },
+        requested: time,
+    })
 }
 
 /// `uname(2)`: fill the system information structure of the user program.
