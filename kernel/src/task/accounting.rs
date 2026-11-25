@@ -2,6 +2,8 @@
 //! ABI readout, so many sub-USER_HZ slices do not disappear. No wall/blocked
 //! interval is added implicitly. One successful wait owns each child transfer.
 pub const USER_HZ: u64 = 100;
+/// Linux LP64 rusage: two 16-byte timevals and fourteen signed longs.
+pub const RUSAGE_SIZE: usize = 144;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Cpu {
     pub user: u64,
@@ -17,11 +19,46 @@ impl Cpu {
 pub struct Usage {
     pub own: Cpu,
     pub children: Cpu,
+    peak_pages: usize,
+    waited_peak_pages: usize,
 }
 impl Usage {
+    pub fn observe_resident_peak(&mut self, pages: usize) {
+        self.peak_pages = self.peak_pages.max(pages);
+    }
+
+    fn family_peak_pages(self) -> usize {
+        self.peak_pages.max(self.waited_peak_pages)
+    }
+
     pub fn waited(&mut self, child: Self) {
         self.children.add(child.own);
         self.children.add(child.children);
+        self.waited_peak_pages = self.waited_peak_pages.max(child.family_peak_pages());
+    }
+
+    /// RUSAGE_BOTH for a reaped child, including already waited descendants.
+    /// CPU time and RSS high-water are measured, other counters currently zero.
+    pub fn wait4_rusage(self, frequency: u64) -> Result<[u8; RUSAGE_SIZE], i64> {
+        if frequency == 0 {
+            return Err(-5);
+        }
+        let mut combined = self.own;
+        combined.add(self.children);
+        let mut out = [0; RUSAGE_SIZE];
+        for (index, ticks) in [combined.user, combined.system].into_iter().enumerate() {
+            let seconds = i64::try_from(ticks / frequency).map_err(|_| -75i64)?;
+            let micros = (u128::from(ticks % frequency) * 1_000_000 / u128::from(frequency)) as i64;
+            let offset = index * 16;
+            out[offset..offset + 8].copy_from_slice(&seconds.to_le_bytes());
+            out[offset + 8..offset + 16].copy_from_slice(&micros.to_le_bytes());
+        }
+        let resident_kib = i64::try_from(
+            self.family_peak_pages() as u128 * (crate::mm::paging::PAGE_SIZE / 1024) as u128,
+        )
+        .map_err(|_| -75i64)?;
+        out[32..40].copy_from_slice(&resident_kib.to_le_bytes());
+        Ok(out)
     }
     pub fn tms(self, live: Cpu, frequency: u64) -> Result<[u8; 32], i64> {
         let mut own = self.own;
@@ -122,10 +159,12 @@ mod tests {
                 user: 30,
                 system: 40,
             },
+            ..Usage::default()
         };
         let mut parent = Usage {
             own: Cpu { user: 5, system: 6 },
             children: Cpu::default(),
+            ..Usage::default()
         };
         let before = parent;
         assert_eq!(before.children, Cpu::default());
@@ -140,6 +179,29 @@ mod tests {
         assert_eq!(parent.own, before.own);
         let fork_child = Usage::default();
         assert_eq!(fork_child.own, Cpu::default());
+    }
+
+    #[test]
+    fn wait4_encodes_raw_timevals_and_maxes_waited_rss() {
+        let mut grandchild = Usage::default();
+        grandchild.own.user = 7;
+        grandchild.observe_resident_peak(42);
+        let mut child = Usage::default();
+        child.own = Cpu {
+            user: 16,
+            system: 4,
+        };
+        child.observe_resident_peak(12);
+        child.waited(grandchild);
+        let bytes = child.wait4_rusage(10).unwrap();
+        let word = |offset| i64::from_le_bytes(bytes[offset..offset + 8].try_into().unwrap());
+        assert_eq!(
+            [word(0), word(8), word(16), word(24)],
+            [2, 300_000, 0, 400_000]
+        );
+        assert_eq!(word(32), 168);
+        assert!(bytes[40..].iter().all(|&byte| byte == 0));
+        assert_eq!(child.wait4_rusage(0), Err(-5));
     }
     #[test]
     fn raw_subticks_accumulate_and_signed_abi_overflow_is_checked() {

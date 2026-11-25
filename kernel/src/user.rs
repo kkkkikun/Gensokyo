@@ -63,6 +63,7 @@ pub enum UserEvent {
         context: crate::arch::user::UserContext,
         pid: isize,
         status: usize,
+        rusage: usize,
         nohang: bool,
     },
 }

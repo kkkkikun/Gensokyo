@@ -532,9 +532,6 @@ fn run_image(
         },
         None => None,
     };
-    let filesystem = proc_fs
-        .as_mut()
-        .map(|proc_fs| proc_fs as &mut dyn crate::file::FileSystem);
     let heap_before_family = crate::heap::stats();
     let family = match crate::process::run(
         space,
@@ -546,8 +543,9 @@ fn run_image(
             pc: entry,
             stack,
             cwd: options.directory,
+            name: options.program_name,
         },
-        filesystem,
+        proc_fs.as_mut(),
     ) {
         Ok(family) => family,
         Err(reason) => return LoadOutcome::Rejected(reason),

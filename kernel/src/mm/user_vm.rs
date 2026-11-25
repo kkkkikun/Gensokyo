@@ -332,6 +332,7 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
             h.pages.sort_unstable_by_key(|p| p.address);
         }
         drop(old_store);
+        self.record_resident_peak();
         Ok(())
     }
 

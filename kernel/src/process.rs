@@ -7,6 +7,7 @@
 
 use alloc::vec::Vec;
 
+use gensokyo::fs::procfs::{ProcComm, ProcKey, ProcState, ProcTask, ReadOnlyProc};
 use gensokyo::mm::user::UserAddressSpace;
 use gensokyo::task::{ProcessId, TaskTable, MAX_LIVE_PROCESSES};
 
@@ -24,6 +25,7 @@ enum WaitTarget {
 struct Wait {
     target: WaitTarget,
     status: usize,
+    rusage: usize,
     nohang: bool,
 }
 
@@ -38,6 +40,8 @@ enum State {
 
 struct Task<'pool, 'storage, 'files> {
     pid: ProcessId,
+    incarnation: usize,
+    comm: ProcComm,
     space: Option<UserAddressSpace<'pool, 'storage>>,
     context: Option<UserContext>,
     started: bool,
@@ -155,6 +159,31 @@ enum ForkFailKind {
 }
 
 impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
+    fn refresh_proc(&self, filesystem: &mut Option<&mut ReadOnlyProc<'_>>) {
+        if let Some(proc) = filesystem.as_deref_mut() {
+            proc.refresh_tasks(self.slots.iter().flatten().map(|task| {
+                let identity = self.table.lookup(task.pid).expect("proc task identity");
+                ProcTask {
+                    key: ProcKey {
+                        pid: task.pid.get(),
+                        incarnation: task.incarnation,
+                    },
+                    comm: task.comm,
+                    state: match task.state {
+                        State::Ready => ProcState::Runnable,
+                        State::Waiting(_) | State::FileWaiting(_) | State::RandomWaiting(_) => {
+                            ProcState::Sleeping
+                        }
+                        State::Zombie(_) => ProcState::Zombie,
+                    },
+                    parent: identity.parent().map_or(0, ProcessId::get),
+                    group: identity.group().get(),
+                    session: identity.session().get(),
+                }
+            }));
+        }
+    }
+
     fn record_fork_failure(&mut self, kind: ForkFailKind, free_frames: usize) {
         match kind {
             ForkFailKind::Signal => self.fork_failures.signal += 1,
@@ -205,10 +234,12 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
         &mut self,
         index: usize,
         pool: &'files gensokyo::fd::OpenFiles<crate::file::Target>,
-        filesystem: &mut Option<&mut dyn crate::file::FileSystem>,
+        filesystem: &mut Option<&mut ReadOnlyProc<'_>>,
         request: crate::syscall::FileRequest,
         context: Option<UserContext>,
     ) {
+        self.refresh_proc(filesystem);
+        let mut view = filesystem_view(filesystem);
         let outcome = {
             let task = self.slots[index].as_mut().expect("live file caller");
             if let Some(context) = context {
@@ -216,7 +247,7 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
             }
             task.files.as_mut().expect("live file state").dispatch(
                 pool,
-                filesystem,
+                &mut view,
                 task.space.as_mut().expect("live space"),
                 request,
                 task.nofile.soft(),
@@ -510,18 +541,27 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
                 .usage
                 .waited(child_usage);
             let parent = self.slots[parent_index].as_ref().expect("waiting parent");
-            let copied = request.status == 0
-                || parent
-                    .space
-                    .as_ref()
-                    .expect("live parent space")
-                    .copy_to_user(request.status, &status.to_le_bytes())
-                    .is_ok();
-            if copied {
-                Some(pid.get() as i64)
-            } else {
-                Some(crate::syscall::ERRNO_EFAULT)
-            }
+            let space = parent.space.as_ref().expect("live parent space");
+            let result = (|| {
+                // Linux copies status before rusage, after consuming the
+                // zombie and transferring its accounting regardless of EFAULT.
+                if request.status != 0 {
+                    space
+                        .copy_to_user(request.status, &status.to_le_bytes())
+                        .map_err(|_| crate::syscall::ERRNO_EFAULT)?;
+                }
+                if request.rusage != 0 {
+                    let (frequency, _) = crate::arch::time::CLOCK
+                        .accounting_time()
+                        .map_err(|_| -5i64)?;
+                    let bytes = child_usage.wait4_rusage(frequency)?;
+                    space
+                        .copy_to_user(request.rusage, &bytes)
+                        .map_err(|_| crate::syscall::ERRNO_EFAULT)?;
+                }
+                Ok(pid.get() as i64)
+            })();
+            Some(result.unwrap_or_else(|error| error))
         } else if !has_child {
             Some(-10) // Linux ECHILD; never block without an eligible child.
         } else if request.nohang {
@@ -633,6 +673,8 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
                                         let free_after = space.pool_free_frames();
                                         self.slots[index] = Some(Task {
                                             pid: identity.pid(),
+                                            incarnation: self.children + 1,
+                                            comm: parent.comm,
                                             space: Some(space),
                                             context: Some(context),
                                             started: true,
@@ -713,6 +755,8 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
         };
         task.finish_thread();
         if let Some(space) = task.space.take() {
+            task.usage
+                .observe_resident_peak(space.peak_resident_pages());
             self.refused_breaks = self.refused_breaks.saturating_add(space.refused_breaks());
             drop(space);
         }
@@ -753,6 +797,15 @@ pub struct Entry<'a> {
     pub pc: usize,
     pub stack: usize,
     pub cwd: &'a [u8],
+    pub name: &'a [u8],
+}
+
+fn filesystem_view<'a>(
+    filesystem: &'a mut Option<&mut ReadOnlyProc<'_>>,
+) -> Option<&'a mut dyn crate::file::FileSystem> {
+    filesystem
+        .as_deref_mut()
+        .map(|proc| proc as &mut dyn crate::file::FileSystem)
 }
 
 /// Run a family under the existing absolute budget. The filesystem remains
@@ -767,7 +820,7 @@ pub fn run<'pool, 'storage>(
         &'pool gensokyo::mm::phys::IdentityRam,
     ),
     entry: Entry<'_>,
-    mut filesystem: Option<&mut dyn crate::file::FileSystem>,
+    mut filesystem: Option<&mut ReadOnlyProc<'_>>,
 ) -> Result<FamilyResult, &'static str> {
     let (pool, ram) = resources;
     let open_files = match gensokyo::fd::OpenFiles::new() {
@@ -777,7 +830,11 @@ pub fn run<'pool, 'storage>(
             return Err("no open-file pool memory");
         }
     };
-    let files = match crate::file::Files::initial(&open_files, entry.cwd, &mut filesystem) {
+    let files = match crate::file::Files::initial(
+        &open_files,
+        entry.cwd,
+        &mut filesystem_view(&mut filesystem),
+    ) {
         Ok(files) => files,
         Err(_) => {
             table.exit(root).expect("owned root identity");
@@ -804,6 +861,8 @@ pub fn run<'pool, 'storage>(
     family.slots.resize_with(MAX_LIVE_PROCESSES, || None);
     family.slots[0] = Some(Task {
         pid: root,
+        incarnation: 0,
+        comm: ProcComm::from_path(entry.name),
         space: Some(space),
         context: None,
         started: false,
@@ -1021,6 +1080,8 @@ pub fn run<'pool, 'storage>(
                 mut context,
                 request,
             } if request.number == 221 => {
+                family.refresh_proc(&mut filesystem);
+                let mut view = filesystem_view(&mut filesystem);
                 let task = family.slots[index].as_mut().expect("exec caller");
                 let replacement = (|| {
                     let input = gensokyo::exec::Input::capture(
@@ -1030,11 +1091,11 @@ pub fn run<'pool, 'storage>(
                         request.args[2],
                     )?;
                     let path = task.files.as_ref().expect("exec files").resolve_path(
-                        &mut filesystem,
+                        &mut view,
                         copy_exec_path(&input.path)?,
                         -100,
                     )?;
-                    let bytes = read_exec_image(&mut filesystem, &path)?;
+                    let bytes = read_exec_image(&mut view, &path)?;
                     let options = crate::user_elf::RunOptions::named(&input.path);
                     crate::user_elf::prepare_image(
                         pool,
@@ -1042,17 +1103,18 @@ pub fn run<'pool, 'storage>(
                         kernel,
                         bytes,
                         &options,
-                        &mut filesystem,
+                        &mut view,
                         Some(&input),
                     )
                     .map_err(exec_load_error)
+                    .map(|image| (image, ProcComm::from_path(&path)))
                 })();
                 match replacement {
                     Err(error) => {
                         context.set_return(error as usize);
                         task.context = Some(context);
                     }
-                    Ok(image) => {
+                    Ok((image, comm)) => {
                         // No fallible operations beyond this boundary. Old mm remains
                         // owned until the complete candidate exists; roots/active borrow
                         // were restored before this event. Never return to old PC.
@@ -1061,10 +1123,12 @@ pub fn run<'pool, 'storage>(
                         task.files.as_mut().expect("exec files").close_exec();
                         task.signals.exec_reset();
                         let old = task.space.replace(image.space).expect("old exec mm");
+                        task.usage.observe_resident_peak(old.peak_resident_pages());
                         family.refused_breaks =
                             family.refused_breaks.saturating_add(old.refused_breaks());
                         drop(old);
                         task.context = Some(UserContext::fresh(image.entry, image.stack));
+                        task.comm = comm;
                         family.table.mark_exec(task.pid);
                     }
                 }
@@ -1237,9 +1301,11 @@ pub fn run<'pool, 'storage>(
                 mut context,
                 request,
             } => {
+                family.refresh_proc(&mut filesystem);
+                let mut view = filesystem_view(&mut filesystem);
                 let task = family.slots[index].as_mut().expect("memory caller");
                 let value = task.files.as_mut().expect("live file state").memory(
-                    &mut filesystem,
+                    &mut view,
                     task.space.as_mut().expect("live space"),
                     request,
                 );
@@ -1279,6 +1345,7 @@ pub fn run<'pool, 'storage>(
                 context,
                 pid,
                 status,
+                rusage,
                 nohang,
             } => {
                 let task = family.slots[index].as_mut().expect("waiting task");
@@ -1304,6 +1371,7 @@ pub fn run<'pool, 'storage>(
                 task.state = State::Waiting(Wait {
                     target,
                     status,
+                    rusage,
                     nohang,
                 });
             }

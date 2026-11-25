@@ -180,6 +180,7 @@ pub enum SyscallOutcome {
     Wait {
         pid: isize,
         status: usize,
+        rusage: usize,
         nohang: bool,
     },
 }
@@ -306,13 +307,10 @@ pub fn dispatch(request: &SyscallRequest, user: &mut UserAddressSpace<'_, '_>) -
             if options & !1 != 0 {
                 return SyscallOutcome::Return(ERRNO_EINVAL);
             }
-            if request.args[3] != 0 {
-                record_unsupported(SYS_WAIT4);
-                return SyscallOutcome::Return(ERRNO_ENOSYS);
-            }
             SyscallOutcome::Wait {
                 pid,
                 status: request.args[1],
+                rusage: request.args[3],
                 nohang: options == 1,
             }
         }

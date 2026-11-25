@@ -330,11 +330,13 @@ fn handle_user_trap(frame: &mut TrapFrame) -> usize {
                     SyscallOutcome::Wait {
                         pid,
                         status,
+                        rusage,
                         nohang,
                     } => crate::user::UserEvent::Wait {
                         context,
                         pid,
                         status,
+                        rusage,
                         nohang,
                     },
                     _ => unreachable!(),

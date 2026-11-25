@@ -31,6 +31,11 @@
     "readv": [
       "readv01",
       "readv02"
+    ],
+    "wait4": [
+      "wait401",
+      "wait402",
+      "wait403"
     ]
   }
 }

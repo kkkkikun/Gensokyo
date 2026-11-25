@@ -403,6 +403,8 @@ pub struct UserAddressSpace<'pool, 'storage> {
     tables: PageTables,
     store: OwnedTableStore<'pool, 'storage>,
     pages: Vec<UserPage<'pool, 'storage>>,
+    /// High-water mark of resident user pages at committed mapping boundaries.
+    peak_resident_pages: usize,
     /// The heap of the program, if it has one.
     heap: Option<UserHeap<'pool, 'storage>>,
     /// How many heap requests were refused.
@@ -441,6 +443,7 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
             tables,
             store,
             pages: Vec::new(),
+            peak_resident_pages: 0,
             heap: None,
             refused_breaks: 0,
             #[cfg(feature = "user-probe")]
@@ -465,6 +468,20 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
         self.tables
             .copy_leaves(&mut self.store, kernel_tables, kernel_store)
             .map_err(UserError::Page)
+    }
+
+    pub fn peak_resident_pages(&self) -> usize {
+        self.peak_resident_pages
+    }
+
+    fn record_resident_peak(&mut self) {
+        let resident = self
+            .pages
+            .iter()
+            .chain(self.heap.iter().flat_map(|heap| heap.pages.iter()))
+            .filter(|page| !page.beyond_eof)
+            .count();
+        self.peak_resident_pages = self.peak_resident_pages.max(resident);
     }
 
     /// Map one fresh user page at `address` and return its physical frame.
@@ -509,6 +526,7 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
             },
             beyond_eof: false,
         });
+        self.record_resident_peak();
         Ok(frame)
     }
 
@@ -641,6 +659,7 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
                 .ok_or(UserError::HeapInvariant)?
                 .break_address = heap.break_address;
         }
+        child.record_resident_peak();
         Ok(child)
     }
 
@@ -782,6 +801,9 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
         }
         if let Some(heap) = self.heap.as_mut() {
             heap.break_address = address;
+        }
+        if address > current {
+            self.record_resident_peak();
         }
         Ok(HeapChange::Changed {
             break_address: address,

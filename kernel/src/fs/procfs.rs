@@ -1,4 +1,4 @@
-//! Read-only synthetic `/proc` overlay exposing real memory accounting.
+//! Read-only `/proc` overlay exposing real memory and process snapshots.
 //!
 //! `/proc/meminfo` and `/proc/sys/kernel/pid_max` use bounded inline text.
 //! Meminfo is fixed inline formatting
@@ -7,6 +7,7 @@
 //! No lower ext4 or RAMFS nodes are modified, and mutations inside
 //! `/proc` return `ReadOnly` (`-EROFS`).
 
+use crate::task::{MAX_LIVE_PROCESSES, MAX_PROCESS_ID};
 use alloc::vec::Vec;
 use core::fmt::{self, Write};
 
@@ -19,6 +20,60 @@ use super::{
 
 const PROC_ROOT_INODE: u64 = 1;
 const MEMINFO_BUF_LEN: usize = 256;
+const PROC_STAT_BUF_LEN: usize = 96;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProcKey {
+    pub pid: u32,
+    /// Unique in the family. An open node cannot follow a reused PID.
+    pub incarnation: usize,
+}
+
+#[derive(Clone, Copy)]
+pub enum ProcState {
+    Runnable,
+    Sleeping,
+    Zombie,
+}
+
+impl ProcState {
+    fn letter(self) -> char {
+        match self {
+            Self::Runnable => 'R',
+            Self::Sleeping => 'S',
+            Self::Zombie => 'Z',
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct ProcComm {
+    bytes: [u8; 15],
+    len: usize,
+}
+
+impl ProcComm {
+    pub fn from_path(path: &[u8]) -> Self {
+        let name = path
+            .rsplit(|&b| b == b'/')
+            .find(|name| !name.is_empty())
+            .unwrap_or_default();
+        let mut bytes = [0; 15];
+        let len = name.len().min(bytes.len());
+        bytes[..len].copy_from_slice(&name[..len]);
+        Self { bytes, len }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct ProcTask {
+    pub key: ProcKey,
+    pub comm: ProcComm,
+    pub state: ProcState,
+    pub parent: u32,
+    pub group: u32,
+    pub session: u32,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProcKind {
@@ -27,11 +82,13 @@ pub enum ProcKind {
     Sys,
     Kernel,
     PidMax,
+    Pid(ProcKey),
+    Stat(ProcKey),
 }
 
 impl ProcKind {
     pub fn is_directory(self) -> bool {
-        matches!(self, Self::Root | Self::Sys | Self::Kernel)
+        matches!(self, Self::Root | Self::Sys | Self::Kernel | Self::Pid(_))
     }
     fn inode(self) -> u64 {
         match self {
@@ -40,14 +97,17 @@ impl ProcKind {
             Self::Sys => 3,
             Self::Kernel => 4,
             Self::PidMax => 5,
+            Self::Pid(key) => 16 + key.incarnation as u64 * 2,
+            Self::Stat(key) => 17 + key.incarnation as u64 * 2,
         }
     }
     fn parent(self) -> Option<Self> {
         match self {
             Self::Root => None,
-            Self::Meminfo | Self::Sys => Some(Self::Root),
+            Self::Meminfo | Self::Sys | Self::Pid(_) => Some(Self::Root),
             Self::Kernel => Some(Self::Sys),
             Self::PidMax => Some(Self::Kernel),
+            Self::Stat(key) => Some(Self::Pid(key)),
         }
     }
     fn children(self) -> &'static [(&'static [u8], Self)] {
@@ -73,7 +133,12 @@ struct FixedWriter<'a> {
 
 impl Write for FixedWriter<'_> {
     fn write_str(&mut self, s: &str) -> fmt::Result {
-        let bytes = s.as_bytes();
+        self.write_bytes(s.as_bytes())
+    }
+}
+
+impl FixedWriter<'_> {
+    fn write_bytes(&mut self, bytes: &[u8]) -> fmt::Result {
         let next = self.len.checked_add(bytes.len()).ok_or(fmt::Error)?;
         if next > self.buf.len() {
             return Err(fmt::Error);
@@ -82,6 +147,23 @@ impl Write for FixedWriter<'_> {
         self.len = next;
         Ok(())
     }
+}
+
+fn parse_pid(name: &[u8]) -> Option<u32> {
+    if !matches!(name.first(), Some(b'1'..=b'9')) {
+        return None;
+    }
+    let mut pid = 0u32;
+    for &digit in name {
+        if !digit.is_ascii_digit() {
+            return None;
+        }
+        pid = pid.checked_mul(10)?.checked_add(u32::from(digit - b'0'))?;
+        if pid > MAX_PROCESS_ID {
+            return None;
+        }
+    }
+    Some(pid)
 }
 
 fn format_meminfo(info: MemInfo) -> ([u8; MEMINFO_BUF_LEN], usize) {
@@ -131,6 +213,7 @@ pub struct ReadOnlyProc<'a> {
     meminfo_len: usize,
     pid_max: [u8; 16],
     pid_max_len: usize,
+    tasks: Vec<ProcTask>,
 }
 
 impl<'a> ReadOnlyProc<'a> {
@@ -148,6 +231,10 @@ impl<'a> ReadOnlyProc<'a> {
         // MAX_PROCESS_ID is inclusive; report its real boundary, not a case constant.
         writeln!(writer, "{}", crate::task::MAX_PROCESS_ID + 1).map_err(|_| FsError::Overflow)?;
         let pid_max_len = writer.len;
+        let mut tasks = Vec::new();
+        tasks
+            .try_reserve_exact(MAX_LIVE_PROCESSES)
+            .map_err(|_| FsError::NoMemory)?;
         Ok(Self {
             lower,
             device,
@@ -157,7 +244,75 @@ impl<'a> ReadOnlyProc<'a> {
             meminfo_len,
             pid_max,
             pid_max_len,
+            tasks,
         })
+    }
+
+    /// Replace the value snapshot while no filesystem operation is active.
+    /// The process family is bounded by the same slot count as this buffer.
+    pub fn refresh_tasks(&mut self, tasks: impl IntoIterator<Item = ProcTask>) {
+        self.tasks.clear();
+        for task in tasks {
+            assert!(self.tasks.len() < MAX_LIVE_PROCESSES);
+            self.tasks.push(task);
+        }
+    }
+
+    fn task(&self, key: ProcKey) -> Result<&ProcTask, FsError> {
+        self.tasks
+            .iter()
+            .find(|task| task.key == key)
+            .ok_or(FsError::NotFound)
+    }
+
+    fn child(&self, kind: ProcKind, name: &[u8]) -> Result<ProcKind, FsError> {
+        if let (ProcKind::Root, Some(pid)) = (kind, parse_pid(name)) {
+            return self
+                .tasks
+                .iter()
+                .find(|task| task.key.pid == pid)
+                .map(|task| ProcKind::Pid(task.key))
+                .ok_or(FsError::NotFound);
+        }
+        if let ProcKind::Pid(key) = kind {
+            if name == b"stat" {
+                self.task(key)?;
+                return Ok(ProcKind::Stat(key));
+            }
+        }
+        kind.children()
+            .iter()
+            .find(|(child, _)| *child == name)
+            .map(|(_, kind)| *kind)
+            .ok_or(FsError::NotFound)
+    }
+
+    fn stat_content(
+        &self,
+        key: ProcKey,
+        buffer: &mut [u8; PROC_STAT_BUF_LEN],
+    ) -> Result<usize, FsError> {
+        let task = self.task(key)?;
+        let mut writer = FixedWriter {
+            buf: buffer,
+            len: 0,
+        };
+        // Linux proc/array.c field order. This kernel exports fields 1–6,
+        // leaving unimplemented fields absent instead of inventing values.
+        write!(writer, "{} (", key.pid).map_err(|_| FsError::Overflow)?;
+        writer
+            .write_bytes(&task.comm.bytes[..task.comm.len])
+            .map_err(|_| FsError::Overflow)?;
+        writeln!(
+            writer,
+            ") {} {} {} {}",
+            task.state.letter(),
+            task.parent,
+            task.group,
+            task.session
+        )
+        .map_err(|_| FsError::Overflow)?;
+        Ok(writer.len)
     }
 
     fn resolve_target(&mut self, path: &[u8]) -> Result<(Node, Vec<u8>), FsError> {
@@ -211,12 +366,7 @@ impl<'a> ReadOnlyProc<'a> {
             }
             match proc_kind {
                 Some(kind) => {
-                    let child = kind
-                        .children()
-                        .iter()
-                        .find(|(name, _)| *name == part)
-                        .map(|(_, k)| *k)
-                        .ok_or(FsError::NotFound)?;
+                    let child = self.child(kind, part)?;
                     proc_kind = Some(child);
                     current = Node::Proc(child);
                     logical.push(b'/');
@@ -317,7 +467,18 @@ impl FileSystem for ReadOnlyProc<'_> {
     fn read_at(&mut self, node: &Node, offset: u64, out: &mut [u8]) -> Result<usize, FsError> {
         match node {
             Node::Proc(kind) => {
-                let content = self.content(*kind).ok_or(FsError::IsDirectory)?;
+                let mut snapshot = [0; PROC_STAT_BUF_LEN];
+                let content = match *kind {
+                    ProcKind::Stat(key) => {
+                        let len = self.stat_content(key, &mut snapshot)?;
+                        &snapshot[..len]
+                    }
+                    ProcKind::Pid(key) => {
+                        self.task(key)?;
+                        return Err(FsError::IsDirectory);
+                    }
+                    _ => self.content(*kind).ok_or(FsError::IsDirectory)?,
+                };
                 if offset >= content.len() as u64 {
                     return Ok(0);
                 }
@@ -333,12 +494,22 @@ impl FileSystem for ReadOnlyProc<'_> {
     fn metadata(&mut self, node: &Node) -> Result<(u64, Metadata), FsError> {
         match node {
             Node::Proc(kind) => {
-                let size = self.content(*kind).map_or(0, |b| b.len()) as u64;
-                let dirs = kind
+                let size = match *kind {
+                    ProcKind::Stat(key) => self.stat_content(key, &mut [0; PROC_STAT_BUF_LEN])?,
+                    ProcKind::Pid(key) => {
+                        self.task(key)?;
+                        0
+                    }
+                    _ => self.content(*kind).map_or(0, |b| b.len()),
+                } as u64;
+                let mut dirs = kind
                     .children()
                     .iter()
                     .filter(|(_, k)| k.is_directory())
                     .count() as u32;
+                if *kind == ProcKind::Root {
+                    dirs += self.tasks.len() as u32;
+                }
                 Ok((
                     self.device,
                     Metadata {
@@ -362,9 +533,17 @@ impl FileSystem for ReadOnlyProc<'_> {
                 if !kind.is_directory() {
                     return Err(FsError::NotDirectory);
                 }
+                let dynamic_children = match *kind {
+                    ProcKind::Root => self.tasks.len(),
+                    ProcKind::Pid(key) => {
+                        self.task(key)?;
+                        1
+                    }
+                    _ => 0,
+                };
                 let mut entries = Vec::new();
                 entries
-                    .try_reserve_exact(2 + kind.children().len())
+                    .try_reserve_exact(2 + kind.children().len() + dynamic_children)
                     .map_err(|_| FsError::NoMemory)?;
                 let parent_inode = kind.parent().map_or(self.lower_root_inode, ProcKind::inode);
                 let mut push = |inode, file_type, name: &[u8]| -> Result<(), FsError> {
@@ -388,6 +567,22 @@ impl FileSystem for ReadOnlyProc<'_> {
                         if child.is_directory() { 2 } else { 1 },
                         name,
                     )?;
+                }
+                match *kind {
+                    ProcKind::Root => {
+                        for task in &self.tasks {
+                            let mut bytes = [0; 10];
+                            let mut name = FixedWriter {
+                                buf: &mut bytes,
+                                len: 0,
+                            };
+                            write!(name, "{}", task.key.pid).map_err(|_| FsError::Overflow)?;
+                            let len = name.len;
+                            push(ProcKind::Pid(task.key).inode(), 2, &bytes[..len])?;
+                        }
+                    }
+                    ProcKind::Pid(key) => push(ProcKind::Stat(key).inode(), 1, b"stat")?,
+                    _ => {}
                 }
                 Ok(entries)
             }
@@ -456,6 +651,54 @@ mod tests {
     use crate::fs::{metadata::Timestamp, ramfs::Limits, vfs::MemoryVolume};
     use alloc::string::String;
 
+    #[test]
+    fn pid_stat_changes_with_snapshot_and_reaped_nodes_do_not_follow_reuse() {
+        let mut lower = MemoryVolume::new(Limits::default(), Timestamp::default()).unwrap();
+        let mut fs = ReadOnlyProc::new(
+            &mut lower,
+            MemInfo {
+                total_kib: 100,
+                available_kib: 80,
+            },
+        )
+        .unwrap();
+        let mut task = ProcTask {
+            key: ProcKey {
+                pid: 7,
+                incarnation: 1,
+            },
+            comm: ProcComm::from_path(b"/musl/test name"),
+            state: ProcState::Sleeping,
+            parent: 3,
+            group: 2,
+            session: 1,
+        };
+        fs.refresh_tasks([task]);
+        let dir = fs.lookup(b"/proc/7").unwrap();
+        let stat = fs.lookup(b"/proc/7/stat").unwrap();
+        assert!(fs.lookup(b"/proc/007").is_err());
+        assert!(fs.lookup(b"/proc/7/stat/..").is_err());
+        let listing = fs.read_dir(&dir, b"/proc/7").unwrap();
+        assert_eq!(listing[2].name(), b"stat");
+        assert_eq!(listing[2].inode(), fs.metadata(&stat).unwrap().1.inode);
+        let mut bytes = [0; 96];
+        let len = fs.read_at(&stat, 0, &mut bytes).unwrap();
+        assert_eq!(&bytes[..len], b"7 (test name) S 3 2 1\n");
+        task.state = ProcState::Zombie;
+        fs.refresh_tasks([task]);
+        assert_eq!(fs.read_at(&stat, 14, &mut bytes[..1]), Ok(1));
+        assert_eq!(bytes[0], b'Z');
+        fs.refresh_tasks([]);
+        assert_eq!(fs.read_at(&stat, 0, &mut bytes), Err(FsError::NotFound));
+        assert_eq!(fs.read_dir(&dir, b"/proc/7").err(), Some(FsError::NotFound));
+        task.key.incarnation = 2;
+        task.state = ProcState::Runnable;
+        fs.refresh_tasks([task]);
+        assert_eq!(fs.metadata(&stat).err(), Some(FsError::NotFound));
+        let new = fs.lookup(b"/proc/7/stat").unwrap();
+        let len = fs.read_at(&new, 0, &mut bytes).unwrap();
+        assert_eq!(&bytes[..len], b"7 (test name) R 3 2 1\n");
+    }
     #[test]
     fn pid_max_reports_allocator_wrap_and_nested_inode_parents_readonly() {
         let mut lower = MemoryVolume::new(Limits::default(), Timestamp::default()).unwrap();
