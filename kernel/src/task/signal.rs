@@ -2,8 +2,8 @@
 //!
 //! Each single-threaded process owns its `sigmask` and lazy-allocated
 //! `[SigAction; 64]` table, inherited across `fork()` and released on stop.
-//! SIGINT can enter a user handler. Other caught actions are recorded;
-//! default fatal SIGINT/SIGTERM, SIGPIPE and SIGALRM terminate as `Signaled`.
+//! SIGINT and SIGPIPE can enter user handlers; other caught actions are recorded,
+//! and default fatal SIGINT/SIGTERM, SIGPIPE and SIGALRM terminate as `Signaled`.
 
 use alloc::{boxed::Box, vec::Vec};
 
@@ -27,10 +27,10 @@ pub const SIG_SETMASK: i32 = 2;
 
 const UNMASKABLE_MASK: u64 = (1u64 << (SIGKILL - 1)) | (1u64 << (SIGSTOP - 1));
 const DEFAULT_FATAL: [u8; 4] = [SIGINT, SIGPIPE, SIGALRM, SIGTERM];
+const CAUGHT_SIGNALS: [u8; 2] = [SIGINT, SIGPIPE];
 // Linux asm-generic signal flags, common to RV64 and LA64.
 const SA_NODEFER: u64 = 0x4000_0000;
 const SA_RESETHAND: u64 = 0x8000_0000;
-const SIGINT_BIT: u64 = 1 << (SIGINT - 1);
 
 pub trait SignalMemory {
     fn check_writable(&self, address: usize, length: usize) -> bool;
@@ -94,6 +94,7 @@ pub struct SignalState {
     mask: u64,
     pending: u64,
     int_sender: u32,
+    pipe_sender: u32,
     actions: Option<Box<[SigAction; MAX_SIGNALS]>>,
 }
 
@@ -103,6 +104,7 @@ impl SignalState {
             mask: 0,
             pending: 0,
             int_sender: 0,
+            pipe_sender: 0,
             actions: None,
         }
     }
@@ -121,6 +123,7 @@ impl SignalState {
             // POSIX fork inherits dispositions/mask, never pending signals.
             pending: 0,
             int_sender: 0,
+            pipe_sender: 0,
             actions,
         })
     }
@@ -141,6 +144,7 @@ impl SignalState {
         self.mask = 0;
         self.pending = 0;
         self.int_sender = 0;
+        self.pipe_sender = 0;
         self.actions = None;
     }
 
@@ -148,15 +152,17 @@ impl SignalState {
         self.mask
     }
 
-    /// Queue a synchronous pipe signal unless ignored. Returns true when a
-    /// currently unblocked user handler would be required (not implemented).
-    /// The caller must report that unsupported operation, not silently apply
-    /// the default fatal disposition to a registered caught signal.
+    /// Queue a synchronous pipe signal unless ignored. Returns true when an
+    /// unblocked user handler will execute on return to user space.
     pub fn raise_pipe(&mut self) -> bool {
         if self.is_ignored(SIGPIPE) {
             return false;
         }
-        self.pending |= 1u64 << (SIGPIPE - 1);
+        let bit = 1u64 << (SIGPIPE - 1);
+        if self.pending & bit == 0 {
+            self.pipe_sender = 0;
+        }
+        self.pending |= bit;
         !self.is_blocked(SIGPIPE) && self.action(SIGPIPE).handler != SIG_DFL
     }
 
@@ -171,49 +177,70 @@ impl SignalState {
         }
     }
 
-    /// Accept an external SIGINT or a default/ignored SIGTERM.
+    /// Accept an external SIGINT, SIGPIPE, or default/ignored SIGTERM.
     /// Standard signals coalesce in the existing bitset. Linux keeps a
     /// blocked signal pending even when its action is currently SIG_IGN,
     /// because the action may change before unmasking (v6.12 kernel/signal.c).
     pub fn queue_termination(&mut self, signal: u8, sender: u32) -> Result<(), i64> {
-        if !matches!(signal, SIGINT | SIGTERM) {
+        if !matches!(signal, SIGINT | SIGTERM | SIGPIPE) {
             return Err(-95);
         }
         let action = self.action(signal).handler;
-        if signal != SIGINT && action != SIG_DFL && action != SIG_IGN {
+        if !matches!(signal, SIGINT | SIGPIPE) && action != SIG_DFL && action != SIG_IGN {
             return Err(-95); // Delivering a caught signal needs a user frame.
         }
         if action != SIG_IGN || self.is_blocked(signal) {
             let bit = 1u64 << (signal - 1);
-            if signal == SIGINT && self.pending & bit == 0 {
-                self.int_sender = sender;
+            if self.pending & bit == 0 {
+                if signal == SIGINT {
+                    self.int_sender = sender;
+                } else if signal == SIGPIPE {
+                    self.pipe_sender = sender;
+                }
             }
             self.pending |= bit;
         }
         Ok(())
     }
 
-    /// Snapshot an unmasked caught SIGINT before frame construction. For a
+    /// Snapshot an unmasked caught signal before frame construction. For a
     /// coalesced standard signal, keep the original sender.
-    pub fn caught_int(&self) -> Option<(SigAction, u32)> {
-        if self.pending & SIGINT_BIT == 0 || self.is_blocked(SIGINT) {
-            return None;
-        }
-        let action = self.action(SIGINT);
-        (!matches!(action.handler, SIG_DFL | SIG_IGN)).then_some((action, self.int_sender))
+    pub fn caught(&self) -> Option<(u8, SigAction, u32)> {
+        CAUGHT_SIGNALS.into_iter().find_map(|signal| {
+            let bit = 1u64 << (signal - 1);
+            if self.pending & bit == 0 || self.is_blocked(signal) {
+                return None;
+            }
+            let action = self.action(signal);
+            if matches!(action.handler, SIG_DFL | SIG_IGN) {
+                return None;
+            }
+            let sender = match signal {
+                SIGINT => self.int_sender,
+                SIGPIPE => self.pipe_sender,
+                _ => 0,
+            };
+            Some((signal, action, sender))
+        })
     }
 
     /// Commit the saved action only after writing the complete user frame.
-    pub fn enter_int_handler(&mut self, action: SigAction) {
-        self.pending &= !SIGINT_BIT;
-        self.int_sender = 0;
-        self.mask |= action.mask;
+    pub fn enter_handler(&mut self, signal: u8, action: SigAction) {
+        let bit = 1u64 << (signal - 1);
+        self.pending &= !bit;
+        if signal == SIGINT {
+            self.int_sender = 0;
+        } else if signal == SIGPIPE {
+            self.pipe_sender = 0;
+        }
+        self.mask |= action.mask & !UNMASKABLE_MASK;
         if action.flags & SA_NODEFER == 0 {
-            self.mask |= SIGINT_BIT;
+            self.mask |= bit;
         }
         if action.flags & SA_RESETHAND != 0 {
-            self.actions.as_mut().expect("caught action table")[usize::from(SIGINT - 1)] =
-                SigAction::default();
+            if let Some(table) = self.actions.as_mut() {
+                table[usize::from(signal - 1)] = SigAction::default();
+            }
         }
     }
 
@@ -296,7 +323,7 @@ impl SignalState {
             None
         };
         if let Some(mask) = next_mask {
-            for signal in [SIGPIPE, SIGALRM, SIGTERM] {
+            for signal in [SIGALRM, SIGTERM] {
                 let bit = 1u64 << (signal - 1);
                 let handler = self.action(signal).handler;
                 if self.pending & bit != 0
@@ -605,5 +632,42 @@ mod tests {
         parent.clear();
         assert!(!parent.is_ignored(SIGPIPE));
         assert_eq!(parent.mask(), 0);
+    }
+
+    #[test]
+    fn caught_sigpipe_delivers_after_raise_or_unmask_and_resets_across_fork() {
+        let mut mem = VecMemory::new(256);
+        let handler_act = SigAction {
+            handler: 0x2000,
+            flags: SA_RESETHAND,
+            mask: 1 << (SIGINT - 1),
+        };
+        mem.data[16..40].copy_from_slice(&handler_act.to_bytes());
+        let pipe_bit = 1u64 << (SIGPIPE - 1);
+        mem.data[48..56].copy_from_slice(&pipe_bit.to_le_bytes());
+
+        let mut state = SignalState::new();
+        assert_eq!(
+            state.rt_sigaction(&mut mem, i32::from(SIGPIPE), 16, 0, 8),
+            0
+        );
+        assert_eq!(state.rt_sigprocmask(&mut mem, SIG_BLOCK, 48, 0, 8), 0);
+        assert!(!state.raise_pipe());
+        assert_eq!(state.take_default_pipe(), None);
+        assert_eq!(state.caught(), None);
+
+        let fork_child = state.fork_copy().unwrap();
+        assert_eq!(fork_child.caught(), None);
+
+        // Unblocking a pending caught SIGPIPE succeeds and surfaces caught().
+        assert_eq!(state.rt_sigprocmask(&mut mem, SIG_UNBLOCK, 48, 0, 8), 0);
+        let (sig, action, sender) = state.caught().expect("caught pending sigpipe");
+        assert_eq!((sig, action.handler, sender), (SIGPIPE, 0x2000, 0));
+
+        state.enter_handler(sig, action);
+        assert_eq!(state.caught(), None);
+        assert_eq!(state.mask(), pipe_bit | (1 << (SIGINT - 1)));
+        assert_eq!(state.action(SIGPIPE), SigAction::default());
+        assert_eq!(state.take_default_pipe(), None);
     }
 }

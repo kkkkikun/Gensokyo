@@ -853,6 +853,211 @@ static void test_pipe_fcntl_ioctl(long me)
     out("PIPE F_GETPIPE_SZ AND FIONREAD OK\n");
 }
 
+static volatile long sigpipe_hits, sigpipe_sender;
+
+static void catch_pipe(int signal, const int *info, unsigned char *ucontext)
+{
+    require(signal == 13 && info[0] == 13 && info[2] == 0 && info[5] == 0,
+            "SIGPIPE siginfo");
+    require((const unsigned char *)info + 128 == ucontext && !((long)info & 15),
+            "sigpipe siginfo and ucontext alignment");
+    long mask = 0;
+    require(call(135, 0, 0, (long)&mask, 8) == 0 && mask == (1L << (13 - 1)),
+            "sigpipe handler mask");
+    sigpipe_sender = info[4];
+    ++sigpipe_hits;
+}
+
+static void test_caught_sigpipe(long me)
+{
+    const long sigpipe = 13;
+    const long pipe_bit = 1L << (sigpipe - 1);
+    const long action[3] = {(long)catch_pipe, 0x10000004, 0};
+    sigpipe_hits = 0;
+    sigpipe_sender = -1;
+    require(call(134, sigpipe, (long)action, 0, 8) == 0, "register caught SIGPIPE");
+
+    int fds[2];
+    require(call(59, (long)fds, 0, 0, 0) == 0, "sigpipe test pipe");
+    close(fds[0]);
+
+    require(call(64, fds[1], (long)"p", 1, 0) == -32, "caught SIGPIPE write EPIPE");
+    require(sigpipe_hits == 1 && sigpipe_sender == 0, "caught SIGPIPE broken pipe delivered");
+
+    require(call(135, 0, (long)&pipe_bit, 0, 8) == 0, "block SIGPIPE");
+    require(call(64, fds[1], (long)"p", 1, 0) == -32, "blocked SIGPIPE write EPIPE");
+    require(sigpipe_hits == 1, "blocked SIGPIPE deferred");
+    require(call(135, 1, (long)&pipe_bit, 0, 8) == 0, "unblock SIGPIPE");
+    long mask = -1;
+    require(call(135, 0, 0, (long)&mask, 8) == 0 && mask == 0, "mask restored after deferred SIGPIPE");
+    require(sigpipe_hits == 2 && sigpipe_sender == 0, "deferred SIGPIPE delivered on unblock");
+
+    require(call(129, me, sigpipe, 0, 0) == 0, "self kill SIGPIPE");
+    require(sigpipe_hits == 3 && sigpipe_sender == me, "self SIGPIPE sender recorded");
+
+    set_action(sigpipe, 1);
+    require(call(64, fds[1], (long)"p", 1, 0) == -32, "ignored SIGPIPE write EPIPE");
+    require(sigpipe_hits == 3, "ignored SIGPIPE skips handler");
+
+    set_action(sigpipe, 0);
+    long child = fork();
+    if (child == 0) {
+        call(64, fds[1], (long)"p", 1, 0);
+        require(0, "default SIGPIPE child returned");
+    }
+    int status = -1;
+    require(call(260, child, (long)&status, 0, 0) == child && status == sigpipe,
+            "default SIGPIPE child wait status");
+    close(fds[1]);
+    out("CAUGHT SIGPIPE WRITE BLOCK UNBLOCK IGN AND DFL OK\n");
+}
+
+static void test_futex_shared_and_errors(long me)
+{
+    volatile unsigned int priv_word __attribute__((aligned(4))) = 0;
+    const struct timespec zero_ts = {0, 0};
+    const struct timespec neg_sec = {-1, 0};
+    const struct timespec bad_nsec = {0, 1000000000L};
+
+    require(call6(98, (long)&priv_word, 5, 0, 0, 0, 0) == -38, "futex unsupported op ENOSYS");
+    require(call6(98, (long)&priv_word, 256, 0, 0, 0, 0) == -38, "FUTEX_WAIT|CLOCK_REALTIME ENOSYS");
+    require(call6(98, (long)&priv_word, 257, 1, 0, 0, 0) == -38, "FUTEX_WAKE|CLOCK_REALTIME ENOSYS");
+    require(call6(98, (long)&priv_word, 266, 1, 0, 0, 1) == -38, "FUTEX_WAKE_BITSET|CLOCK_REALTIME ENOSYS");
+    require(call6(98, (long)&priv_word, 9, 0, 0, 0, 0) == -22, "FUTEX_WAIT_BITSET zero val3 EINVAL");
+    require(call6(98, (long)&priv_word, 10, 1, 0, 0, 0) == -22, "FUTEX_WAKE_BITSET zero val3 EINVAL");
+    require(call6(98, 0, 0, 0, 0, 0, 0) == -14, "FUTEX_WAIT NULL uaddr EFAULT");
+    long unmapped_page = call6(222, 0, 4096, 1, 0x22, -1, 0);
+    require(unmapped_page > 0 && call(215, unmapped_page, 4096, 0, 0) == 0,
+            "allocate and unmap probe address");
+    require(call6(98, unmapped_page, 1, 1, 0, 0, 0) == -14, "FUTEX_WAKE unmapped uaddr EFAULT");
+    require(call6(98, (long)((const char *)&priv_word + 1), 0, 0, 0, 0, 0) == -22,
+            "FUTEX_WAIT unaligned uaddr EINVAL");
+    require(call6(98, (long)((const char *)&priv_word + 2), 1, 1, 0, 0, 0) == -22,
+            "FUTEX_WAKE unaligned uaddr EINVAL");
+    require(call6(98, (long)&priv_word, 0, 1, 1, 0, 0) == -14,
+            "FUTEX_WAIT bad timeout checked even when *uaddr != val");
+    require(call6(98, (long)&priv_word, 0, 1, (long)&neg_sec, 0, 0) == -22,
+            "FUTEX_WAIT negative timeout checked even when *uaddr != val");
+    require(call6(98, (long)&priv_word, 0, 1, (long)&bad_nsec, 0, 0) == -22,
+            "FUTEX_WAIT invalid nsec checked even when *uaddr != val");
+    require(call6(98, (long)&priv_word, 0, 1, (long)&zero_ts, 0, 0) == -11,
+            "FUTEX_WAIT EAGAIN when *uaddr != val");
+    require(call6(98, (long)&priv_word, 0, 1, 0, 0, 0) == -11,
+            "FUTEX_WAIT NULL timeout EAGAIN when *uaddr != val");
+    require(call6(98, (long)&priv_word, 0, 0, (long)&zero_ts, 0, 0) == -110,
+            "FUTEX_WAIT zero timeout ETIMEDOUT");
+    require(call6(98, (long)&priv_word, 9, 0, (long)&zero_ts, 0, 1) == -110,
+            "FUTEX_WAIT_BITSET past deadline ETIMEDOUT");
+    long rt_target = clock_ns(1) + 20000000L;
+    const struct timespec rt_abs = {rt_target / 1000000000L, rt_target % 1000000000L};
+    require(call6(98, (long)&priv_word, 9 | 256, 0, (long)&rt_abs, 0, 1) == -110 &&
+            clock_ns(1) >= rt_target,
+            "FUTEX_WAIT_BITSET|CLOCK_REALTIME future deadline ETIMEDOUT");
+    require(call6(98, (long)&priv_word, 1, -1, 0, 0, 0) == 0, "FUTEX_WAKE negative count");
+
+    const char *path = "/tmp/futex_probe_file";
+    static char zeros[4096];
+    long fd = call(56, -100, (long)path, 0x42, 0600);
+    require(fd >= 0, "open futex shared backing file");
+    require(call(64, fd, (long)zeros, 4096, 0) == 4096, "seed futex shared backing file");
+    long mapped = call6(222, 0, 4096, 3, 1, fd, 0);
+    require(mapped > 0, "mmap MAP_SHARED futex page");
+    volatile unsigned int *shared = (volatile unsigned int *)mapped;
+    shared[0] = 0;
+    shared[1] = 7;
+    require(call6(98, (long)&shared[1], 0, 6, 0, 0, 0) == -11,
+            "shared offset word mismatch EAGAIN");
+
+    // Child 1: FUTEX_WAIT_PRIVATE must be isolated from shared wake and parent private wake.
+    long child_priv = fork();
+    if (child_priv == 0) {
+        const struct timespec delay = {0, 100000000L};
+        require(call6(98, (long)&shared[0], 128, 0, (long)&delay, 0, 0) == -110,
+                "FUTEX_WAIT_PRIVATE timeout");
+        end(0);
+    }
+    close(await_state(child_priv, me, 'S'));
+    require(call6(98, (long)&shared[0], 1, 1, 0, 0, 0) == 0,
+            "shared wake skips private waiter");
+    require(call6(98, (long)&shared[0], 1 | 128, 1, 0, 0, 0) == 0,
+            "parent private wake skips child private waiter");
+    int status = -1;
+    require(call(260, child_priv, (long)&status, 0, 0) == child_priv && status == 0,
+            "private waiter timed out and reaped");
+
+    // Children 2 & 3: MAP_SHARED FUTEX_WAIT preserves FIFO order while *uaddr remains 0.
+    long child_fifo1 = fork();
+    if (child_fifo1 == 0) {
+        require(call6(98, (long)&shared[0], 0, 0, 0, 0, 0) == 0, "shared fifo waiter 1 woken");
+        require(shared[0] == 0, "checkpoint word unchanged across wake");
+        end(11);
+    }
+    close(await_state(child_fifo1, me, 'S'));
+    long child_fifo2 = fork();
+    if (child_fifo2 == 0) {
+        require(call6(98, (long)&shared[0], 0, 0, 0, 0, 0) == 0, "shared fifo waiter 2 woken");
+        end(22);
+    }
+    close(await_state(child_fifo2, me, 'S'));
+    require(call6(98, (long)&shared[1], 1, 0x7fffffff, 0, 0, 0) == 0,
+            "wake on distinct offset in same shared page skips shared[0]");
+    require(call6(98, (long)&shared[0], 1, 1, 0, 0, 0) == 1, "wake single FIFO shared waiter");
+    require(call(260, child_fifo1, (long)&status, 0, 0) == child_fifo1 && status == (11 << 8),
+            "first queued shared waiter woke first");
+    require(call(260, child_fifo2, 0, 1, 0) == 0, "second FIFO waiter remains parked");
+    require(call6(98, (long)&shared[0], 1, 0x7fffffff, 0, 0, 0) == 1,
+            "wake remaining shared waiter with INT_MAX");
+    require(call(260, child_fifo2, (long)&status, 0, 0) == child_fifo2 && status == (22 << 8),
+            "second FIFO waiter reaped");
+
+    // Children 4 & 5: FUTEX_WAIT_BITSET / FUTEX_WAKE_BITSET selective wakeup.
+    long child_bit1 = fork();
+    if (child_bit1 == 0) {
+        require(call6(98, (long)&shared[0], 9, 0, 0, 0, 0x1) == 0, "bitset 0x1 woken");
+        end(31);
+    }
+    close(await_state(child_bit1, me, 'S'));
+    long child_bit2 = fork();
+    if (child_bit2 == 0) {
+        require(call6(98, (long)&shared[0], 9, 0, 0, 0, 0x2) == 0, "bitset 0x2 woken");
+        end(32);
+    }
+    close(await_state(child_bit2, me, 'S'));
+    require(call6(98, (long)&shared[0], 10, 0x7fffffff, 0, 0, 0x4) == 0,
+            "bitset 0x4 wakes no non-matching waiters");
+    require(call6(98, (long)&shared[0], 10, 0x7fffffff, 0, 0, 0x2) == 1,
+            "bitset 0x2 wakes matching waiter");
+    require(call(260, child_bit2, (long)&status, 0, 0) == child_bit2 && status == (32 << 8),
+            "bitset 0x2 waiter reaped");
+    require(call(260, child_bit1, 0, 1, 0) == 0, "bitset 0x1 waiter still parked");
+    require(call6(98, (long)&shared[0], 10, 1, 0, 0, 0x3) == 1,
+            "bitset 0x3 wakes remaining 0x1 waiter");
+    require(call(260, child_bit1, (long)&status, 0, 0) == child_bit1 && status == (31 << 8),
+            "bitset 0x1 waiter reaped");
+
+    // Child 6: caught signal interrupts FUTEX_WAIT with -EINTR even under SA_RESTART.
+    long child_sig = fork();
+    if (child_sig == 0) {
+        const long action[3] = {(long)catch_pipe, 0x10000004, 0};
+        sigpipe_hits = 0;
+        sigpipe_sender = -1;
+        require(call(134, 13, (long)action, 0, 8) == 0, "child register SIGPIPE");
+        require(call6(98, (long)&shared[0], 0, 0, 0, 0, 0) == -4,
+                "caught SIGPIPE interrupts FUTEX_WAIT with EINTR");
+        require(sigpipe_hits == 1 && sigpipe_sender == me, "futex EINTR handler ran");
+        end(0);
+    }
+    close(await_state(child_sig, me, 'S'));
+    require(call(129, child_sig, 13, 0, 0) == 0, "send SIGPIPE to futex waiter");
+    require(call(260, child_sig, (long)&status, 0, 0) == child_sig && status == 0,
+            "signal-interrupted futex waiter reaped");
+
+    require(call(215, mapped, 4096, 0, 0) == 0, "munmap futex page");
+    close(fd);
+    require(call(35, -100, (long)path, 0, 0) == 0, "unlink futex probe backing file");
+    out("FUTEX SHARED PRIVATE BITSET TIMEOUT EINTR AND ERRORS OK\n");
+}
+
 __attribute__((noreturn)) void _start(void)
 {
     long me = call(172, 0, 0, 0, 0);
@@ -902,5 +1107,7 @@ __attribute__((noreturn)) void _start(void)
     test_pselect_sets();
     test_pselect_wait(me, parent);
     test_pipe_fcntl_ioctl(me);
+    test_caught_sigpipe(me);
+    test_futex_shared_and_errors(me);
     end(0);
 }

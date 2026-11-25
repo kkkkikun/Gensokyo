@@ -17,6 +17,7 @@ pub mod elf;
 pub mod exec;
 pub mod fd;
 pub mod fs;
+pub mod futex;
 pub mod mm;
 pub mod pipe;
 pub mod random;

@@ -10,7 +10,7 @@ use alloc::vec::Vec;
 use gensokyo::fs::procfs::{ProcComm, ProcKey, ProcState, ProcTask, ReadOnlyProc};
 use gensokyo::mm::user::UserAddressSpace;
 use gensokyo::task::{
-    signal::{SIGINT, SIGSEGV},
+    signal::{SIGINT, SIGPIPE, SIGSEGV},
     ProcessId, TaskTable, MAX_LIVE_PROCESSES,
 };
 
@@ -38,6 +38,12 @@ enum State {
     FileWaiting(crate::syscall::FileRequest),
     RandomWaiting(crate::syscall::ThreadRequest),
     ClockSleeping(crate::syscall::ClockSleep),
+    FutexWaiting {
+        key: gensokyo::futex::Key,
+        bitset: u32,
+        deadline: Option<u64>,
+        sequence: u64,
+    },
     Polling {
         fds: crate::poll::ReadyFds,
         timeout: Option<crate::syscall::ClockSleep>,
@@ -157,11 +163,11 @@ impl Task<'_, '_, '_> {
     fn deliver_pending(&mut self, now: u64) -> Option<u8> {
         self.signals
             .take_default_fatal()
-            .or_else(|| self.deliver_caught_int(now).err().map(|()| SIGSEGV))
+            .or_else(|| self.deliver_caught(now).err().map(|()| SIGSEGV))
     }
 
-    fn deliver_caught_int(&mut self, now: u64) -> Result<(), ()> {
-        let Some((action, sender)) = self.signals.caught_int() else {
+    fn deliver_caught(&mut self, now: u64) -> Result<(), ()> {
+        let Some((signal, action, sender)) = self.signals.caught() else {
             return Ok(());
         };
         let slot = self
@@ -193,7 +199,10 @@ impl Task<'_, '_, '_> {
                         .map_or_else(|error| error, |()| -4),
                 )
             }
-            State::Waiting(_) | State::FileWaiting(_) | State::RandomWaiting(_) => Some(-4),
+            State::Waiting(_)
+            | State::FileWaiting(_)
+            | State::RandomWaiting(_)
+            | State::FutexWaiting { .. } => Some(-4),
             State::Zombie(_) => unreachable!("caught signal on zombie"),
         };
         if let Some(value) = result {
@@ -203,7 +212,7 @@ impl Task<'_, '_, '_> {
             space,
             context,
             action.handler as usize,
-            SIGINT,
+            signal,
             sender,
             frame_mask,
         )
@@ -211,7 +220,7 @@ impl Task<'_, '_, '_> {
         *slot = base;
         self.context = Some(handler);
         self.state = State::Ready;
-        self.signals.enter_int_handler(action);
+        self.signals.enter_handler(signal, action);
         Ok(())
     }
 
@@ -295,6 +304,7 @@ struct Family<'pool, 'storage, 'table, 'files> {
     children: usize,
     reaped: usize,
     file_blocks: usize,
+    futex_seq: u64,
     fork_failures: ForkFailures,
     fork_frames: ForkFrames,
 }
@@ -351,6 +361,7 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
                         | State::FileWaiting(_)
                         | State::RandomWaiting(_)
                         | State::ClockSleeping(_)
+                        | State::FutexWaiting { .. }
                         | State::Polling { .. } => ProcState::Sleeping,
                         State::Zombie(_) => ProcState::Zombie,
                     },
@@ -449,17 +460,15 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
             }
             crate::file::FileOutcome::Signal(signal) => {
                 let task = self.slots[index].as_mut().unwrap();
-                if signal == gensokyo::task::signal::SIGPIPE {
-                    let unsupported_handler = task.signals.raise_pipe();
+                if signal == SIGPIPE {
+                    let _ = task.signals.raise_pipe();
                     if let Some(fatal) = task.signals.take_default_pipe() {
                         self.stop(index, UserEnd::Signaled(fatal));
                     } else {
                         task.context
                             .as_mut()
                             .expect("saved signal continuation")
-                            .set_return(
-                                (if unsupported_handler { -95i64 } else { -32i64 }) as usize,
-                            );
+                            .set_return((-32i64) as usize);
                         task.state = State::Ready;
                     }
                 } else {
@@ -508,7 +517,7 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
         if !user_found {
             return -1;
         } // A user cannot stop the kernel supervisor.
-        if !matches!(signal, SIGKILL | SIGINT | SIGTERM) {
+        if !matches!(signal, SIGKILL | SIGINT | SIGTERM | SIGPIPE) {
             return -95;
         }
         let mut accepted = false;
@@ -679,6 +688,135 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
             }
             gensokyo::random_io::Read::Wait => task.state = State::RandomWaiting(request),
         }
+    }
+
+    fn futex_key(
+        &self,
+        index: usize,
+        uaddr: usize,
+        private: bool,
+    ) -> Result<gensokyo::futex::Key, i64> {
+        if !uaddr.is_multiple_of(4) {
+            return Err(-22);
+        }
+        let task = self.slots[index].as_ref().expect("futex caller");
+        let space = task.space.as_ref().expect("live futex space");
+        space.check_readable(uaddr, 4).map_err(|_| -14)?;
+        let mapping = space.mapping_at(uaddr).ok_or(-14)?;
+        if !mapping.permissions.user || mapping.permissions.device || !mapping.permissions.read {
+            return Err(-14);
+        }
+        Ok(if private {
+            gensokyo::futex::Key::Private {
+                pid: task.pid,
+                incarnation: task.incarnation,
+                address: uaddr,
+            }
+        } else {
+            gensokyo::futex::Key::Shared(mapping.physical)
+        })
+    }
+
+    fn service_futex(
+        &mut self,
+        index: usize,
+        request: crate::syscall::ThreadRequest,
+        mut context: UserContext,
+    ) {
+        use gensokyo::futex::Command;
+        let a = request.args;
+        let result = (|| -> Result<Option<i64>, i64> {
+            let command =
+                gensokyo::futex::decode(a[1] as u32 as i32, a[2] as u32 as i32, a[5] as u32)?;
+            match command {
+                Command::Wait {
+                    private,
+                    bitset,
+                    absolute_timeout,
+                } => {
+                    let deadline = {
+                        let space = self.slots[index]
+                            .as_ref()
+                            .expect("futex wait caller")
+                            .space
+                            .as_ref()
+                            .expect("live futex wait space");
+                        crate::syscall::futex_deadline(a[3], absolute_timeout, space)?
+                    };
+                    let key = self.futex_key(index, a[0], private)?;
+                    let mut raw = [0u8; 4];
+                    self.slots[index]
+                        .as_ref()
+                        .expect("futex read caller")
+                        .space
+                        .as_ref()
+                        .expect("live futex read space")
+                        .copy_from_user(a[0], &mut raw)
+                        .map_err(|_| -14)?;
+                    if u32::from_le_bytes(raw) != a[2] as u32 {
+                        return Ok(Some(-11));
+                    }
+                    if deadline.is_some_and(|d| crate::arch::time::ticks() >= d) {
+                        return Ok(Some(-110));
+                    }
+                    let sequence = self.futex_seq;
+                    self.futex_seq = self.futex_seq.wrapping_add(1);
+                    let task = self.slots[index].as_mut().expect("futex park caller");
+                    task.state = State::FutexWaiting {
+                        key,
+                        bitset,
+                        deadline,
+                        sequence,
+                    };
+                    Ok(None)
+                }
+                Command::Wake {
+                    private,
+                    count,
+                    bitset,
+                } => {
+                    let key = self.futex_key(index, a[0], private)?;
+                    let mut woken = 0usize;
+                    while woken < count {
+                        let next_slot = self
+                            .slots
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(slot_idx, slot)| match slot.as_ref()?.state {
+                                State::FutexWaiting {
+                                    key: wait_key,
+                                    bitset: wait_bitset,
+                                    sequence,
+                                    ..
+                                } if wait_key == key && (wait_bitset & bitset) != 0 => {
+                                    Some((sequence, slot_idx))
+                                }
+                                _ => None,
+                            })
+                            .min_by_key(|&(sequence, _)| sequence)
+                            .map(|(_, slot_idx)| slot_idx);
+                        let Some(wake_index) = next_slot else {
+                            break;
+                        };
+                        let woken_task = self.slots[wake_index].as_mut().expect("woken futex task");
+                        woken_task
+                            .context
+                            .as_mut()
+                            .expect("woken futex continuation")
+                            .set_return(0);
+                        woken_task.state = State::Ready;
+                        woken += 1;
+                    }
+                    Ok(Some(woken as i64))
+                }
+            }
+        })();
+        match result {
+            Ok(Some(value)) => context.set_return(value as usize),
+            Ok(None) => {}
+            Err(error) => context.set_return(error as usize),
+        }
+        self.slots[index].as_mut().expect("futex task").context = Some(context);
     }
 
     fn reap_orphans(&mut self) {
@@ -1048,6 +1186,7 @@ pub fn run<'pool, 'storage>(
         children: 0,
         reaped: 0,
         file_blocks: 0,
+        futex_seq: 0,
         fork_failures: ForkFailures::default(),
         fork_frames: ForkFrames::default(),
     };
@@ -1101,6 +1240,19 @@ pub fn run<'pool, 'storage>(
                         task.signals.raise_alarm();
                     }
                     if matches!(task.state, State::ClockSleeping(sleep) if now >= sleep.deadline) {
+                        task.state = State::Ready;
+                    }
+                    if matches!(
+                        task.state,
+                        State::FutexWaiting {
+                            deadline: Some(deadline),
+                            ..
+                        } if now >= deadline
+                    ) {
+                        task.context
+                            .as_mut()
+                            .expect("futex timeout continuation")
+                            .set_return((-110i64) as usize);
                         task.state = State::Ready;
                     }
                     // Linux poll gives a ready descriptor priority over an
@@ -1366,6 +1518,11 @@ pub fn run<'pool, 'storage>(
                         family.table.mark_exec(task.pid);
                     }
                 }
+            }
+            UserEvent::Thread { context, request }
+                if request.number == crate::syscall::SYS_FUTEX =>
+            {
+                family.service_futex(index, request, context);
             }
             UserEvent::Thread { context, request } if request.number == 278 => {
                 family.service_random(index, request, Some(context));

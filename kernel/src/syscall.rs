@@ -79,6 +79,7 @@ pub const SYS_UNAME: usize = 160;
 pub const SYS_BRK: usize = 214;
 /// `gettimeofday(2)`.
 pub const SYS_GETTIMEOFDAY: usize = 169;
+pub const SYS_FUTEX: usize = 98;
 /// `nanosleep(2)`.
 pub const SYS_NANOSLEEP: usize = 101;
 /// `clock_gettime(2)`.
@@ -149,7 +150,7 @@ const ALLOWED_FORK_TID_FLAGS: usize =
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ThreadRequest {
     pub number: usize,
-    pub args: [usize; 4],
+    pub args: [usize; 6],
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -225,21 +226,15 @@ pub fn dispatch(request: &SyscallRequest, user: &mut UserAddressSpace<'_, '_>) -
             number: request.number,
             args: [request.args[0] as u32 as i32, request.args[1] as u32 as i32],
         }),
-        96 | 99 | 100 | SYS_CLOCK_NANOSLEEP | 123 | 153 | 163 | 164 | 221 | 261 | 278 => {
-            SyscallOutcome::Thread(ThreadRequest {
-                number: request.number,
-                args: [
-                    request.args[0],
-                    request.args[1],
-                    request.args[2],
-                    request.args[3],
-                ],
-            })
-        }
+        96 | SYS_FUTEX | 99 | 100 | SYS_CLOCK_NANOSLEEP | 123 | 153 | 163 | 164 | 221 | 261
+        | 278 => SyscallOutcome::Thread(ThreadRequest {
+            number: request.number,
+            args: request.args,
+        }),
         #[cfg(all(target_arch = "loongarch64", feature = "disk-suite"))]
         102 | 103 => SyscallOutcome::Thread(ThreadRequest {
             number: request.number,
-            args: [request.args[0], request.args[1], request.args[2], 0],
+            args: [request.args[0], request.args[1], request.args[2], 0, 0, 0],
         }),
         134 | 135 | SYS_RT_SIGRETURN => SyscallOutcome::Signal(SignalRequest {
             number: request.number,
@@ -281,7 +276,7 @@ pub fn dispatch(request: &SyscallRequest, user: &mut UserAddressSpace<'_, '_>) -
         SYS_NANOSLEEP if gensokyo::task::current::identity().is_some() => {
             SyscallOutcome::Thread(ThreadRequest {
                 number: request.number,
-                args: [request.args[0], request.args[1], 0, 0],
+                args: [request.args[0], request.args[1], 0, 0, 0, 0],
             })
         }
         SYS_NANOSLEEP => SyscallOutcome::Return(nanosleep(request, user)),
@@ -661,18 +656,42 @@ pub fn sleep_request(
     if !absolute {
         return ClockSleep::relative(time, remaining);
     }
-    let clock = crate::arch::time::CLOCK.timebase().map_err(clock_error)?;
-    let ticks =
-        gensokyo::time::ticks_for_duration(clock.frequency(), &time).map_err(sleep_error)?;
-    let deadline = clock
-        .origin_ticks()
-        .checked_add(ticks)
-        .ok_or(ERRNO_EOVERFLOW)?;
+    let deadline = absolute_deadline(time)?;
     Ok(ClockSleep {
         deadline,
         remaining: 0,
         requested: time,
     })
+}
+
+#[cfg(any(feature = "user-elf", feature = "disk-elf"))]
+pub fn absolute_deadline(time: gensokyo::time::Timespec) -> Result<u64, i64> {
+    let clock = crate::arch::time::CLOCK.timebase().map_err(clock_error)?;
+    let ticks =
+        gensokyo::time::ticks_for_duration(clock.frequency(), &time).map_err(sleep_error)?;
+    clock
+        .origin_ticks()
+        .checked_add(ticks)
+        .ok_or(ERRNO_EOVERFLOW)
+}
+
+/// Optional LP64 futex wait timeout: relative for `FUTEX_WAIT`, absolute for
+/// `FUTEX_WAIT_BITSET`. Validates user pointer and range even when *uaddr != val.
+#[cfg(any(feature = "user-elf", feature = "disk-elf"))]
+pub fn futex_deadline(
+    address: usize,
+    absolute: bool,
+    user: &UserAddressSpace<'_, '_>,
+) -> Result<Option<u64>, i64> {
+    if address == 0 {
+        return Ok(None);
+    }
+    let time = read_sleep_time(address, user)?;
+    if absolute {
+        absolute_deadline(time).map(Some)
+    } else {
+        ClockSleep::relative(time, 0).map(|sleep| Some(sleep.deadline))
+    }
 }
 
 /// `uname(2)`: fill the system information structure of the user program.
