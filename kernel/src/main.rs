@@ -26,6 +26,8 @@ mod user_probe;
 #[cfg(any(feature = "user-elf", feature = "disk-elf"))]
 mod file;
 #[cfg(any(feature = "user-elf", feature = "disk-elf"))]
+mod poll;
+#[cfg(any(feature = "user-elf", feature = "disk-elf"))]
 mod process;
 #[cfg(any(feature = "user-elf", feature = "disk-elf"))]
 mod signal_frame;

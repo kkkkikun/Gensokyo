@@ -66,6 +66,8 @@ pub fn report_audit() {
 pub const SYS_WRITE: usize = 64;
 pub const SYS_READV: usize = 65;
 pub const SYS_WRITEV: usize = 66;
+pub const SYS_PSELECT6: usize = 72;
+pub const SYS_PPOLL: usize = 73;
 pub const SYS_STATX: usize = 291;
 pub const SYS_MSYNC: usize = 227;
 /// `getpid(2)`.
@@ -255,7 +257,7 @@ pub fn dispatch(request: &SyscallRequest, user: &mut UserAddressSpace<'_, '_>) -
         }),
         17 | 23 | 24 | 25 | 29 | 34 | 35 | 39 | 40 | 46 | 48 | 49 | 52 | 53 | 54 | 55 | 56 | 57
         | 59 | 61 | 62 | 63 | 67 | 68 | 69 | 70 | 79 | 80 | 166 | SYS_STATX | SYS_WRITE
-        | SYS_READV | SYS_WRITEV => SyscallOutcome::File(FileRequest {
+        | SYS_READV | SYS_WRITEV | SYS_PSELECT6 | SYS_PPOLL => SyscallOutcome::File(FileRequest {
             number: request.number,
             args: request.args,
         }),
@@ -577,25 +579,61 @@ pub struct ClockSleep {
 
 #[cfg(any(feature = "user-elf", feature = "disk-elf"))]
 impl ClockSleep {
+    fn relative(requested: gensokyo::time::Timespec, remaining: usize) -> Result<Self, i64> {
+        let deadline = crate::arch::time::CLOCK
+            .deadline(&requested)
+            .map_err(sleep_error)?;
+        Ok(Self {
+            deadline,
+            remaining,
+            requested,
+        })
+    }
+
+    /// Write the outstanding duration into the current task's address space.
+    /// A null destination or an absolute sleep carries no remainder buffer.
+    pub fn write_remaining(self, now: u64, user: &UserAddressSpace<'_, '_>) -> Result<(), i64> {
+        if self.remaining == 0 {
+            return Ok(());
+        }
+        let clock = crate::arch::time::CLOCK
+            .timebase()
+            .expect("live timeout timebase");
+        let nanos = (u128::from(self.deadline.saturating_sub(now)) * 1_000_000_000)
+            .div_ceil(u128::from(clock.frequency()))
+            .min(self.requested.total_nanoseconds());
+        let mut bytes = [0; gensokyo::time::TIMESPEC_SIZE];
+        bytes[..8].copy_from_slice(&((nanos / 1_000_000_000) as i64).to_le_bytes());
+        bytes[8..].copy_from_slice(&((nanos % 1_000_000_000) as i64).to_le_bytes());
+        user.copy_to_user(self.remaining, &bytes)
+            .map_err(|_| ERRNO_EFAULT)
+    }
+
     /// A caught signal ends the call even if the relative remainder copy
     /// fails. An absolute sleep never touches the optional pointer.
     pub fn interrupt(self, now: u64, user: &UserAddressSpace<'_, '_>) -> i64 {
-        if self.remaining != 0 {
-            let clock = crate::arch::time::CLOCK
-                .timebase()
-                .expect("live sleep timebase");
-            let nanos = (u128::from(self.deadline.saturating_sub(now)) * 1_000_000_000)
-                .div_ceil(u128::from(clock.frequency()))
-                .min(self.requested.total_nanoseconds());
-            let mut bytes = [0; gensokyo::time::TIMESPEC_SIZE];
-            bytes[..8].copy_from_slice(&((nanos / 1_000_000_000) as i64).to_le_bytes());
-            bytes[8..].copy_from_slice(&((nanos % 1_000_000_000) as i64).to_le_bytes());
-            if user.copy_to_user(self.remaining, &bytes).is_err() {
-                return ERRNO_EFAULT;
-            }
-        }
-        -4 // EINTR
+        self.write_remaining(now, user)
+            .map_or_else(|error| error, |()| -4)
     }
+}
+
+/// Native pselect6/ppoll read an optional relative timeout once. Their raw
+/// syscalls can update it in place, independently of the libc wrappers.
+#[cfg(any(feature = "user-elf", feature = "disk-elf"))]
+pub fn readiness_timeout(
+    address: usize,
+    user: &UserAddressSpace<'_, '_>,
+) -> Result<Option<ClockSleep>, i64> {
+    if address == 0 {
+        return Ok(None);
+    }
+    let time = read_sleep_time(address, user)?;
+    let write_back = if time.total_nanoseconds() == 0 {
+        0
+    } else {
+        address
+    };
+    ClockSleep::relative(time, write_back).map(Some)
 }
 
 /// Copy the request on the inactive kernel root and construct a sleep.
@@ -620,22 +658,19 @@ pub fn sleep_request(
         (args[2], args[3], args[1] as u32 & TIMER_ABSTIME != 0)
     };
     let time = read_sleep_time(address, user)?;
-    let deadline = if absolute {
-        let clock = crate::arch::time::CLOCK.timebase().map_err(clock_error)?;
-        let ticks =
-            gensokyo::time::ticks_for_duration(clock.frequency(), &time).map_err(sleep_error)?;
-        clock
-            .origin_ticks()
-            .checked_add(ticks)
-            .ok_or(ERRNO_EOVERFLOW)?
-    } else {
-        crate::arch::time::CLOCK
-            .deadline(&time)
-            .map_err(sleep_error)?
-    };
+    if !absolute {
+        return ClockSleep::relative(time, remaining);
+    }
+    let clock = crate::arch::time::CLOCK.timebase().map_err(clock_error)?;
+    let ticks =
+        gensokyo::time::ticks_for_duration(clock.frequency(), &time).map_err(sleep_error)?;
+    let deadline = clock
+        .origin_ticks()
+        .checked_add(ticks)
+        .ok_or(ERRNO_EOVERFLOW)?;
     Ok(ClockSleep {
         deadline,
-        remaining: if absolute { 0 } else { remaining },
+        remaining: 0,
         requested: time,
     })
 }

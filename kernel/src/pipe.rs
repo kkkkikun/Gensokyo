@@ -39,6 +39,14 @@ pub struct Endpoint {
     shared: Rc<Shared>,
     reader: bool,
 }
+
+#[derive(Clone, Copy)]
+pub struct Readiness {
+    pub readable: bool,
+    pub writable: bool,
+    pub hangup: bool,
+    pub error: bool,
+}
 impl Drop for Endpoint {
     fn drop(&mut self) {
         let peers = if self.reader {
@@ -78,6 +86,18 @@ pub fn pair() -> Result<(Endpoint, Endpoint), Error> {
 }
 
 impl Endpoint {
+    /// Read the same ring and endpoint liveness used for read/write. No
+    /// lease, mutable borrow, or waiter is retained by this snapshot.
+    pub fn readiness(&self) -> Readiness {
+        let length = self.shared.ring.borrow().length;
+        Readiness {
+            readable: self.reader && length != 0,
+            writable: !self.reader && length < CAPACITY,
+            hangup: self.reader && self.shared.writers.get() == 0,
+            error: !self.reader && self.shared.readers.get() == 0,
+        }
+    }
+
     pub fn inode(&self) -> u64 {
         self.shared.inode
     }

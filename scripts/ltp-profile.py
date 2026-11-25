@@ -16,7 +16,7 @@ def selection(profile):
     if not 1 <= len(names) <= 8 or len(set(names)) != len(names) or any(not re.fullmatch(r"[a-z][a-z0-9_]{0,63}", n) for n in names):
         raise ValueError("invalid or unbounded LTP selection")
     budget = data.get("case_budgets", {}).get(profile, 5)
-    if type(budget) is not int or not 1 <= budget <= 15:
+    if type(budget) is not int or not 1 <= budget <= 25:
         raise ValueError("invalid LTP case budget")
     return {"schema": 1, "profile": profile, "programs": names, "case_budget_seconds": budget,
             "manifest_sha256": hashlib.sha256(raw).hexdigest()}

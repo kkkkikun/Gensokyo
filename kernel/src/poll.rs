@@ -1,0 +1,253 @@
+//! Linux LP64 pollfd and fd_set codecs. The bounded snapshots own input
+//! values during a wait, even if a child shares the underlying user page.
+
+use alloc::vec::Vec;
+use gensokyo::mm::user::{validate_user_range, UserAddressSpace};
+
+use crate::file::Files;
+
+// Linux v6.12 include/uapi/asm-generic/poll.h.
+pub const IN: u16 = 0x0001;
+const PRI: u16 = 0x0002;
+pub const OUT: u16 = 0x0004;
+pub const ERR: u16 = 0x0008;
+pub const HUP: u16 = 0x0010;
+pub const NVAL: u16 = 0x0020;
+pub const RDNORM: u16 = 0x0040;
+pub const WRNORM: u16 = 0x0100;
+const ALWAYS: u16 = ERR | HUP | NVAL;
+const ENTRY_SIZE: usize = 8;
+const RESULT_OFFSET: usize = 6;
+
+/// Both readiness syscalls use the same endpoint scan and scheduler. Their
+/// count, invalid-fd and output rules stay in the corresponding codec.
+pub enum ReadyFds {
+    Poll(PollFds),
+    Select(SelectFds),
+}
+
+impl ReadyFds {
+    pub fn scan(&mut self, files: &Files<'_>) -> Result<usize, i64> {
+        match self {
+            Self::Poll(poll) => poll.scan(files),
+            Self::Select(select) => select.scan(files),
+        }
+    }
+
+    pub fn write_result(&self, space: &UserAddressSpace<'_, '_>) -> Result<(), i64> {
+        match self {
+            Self::Poll(poll) => poll.write_revents(space),
+            Self::Select(select) => select.write_sets(space),
+        }
+    }
+
+    pub fn write_interrupted(&self, space: &UserAddressSpace<'_, '_>) -> Result<(), i64> {
+        match self {
+            Self::Poll(poll) => poll.write_revents(space),
+            Self::Select(_) => Ok(()), // core_sys_select leaves the sets untouched on EINTR.
+        }
+    }
+}
+
+/// The descriptor table has exactly two 64-bit words. Linux clamps nfds to
+/// its table size, ignores bits at or above nfds and copies whole ABI words.
+const _: () = assert!(gensokyo::fd::MAX_FDS == u128::BITS as usize);
+pub struct SelectFds {
+    addresses: [usize; 3],
+    width: usize,
+    requested: [u128; 3],
+    ready: [u128; 3],
+}
+
+impl SelectFds {
+    pub fn capture(
+        space: &UserAddressSpace<'_, '_>,
+        count: i32,
+        addresses: [usize; 3],
+    ) -> Result<Self, i64> {
+        let usable = usize::try_from(count)
+            .map_err(|_| -22i64)?
+            .min(gensokyo::fd::MAX_FDS);
+        let width = usable.div_ceil(64) * 8;
+        let mut requested = [0; 3];
+        if usable != 0 {
+            let limit = u128::MAX >> (128 - usable);
+            for (address, set) in addresses.into_iter().zip(&mut requested) {
+                if address != 0 {
+                    let mut bytes = [0; 16];
+                    space
+                        .copy_from_user(address, &mut bytes[..width])
+                        .map_err(|_| -14i64)?;
+                    *set = u128::from_le_bytes(bytes) & limit;
+                }
+            }
+        }
+        Ok(Self {
+            addresses,
+            width,
+            requested,
+            ready: [0; 3],
+        })
+    }
+
+    /// LP64 pselect6 passes a pointer to (sigset pointer, size_t), or NULL.
+    pub fn mask_argument(
+        space: &UserAddressSpace<'_, '_>,
+        address: usize,
+    ) -> Result<(usize, usize), i64> {
+        if address == 0 {
+            return Ok((0, 0));
+        }
+        let mut bytes = [0; 16];
+        space
+            .copy_from_user(address, &mut bytes)
+            .map_err(|_| -14i64)?;
+        Ok((
+            u64::from_le_bytes(bytes[..8].try_into().unwrap()) as usize,
+            u64::from_le_bytes(bytes[8..].try_into().unwrap()) as usize,
+        ))
+    }
+
+    fn scan(&mut self, files: &Files<'_>) -> Result<usize, i64> {
+        // Linux v6.12 fs/select.c: HUP and ERR wake a read selection, ERR
+        // wakes a write selection, while exceptional readiness needs PRI.
+        const EVENTS: [u16; 3] = [IN | RDNORM | HUP | ERR, OUT | WRNORM | ERR, PRI];
+        let mut wanted = self.requested[0] | self.requested[1] | self.requested[2];
+        let mut pending_error = None;
+        self.ready = [0; 3];
+        while wanted != 0 {
+            let fd = wanted.trailing_zeros();
+            let bit = 1u128 << fd;
+            wanted &= !bit;
+            let events = match files.poll_events(fd as i32) {
+                Ok(events) if events & NVAL != 0 => return Err(-9),
+                Ok(events) => events,
+                // Still inspect later indices for EBADF, as Linux validates
+                // the complete requested fd set before testing readiness.
+                Err(error) => {
+                    pending_error = Some(error);
+                    continue;
+                }
+            };
+            for ((source, output), interest) in
+                self.requested.iter().zip(&mut self.ready).zip(EVENTS)
+            {
+                if source & bit != 0 && events & interest != 0 {
+                    *output |= bit;
+                }
+            }
+        }
+        match pending_error {
+            Some(error) => Err(error),
+            None => Ok(self.ready.iter().map(|set| set.count_ones() as usize).sum()),
+        }
+    }
+
+    fn write_sets(&self, space: &UserAddressSpace<'_, '_>) -> Result<(), i64> {
+        if self.width == 0 {
+            return Ok(());
+        }
+        for address in self.addresses.into_iter().filter(|a| *a != 0) {
+            space
+                .check_writable(address, self.width)
+                .map_err(|_| -14i64)?;
+        }
+        for (address, set) in self.addresses.into_iter().zip(self.ready) {
+            if address != 0 {
+                space
+                    .copy_to_user(address, &set.to_le_bytes()[..self.width])
+                    .map_err(|_| -14i64)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+struct Entry {
+    fd: i32,
+    events: u16,
+    revents: u16,
+}
+
+pub struct PollFds {
+    address: usize,
+    entries: Entries,
+}
+
+enum Entries {
+    Inline(Option<Entry>),
+    Heap(Vec<Entry>),
+}
+
+impl PollFds {
+    fn capture_entry(space: &UserAddressSpace<'_, '_>, slot: usize) -> Result<Entry, i64> {
+        let mut bytes = [0; ENTRY_SIZE];
+        space.copy_from_user(slot, &mut bytes).map_err(|_| -14i64)?;
+        // Only revents is written. This preflight avoids partial output.
+        space
+            .check_writable(slot + RESULT_OFFSET, 2)
+            .map_err(|_| -14i64)?;
+        Ok(Entry {
+            fd: i32::from_le_bytes(bytes[..4].try_into().unwrap()),
+            events: u16::from_le_bytes(bytes[4..6].try_into().unwrap()),
+            revents: 0,
+        })
+    }
+
+    pub fn capture(
+        space: &UserAddressSpace<'_, '_>,
+        address: usize,
+        count: usize,
+        nofile: usize,
+    ) -> Result<Self, i64> {
+        if count > nofile {
+            return Err(-22);
+        }
+        if count != 0 {
+            validate_user_range(address, count * ENTRY_SIZE).map_err(|_| -14i64)?;
+        }
+        // pause and the common single-fd wait do not touch the allocator.
+        let entries = match count {
+            0 => Entries::Inline(None),
+            1 => Entries::Inline(Some(Self::capture_entry(space, address)?)),
+            _ => {
+                let mut entries = Vec::new();
+                entries.try_reserve_exact(count).map_err(|_| -12i64)?;
+                for index in 0..count {
+                    entries.push(Self::capture_entry(space, address + index * ENTRY_SIZE)?);
+                }
+                Entries::Heap(entries)
+            }
+        };
+        Ok(Self { address, entries })
+    }
+
+    /// No file reference or waiter survives a scan. Count entries, including
+    /// duplicate fds, rather than counting signaled event bits.
+    pub fn scan(&mut self, files: &Files<'_>) -> Result<usize, i64> {
+        let mut ready = 0;
+        let entries = match &mut self.entries {
+            Entries::Inline(entry) => entry.as_mut_slice(),
+            Entries::Heap(entries) => entries.as_mut_slice(),
+        };
+        for entry in entries {
+            entry.revents = files.poll_events(entry.fd)? & (entry.events | ALWAYS);
+            ready += usize::from(entry.revents != 0);
+        }
+        Ok(ready)
+    }
+
+    pub fn write_revents(&self, space: &UserAddressSpace<'_, '_>) -> Result<(), i64> {
+        let entries = match &self.entries {
+            Entries::Inline(entry) => entry.as_slice(),
+            Entries::Heap(entries) => entries.as_slice(),
+        };
+        for (index, entry) in entries.iter().enumerate() {
+            let address = self.address + index * ENTRY_SIZE + RESULT_OFFSET;
+            space
+                .copy_to_user(address, &entry.revents.to_le_bytes())
+                .map_err(|_| -14i64)?;
+        }
+        Ok(())
+    }
+}

@@ -108,6 +108,39 @@ impl IovSnapshot {
 }
 
 impl<'a> Files<'a> {
+    /// Snapshot descriptor readiness with no effects on offsets or pipe data.
+    pub fn poll_events(&self, number: i32) -> Result<u16, i64> {
+        use crate::poll::{ERR, HUP, IN, NVAL, OUT, RDNORM, WRNORM};
+        if number < 0 {
+            return Ok(0);
+        }
+        let Ok(description) = self.table.description(number as usize) else {
+            return Ok(NVAL);
+        };
+        match &description.object {
+            Target::Pipe(pipe) => {
+                let ready = pipe.readiness();
+                let mut events = 0;
+                if ready.readable {
+                    events |= IN | RDNORM;
+                }
+                if ready.writable {
+                    events |= OUT | WRNORM;
+                }
+                if ready.hangup {
+                    events |= HUP;
+                }
+                if ready.error {
+                    events |= ERR;
+                }
+                Ok(events)
+            }
+            // Linux's default for ordinary files with no readiness callback.
+            Target::Node { node, .. } if node.is_regular() => Ok(IN | RDNORM | OUT | WRNORM),
+            _ => Err(-95),
+        }
+    }
+
     /// Memory requests arrive only after the family restored kernel roots,
     /// invalidated old user translations and ended active-space borrows.
     pub fn memory(

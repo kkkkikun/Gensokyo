@@ -1,7 +1,11 @@
 {
   "schema": 1,
   "case_budgets": {
-    "clock-sleep": 15
+    "clock-sleep": 15,
+    "nanosleep": 15,
+    "pipe-poll": 15,
+    "pipe-select": 25,
+    "pipe-pselect": 25
   },
   "profiles": {
     "core": [
@@ -44,6 +48,31 @@
       "clock_nanosleep01",
       "clock_nanosleep02",
       "clock_nanosleep04"
+    ],
+    "nanosleep": [
+      "nanosleep01",
+      "nanosleep02",
+      "nanosleep04"
+    ],
+    "kill-group": [
+      "kill03",
+      "kill06",
+      "kill08"
+    ],
+    "pipe-poll": [
+      "ppoll01",
+      "poll01",
+      "poll02"
+    ],
+    "pipe-select": [
+      "select02",
+      "select03",
+      "select04"
+    ],
+    "pipe-pselect": [
+      "pselect01",
+      "pselect02",
+      "pselect03"
     ]
   }
 }

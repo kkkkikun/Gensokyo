@@ -1,20 +1,30 @@
 /* Original scheduler/procfs integration probe (LA64 and RV64 raw ABI). */
-static long call(long number, long x0, long x1, long x2, long x3)
+static long call6(long number, long x0, long x1, long x2, long x3, long x4, long x5)
 {
 #if defined(__loongarch__)
     register long a0 asm("$a0") = x0, a1 asm("$a1") = x1, a2 asm("$a2") = x2;
-    register long a3 asm("$a3") = x3, a4 asm("$a4") = 0, a5 asm("$a5") = 0;
+    register long a3 asm("$a3") = x3, a4 asm("$a4") = x4, a5 asm("$a5") = x5;
     register long a7 asm("$a7") = number;
     asm volatile("syscall 0" : "+r"(a0) : "r"(a1), "r"(a2), "r"(a3),
                  "r"(a4), "r"(a5), "r"(a7) : "memory");
 #else
     register long a0 asm("a0") = x0, a1 asm("a1") = x1, a2 asm("a2") = x2;
-    register long a3 asm("a3") = x3, a4 asm("a4") = 0, a5 asm("a5") = 0;
+    register long a3 asm("a3") = x3, a4 asm("a4") = x4, a5 asm("a5") = x5;
     register long a7 asm("a7") = number;
     asm volatile("ecall" : "+r"(a0) : "r"(a1), "r"(a2), "r"(a3),
                  "r"(a4), "r"(a5), "r"(a7) : "memory");
 #endif
     return a0;
+}
+
+static long call5(long number, long x0, long x1, long x2, long x3, long x4)
+{
+    return call6(number, x0, x1, x2, x3, x4, 0);
+}
+
+static long call(long number, long x0, long x1, long x2, long x3)
+{
+    return call5(number, x0, x1, x2, x3, 0);
 }
 
 static void out(const char *text)
@@ -387,6 +397,352 @@ static void test_caught_sigint(long me, long parent)
     out("SIGINT FRAME SIGRETURN EINTR REMAINDER AND BAD FRAME OK\n");
 }
 
+static void test_empty_ppoll(long me, long parent)
+{
+    const long sigint_bit = 1L << (2 - 1);
+    const long empty = 0;
+    require(call(135, 0, (long)&sigint_bit, 0, 8) == 0, "block during ppoll setup");
+    require(call5(73, 0, 0, 1, 0, 0) == -14, "ppoll bad timeout");
+    require(call5(73, 0, 0, 0, 1, 8) == -14, "ppoll bad mask");
+    require(call5(73, 0, 0, 0, (long)&empty, 9) == -22, "ppoll bad mask size");
+    require(call5(73, 0, 1, 0, 0, 0) == -14, "ppoll bad pollfd address");
+    const struct timespec invalid = {0, 1000000000L};
+    require(call5(73, 0, 0, (long)&invalid, 0, 0) == -22, "ppoll invalid timespec");
+    const struct timespec zero = {0, 0};
+    require(call5(73, 1, 0, (long)&zero, 0, 9) == 0, "empty fd set and absent mask");
+
+    struct timespec timeout = {0, 20000000L};
+    long start = clock_ns(1), mask = 0;
+    require(call5(73, 0, 0, (long)&timeout, (long)&empty, 8) == 0, "ppoll timed wait");
+    require(clock_ns(1) - start >= 20000000L && !timeout.sec && !timeout.nsec,
+            "ppoll true deadline and writeback");
+    require(call(135, 0, 0, (long)&mask, 8) == 0 && mask == sigint_bit,
+            "timeout restores saved mask");
+
+    long page = call(222, 0, 4096, 3, 0x22);
+    require(page > 0, "mapped timeout page");
+    volatile struct timespec *readonly = (volatile struct timespec *)page;
+    *readonly = (struct timespec){0, 1000000L};
+    require(call(226, page, 4096, 1, 0) == 0, "read-only timeout page");
+    require(call5(73, 0, 0, page, 0, 0) == 0 && readonly->nsec == 1000000L,
+            "timeout copyout failure preserves result");
+    require(call(215, page, 4096, 0, 0) == 0, "free timeout page");
+
+    long before = signal_count;
+    require(call(129, me, 2, 0, 0) == 0 && call(129, me, 2, 0, 0) == 0
+            && signal_count == before, "pending INT coalesces");
+    timeout = (struct timespec){2, 0};
+    require(call5(73, 0, 0, (long)&timeout, (long)&empty, 8) == -4,
+            "ppoll temporary mask admits pending INT");
+    require(signal_count == before + 1 && signal_sender == me, "one pending signal delivered");
+    long remain = timeout.sec * 1000000000L + timeout.nsec;
+    require(remain > 0 && remain <= 2000000000L, "interrupted ppoll timeout writeback");
+    require(call(135, 0, 0, (long)&mask, 8) == 0 && mask == sigint_bit,
+            "sigreturn restores original ppoll mask");
+
+    long child = fork();
+    if (!child) {
+        close(await_state(me, parent, 'S'));
+        require(call(129, me, 2, 0, 0) == 0, "interrupt indefinite ppoll");
+        end(0);
+    }
+    require(call5(73, 0, 0, 0, (long)&empty, 8) == -4, "indefinite ppoll is interruptible");
+    require(signal_count == before + 2 && signal_sender == child, "ppoll sender");
+    require(call(135, 0, 0, (long)&mask, 8) == 0 && mask == sigint_bit,
+            "indefinite wait restores mask");
+    int status = -1;
+    require(call(260, child, (long)&status, 0, 0) == child && !status, "reap ppoll sender");
+    require(call(135, 1, (long)&sigint_bit, 0, 8) == 0, "unblock after ppoll");
+
+    child = fork();
+    if (!child) {
+        close(await_state(me, parent, 'S'));
+        require(call(129, me, 2, 0, 0) == 0, "queue while temporarily blocked");
+        end(0);
+    }
+    timeout = (struct timespec){0, 500000000};
+    require(call5(73, 0, 0, (long)&timeout, (long)&sigint_bit, 8) == 0
+            && signal_count == before + 3 && signal_sender == child,
+            "restored mask delivers pending INT before timeout returns");
+    require(call(260, child, (long)&status, 0, 0) == child && !status, "reap masked poll sender");
+    out("EMPTY PPOLL TIMEOUT SIGNAL MASK AND REAP OK\n");
+}
+
+struct poll_entry {
+    int fd;
+    unsigned short events, revents;
+};
+
+enum {
+    READABLE = 0x0001, WRITABLE = 0x0004, POLL_ERROR = 0x0008,
+    HANGUP = 0x0010, BAD_FD = 0x0020,
+};
+
+static long poll_entries(struct poll_entry *fds, long count, struct timespec *timeout)
+{
+    return call5(73, (long)fds, count, (long)timeout, 0, 0);
+}
+
+static void empty_pipe(int fds[2])
+{
+    require(call(59, (long)fds, 0, 0, 0) == 0, "pipe for ppoll");
+}
+
+static void test_pipe_poll_states(void)
+{
+    int fds[2];
+    empty_pipe(fds);
+    struct timespec now = {0, 0};
+    struct poll_entry test[] = {
+        {fds[0], READABLE, 99}, {fds[1], WRITABLE, 99},
+        {-1, 0xffff, 99}, {9000, 0, 99},
+    };
+    require(poll_entries(test, 4, &now) == 2 && test[0].revents == 0
+            && test[1].revents == WRITABLE && test[2].revents == 0
+            && test[3].revents == BAD_FD, "empty pipe and invalid fd masks");
+    require(poll_entries(test, -1, &now) == -22, "pollfd count bound");
+    struct poll_entry console = {1, WRITABLE, 99};
+    require(poll_entries(&console, 1, &now) == -95 && console.revents == 99,
+            "console readiness still unsupported");
+
+    static const char full[4096] = {1};
+    require(call(64, fds[1], (long)full, sizeof(full), 0) == sizeof(full), "fill pipe");
+    test[2] = (struct poll_entry){fds[0], READABLE, 0};
+    require(poll_entries(test, 3, &now) == 2 && test[0].revents == READABLE
+            && test[1].revents == 0 && test[2].revents == READABLE,
+            "full pipe and duplicate poll entries");
+    char byte = 0;
+    require(call(63, fds[0], (long)&byte, 1, 0) == 1 && byte == 1,
+            "poll does not consume pipe data");
+    require(poll_entries(&test[1], 1, &now) == 1 && test[1].revents == WRITABLE,
+            "one free byte makes writer ready");
+    close(fds[0]);
+    test[1].events = 0;
+    require(poll_entries(&test[1], 1, &now) == 1 && test[1].revents == POLL_ERROR,
+            "last reader close reports error without request");
+    close(fds[1]);
+
+    empty_pipe(fds);
+    require(call(64, fds[1], (long)"x", 1, 0) == 1, "write tail before HUP");
+    long duplicate = call(23, fds[1], 0, 0, 0);
+    require(duplicate >= 0, "dup pipe writer");
+    close(fds[1]);
+    test[0] = (struct poll_entry){fds[0], READABLE, 0};
+    require(poll_entries(test, 1, &now) == 1 && test[0].revents == READABLE,
+            "duplicate writer keeps pipe live");
+    close(duplicate);
+    require(poll_entries(test, 1, &now) == 1 && test[0].revents == (READABLE | HANGUP),
+            "data and last writer hangup coexist");
+    require(call(63, fds[0], (long)&byte, 1, 0) == 1 && byte == 'x', "drain pipe tail");
+    require(poll_entries(test, 1, &now) == 1 && test[0].revents == HANGUP
+            && call(63, fds[0], (long)&byte, 1, 0) == 0, "HUP with real EOF");
+    test[0].events = 0;
+    require(poll_entries(test, 1, &now) == 1 && test[0].revents == HANGUP,
+            "hangup without request");
+    close(fds[0]);
+}
+
+static void test_pipe_poll_wait(long me, long parent)
+{
+    int fds[2];
+    empty_pipe(fds);
+    struct poll_entry probe = {fds[0], READABLE, 99};
+    struct timespec timeout = {0, 20000000L};
+    long start = clock_ns(1);
+    require(poll_entries(&probe, 1, &timeout) == 0 && !probe.revents
+            && !timeout.sec && !timeout.nsec && clock_ns(1) - start >= 20000000L,
+            "live empty pipe sleeps until deadline");
+    close(fds[0]);
+    close(fds[1]);
+
+    long before = signal_count;
+    for (int mode = 0; mode < 3; ++mode) {
+        empty_pipe(fds);
+        long child = fork();
+        if (!child) {
+            close(fds[0]);
+            close(await_state(me, parent, 'S'));
+            if (mode == 0)
+                require(call(64, fds[1], (long)"w", 1, 0) == 1, "wake reader with data");
+            if (mode == 2)
+                require(call(129, me, 2, 0, 0) == 0, "interrupt pipe poll");
+            close(fds[1]);
+            end(0);
+        }
+        // Retain a writer for the signal case to rule out an EOF wake.
+        if (mode != 2)
+            close(fds[1]);
+        probe = (struct poll_entry){fds[0], READABLE, 99};
+        timeout = (struct timespec){3, 0};
+        long result = poll_entries(&probe, 1, &timeout);
+        char byte = 0;
+        if (mode == 0) {
+            require(result == 1 && (probe.revents & READABLE)
+                    && call(63, fds[0], (long)&byte, 1, 0) == 1 && byte == 'w',
+                    "parent wakes for data");
+        } else if (mode == 1) {
+            require(result == 1 && probe.revents == HANGUP
+                    && call(63, fds[0], (long)&byte, 1, 0) == 0,
+                    "parent wakes for last writer close");
+        } else {
+            require(result == -4 && probe.revents == 0 && signal_count == before + 1
+                    && signal_sender == child && (timeout.sec > 0 || timeout.nsec > 0),
+                    "caught signal interrupts no-data wait");
+            close(fds[1]);
+        }
+        int status = -1;
+        require(call(260, child, (long)&status, 0, 0) == child && status == 0, "poll peer reaped");
+        close(fds[0]);
+    }
+    out("PIPE PPOLL READ WRITE HUP ERR TIMEOUT AND SIGNAL OK\n");
+}
+
+struct select_mask {
+    const unsigned long *set;
+    unsigned long size;
+};
+
+static long select_sets(long nfds, unsigned long *readers, unsigned long *writers,
+                        unsigned long *exceptions, struct timespec *timeout,
+                        const struct select_mask *mask)
+{
+    return call6(72, nfds, (long)readers, (long)writers, (long)exceptions,
+                 (long)timeout, (long)mask);
+}
+
+static void test_pselect_sets(void)
+{
+    int fds[2];
+    empty_pipe(fds);
+    const unsigned long read_bit = 1UL << fds[0], write_bit = 1UL << fds[1];
+    struct timespec zero = {0, 0};
+    unsigned long readers[2] = {read_bit | (1UL << 63), 0xfeedUL};
+    unsigned long writers[2] = {write_bit, 0xfeedUL};
+    unsigned long exceptions = read_bit;
+    require(select_sets(fds[1] + 1, readers, writers, &exceptions, &zero, 0) == 1
+            && readers[0] == 0 && writers[0] == write_bit && exceptions == 0
+            && readers[1] == 0xfeedUL && writers[1] == 0xfeedUL,
+            "fd_set filtering and whole-word copy bound");
+    readers[0] = read_bit;
+    struct timespec timeout = {0, 20000000L};
+    long start = clock_ns(1);
+    require(select_sets(fds[0] + 1, readers, 0, 0, &timeout, 0) == 0
+            && readers[0] == 0 && !timeout.sec && !timeout.nsec
+            && clock_ns(1) - start >= 20000000L, "empty pipe clears set at deadline");
+
+    long high = call(25, fds[0], 0, 70, 0);
+    require(high >= 70 && high < 128, "high pipe descriptor");
+    require(call(64, fds[1], (long)"h", 1, 0) == 1, "ready high pipe");
+    readers[0] = 0;
+    readers[1] = 1UL << (high - 64);
+    require(select_sets(high + 1, readers, 0, 0, &zero, 0) == 1
+            && readers[1] == (1UL << (high - 64)), "second ABI word");
+    close(high);
+    require(select_sets(high + 1, readers, 0, 0, &zero, 0) == -9
+            && readers[1] == (1UL << (high - 64)), "closed selected fd EBADF without copyout");
+    require(select_sets(high, readers, 0, 0, &zero, 0) == 0 && readers[1] == 0,
+            "ignore closed selected fd at or above nfds");
+    readers[1] = 1UL << (high - 64);
+    require(select_sets(128, readers, 0, 0, &zero, 0) == -9
+            && readers[1] == (1UL << (high - 64)), "full 128-fd scan catches closed bit");
+    close(fds[0]);
+    close(fds[1]);
+
+    const char *path = "/tmp/pselect_probe_file";
+    long fd = call(56, -100, (long)path, 0x42, 0600);
+    require(fd >= 0 && fd < 64, "regular file for select");
+    readers[0] = writers[0] = exceptions = 1UL << fd;
+    require(select_sets(fd + 1, readers, writers, &exceptions, &zero, 0) == 2
+            && readers[0] == (1UL << fd) && writers[0] == readers[0] && exceptions == 0,
+            "count the same descriptor in both output sets");
+    close(fd);
+    require(call(35, -100, (long)path, 0, 0) == 0, "remove select temporary file");
+
+    const unsigned long empty = 0;
+    const struct select_mask malformed = {&empty, 9};
+    const struct select_mask absent = {0, 9};
+    struct timespec neg_sec = {-1, 0};
+    struct timespec bad_nsec = {0, 1000000000L};
+    require(select_sets(-1, 0, 0, 0, &zero, 0) == -22, "negative nfds");
+    require(select_sets(1, (unsigned long *)1, 0, 0, &zero, 0) == -14, "bad fd_set");
+    require(select_sets(0, 0, 0, 0, (struct timespec *)1, 0) == -14, "bad timespec");
+    require(select_sets(128, 0, 0, 0, &neg_sec, 0) == -22, "negative timeout seconds");
+    require(select_sets(0, 0, 0, 0, &bad_nsec, 0) == -22, "out-of-range timeout nanoseconds");
+    require(select_sets(0, 0, 0, 0, &zero, (const struct select_mask *)1) == -14,
+            "bad sigset argument pack");
+    require(select_sets(0, 0, 0, 0, &zero, &malformed) == -22, "bad sigset size");
+    require(select_sets(0, (unsigned long *)1, 0, 0, &zero, &absent) == 0,
+            "ignore empty sets and null sigset pointer");
+
+    empty_pipe(fds);
+    long ro_page = call6(222, 0, 4096, 1, 0x22, -1, 0);
+    require(ro_page > 0, "map read-only fd_set page");
+    writers[0] = 1UL << fds[1];
+    require(select_sets(0, (unsigned long *)ro_page, 0, 0, &zero, 0) == 0,
+            "nfds zero ignores read-only fd_set");
+    require(select_sets(fds[1] + 1, (unsigned long *)ro_page, writers, 0, &zero, 0) == -14
+            && writers[0] == (1UL << fds[1]),
+            "read-only input set fails before writing ready output");
+    require(call(215, ro_page, 4096, 0, 0) == 0, "unmap read-only fd_set page");
+    close(fds[0]);
+    close(fds[1]);
+}
+
+static void test_pselect_wait(long me, long parent)
+{
+    int fds[2];
+    empty_pipe(fds);
+    long child = fork();
+    if (!child) {
+        close(fds[0]);
+        close(await_state(me, parent, 'S'));
+        require(call(64, fds[1], (long)"s", 1, 0) == 1, "write for select waiter");
+        close(fds[1]);
+        end(0);
+    }
+    close(fds[1]);
+    const unsigned long read_bit = 1UL << fds[0];
+    unsigned long readers = read_bit, exceptions = read_bit;
+    struct timespec timeout = {2, 0};
+    require(select_sets(fds[0] + 1, &readers, 0, &exceptions, &timeout, 0) == 1
+            && readers == read_bit && exceptions == 0, "pipe reader wakes as readable");
+    int status = -1;
+    require(call(260, child, (long)&status, 0, 0) == child && status == 0, "select writer reaped");
+    char byte;
+    require(call(63, fds[0], (long)&byte, 1, 0) == 1 && byte == 's', "read select payload");
+    readers = exceptions = read_bit;
+    timeout = (struct timespec){0, 0};
+    require(select_sets(fds[0] + 1, &readers, 0, &exceptions, &timeout, 0) == 1
+            && readers == read_bit && exceptions == 0
+            && call(63, fds[0], (long)&byte, 1, 0) == 0, "EOF readable, not exceptional");
+    close(fds[0]);
+
+    empty_pipe(fds);
+    const unsigned long before = signal_count, int_bit = 1UL << 1, empty = 0;
+    const struct select_mask temporary = {&empty, 8};
+    require(call(135, 0, (long)&int_bit, 0, 8) == 0, "block INT before selecting");
+    child = fork();
+    if (!child) {
+        close(await_state(me, parent, 'S'));
+        require(call(129, me, 2, 0, 0) == 0, "interrupt select");
+        end(0);
+    }
+    readers = 1UL << fds[0];
+    exceptions = readers;
+    timeout = (struct timespec){2, 0};
+    require(select_sets(fds[0] + 1, &readers, 0, &exceptions, &timeout, &temporary) == -4
+            && readers == (1UL << fds[0]) && exceptions == readers
+            && (timeout.sec > 0 || timeout.nsec > 0) && signal_count == before + 1
+            && signal_sender == child, "signal interruption preserves fd_set input");
+    unsigned long mask = 0;
+    require(call(135, 0, 0, (long)&mask, 8) == 0 && mask == int_bit, "select original mask restored");
+    require(call(135, 1, (long)&int_bit, 0, 8) == 0, "unblock after select");
+    require(call(260, child, (long)&status, 0, 0) == child && status == 0, "select sender reaped");
+    close(fds[0]);
+    close(fds[1]);
+    out("PSELECT SETS EOF TIMEOUT AND SIGNAL MASK OK\n");
+}
+
 __attribute__((noreturn)) void _start(void)
 {
     long me = call(172, 0, 0, 0, 0);
@@ -430,5 +786,10 @@ __attribute__((noreturn)) void _start(void)
     test_clock_sleep(me);
     test_default_signals(me, parent);
     test_caught_sigint(me, parent);
+    test_empty_ppoll(me, parent);
+    test_pipe_poll_states();
+    test_pipe_poll_wait(me, parent);
+    test_pselect_sets();
+    test_pselect_wait(me, parent);
     end(0);
 }

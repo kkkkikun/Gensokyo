@@ -32,13 +32,17 @@ struct Wait {
     nohang: bool,
 }
 
-#[derive(Clone, Copy)]
 enum State {
     Ready,
     Waiting(Wait),
     FileWaiting(crate::syscall::FileRequest),
     RandomWaiting(crate::syscall::ThreadRequest),
     ClockSleeping(crate::syscall::ClockSleep),
+    Polling {
+        fds: crate::poll::ReadyFds,
+        timeout: Option<crate::syscall::ClockSleep>,
+        saved_mask: Option<u64>,
+    },
     Zombie(i32),
 }
 
@@ -63,6 +67,99 @@ struct Task<'pool, 'storage, 'files> {
 }
 
 impl Task<'_, '_, '_> {
+    fn start_poll(&mut self, request: crate::syscall::FileRequest) -> Result<(), i64> {
+        let args = request.args;
+        let space = self.space.as_mut().expect("poll caller space");
+        let select = request.number == crate::syscall::SYS_PSELECT6;
+        let (timeout_address, mask_address, mask_size) = if select {
+            let (pointer, size) = crate::poll::SelectFds::mask_argument(space, args[5])?;
+            (args[4], pointer, size)
+        } else {
+            (args[2], args[3], args[4])
+        };
+        let timeout = crate::syscall::readiness_timeout(timeout_address, space)?;
+        let fds = if select {
+            crate::poll::ReadyFds::Select(crate::poll::SelectFds::capture(
+                space,
+                args[0] as i32,
+                [args[1], args[2], args[3]],
+            )?)
+        } else {
+            crate::poll::ReadyFds::Poll(crate::poll::PollFds::capture(
+                space,
+                args[0],
+                args[1] as u32 as usize,
+                self.nofile.soft(),
+            )?)
+        };
+        let saved_mask = if mask_address == 0 {
+            None
+        } else {
+            let old = self.signals.mask();
+            let result = self.signals.rt_sigprocmask(
+                space,
+                gensokyo::task::signal::SIG_SETMASK,
+                mask_address,
+                0,
+                mask_size,
+            );
+            if result != 0 {
+                return Err(result);
+            }
+            Some(old)
+        };
+        self.state = State::Polling {
+            fds,
+            timeout,
+            saved_mask,
+        };
+        Ok(())
+    }
+
+    fn check_poll_ready(&mut self, now: u64) {
+        let State::Polling { fds, .. } = &mut self.state else {
+            return;
+        };
+        let files = self.files.as_ref().expect("polling files");
+        let result = fds.scan(files);
+        if result != Ok(0) {
+            self.finish_poll(result, now);
+        }
+    }
+
+    fn finish_poll(&mut self, result: Result<usize, i64>, now: u64) {
+        let State::Polling {
+            fds,
+            timeout,
+            saved_mask,
+        } = core::mem::replace(&mut self.state, State::Ready)
+        else {
+            unreachable!("finishing a nonpoll state");
+        };
+        let space = self.space.as_ref().expect("pending poll space");
+        let value = result
+            .and_then(|count| fds.write_result(space).map(|()| count as i64))
+            .unwrap_or_else(|error| error);
+        // Linux poll_select_finish preserves the result when the timeout
+        // writeback cannot be completed.
+        if let Some(timeout) = timeout {
+            let _ = timeout.write_remaining(now, space);
+        }
+        if let Some(mask) = saved_mask {
+            self.signals.restore_mask(mask);
+        }
+        self.context
+            .as_mut()
+            .expect("poll continuation")
+            .set_return(value as usize);
+    }
+
+    fn deliver_pending(&mut self, now: u64) -> Option<u8> {
+        self.signals
+            .take_default_fatal()
+            .or_else(|| self.deliver_caught_int(now).err().map(|()| SIGSEGV))
+    }
+
     fn deliver_caught_int(&mut self, now: u64) -> Result<(), ()> {
         let Some((action, sender)) = self.signals.caught_int() else {
             return Ok(());
@@ -74,11 +171,28 @@ impl Task<'_, '_, '_> {
             .ok_or(())?;
         let mut context = self.context.ok_or(())?;
         let space = self.space.as_mut().ok_or(())?;
+        let mut frame_mask = self.signals.mask();
         // Past deadlines already completed at the scheduler boundary.
         // Discard an interrupted continuation before exposing the handler.
-        let result = match self.state {
+        let result = match &self.state {
             State::Ready => None,
             State::ClockSleeping(sleep) => Some(sleep.interrupt(now, space)),
+            State::Polling {
+                fds,
+                timeout,
+                saved_mask,
+            } => {
+                if let Some(timeout) = timeout {
+                    let _ = timeout.write_remaining(now, space);
+                }
+                // Enter under the temporary mask, but sigreturn restores
+                // the mask from before the readiness wait.
+                frame_mask = saved_mask.unwrap_or(frame_mask);
+                Some(
+                    fds.write_interrupted(space)
+                        .map_or_else(|error| error, |()| -4),
+                )
+            }
             State::Waiting(_) | State::FileWaiting(_) | State::RandomWaiting(_) => Some(-4),
             State::Zombie(_) => unreachable!("caught signal on zombie"),
         };
@@ -91,7 +205,7 @@ impl Task<'_, '_, '_> {
             action.handler as usize,
             SIGINT,
             sender,
-            self.signals.mask(),
+            frame_mask,
         )
         .ok_or(())?;
         *slot = base;
@@ -236,7 +350,8 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
                         State::Waiting(_)
                         | State::FileWaiting(_)
                         | State::RandomWaiting(_)
-                        | State::ClockSleeping(_) => ProcState::Sleeping,
+                        | State::ClockSleeping(_)
+                        | State::Polling { .. } => ProcState::Sleeping,
                         State::Zombie(_) => ProcState::Zombie,
                     },
                     parent: identity.parent().map_or(0, ProcessId::get),
@@ -988,9 +1103,19 @@ pub fn run<'pool, 'storage>(
                     if matches!(task.state, State::ClockSleeping(sleep) if now >= sleep.deadline) {
                         task.state = State::Ready;
                     }
-                    task.signals
-                        .take_default_fatal()
-                        .or_else(|| task.deliver_caught_int(now).err().map(|()| SIGSEGV))
+                    // Linux poll gives a ready descriptor priority over an
+                    // interrupted result. A signal still runs before U entry.
+                    task.check_poll_ready(now);
+                    let signal = task.deliver_pending(now);
+                    if signal.is_none()
+                        && matches!(task.state, State::Polling { timeout: Some(t), .. } if now >= t.deadline)
+                    {
+                        task.finish_poll(Ok(0), now);
+                        // Restoring the old mask can make an earlier signal
+                        // deliverable. Its handler must see the timeout's 0.
+                        return task.deliver_pending(now);
+                    }
+                    signal
                 }
             });
             if let Some(signal) = signal {
@@ -1427,6 +1552,19 @@ pub fn run<'pool, 'storage>(
                     request,
                 );
                 context.set_return(value as usize);
+                task.context = Some(context);
+            }
+            UserEvent::File {
+                mut context,
+                request,
+            } if matches!(
+                request.number,
+                crate::syscall::SYS_PSELECT6 | crate::syscall::SYS_PPOLL
+            ) =>
+            {
+                let task = family.slots[index].as_mut().expect("poll caller");
+                let result = task.start_poll(request).map_or_else(|e| e, |()| 0);
+                context.set_return(result as usize);
                 task.context = Some(context);
             }
             UserEvent::File { context, request } => {
