@@ -1,5 +1,7 @@
 # 参考来源
 
+2026-11-26，比赛入口依据用户提供的本届区域赛技术方案和首轮实测，LTP 输出格式以两张固定发布盘内脚本为准。ext4 索引结构按项目已有只读机制扩展。来源 [发布资产](https://github.com/oscomp/testsuits-for-oskernel/releases/tag/pre-20250615) · [Linux v6.12 directory.rst](https://github.com/torvalds/linux/blob/v6.12/Documentation/filesystems/ext4/directory.rst) · [ifork.rst](https://github.com/torvalds/linux/blob/v6.12/Documentation/filesystems/ext4/ifork.rst)。[验收](stages/2026-11-26-dual-candidate.md)
+
 2026-11-26，核对 clone_args 布局、版本、校验与 libc 回退。实现沿用本项目私有 mm fork。来源为 [Linux v6.12 fork.c](https://github.com/torvalds/linux/blob/v6.12/kernel/fork.c)、[sched.h](https://github.com/torvalds/linux/blob/v6.12/include/uapi/linux/sched.h)、[glibc 2.39 clone-internal.c](https://sourceware.org/git/?p=glibc.git;a=blob;f=sysdeps/unix/sysv/linux/clone-internal.c;hb=glibc-2.39) 和 [LTP 20240524 clone3](https://github.com/linux-test-project/ltp/tree/20240524/testcases/kernel/syscalls/clone3)。[阶段](stages/2026-11-26-clone3.md)
 
 2026-11-26，核对 getrusage 选择器、父子归属和原测例的时间采样。实现复用项目现有账本和 ABI 编码。来源为 [Linux v6.12 sys.c](https://github.com/torvalds/linux/blob/v6.12/kernel/sys.c)、[resource.h](https://github.com/torvalds/linux/blob/v6.12/include/uapi/linux/resource.h) 与 [LTP 20240524 getrusage](https://github.com/linux-test-project/ltp/tree/20240524/testcases/kernel/syscalls/getrusage)。[原盘阶段](stages/2026-11-26-getrusage.md)

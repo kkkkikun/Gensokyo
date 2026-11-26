@@ -1,5 +1,7 @@
 # 验证与调试记录
 
+2026-11-26，原盘 LTP 目录使用 HTree，LA musl 目录额外需要 depth-1 extent，原子集探针绕开了两处。默认入口采用有界索引查找和同盘加载器绑定后，用原盘对照串口和输入指纹。冻结与集成证据为 `run.nk0mnCUl` 和 `run.OUXVQt2c`。[记录](stages/2026-11-26-dual-candidate.md)
+
 2026-11-26，原 LA 基线 `run.gpANZBXy` 的两个 `clone302` 记录 TCONF 后退出 0，实际未进入错误矩阵。接入私有 fork 与请求校验后，`run.no5jXaEv` 原样本退出 0，校验进入全部定向分支，glibc 对照回退仍保持。[证据](stages/2026-11-26-clone3.md)
 
 2026-11-26，原 LA 基线 `run.91wiBTW3` 的六个 getrusage 样本均遇到 165 ENOSYS，wait4 对照通过。复用 CPU 账本与 rusage 编码后，`run.UvpUV7MC` 原盘小批 10/10 退出 0，2 TCONF、20 TPASS。[证据](stages/2026-11-26-getrusage.md)

@@ -1,5 +1,7 @@
 # 跨程序的增量 RAM 命名空间
 
+2026-11-26，比赛入口使用同盘只读文件绑定为 musl 提供 PT_INTERP 指向的原始 libc。索引目录的显式路径查找保持真实 inode 和原盘不变。[阶段](../stages/2026-11-26-dual-candidate.md)
+
 2026-11-22。本阶段解决上一轮 `/tmp` 只在一个程序族中存活、默认路径仍只读的问题。默认 `contest` 现在启用 `writable-root`：在任意**已解析的目录**中创建一般 RAM 文件/目录，跨程序、跨 boot-plan 测试组保留，所有程序和 namespace 最终结束后释放。原 ext4 文件始终只读，未写磁盘、未复制写入原文件、未实现 whiteout/rename/hardlink；不能称为完整 OverlayFS 或持久磁盘文件系统。
 
 ## 取舍与对象

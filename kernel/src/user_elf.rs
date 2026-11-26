@@ -66,6 +66,7 @@ pub const DEFAULT_PROGRAM_NAME: &[u8] = b"init";
 pub struct RunOptions<'a> {
     pub program_name: &'a [u8],
     pub directory: &'a [u8],
+    pub library_env: Option<&'a [u8]>,
     #[cfg(feature = "disk-elf")]
     pub bindings: &'a [gensokyo::fs::namespace::Binding<'a>],
     #[cfg(feature = "disk-suite")]
@@ -77,6 +78,7 @@ impl<'a> RunOptions<'a> {
         Self {
             program_name,
             directory: b"/",
+            library_env: None,
             #[cfg(feature = "disk-elf")]
             bindings: &[],
             #[cfg(feature = "disk-suite")]
@@ -452,11 +454,9 @@ pub(crate) fn prepare_image<'pool, 'storage>(
         base,
         entry
     );
-    let stack = build_stack(&mut space, options.program_name, &program, base, exec).inspect_err(
-        |&reason| {
-            image_log!("Gensokyo: user elf: no user stack: {}", reason);
-        },
-    )?;
+    let stack = build_stack(&mut space, options, &program, base, exec).inspect_err(|&reason| {
+        image_log!("Gensokyo: user elf: no user stack: {}", reason);
+    })?;
     image_log!(
         "Gensokyo: user elf: startup pages main={main_pages} interpreter={interpreter_pages} stack={stack_pages} total={total_pages} limit={MAX_STARTUP_PAGES}"
     );
@@ -787,13 +787,13 @@ fn map_segment(
     Ok(())
 }
 
-/// Build a 64KiB owned stack with argv[0], empty envp and bounded auxv.
+/// Build a 64KiB owned stack with argv[0], optional library path and bounded auxv.
 /// The initial SP is 16-byte aligned; PHDR/ENTRY refer to the main image while
 /// BASE names the interpreter relocation adjustment. All bytes are copied
 /// through validated owned user pages, including across physical page edges.
 fn build_stack(
     space: &mut UserAddressSpace<'_, '_>,
-    program_name: &[u8],
+    options: &RunOptions<'_>,
     program: &Program,
     interpreter_base: u64,
     exec: Option<&gensokyo::exec::Input>,
@@ -842,7 +842,25 @@ fn build_stack(
     }
     auxiliary.push((31, 0));
     if let Some(input) = exec {
-        return build_exec_stack(space, input, auxiliary, random);
+        return build_args_stack(
+            space,
+            &input.path,
+            input.argv.iter().map(Vec::as_slice),
+            input.env.iter().map(Vec::as_slice),
+            auxiliary,
+            random,
+        );
+    }
+    let program_name = options.program_name;
+    if let Some(env) = options.library_env {
+        return build_args_stack(
+            space,
+            program_name,
+            core::iter::once(program_name),
+            core::iter::once(env),
+            auxiliary,
+            random,
+        );
     }
     let layout = startup_layout_aux_data(
         stack_low,
@@ -966,9 +984,11 @@ fn verify_startup_block(
 
 /// Private inactive space, mapped zeroed 64KiB stack. All addresses below are
 /// checked before copy; owned Input has no user aliases to the old mm.
-fn build_exec_stack(
+fn build_args_stack<'a>(
     space: &mut UserAddressSpace<'_, '_>,
-    input: &gensokyo::exec::Input,
+    path: &[u8],
+    argv: impl ExactSizeIterator<Item = &'a [u8]>,
+    env: impl ExactSizeIterator<Item = &'a [u8]>,
     mut aux: Vec<(u64, u64)>,
     random: Option<[u8; 16]>,
 ) -> Result<usize, &'static str> {
@@ -989,7 +1009,7 @@ fn build_exec_stack(
         }
         Ok(cursor)
     };
-    let execfn = push(&input.path, true)?;
+    let execfn = push(path, true)?;
     aux.last_mut().expect("execfn").1 = execfn as u64;
     if let Some(random) = random {
         let a = push(&random, false)?;
@@ -998,14 +1018,16 @@ fn build_exec_stack(
             .expect("random aux")
             .1 = a as u64;
     }
+    let argc = argv.len();
+    let envc = env.len();
     let mut pointers = Vec::new();
     pointers
-        .try_reserve_exact(input.argv.len() + input.env.len())
+        .try_reserve_exact(argc + envc)
         .map_err(|_| "no exec vector memory")?;
-    for s in input.argv.iter().chain(input.env.iter()) {
+    for s in argv.chain(env) {
         pointers.push(push(s, true)? as u64);
     }
-    let word_count = 1 + input.argv.len() + 1 + input.env.len() + 1 + 2 * (aux.len() + 1);
+    let word_count = 1 + argc + 1 + envc + 1 + 2 * (aux.len() + 1);
     let block = cursor
         .checked_sub(word_count * 8)
         .map(|a| a & !15)
@@ -1016,12 +1038,12 @@ fn build_exec_stack(
         .try_reserve_exact(word_count * 8)
         .map_err(|_| "no exec vector memory")?;
     let mut word = |v: u64| words.extend_from_slice(&v.to_le_bytes());
-    word(input.argv.len() as u64);
-    for &p in &pointers[..input.argv.len()] {
+    word(argc as u64);
+    for &p in &pointers[..argc] {
         word(p);
     }
     word(0);
-    for &p in &pointers[input.argv.len()..] {
+    for &p in &pointers[argc..] {
         word(p);
     }
     word(0);

@@ -80,6 +80,8 @@ pub fn run(
             budget,
             bindings: &[],
             additions: None,
+            ltp_root: None,
+            library_env: None,
         },
     )
     .is_none()
@@ -158,7 +160,17 @@ pub fn run_plan(
     };
     let persistent = additions.is_some();
     for group in plan.groups() {
-        let discovery = match boot_programs::discover_directory(&mut volume, group.directory) {
+        let (selection, ltp_root) = match group.selected() {
+            Some(names) => (
+                boot_programs::discover_ltp(&mut volume, group.directory, names),
+                Some(group.directory),
+            ),
+            None => (
+                boot_programs::discover_directory(&mut volume, group.directory),
+                None,
+            ),
+        };
+        let discovery = match selection {
             Ok(discovery) => discovery,
             Err(error) => {
                 crate::println!("Gensokyo: boot group not run: {}: {}", group.label, error);
@@ -196,6 +208,8 @@ pub fn run_plan(
                 budget,
                 bindings: plan.bindings(),
                 additions: additions.as_mut(),
+                ltp_root,
+                library_env: group.library_env,
             },
         )
         .is_none()
@@ -232,6 +246,8 @@ struct BatchPolicy<'a> {
     budget: gensokyo::time::Timespec,
     bindings: &'a [gensokyo::fs::namespace::Binding<'a>],
     additions: Option<&'a mut gensokyo::fs::overlay::RootState>,
+    ltp_root: Option<&'a [u8]>,
+    library_env: Option<&'a [u8]>,
 }
 
 fn run_batch(
@@ -258,14 +274,35 @@ fn run_batch(
             .iter()
             .rposition(|&byte| byte == b'/')
             .expect("absolute discovered path");
-        options.directory = &path[..parent.max(1)];
+        options.directory = policy.ltp_root.unwrap_or(&path[..parent.max(1)]);
+        let name = &path[parent + 1..];
+        if let Some(root) = policy.ltp_root {
+            // The release runs the script from the flavor root with relative
+            // argv[0]. Keep the actual ELF path absolute for disk lookup.
+            options.program_name = &path[if root == b"/" { 1 } else { root.len() + 1 }..];
+            crate::println!("RUN LTP CASE {}", Path(name));
+        }
         options.budget = Some(policy.budget);
         options.bindings = policy.bindings;
+        options.library_env = policy.library_env;
         let file_policy = disk_elf::FilePolicy {
             options,
             additions: policy.additions.as_deref_mut(),
         };
-        match disk_elf::run_path(pool, ram, kernel, volume, path, file_policy, tasks) {
+        let outcome = disk_elf::run_path(pool, ram, kernel, volume, path, file_policy, tasks);
+        if policy.ltp_root.is_some() {
+            // The release script uses this label for all exits, including 0.
+            let code = match &outcome {
+                LoadOutcome::Ran(UserEnd::TimedOut { .. }) => 124,
+                LoadOutcome::Ran(UserEnd::Exited(code)) => *code & 0xff,
+                LoadOutcome::Ran(end) => 128 + (crate::process::wait_status(*end) & 0x7f),
+                LoadOutcome::Rejected(_) => 126,
+                #[cfg(feature = "user-elf")]
+                LoadOutcome::NoInitrd => unreachable!(),
+            };
+            crate::println!("FAIL LTP CASE {} : {}", Path(name), code);
+        }
+        match outcome {
             LoadOutcome::Ran(UserEnd::TimedOut { deadline, observed }) => {
                 timed_out += 1;
                 crate::println!(

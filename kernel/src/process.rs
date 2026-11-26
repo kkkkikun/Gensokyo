@@ -1104,7 +1104,7 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
     }
 }
 
-fn wait_status(end: UserEnd) -> i32 {
+pub(crate) fn wait_status(end: UserEnd) -> i32 {
     match end {
         UserEnd::Exited(code) => ((code as u32 & 0xff) << 8) as i32,
         UserEnd::Signaled(signal) => i32::from(signal),

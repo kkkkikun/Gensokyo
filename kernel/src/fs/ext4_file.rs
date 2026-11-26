@@ -29,8 +29,8 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::fs::ext4_ro::{
-    extent_layout, locate_file_blocks, read_directory, read_inode, read_superblock, BlockRead,
-    DirEntry, ExtentLayout, FsError, Inode, Superblock, BLOCK_SIZE,
+    extent_layout, locate_file_blocks, lookup_directory_entry, read_directory, read_inode,
+    read_superblock, BlockRead, DirEntry, ExtentLayout, FsError, Inode, Superblock, BLOCK_SIZE,
 };
 
 /// The longest path that this reader accepts.
@@ -431,13 +431,10 @@ impl<D: BlockRead> ReadOnlyVolume<D> {
 
     /// Find the file of a directory that a name names.
     fn find(&mut self, directory: &Node, name: &[u8]) -> Result<Node, FsError> {
-        let entries = self.entries_of(directory)?;
-        for entry in entries {
-            if entry.name() == name {
-                return self.read_node(entry.inode());
-            }
-        }
-        Err(FsError::NotFound)
+        self.check_owner(directory)?;
+        let dir = read_inode(&mut self.device, &self.superblock, directory.number())?;
+        let found = lookup_directory_entry(&mut self.device, &self.superblock, &dir, name)?;
+        self.read_node(found)
     }
 
     /// The parent of a directory.
@@ -453,17 +450,17 @@ impl<D: BlockRead> ReadOnlyVolume<D> {
         if !node.is_directory() {
             return Err(FsError::NotDirectory);
         }
-        let entries = self.entries_of(node)?;
-        for entry in entries {
-            if entry.name() == NAME_DOT_DOT {
-                let parent = self.read_node(entry.inode())?;
-                if !parent.is_directory() {
-                    return Err(FsError::Corrupt("the parent of a directory"));
-                }
-                return Ok(parent);
+        let parent = self.find(node, NAME_DOT_DOT).map_err(|error| {
+            if error == FsError::NotFound {
+                FsError::Corrupt("a directory without its parent")
+            } else {
+                error
             }
+        })?;
+        if !parent.is_directory() {
+            return Err(FsError::Corrupt("the parent of a directory"));
         }
-        Err(FsError::NotFound)
+        Ok(parent)
     }
 }
 
@@ -547,16 +544,19 @@ mod tests {
             Binding {
                 at: b"/alias",
                 source: b"/sub",
+                file: false,
                 optional: false,
             },
             Binding {
                 at: b"/sub/nested",
                 source: b"/sub",
+                file: false,
                 optional: false,
             },
             Binding {
                 at: b"/absent",
                 source: b"/missing",
+                file: false,
                 optional: true,
             },
         ];
@@ -575,6 +575,26 @@ mod tests {
     }
 
     #[test]
+    fn regular_file_bindings_keep_inode_identity_without_opening_subpaths() {
+        use crate::fs::namespace::{Binding, ReadOnlyNamespace};
+        let mut volume = volume(image());
+        let root = volume.root().unwrap();
+        let backing = volume.lookup(b"/data.bin").unwrap();
+        let bindings = [Binding {
+            at: b"/loader",
+            source: b"/data.bin",
+            optional: true,
+            file: true,
+        }];
+        let mut ns = ReadOnlyNamespace::new(&mut volume, &bindings).unwrap();
+        assert_eq!(ns.lookup(b"/loader").unwrap(), backing);
+        assert_eq!(ns.lookup(b"/loader/child"), Err(FsError::NotDirectory));
+        assert!(ns.read_dir(&root, b"/").unwrap().iter().any(|e| {
+            e.name() == b"loader" && e.inode() == backing.number() && e.file_type() == 1
+        }));
+    }
+
+    #[test]
     fn optional_bindings_only_ignore_missing_sources_not_wrong_types() {
         use crate::fs::namespace::{Binding, ReadOnlyNamespace};
         let mut volume = volume(image());
@@ -584,6 +604,7 @@ mod tests {
                 &[Binding {
                     at: b"/alias",
                     source: b"/data.bin",
+                    file: false,
                     optional: true
                 }]
             ),
@@ -595,6 +616,7 @@ mod tests {
                 &[Binding {
                     at: b"/alias",
                     source: b"/missing",
+                    file: false,
                     optional: false
                 }]
             ),

@@ -1,5 +1,7 @@
 # PIE、解释器、命名空间与启动向量
 
+2026-11-26，LA64 glibc LTP 组可在启动栈提供原盘库目录的 LD_LIBRARY_PATH。boot 和 exec 复用同一参数/环境编码，未配置的启动路径继续采用原语义。[双架构验收](../stages/2026-11-26-dual-candidate.md)
+
 后续的解释器实现与证据见[有界分段读取设计](elf-interpreter-reads.md)。以下保留原阶段历史布局和验证边界。
 
 

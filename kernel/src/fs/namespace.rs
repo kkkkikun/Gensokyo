@@ -1,4 +1,4 @@
-//! Read-only directory bindings over one owned filesystem, chosen by boot
+//! Read-only directory and regular-file bindings over one owned filesystem, chosen by boot
 //! policy. Source paths refer to the physical volume, so bindings never recurse.
 //! Logical traversal checks every directory before resolving dot/dotdot;
 //! walking out of a bound directory returns its logical parent, not the
@@ -13,6 +13,7 @@ pub const MAX_BINDINGS: usize = 8;
 pub struct Binding<'a> {
     pub at: &'a [u8],
     pub source: &'a [u8],
+    pub file: bool,
     /// Only NotFound is optional. Bad format/I/O/type is never ignored.
     pub optional: bool,
 }
@@ -61,7 +62,11 @@ impl<'a, 'config, D: BlockRead> ReadOnlyNamespace<'a, 'config, D> {
                 Err(FsError::NotFound) if binding.optional => continue,
                 Err(error) => return Err(error),
             };
-            if !node.is_directory() {
+            if binding.file {
+                if !node.is_regular() {
+                    return Err(FsError::Unsupported("binding source is not a regular file"));
+                }
+            } else if !node.is_directory() {
                 return Err(FsError::NotDirectory);
             }
             targets[i] = Some(node);
@@ -84,7 +89,8 @@ impl<'a, 'config, D: BlockRead> ReadOnlyNamespace<'a, 'config, D> {
         for (i, binding) in self.bindings.iter().enumerate() {
             if self.targets[i].is_some()
                 && (logical == binding.at
-                    || (logical.starts_with(binding.at)
+                    || (!binding.file
+                        && logical.starts_with(binding.at)
                         && logical.get(binding.at.len()) == Some(&b'/')))
                 && selected.is_none_or(|j: usize| self.bindings[j].at.len() < binding.at.len())
             {
@@ -168,7 +174,11 @@ impl<'a, 'config, D: BlockRead> ReadOnlyNamespace<'a, 'config, D> {
                 if parent(binding.at) == path {
                     let name = &binding.at[parent(binding.at).len()..];
                     let name = name.strip_prefix(b"/").unwrap_or(name);
-                    let record = DirEntry::bound_directory(target.number(), name)?;
+                    let record = DirEntry::bound_entry(
+                        target.number(),
+                        name,
+                        if binding.file { 1 } else { 2 },
+                    )?;
                     if let Some(existing) = entries.iter_mut().find(|e| e.name() == name) {
                         *existing = record;
                     } else {

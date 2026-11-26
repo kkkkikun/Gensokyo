@@ -31,6 +31,8 @@ for i,case in enumerate(raw['cases']):
     path=Path(case['path'])
     name=path.name
     flavor=path.parts[1]
+    if path.parent.as_posix() == f'/{flavor}/ltp/testcases/bin' and flavor in ('musl', 'glibc'):
+        continue
     log=observation.parent/case['serial_log']
     if log.parent.resolve()!=observation.parent: raise ValueError('Case log outside observation directory')
     row=dict(case)

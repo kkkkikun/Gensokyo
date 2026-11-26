@@ -1,5 +1,7 @@
 # 分层构建、测试与修复循环
 
+2026-11-26 [冻结矩阵与比赛入口](stages/2026-11-26-dual-candidate.md)。固定源码先验两张原盘 basic 与代表 LTP 子集，入口集成后同一归档按两张完整原盘串行验证选中的八个 LTP ELF/每 libc。测试入口、输出协议和快照分别记录。
+
 2026-11-26 `wait-rusage-check` 增加双架构 clone3 ABI 与私有子进程探针。原 LA `ltp-la-clone3-base run.RDUEbjw6` 固定八个 ELF，每项 15 s，含 libc 回退对照。[验证](stages/2026-11-26-clone3.md)
 
 2026-11-26 `wait-rusage-check` 增加双架构 getrusage 裸 ABI 正反例。原 LA `ltp-la-getrusage run.RDUEbjw6` 固定 10 个 ELF，每项 15 s，含两个 wait4 对照。[验证](stages/2026-11-26-getrusage.md)

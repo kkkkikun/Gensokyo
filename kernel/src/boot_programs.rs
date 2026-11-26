@@ -2,7 +2,7 @@
 //!
 //! This is a boot policy, not a shell or a scheduler. It visits directories
 //! on one immutable volume and recognizes file content, never test names or
-//! expected output. The caller chooses which discovered files to execute.
+//! expected output. The caller chooses paths or a directory to discover.
 //! Unsupported entries are counted; allocation/I/O failures are not success.
 
 use alloc::vec::Vec;
@@ -85,6 +85,52 @@ pub fn discover_directory<D: BlockRead>(
     directory: &[u8],
 ) -> Result<Discovery, FsError> {
     discover_from(volume, directory, false)
+}
+
+/// Check only explicitly selected names under the release's LTP directory.
+pub fn discover_ltp<'a, D: BlockRead>(
+    volume: &mut ReadOnlyVolume<D>,
+    root: &[u8],
+    names: impl Iterator<Item = &'a [u8]>,
+) -> Result<Discovery, FsError> {
+    let directory = child_path(
+        &child_path(&child_path(root, b"ltp")?, b"testcases")?,
+        b"bin",
+    )?;
+    let dir = volume.lookup(&directory)?;
+    if !dir.is_directory() {
+        return Err(FsError::NotDirectory);
+    }
+    let mut result = Discovery {
+        programs: Vec::new(),
+        directories: 1,
+        entries: 0,
+        non_elf: 0,
+        refused: 0,
+        limited: false,
+        skipped_directories: 0,
+        first_error: None,
+    };
+    for name in names {
+        let path = child_path(&directory, name)?;
+        result.entries += 1;
+        match volume.lookup(&path) {
+            Ok(node) if node.is_regular() => {
+                let mut magic = [0; 4];
+                match volume.read_at(&node, 0, &mut magic) {
+                    Ok(4) if magic == *b"\x7fELF" => push(&mut result.programs, path)?,
+                    Ok(_) => result.non_elf += 1,
+                    Err(error) => result.refuse(path, error),
+                }
+            }
+            Ok(_) => result.refuse(
+                path,
+                FsError::Unsupported("selected LTP entry is not a file"),
+            ),
+            Err(error) => result.refuse(path, error),
+        }
+    }
+    Ok(result)
 }
 
 fn discover_from<D: BlockRead>(

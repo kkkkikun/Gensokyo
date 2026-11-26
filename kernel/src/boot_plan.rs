@@ -1,17 +1,31 @@
 //! Bounded, borrowed boot configuration. No shell expansion or test oracle.
 //!
 //! A plan selects directories and supplies labels/budgets to the bootstrap
-//! runner. It contains no program whitelist or expected output. Parse the
+//! runner, including explicit program selection. It contains no expected output. Parse the
 //! whole plan before claiming a device or emitting any group markers.
 
 const MAX_BYTES: usize = 4096;
 const MAX_GROUPS: usize = 8;
+const MAX_SELECTED: usize = 8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Group<'a> {
     pub label: &'a str,
     pub directory: &'a [u8],
     pub budget_seconds: u16,
+    // Borrow the validated directive line instead of allocating program names.
+    selection: Option<&'a str>,
+    pub library_env: Option<&'a [u8]>,
+}
+
+impl<'a> Group<'a> {
+    pub fn selected(self) -> Option<impl Iterator<Item = &'a [u8]>> {
+        self.selection.map(|line| {
+            line.split_ascii_whitespace()
+                .skip(4 + usize::from(self.library_env.is_some()))
+                .map(str::as_bytes)
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -69,6 +83,7 @@ pub fn parse(input: &[u8]) -> Result<Plan<'_>, PlanError> {
         bindings: [crate::fs::namespace::Binding {
             at: b"/",
             source: b"/",
+            file: false,
             optional: false,
         }; crate::fs::namespace::MAX_BINDINGS],
         binding_count: 0,
@@ -84,7 +99,10 @@ pub fn parse(input: &[u8]) -> Result<Plan<'_>, PlanError> {
         }
         let mut words = line.split_ascii_whitespace();
         let directive = words.next();
-        if directive == Some("bind") || directive == Some("bind-optional") {
+        if matches!(
+            directive,
+            Some("bind" | "bind-optional" | "bind-file-optional")
+        ) {
             let at = words.next().ok_or_else(|| fail("missing binding path"))?;
             let source = words.next().ok_or_else(|| fail("missing binding source"))?;
             if words.next().is_some()
@@ -103,18 +121,43 @@ pub fn parse(input: &[u8]) -> Result<Plan<'_>, PlanError> {
             plan.bindings[plan.binding_count] = crate::fs::namespace::Binding {
                 at: at.as_bytes(),
                 source: source.as_bytes(),
-                optional: directive == Some("bind-optional"),
+                file: directive == Some("bind-file-optional"),
+                optional: directive != Some("bind"),
             };
             plan.binding_count += 1;
             continue;
         }
-        if directive != Some("group") {
+        let selected = directive == Some("group-ltp");
+        if directive != Some("group") && !selected {
             return Err(fail("unknown directive"));
         }
         let label = words.next().ok_or_else(|| fail("missing label"))?;
         let directory = words.next().ok_or_else(|| fail("missing directory"))?;
         let seconds = words.next().ok_or_else(|| fail("missing budget"))?;
-        if words.next().is_some() {
+        let mut library_env = None;
+        if selected {
+            if let Some(word) = words.clone().next() {
+                if let Some(dir) = word.strip_prefix("LD_LIBRARY_PATH=") {
+                    if !directory_valid(dir) || dir.contains(':') {
+                        return Err(fail("invalid library directory"));
+                    }
+                    library_env = words.next().map(str::as_bytes);
+                }
+            }
+            let names = words.clone();
+            let count = names.clone().count();
+            if !(1..=MAX_SELECTED).contains(&count) {
+                return Err(fail("invalid selection length"));
+            }
+            for (index, name) in names.clone().enumerate() {
+                if name.len() > 63
+                    || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                    || names.clone().take(index).any(|n| n == name)
+                {
+                    return Err(fail("invalid or duplicate program name"));
+                }
+            }
+        } else if words.next().is_some() {
             return Err(fail("unexpected field"));
         }
         if label.len() > 64
@@ -144,6 +187,8 @@ pub fn parse(input: &[u8]) -> Result<Plan<'_>, PlanError> {
             label,
             directory: directory.as_bytes(),
             budget_seconds,
+            selection: selected.then_some(line),
+            library_env,
         });
         plan.length += 1;
     }
@@ -187,10 +232,33 @@ mod tests {
             Group {
                 label: "alpha",
                 directory: b"/apps/first",
-                budget_seconds: 7
+                budget_seconds: 7,
+                selection: None,
+                library_env: None,
             }
         );
         assert_eq!(groups[1].budget_seconds, 23);
+    }
+
+    #[test]
+    fn ltp_selection_and_file_bindings_are_bounded_and_explicit() {
+        let plan = parse(b"bind-file-optional /lib/ld /musl/lib/libc.so\ngroup-ltp ltp-musl /musl 15 LD_LIBRARY_PATH=/musl/lib exit01 getpid01\n").unwrap();
+        let names: alloc::vec::Vec<_> = plan.groups().next().unwrap().selected().unwrap().collect();
+        assert_eq!(names, [b"exit01".as_slice(), b"getpid01".as_slice()]);
+        assert!(plan.bindings()[0].file && plan.bindings()[0].optional);
+        assert_eq!(
+            plan.groups().next().unwrap().library_env,
+            Some(b"LD_LIBRARY_PATH=/musl/lib".as_slice())
+        );
+        for bad in [
+            "group-ltp ltp /musl 15",
+            "group-ltp ltp /musl 15 case case",
+            "group-ltp ltp /musl 15 ../case",
+            "group-ltp ltp /musl 15 LD_LIBRARY_PATH=/a:/b exit01",
+            "group-ltp ltp /musl 15 a b c d e f g h i",
+        ] {
+            assert!(parse(bad.as_bytes()).is_err(), "{bad}");
+        }
     }
 
     #[test]

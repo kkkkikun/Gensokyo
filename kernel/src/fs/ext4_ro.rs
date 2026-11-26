@@ -560,7 +560,7 @@ pub struct DirEntry {
 }
 
 impl DirEntry {
-    pub(crate) fn bound_directory(inode: u32, name: &[u8]) -> Result<Self, FsError> {
+    pub(crate) fn bound_entry(inode: u32, name: &[u8], file_type: u8) -> Result<Self, FsError> {
         if inode == 0
             || name.is_empty()
             || name.len() > 255
@@ -575,7 +575,7 @@ impl DirEntry {
         bytes.extend_from_slice(name);
         Ok(Self {
             inode,
-            file_type: 2,
+            file_type,
             name: bytes,
         })
     }
@@ -1014,39 +1014,7 @@ fn read_extents(inode: &Inode, blocks_count: u64, device_blocks: u64) -> Result<
     for index in 0..entries as usize {
         let start = EXTENT_HEADER_LEN + index * EXTENT_LEN;
         let entry = Reader::new(raw.slice(start, EXTENT_LEN)?);
-        let logical = entry.u32(0)?;
-        let raw_length = entry.u16(4)?;
-        let start_hi = entry.u16(6)? as u64;
-        let start_lo = entry.u32(8)? as u64;
-        // A length that is larger than the mark is an extent that is not
-        // initialized. The mark itself is the length of 32768 blocks that is
-        // initialized.
-        let (length, uninitialized) = if raw_length > EXTENT_INIT_MAX {
-            (raw_length - EXTENT_INIT_MAX, true)
-        } else {
-            (raw_length, false)
-        };
-        if uninitialized {
-            return Err(FsError::Unsupported("an extent that is not initialized"));
-        }
-        if length == 0 {
-            return Err(FsError::Corrupt("the length of an extent"));
-        }
-        let physical = (start_hi << 32) | start_lo;
-        if physical == 0 {
-            return Err(FsError::Corrupt("physical block zero in an extent"));
-        }
-        let end = physical
-            .checked_add(length as u64)
-            .ok_or(FsError::Overflow)?;
-        if end > blocks_count || end > device_blocks {
-            return Err(FsError::OutOfBounds("an extent"));
-        }
-        extents.items[index] = Extent {
-            logical,
-            length,
-            physical,
-        };
+        extents.items[index] = decode_extent(entry, blocks_count, device_blocks)?;
         extents.count += 1;
     }
 
@@ -1064,6 +1032,47 @@ fn read_extents(inode: &Inode, blocks_count: u64, device_blocks: u64) -> Result<
         )?);
     }
     Ok(extents)
+}
+
+/// Validate one initialized extent used by inline and directory-leaf maps.
+fn decode_extent(
+    entry: Reader<'_>,
+    blocks_count: u64,
+    device_blocks: u64,
+) -> Result<Extent, FsError> {
+    let logical = entry.u32(0)?;
+    let raw_length = entry.u16(4)?;
+    let start_hi = entry.u16(6)? as u64;
+    let start_lo = entry.u32(8)? as u64;
+    // A length that is larger than the mark is an extent that is not
+    // initialized. The mark itself is the length of 32768 blocks that is
+    // initialized.
+    let (length, uninitialized) = if raw_length > EXTENT_INIT_MAX {
+        (raw_length - EXTENT_INIT_MAX, true)
+    } else {
+        (raw_length, false)
+    };
+    if uninitialized {
+        return Err(FsError::Unsupported("an extent that is not initialized"));
+    }
+    if length == 0 {
+        return Err(FsError::Corrupt("the length of an extent"));
+    }
+    let physical = (start_hi << 32) | start_lo;
+    if physical == 0 {
+        return Err(FsError::Corrupt("physical block zero in an extent"));
+    }
+    let end = physical
+        .checked_add(length as u64)
+        .ok_or(FsError::Overflow)?;
+    if end > blocks_count || end > device_blocks {
+        return Err(FsError::OutOfBounds("an extent"));
+    }
+    Ok(Extent {
+        logical,
+        length,
+        physical,
+    })
 }
 
 /// Map a bounded range of a regular file. None means a validated logical
@@ -1226,6 +1235,207 @@ pub fn read_directory<D: BlockRead>(
     Ok(entries)
 }
 
+/// Bounded lookup in an indexed directory. It visits only the leaves listed
+/// by a one-level HTree and retains no per-entry names. Directory listing and
+/// ordinary file extents retain their existing policy.
+const MAX_INDEXED_LOOKUP_BLOCKS: usize = 64;
+
+fn checked_extent_entries(raw: &Reader<'_>, capacity: usize, depth: u16) -> Result<usize, FsError> {
+    let count = usize::from(raw.u16(2)?);
+    let max = usize::from(raw.u16(4)?);
+    if raw.u16(0)? != EXTENT_MAGIC
+        || raw.u16(6)? != depth
+        || count == 0
+        || count > max
+        || max > capacity
+    {
+        return Err(FsError::Corrupt("indexed directory extent header"));
+    }
+    Ok(count)
+}
+
+fn append_directory_extents(
+    raw: &Reader<'_>,
+    count: usize,
+    volume_blocks: u64,
+    device_blocks: u64,
+    map: &mut [u64],
+    next: &mut usize,
+) -> Result<(), FsError> {
+    for i in 0..count {
+        let record = Reader::new(raw.slice(EXTENT_HEADER_LEN + i * EXTENT_LEN, EXTENT_LEN)?);
+        let extent = decode_extent(record, volume_blocks, device_blocks)?;
+        let end = next
+            .checked_add(usize::from(extent.length))
+            .ok_or(FsError::Overflow)?;
+        if extent.logical as usize != *next || end > map.len() {
+            return Err(FsError::Corrupt("indexed directory extent coverage"));
+        }
+        for (i, physical) in
+            (extent.physical..extent.physical + u64::from(extent.length)).enumerate()
+        {
+            if map[..*next + i].contains(&physical) {
+                return Err(FsError::Corrupt("aliased indexed directory block"));
+            }
+            map[*next + i] = physical;
+        }
+        *next = end;
+    }
+    Ok(())
+}
+
+fn indexed_directory_layout<D: BlockRead>(
+    device: &mut D,
+    superblock: &Superblock,
+    inode: &Inode,
+    buffer: &mut [u8; BLOCK_SIZE],
+    map: &mut [u64],
+) -> Result<(), FsError> {
+    if inode.flags & FLAGS_EXTENTS == 0 {
+        return Err(FsError::Unsupported("indexed directory without extents"));
+    }
+    let root = Reader::new(&inode.extents);
+    let depth = root.u16(6)?;
+    if depth > 1 {
+        return Err(FsError::Unsupported("indexed directory extent depth"));
+    }
+    let entries = checked_extent_entries(&root, EXTENT_MAX as usize, depth)?;
+    let (volume_blocks, device_blocks) = (superblock.blocks_count, device.block_count());
+    let mut next = 0;
+    let mut index_blocks = [0; EXTENT_MAX as usize];
+    if depth == 0 {
+        append_directory_extents(&root, entries, volume_blocks, device_blocks, map, &mut next)?;
+    } else {
+        for i in 0..entries {
+            let index = Reader::new(root.slice(EXTENT_HEADER_LEN + i * EXTENT_LEN, EXTENT_LEN)?);
+            let physical = (u64::from(index.u16(8)?) << 32) | u64::from(index.u32(4)?);
+            if index.u32(0)? as usize != next
+                || physical == 0
+                || physical >= volume_blocks
+                || physical >= device_blocks
+                || index_blocks[..i].contains(&physical)
+            {
+                return Err(FsError::Corrupt("indexed directory extent index"));
+            }
+            index_blocks[i] = physical;
+            device.read_block(physical, buffer)?;
+            let leaf = Reader::new(buffer);
+            let count =
+                checked_extent_entries(&leaf, (BLOCK_SIZE - EXTENT_HEADER_LEN) / EXTENT_LEN, 0)?;
+            append_directory_extents(&leaf, count, volume_blocks, device_blocks, map, &mut next)?;
+        }
+    }
+    if next != map.len() || map.iter().any(|b| index_blocks[..entries].contains(b)) {
+        return Err(FsError::Corrupt("incomplete or aliased indexed directory"));
+    }
+    Ok(())
+}
+
+fn lookup_indexed_directory<D: BlockRead>(
+    device: &mut D,
+    superblock: &Superblock,
+    inode: &Inode,
+    name: &[u8],
+) -> Result<u32, FsError> {
+    let blocks = inode.size / BLOCK_SIZE as u64;
+    if inode.size % BLOCK_SIZE as u64 != 0
+        || !(2..=MAX_INDEXED_LOOKUP_BLOCKS as u64).contains(&blocks)
+    {
+        return Err(FsError::Unsupported("indexed directory size"));
+    }
+    let blocks = blocks as usize;
+    let mut storage = [0; MAX_INDEXED_LOOKUP_BLOCKS];
+    let map = &mut storage[..blocks];
+    let mut buffer = [0; BLOCK_SIZE];
+    indexed_directory_layout(device, superblock, inode, &mut buffer, map)?;
+    device.read_block(map[0], &mut buffer)?;
+    let root = Reader::new(&buffer);
+    // Linux ext4 dx_root contains two fake directory entries, then root
+    // information and an array of dx_entry pairs. Inspect leaf links instead
+    // of calculating a hash or parsing index bytes as ordinary dirents.
+    let dot = root.u32(0)?;
+    let dotdot = root.u32(12)?;
+    if dot != inode.number
+        || dotdot == 0
+        || dotdot > superblock.inodes_count
+        || root.u16(4)? != 12
+        || root.u16(16)? as usize != BLOCK_SIZE - 12
+        || root.slice(6, 3)? != [1, 2, b'.']
+        || root.slice(18, 4)? != [2, 2, b'.', b'.']
+        || root.u32(24)? != 0
+        || root.slice(29, 1)? != [8]
+        || root.slice(31, 1)? != [0]
+    {
+        return Err(FsError::Corrupt("indexed directory root"));
+    }
+    if root.slice(30, 1)? != [0] {
+        return Err(FsError::Unsupported("multi-level directory hash index"));
+    }
+    let limit = usize::from(root.u16(32)?);
+    let leaves = usize::from(root.u16(34)?);
+    let tail = if superblock.declares_metadata_csum() {
+        8
+    } else {
+        0
+    };
+    if limit != (BLOCK_SIZE - 32 - tail) / 8 || leaves == 0 || leaves > limit || leaves >= blocks {
+        return Err(FsError::Corrupt("indexed directory leaf count"));
+    }
+    let mut selected = [false; MAX_INDEXED_LOOKUP_BLOCKS];
+    for i in 0..leaves {
+        let logical = root.u32(36 + i * 8)? as usize;
+        if logical == 0 || logical >= blocks || selected[logical] {
+            return Err(FsError::Corrupt("indexed directory leaf reference"));
+        }
+        selected[logical] = true;
+    }
+    if name == b"." {
+        return Ok(dot);
+    }
+    if name == b".." {
+        return Ok(dotdot);
+    }
+    let mut found = None;
+    for (logical, &physical) in map.iter().enumerate().skip(1) {
+        if !selected[logical] {
+            continue;
+        }
+        device.read_block(physical, &mut buffer)?;
+        visit_directory_block(
+            &buffer,
+            superblock.inodes_count,
+            superblock.declares_metadata_csum(),
+            |number, _, entry| {
+                if entry == name && found.replace(number).is_some() {
+                    return Err(FsError::Corrupt("duplicate indexed directory name"));
+                }
+                Ok(())
+            },
+        )?;
+    }
+    found.ok_or(FsError::NotFound)
+}
+
+pub(super) fn lookup_directory_entry<D: BlockRead>(
+    device: &mut D,
+    superblock: &Superblock,
+    inode: &Inode,
+    name: &[u8],
+) -> Result<u32, FsError> {
+    if !inode.is_directory() {
+        return Err(FsError::NotDirectory);
+    }
+    if inode.flags & FLAGS_INDEX != 0 {
+        lookup_indexed_directory(device, superblock, inode, name)
+    } else {
+        read_directory(device, superblock, inode)?
+            .iter()
+            .find(|entry| entry.name() == name)
+            .map(DirEntry::inode)
+            .ok_or(FsError::NotFound)
+    }
+}
+
 /// Read the records of one block of a directory.
 ///
 /// The records have to cover the whole block. The record of the checksums at
@@ -1236,6 +1446,28 @@ fn read_entries_of_block(
     inodes_count: u32,
     checksums: bool,
     entries: &mut Vec<DirEntry>,
+) -> Result<(), FsError> {
+    visit_directory_block(block, inodes_count, checksums, |inode, file_type, name| {
+        let mut owned = Vec::new();
+        owned
+            .try_reserve(name.len())
+            .map_err(|_| FsError::NoMemory)?;
+        owned.extend_from_slice(name);
+        entries.try_reserve(1).map_err(|_| FsError::NoMemory)?;
+        entries.push(DirEntry {
+            inode,
+            file_type,
+            name: owned,
+        });
+        Ok(())
+    })
+}
+
+fn visit_directory_block(
+    block: &[u8; BLOCK_SIZE],
+    inodes_count: u32,
+    checksums: bool,
+    mut visit: impl FnMut(u32, u8, &[u8]) -> Result<(), FsError>,
 ) -> Result<(), FsError> {
     let raw = Reader::new(block);
     if checksums {
@@ -1317,15 +1549,7 @@ fn read_entries_of_block(
             if !(FILE_TYPE_MIN..=FILE_TYPE_MAX).contains(&file_type) {
                 return Err(FsError::Corrupt("the type of a record of a directory"));
             }
-            let mut owned = Vec::new();
-            owned.try_reserve(name_len).map_err(|_| FsError::NoMemory)?;
-            owned.extend_from_slice(name);
-            entries.try_reserve(1).map_err(|_| FsError::NoMemory)?;
-            entries.push(DirEntry {
-                inode: number,
-                file_type,
-                name: owned,
-            });
+            visit(number, file_type, name)?;
         }
         offset = end;
     }
@@ -1506,6 +1730,58 @@ mod tests {
         let superblock = read_superblock(&mut device)?;
         let inode = read_inode(&mut device, &superblock, ROOT_INODE)?;
         read_directory(&mut device, &superblock, &inode)
+    }
+
+    #[test]
+    fn indexed_lookup_reads_depth_one_extents_and_checks_leaf_references() {
+        let mut bytes = image();
+        let mut root = [0; BLOCK_SIZE];
+        write_entry(&mut root, 0, ROOT_INODE, b".", 2, 12);
+        write_entry(&mut root, 12, ROOT_INODE, b"..", 2, BLOCK_SIZE - 12);
+        root[28] = 1;
+        root[29] = 8;
+        root[32..34].copy_from_slice(&(((BLOCK_SIZE - 32) / 8) as u16).to_le_bytes());
+        root[34..36].copy_from_slice(&1u16.to_le_bytes());
+        root[36..40].copy_from_slice(&1u32.to_le_bytes());
+        put(&mut bytes, ROOT_BLOCK, 0, &root);
+        let mut data = [0; BLOCK_SIZE];
+        write_entry(&mut data, 0, 11, b"selected", 1, BLOCK_SIZE);
+        put(&mut bytes, ROOT_BLOCK + 1, 0, &data);
+
+        let mut leaf = [0; BLOCK_SIZE];
+        leaf[..2].copy_from_slice(&EXTENT_MAGIC.to_le_bytes());
+        leaf[2..4].copy_from_slice(&1u16.to_le_bytes());
+        leaf[4..6].copy_from_slice(&1u16.to_le_bytes());
+        leaf[16..18].copy_from_slice(&2u16.to_le_bytes());
+        leaf[20..24].copy_from_slice(&(ROOT_BLOCK as u32).to_le_bytes());
+        put(&mut bytes, ROOT_BLOCK + 2, 0, &leaf);
+        let mut device = MemoryDevice::new(bytes.clone());
+        let sb = read_superblock(&mut device).unwrap();
+        let mut inode = read_inode(&mut device, &sb, ROOT_INODE).unwrap();
+        inode.flags |= FLAGS_INDEX;
+        inode.size = (2 * BLOCK_SIZE) as u64;
+        inode.extents[6..8].copy_from_slice(&1u16.to_le_bytes());
+        inode.extents[16..20].copy_from_slice(&((ROOT_BLOCK + 2) as u32).to_le_bytes());
+        inode.extents[20..24].fill(0);
+        assert_eq!(
+            lookup_directory_entry(&mut device, &sb, &inode, b"selected"),
+            Ok(11)
+        );
+        assert_eq!(
+            lookup_directory_entry(&mut device, &sb, &inode, b".."),
+            Ok(ROOT_INODE)
+        );
+        assert_eq!(
+            lookup_directory_entry(&mut device, &sb, &inode, b"absent"),
+            Err(FsError::NotFound)
+        );
+
+        put(&mut bytes, ROOT_BLOCK, 36, &0u32.to_le_bytes());
+        let mut device = MemoryDevice::new(bytes);
+        assert_eq!(
+            lookup_directory_entry(&mut device, &sb, &inode, b"selected"),
+            Err(FsError::Corrupt("indexed directory leaf reference"))
+        );
     }
 
     #[test]
