@@ -97,6 +97,11 @@ pub trait FileSystem {
     fn truncate(&mut self, _node: &Node, _size: u64) -> Result<(), FsError> {
         Err(FsError::ReadOnly)
     }
+    /// Ensure backing covers the prefix ending at `end`. With `keep_size`,
+    /// bytes past logical EOF remain invisible to file readers and mappings.
+    fn allocate_to(&mut self, _node: &Node, _end: u64, _keep_size: bool) -> Result<(), FsError> {
+        Err(FsError::ReadOnly)
+    }
     fn chown(&mut self, _node: &Node, _uid: u32, _gid: u32) -> Result<(), FsError> {
         Err(FsError::ReadOnly)
     }
@@ -327,6 +332,12 @@ impl FileSystem for MemoryVolume {
         let handle = self.handle(node)?.clone();
         self.fs.truncate(&handle, size).map_err(ram_error)
     }
+    fn allocate_to(&mut self, node: &Node, end: u64, keep_size: bool) -> Result<(), FsError> {
+        let handle = self.handle(node)?.clone();
+        self.fs
+            .allocate_to(&handle, end, keep_size)
+            .map_err(ram_error)
+    }
     fn create(&mut self, path: &[u8], kind: Kind, mode: u32) -> Result<Node, FsError> {
         let (parent, name) = parent_path(path)?;
         let parent = self.lookup(parent)?;
@@ -515,6 +526,13 @@ impl FileSystem for RamMount<'_> {
             self.memory.truncate(node, size)
         } else {
             self.lower.truncate(node, size)
+        }
+    }
+    fn allocate_to(&mut self, node: &Node, end: u64, keep_size: bool) -> Result<(), FsError> {
+        if self.memory.own(node) {
+            self.memory.allocate_to(node, end, keep_size)
+        } else {
+            self.lower.allocate_to(node, end, keep_size)
         }
     }
     fn create(&mut self, path: &[u8], kind: Kind, mode: u32) -> Result<Node, FsError> {

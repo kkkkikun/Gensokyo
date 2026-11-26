@@ -1,3 +1,13 @@
+# 最新检查点（2026-11-25，RAMFS 文件预分配）
+
+在原 WSL 工作树核对 HEAD `572f673fac35421ba259ad7d90bd52814f874935`、空暂存区及 `logs/handoff-2026-11-25-fallocate.json`。先读 AGENTS.md、[有界 RAMFS](design/bounded-ramfs.md)与[本轮证据](stages/2026-11-25-fallocate.md)。此前 FD、向量 v2、路径截断和本轮预分配均是未提交工作树增量。当前无在途任务。
+
+基线 `run.7wH5OI4K` 原 LA 的四个 fallocate ELF 因 47 未接入退出 32。现在 mode 0 和 KEEP_SIZE 真实分配 RAMFS 并计费，保留 EOF 和映射权限语义。双架构 `fd-check` `run.4QLso28f` 和 `shared-probe` `run.DBck95GZ` 通过。原 LA 同批 `run.vfAr0ZVd` 八个 ELF 退出 0，32 TPASS，未支持调用清零。
+
+下一轮按原盘实测缺口选有界小批。稀疏存储、打孔与挂载依赖仍单独验收。沿用学校服务器固定镜像、只读原盘和严格串行的远程任务。Git 操作保留逐次授权。
+
+---
+
 # 最新检查点（2026-11-25，路径截断）
 
 在同一个 WSL 工作树核对 HEAD `572f673fac35421ba259ad7d90bd52814f874935`、空暂存区与 `logs/handoff-2026-11-25-path-truncate.json`。先读 AGENTS.md、[可写文件设计](design/writable-files.md)及[路径截断证据](stages/2026-11-25-path-truncate.md)。上一轮 FD 与定位向量 v2 和本轮路径截断均为未提交增量。当前无在途任务。

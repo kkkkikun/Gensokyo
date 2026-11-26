@@ -1497,6 +1497,33 @@ impl<'a> Files<'a> {
                     .map_err(fs_error)?;
                 Ok(0)
             }
+            crate::syscall::SYS_FALLOCATE => {
+                const KEEP_SIZE: u32 = 1;
+                let description = self.table.description(descriptor).map_err(fd_error)?;
+                let (offset, length) = (a[2] as i64, a[3] as i64);
+                if offset < 0 || length <= 0 {
+                    return Err(-22);
+                }
+                let mode = a[1] as u32;
+                if mode & !KEEP_SIZE != 0 {
+                    return Err(-95);
+                }
+                if description.status_flags & 3 == 0 {
+                    return Err(-9);
+                }
+                let node = match &description.object {
+                    Target::Node { node, .. } if node.is_directory() => return Err(-21),
+                    Target::Node { node, .. } if node.is_regular() => node,
+                    Target::Pipe(_) => return Err(-29),
+                    _ => return Err(-19),
+                };
+                let end = offset.checked_add(length).ok_or(-27)? as u64;
+                fs.as_deref_mut()
+                    .ok_or(-19)?
+                    .allocate_to(node, end, mode == KEEP_SIZE)
+                    .map_err(fs_error)?;
+                Ok(0)
+            }
             48 => {
                 let mode = a[2] as u32;
                 if mode & !7 != 0 {

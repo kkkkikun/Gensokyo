@@ -1,5 +1,7 @@
 # LTP 早期接入与定向修复
 
+2026-11-25 原 LA `fallocate-base`（`run.vfAr0ZVd`）八个固定原 ELF 全退出 0，32 TPASS。保留 128 KiB 单文件上限，挂载和稀疏区间操作独立立项。[阶段](stages/2026-11-25-fallocate.md)
+
 2026-11-25 原 LA `truncate-base` 用未修改的同一批 8 个 ELF 对照路径/FD 截断。基线 8 TPASS、8 TFAIL，最终 16 TPASS，8/8 退出 0。挂载、socket 与非 root 依赖分别留待后续。[阶段](stages/2026-11-25-path-truncate.md)
 
 2026-11-25 原 LA `offset-vector` 小批从 `run.V8xtdBs1` 的 72 TPASS、2 TFAIL 变为 `run.QOW7h2fa` 的 74 TPASS、14 个 ELF 全退出 0。两次用同样的原始样本。需要命名 FIFO、稀疏文件或 `RWF_NOWAIT` 的测试分开验收。[记录](stages/2026-11-25-vector-v2.md)

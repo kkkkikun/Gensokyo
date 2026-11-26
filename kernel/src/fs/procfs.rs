@@ -668,6 +668,12 @@ impl FileSystem for ReadOnlyProc<'_> {
         }
         self.lower.truncate(node, size)
     }
+    fn allocate_to(&mut self, node: &Node, end: u64, keep_size: bool) -> Result<(), FsError> {
+        if matches!(node, Node::Proc(_)) {
+            return Err(FsError::ReadOnly);
+        }
+        self.lower.allocate_to(node, end, keep_size)
+    }
 
     fn create(&mut self, path: &[u8], kind: Kind, mode: u32) -> Result<Node, FsError> {
         let Some(lower_path) = self.is_proc_mutation_path(path)? else {

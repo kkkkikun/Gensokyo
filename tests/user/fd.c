@@ -71,6 +71,51 @@ static void check_path_truncate(void)
     out("FD pathname truncate size, zero fill, shared cursor and errors OK\n");
 }
 
+static void check_fallocate(void)
+{
+    enum { FALLOCATE = 47, KEEP_SIZE = 1 };
+    const char *path = "/tmp/fallocate-probe";
+    long file = call(56, -100, (long)path, 0xc2, 0600);
+    require(file >= 0 && call(64, file, (long)"abc", 3, 0) == 3,
+            "FD FAIL fallocate setup\n");
+    // The shared LP64 stat layout places st_size at byte offset 48.
+    unsigned long stat[16];
+    char bytes[8] = {0};
+    require(call(FALLOCATE, file, KEEP_SIZE, 2, 6) == 0
+            && call(80, file, (long)stat, 0, 0) == 0 && stat[6] == 3
+            && call(62, file, 0, 1, 0) == 3
+            && call(67, file, (long)bytes, sizeof(bytes), 3) == 0,
+            "FD FAIL fallocate KEEP_SIZE EOF and cursor\n");
+    require(call(68, file, (long)"z", 1, 6) == 1
+            && call(FALLOCATE, file, 0, 0, 1) == 0
+            && call(FALLOCATE, file, 0, 7, 1) == 0
+            && call(80, file, (long)stat, 0, 0) == 0 && stat[6] == 8
+            && call(62, file, 0, 1, 0) == 3,
+            "FD FAIL fallocate mode 0 grows without moving cursor or shrinking\n");
+    long ro = openat(-100, path, 0);
+    int ends[2];
+    require(ro >= 0 && call(59, (long)ends, 0, 0, 0) == 0,
+            "FD FAIL fallocate invalid target setup\n");
+    require(call(FALLOCATE, -1, 0, 0, 1) == -9
+            && call(FALLOCATE, ro, 0, 0, 1) == -9
+            && call(FALLOCATE, ends[1], 0, 0, 1) == -29
+            && call(FALLOCATE, file, 0, -1, 1) == -22
+            && call(FALLOCATE, file, 0, 0, 0) == -22
+            && call(FALLOCATE, file, 2, 0, 1) == -95
+            && call(FALLOCATE, file, 0, 0x7fffffffffffffffL, 1) == -27
+            && call(FALLOCATE, file, KEEP_SIZE, 0x7ffffffffffffffeL, 1) == -27,
+            "FD FAIL fallocate errors\n");
+    require(call(67, file, (long)bytes, sizeof(bytes), 0) == 8
+            && bytes[0] == 'a' && bytes[1] == 'b' && bytes[2] == 'c'
+            && bytes[3] == 0 && bytes[4] == 0 && bytes[5] == 0
+            && bytes[6] == 'z' && bytes[7] == 0
+            && call(62, file, 0, 1, 0) == 3, "FD FAIL fallocate bytes and failure rollback\n");
+    require(call(57, ends[0], 0, 0, 0) == 0 && call(57, ends[1], 0, 0, 0) == 0
+            && call(57, ro, 0, 0, 0) == 0 && call(57, file, 0, 0, 0) == 0
+            && call(35, -100, (long)path, 0, 0) == 0, "FD FAIL fallocate cleanup\n");
+    out("FD fallocate KEEP_SIZE, growth, bytes and errno OK\n");
+}
+
 __attribute__((noreturn)) void _start(void) {
     char cwd[64];
     require(call(49,(long)"/",0,0,0)==0,"FD FAIL initial chdir\n");
@@ -148,6 +193,7 @@ __attribute__((noreturn)) void _start(void) {
             && call(57,pipe_read,0,0,0)==0,"FD FAIL replacement cleanup\n");
     out("FD dup3 atomic replacement, pipe EOF and local CLOEXEC OK\n");
     check_path_truncate();
+    check_fallocate();
     out("FD PROBE COMPLETE\n");
     end(0);
 }

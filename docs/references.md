@@ -1,5 +1,7 @@
 # 参考来源
 
+2026-11-25 参照 [Linux v6.12 open.c](https://github.com/torvalds/linux/blob/v6.12/fs/open.c)、[预分配 flags](https://github.com/torvalds/linux/blob/v6.12/include/uapi/linux/falloc.h) 及 [LTP 20240524 fallocate](https://github.com/linux-test-project/ltp/tree/20240524/testcases/kernel/syscalls/fallocate)。独立复用项目 RAMFS 配额与 VFS 持有逻辑，未引入外部实现。实际原盘与 ELF 指纹见[阶段](stages/2026-11-25-fallocate.md)。
+
 2026-11-25 对照 [Linux v6.12 open.c](https://github.com/torvalds/linux/blob/v6.12/fs/open.c)、[asm-generic syscall 表](https://github.com/torvalds/linux/blob/v6.12/include/uapi/asm-generic/unistd.h) 与 LTP 20240524 的 [truncate](https://github.com/linux-test-project/ltp/tree/20240524/testcases/kernel/syscalls/truncate) / [ftruncate](https://github.com/linux-test-project/ltp/tree/20240524/testcases/kernel/syscalls/ftruncate)，核对长度优先、文件类型与样本依赖。按项目既有路径/VFS 接口独立实现。[实跑资产与结果](stages/2026-11-25-path-truncate.md)
 
 2026-11-25 参照 [Linux v6.12 read_write.c](https://github.com/torvalds/linux/blob/v6.12/fs/read_write.c)、[asm-generic syscall 表](https://github.com/torvalds/linux/blob/v6.12/include/uapi/asm-generic/unistd.h)、[glibc 2.39 preadv2](https://sourceware.org/git/?p=glibc.git;a=blob;f=sysdeps/unix/sysv/linux/preadv2.c;hb=glibc-2.39)、[pwritev2](https://sourceware.org/git/?p=glibc.git;a=blob;f=sysdeps/unix/sysv/linux/pwritev2.c;hb=glibc-2.39) 与 [LTP 20240524 测例](https://github.com/linux-test-project/ltp/tree/20240524/testcases/kernel/syscalls) 核对位置、flags、包装器回退和选例。只读比对来源，使用项目原有内核与探针实现。实际运行使用发布盘原 ELF，完整身份见[阶段](stages/2026-11-25-vector-v2.md)。

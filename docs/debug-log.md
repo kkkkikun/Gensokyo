@@ -1,5 +1,7 @@
 # 验证与调试记录
 
+2026-11-25，原 LA `fallocate-base` 基线 `run.7wH5OI4K` 的四个 fallocate ELF 因 47 未支持退出 32，8 TCONF。添加真实计费分配与 EOF 约束后，同一批 `run.vfAr0ZVd` 八个 ELF 全退出 0，32 TPASS。[证据](stages/2026-11-25-fallocate.md)
+
 2026-11-25，原 LA `truncate-base` 基线 `run.SnnOSV0p` 四个按路径样本因 45 号调用缺失失败，四个 `ftruncate` 对照已通过。共享 VFS 路径接通后，`run.y4OZa5UH` 同一批 8 项全部退出 0、16 TPASS，原缺失调用归零。[阶段](stages/2026-11-25-path-truncate.md)
 
 2026-11-25 原定位向量小批（`run.V8xtdBs1`）暴露 musl 的两个非法 flags 检查收到 `ENOSYS`，glibc 虽通过仍记录了 27 次 286/287。复用已有显式及共享游标向量路径后，`run.QOW7h2fa` 14/14 退出 0，未支持调用清零。对照保留同一原始样本和基线日志。[阶段](stages/2026-11-25-vector-v2.md)

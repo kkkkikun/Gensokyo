@@ -378,6 +378,13 @@ impl FileSystem for RootOverlay<'_> {
             Err(FsError::ReadOnly)
         }
     }
+    fn allocate_to(&mut self, node: &Node, end: u64, keep_size: bool) -> Result<(), FsError> {
+        if self.own(node) {
+            self.state.memory.allocate_to(node, end, keep_size)
+        } else {
+            Err(FsError::ReadOnly)
+        }
+    }
     fn create(&mut self, path: &[u8], kind: Kind, mode: u32) -> Result<Node, FsError> {
         let (base, name) = parent(path)?;
         let directory = self.lookup(base)?;

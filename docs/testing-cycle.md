@@ -1,5 +1,7 @@
 # 分层构建、测试与修复循环
 
+2026-11-25，`fd-check` 双架构探针检查两种 `fallocate` 模式。原 LA `ltp-la-fallocate-base run.RDUEbjw6` 固定四个程序和两套 libc，每项 15 s。变更涉及规范页时同步运行 `shared-probe`。[证据](stages/2026-11-25-fallocate.md)
+
 2026-11-25，`fd-check` 双架构探针补入路径截断边界，`ltp-la-truncate-base run.RDUEbjw6` 运行原盘两套 libc 的路径与 FD 截断，共八个 ELF，每项 15 s。[阶段](stages/2026-11-25-path-truncate.md)
 
 2026-11-25 `positioned-vector-check` 增加 LA64 原生偏移 v1/v2 探针。原 LA `ltp-la-offset-vector run.RDUEbjw6` 固定七个程序与两套 libc，每项 15 s，含 seek、旧版和 v2 对照。[验证记录](stages/2026-11-25-vector-v2.md)

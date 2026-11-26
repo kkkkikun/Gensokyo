@@ -11,7 +11,8 @@
     "futex-core": 15,
     "fd-dup": 15,
     "offset-vector": 15,
-    "truncate-base": 15
+    "truncate-base": 15,
+    "fallocate-base": 15
   },
   "profiles": {
     "core": [
@@ -119,6 +120,12 @@
       "truncate02_64",
       "ftruncate01",
       "ftruncate01_64"
+    ],
+    "fallocate-base": [
+      "fallocate01",
+      "fallocate02",
+      "truncate02",
+      "ftruncate01"
     ]
   }
 }

@@ -1,5 +1,7 @@
 # AI 使用记录
 
+2026-11-25，Codex 核对预分配 ABI 与原样本依赖、实现和复审 VFS/RAMFS 预分配及映射生命周期、添加定向反例并完成服务器验证与记录。[阶段](stages/2026-11-25-fallocate.md)
+
 2026-11-25，Codex 选取原 LA 样本、核对 Linux 路径与长度约定、实现 pathname 截断、编写双架构探针并对照原盘结果。[阶段](stages/2026-11-25-path-truncate.md)
 
 2026-11-25 Codex 选取原 LA 小批、核对 ABI 与原始日志、实现 v2 入口、编写 RV64/LA64 正反例并运行验收和维护文档。[阶段](stages/2026-11-25-vector-v2.md)
