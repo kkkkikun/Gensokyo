@@ -407,6 +407,9 @@ impl RamFs {
     pub fn root(&self) -> Handle {
         self.root.clone()
     }
+    pub(super) fn limits(&self) -> Limits {
+        self.quota.limits
+    }
     pub fn usage(&self) -> Usage {
         Usage {
             nodes: self.quota.nodes.get(),

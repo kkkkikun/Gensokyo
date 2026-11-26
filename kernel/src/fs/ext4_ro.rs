@@ -356,6 +356,8 @@ pub struct Superblock {
     magic: u16,
     inodes_count: u32,
     blocks_count: u64,
+    free_blocks_count: u64,
+    free_inodes_count: u32,
     first_data_block: u32,
     log_block_size: u32,
     blocks_per_group: u32,
@@ -384,6 +386,15 @@ impl Superblock {
     /// The number of the blocks of the file system.
     pub fn blocks_count(&self) -> u64 {
         self.blocks_count
+    }
+
+    /// On-disk availability counters are checked when exposed by statfs.
+    pub(super) fn free_counts(&self) -> Result<(u64, u32), FsError> {
+        if self.free_blocks_count > self.blocks_count || self.free_inodes_count > self.inodes_count
+        {
+            return Err(FsError::Corrupt("ext4 free allocation counters"));
+        }
+        Ok((self.free_blocks_count, self.free_inodes_count))
     }
 
     /// The first block of the file system.
@@ -721,11 +732,20 @@ pub fn read_superblock<D: BlockRead>(device: &mut D) -> Result<Superblock, FsErr
         return Err(FsError::OutOfBounds("the table of the groups"));
     }
 
+    let free_hi = if feature_incompat & INCOMPAT_64BIT != 0 {
+        raw.u32(0x158)?
+    } else {
+        0
+    };
+    let free_blocks_count = (u64::from(free_hi) << 32) | u64::from(raw.u32(0x0c)?);
+    let free_inodes_count = raw.u32(0x10)?;
     Ok(Superblock {
         creator_os: raw.u32(0x48)?,
         magic,
         inodes_count,
         blocks_count,
+        free_blocks_count,
+        free_inodes_count,
         first_data_block,
         log_block_size,
         blocks_per_group,
@@ -1496,6 +1516,24 @@ mod tests {
         assert_eq!(entries[2].inode(), 11);
         assert_eq!(entries[2].file_type(), 1);
         assert_eq!(entries[0].inode(), ROOT_INODE);
+    }
+
+    #[test]
+    fn statfs_reports_disk_free_counters_and_refuses_out_of_range_values() {
+        let mut bytes = image();
+        put(&mut bytes, SB_BLOCK, 1024 + 0x0c, &3u32.to_le_bytes());
+        put(&mut bytes, SB_BLOCK, 1024 + 0x10, &9u32.to_le_bytes());
+        let mut device = MemoryDevice::new(bytes);
+        let sb = read_superblock(&mut device).unwrap();
+        assert_eq!(sb.free_counts(), Ok((3, 9)));
+        let invalid = Superblock {
+            free_inodes_count: 17,
+            ..sb
+        };
+        assert_eq!(
+            invalid.free_counts(),
+            Err(FsError::Corrupt("ext4 free allocation counters"))
+        );
     }
 
     #[test]

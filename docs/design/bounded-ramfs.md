@@ -1,5 +1,7 @@
 # 有界 RAMFS 与统一 VFS 节点
 
+2026-11-25，`statfs` 和 `fstatfs` 通过节点所有者报告 RAMFS 配额和只读 ext4 几何。RAM 统计按已计费容量，包含 unlink 后存活节点与 KEEP_SIZE 预留。总可用空间独立于单文件上限。[设计边界与证据](../stages/2026-11-25-statfs.md)
+
 2026-11-25，RAM 文件预分配把已计费容量和逻辑 EOF 分开。mode 0 可延长文件，KEEP_SIZE 只增加已拥有的容量。失败保留旧数据与配额，映射转换保持显式预留但不向用户暴露 EOF 后的整页。[阶段与限制](../stages/2026-11-25-fallocate.md)
 
 2026-11-22。问题是原 FD 接口把句柄固定为 ext4 inode，且 ArceOS 原 RAMFS 的扩容、Arc/BTreeMap 分配不返回 OOM。直接开放给用户 syscall 会把可控长度变成内核 abort 风险。本阶段建立可写后端和挂载边界，默认比赛入口仍只读；尚未增加 mkdir/open-create/write/unlink syscall，也没有新增 basic/LTP 通过数。

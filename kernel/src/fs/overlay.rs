@@ -135,6 +135,16 @@ fn parent(path: &[u8]) -> Result<(&[u8], &[u8]), FsError> {
 }
 
 impl FileSystem for RootOverlay<'_> {
+    fn statfs(&self, node: &Node) -> Result<super::metadata::StatFs, FsError> {
+        if self.own(node) {
+            self.state.memory.statfs(node)
+        } else if matches!(node, Node::Fat(_)) {
+            Err(FsError::Unsupported("FAT filesystem statistics"))
+        } else {
+            self.lower.statfs(node)
+        }
+    }
+
     fn mount_vfat(&mut self, source: &[u8], target: &[u8]) -> Result<(), FsError> {
         if self.state.fat.is_some() {
             return Err(FsError::Busy);

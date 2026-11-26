@@ -1,5 +1,7 @@
 # 验证与调试记录
 
+2026-11-25，原 LA 基线 `run.i2ZOjXjp` 的四个 `fstatfs02` ELF 因 44 缺失失败，两个 `fsync02` 停在 fstatvfs。原生容量查询接入后，`run.L3CUSLIM` 的四个 fstatfs 样本均退出 0。`musl/fsync02` 已执行同步并退出 0。`glibc/fsync02` 已执行同步并退出 0。[阶段](stages/2026-11-25-statfs.md)
+
 2026-11-25 原 LA `file-sync` 基线 `run.VxdPZO3u` 中，`fdatasync01` 受 83 阻塞，`fsync02` 受 `fstatvfs` 的 44 阻塞。回收原服务器证据后接通 RAMFS VFS 回调。`run.XxrU5cZa` 两个 fdatasync 样本恢复，两项 fsync02 仍在准备阶段。[阶段](stages/2026-11-25-file-sync.md)
 
 2026-11-25，原 LA `fallocate-base` 基线 `run.7wH5OI4K` 的四个 fallocate ELF 因 47 未支持退出 32，8 TCONF。添加真实计费分配与 EOF 约束后，同一批 `run.vfAr0ZVd` 八个 ELF 全退出 0，32 TPASS。[证据](stages/2026-11-25-fallocate.md)

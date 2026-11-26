@@ -77,6 +77,9 @@ pub trait FileSystem {
     fn lookup(&mut self, path: &[u8]) -> Result<Node, FsError>;
     fn read_at(&mut self, node: &Node, offset: u64, out: &mut [u8]) -> Result<usize, FsError>;
     fn metadata(&mut self, node: &Node) -> Result<(u64, Metadata), FsError>;
+    fn statfs(&self, _node: &Node) -> Result<super::metadata::StatFs, FsError> {
+        Err(FsError::Unsupported("filesystem statistics"))
+    }
     /// Path is the caller's validated logical name, for namespace overlays.
     fn read_dir(&mut self, node: &Node, path: &[u8]) -> Result<Vec<Entry>, FsError>;
     fn partition_disk(&mut self) -> Option<&mut dyn super::partition::PartitionDisk> {
@@ -151,6 +154,9 @@ impl<D: BlockRead> FileSystem for ReadOnlyVolume<D> {
     fn lookup(&mut self, path: &[u8]) -> Result<Node, FsError> {
         ReadOnlyVolume::lookup(self, path).map(Node::Disk)
     }
+    fn statfs(&self, node: &Node) -> Result<super::metadata::StatFs, FsError> {
+        ReadOnlyVolume::statfs(self, disk(node)?)
+    }
     fn read_at(&mut self, node: &Node, offset: u64, out: &mut [u8]) -> Result<usize, FsError> {
         ReadOnlyVolume::read_at(self, disk(node)?, offset, out)
     }
@@ -170,6 +176,9 @@ impl<D: BlockRead> FileSystem for ReadOnlyNamespace<'_, '_, D> {
 
     fn lookup(&mut self, path: &[u8]) -> Result<Node, FsError> {
         ReadOnlyNamespace::lookup(self, path).map(Node::Disk)
+    }
+    fn statfs(&self, node: &Node) -> Result<super::metadata::StatFs, FsError> {
+        ReadOnlyNamespace::statfs(self, disk(node)?)
     }
     fn read_at(&mut self, node: &Node, offset: u64, out: &mut [u8]) -> Result<usize, FsError> {
         ReadOnlyNamespace::read_at(self, disk(node)?, offset, out)
@@ -274,6 +283,26 @@ impl MemoryVolume {
     }
 }
 impl FileSystem for MemoryVolume {
+    fn statfs(&self, node: &Node) -> Result<super::metadata::StatFs, FsError> {
+        self.handle(node)?;
+        const BLOCK: usize = 4096;
+        const RAMFS_MAGIC: u64 = 0x8584_58f6;
+        let limits = self.fs.limits();
+        let usage = self.fs.usage();
+        let free = (limits.data_capacity - usage.data_capacity) / BLOCK;
+        Ok(super::metadata::StatFs {
+            magic: RAMFS_MAGIC,
+            block_size: BLOCK as u64,
+            blocks: (limits.data_capacity / BLOCK) as u64,
+            free_blocks: free as u64,
+            available_blocks: free as u64,
+            inodes: limits.nodes as u64,
+            free_inodes: (limits.nodes - usage.nodes) as u64,
+            id: self.device,
+            name_max: 255,
+            read_only: false,
+        })
+    }
     fn chmod(&mut self, node: &Node, mode: u32) -> Result<(), FsError> {
         let handle = self.handle(node)?.clone();
         self.fs.chmod(&handle, mode).map_err(ram_error)
@@ -417,6 +446,14 @@ impl<'a> RamMount<'a> {
     }
 }
 impl FileSystem for RamMount<'_> {
+    fn statfs(&self, node: &Node) -> Result<super::metadata::StatFs, FsError> {
+        if self.memory.own(node) {
+            self.memory.statfs(node)
+        } else {
+            self.lower.statfs(node)
+        }
+    }
+
     fn chmod(&mut self, node: &Node, mode: u32) -> Result<(), FsError> {
         if self.memory.own(node) {
             self.memory.chmod(node, mode)

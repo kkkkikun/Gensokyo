@@ -146,6 +146,10 @@ impl<'a, 'config, D: BlockRead> ReadOnlyNamespace<'a, 'config, D> {
         Ok(current)
     }
 
+    pub(super) fn statfs(&self, node: &Node) -> Result<super::metadata::StatFs, FsError> {
+        self.volume.statfs(node)
+    }
+
     pub fn metadata(&mut self, node: &Node) -> Result<(u64, super::metadata::Metadata), FsError> {
         let device = super::metadata::anonymous_device(self.volume.identity() as u64)
             .ok_or(FsError::Overflow)?;

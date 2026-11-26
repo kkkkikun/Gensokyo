@@ -16,6 +16,7 @@ for label in (
     'pathname truncate size, zero fill, shared cursor and errors',
     'fallocate KEEP_SIZE, growth, bytes and errno',
     'RAM inode sync, unlinked ownership and unsupported targets',
+    'statfs live quota, read-only disk geometry and LP64 ABI',
 ):
     assert text.count('FD ' + label + ' OK\n') == 1, label
 assert text.count('FD PROBE COMPLETE\n') == 1

@@ -6,9 +6,51 @@
 //! is separate from the synthetic device number assigned to its mount.
 
 pub const STAT_SIZE: usize = 128;
+pub const STATFS_SIZE: usize = 120;
 pub const STATX_SIZE: usize = 256;
 pub const STATX_BASIC_STATS: u32 = 0x7ff;
 pub const DIRENT_NAME: usize = 19;
+
+/// Capacity and availability of the volume owning an existing node.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StatFs {
+    pub magic: u64,
+    pub block_size: u64,
+    pub blocks: u64,
+    pub free_blocks: u64,
+    pub available_blocks: u64,
+    pub inodes: u64,
+    pub free_inodes: u64,
+    pub id: u64,
+    pub name_max: u64,
+    pub read_only: bool,
+}
+
+/// asm-generic LP64 struct statfs. The fsid combines two adjacent 32-bit
+/// words in little-endian order. The four spare words remain zero.
+pub fn statfs_bytes(stats: StatFs) -> [u8; STATFS_SIZE] {
+    const ST_RDONLY: u64 = 1;
+    const ST_VALID: u64 = 0x20;
+    let flags = ST_VALID | if stats.read_only { ST_RDONLY } else { 0 };
+    let words = [
+        stats.magic,
+        stats.block_size,
+        stats.blocks,
+        stats.free_blocks,
+        stats.available_blocks,
+        stats.inodes,
+        stats.free_inodes,
+        stats.id,
+        stats.name_max,
+        stats.block_size,
+        flags,
+    ];
+    let mut out = [0; STATFS_SIZE];
+    for (dst, word) in out.chunks_exact_mut(8).zip(words) {
+        dst.copy_from_slice(&word.to_le_bytes());
+    }
+    out
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Timestamp {

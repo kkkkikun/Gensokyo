@@ -188,6 +188,29 @@ impl<D: BlockRead> ReadOnlyVolume<D> {
         self.check_owner(node)?;
         read_inode(&mut self.device, &self.superblock, node.number())?.metadata()
     }
+    pub(super) fn statfs(&self, node: &Node) -> Result<super::metadata::StatFs, FsError> {
+        self.check_owner(node)?;
+        let sb = &self.superblock;
+        let (free_blocks, free_inodes) = sb.free_counts()?;
+        let id =
+            super::metadata::anonymous_device(self.identity as u64).ok_or(FsError::Overflow)?;
+        Ok(super::metadata::StatFs {
+            magic: u64::from(sb.magic()),
+            block_size: sb.block_size(),
+            // The reader exposes raw superblock geometry, including metadata.
+            blocks: sb.blocks_count(),
+            free_blocks,
+            // This volume cannot allocate blocks even when the image has
+            // free sectors. Preserve its free count and advertise read-only.
+            available_blocks: 0,
+            inodes: u64::from(sb.inodes_count()),
+            free_inodes: u64::from(free_inodes),
+            id,
+            name_max: 255,
+            read_only: true,
+        })
+    }
+
     /// Open the volume of a device.
     ///
     /// The superblock of the device is read and checked here. A device whose

@@ -466,6 +466,14 @@ impl<'a> ReadOnlyProc<'a> {
 }
 
 impl FileSystem for ReadOnlyProc<'_> {
+    fn statfs(&self, node: &Node) -> Result<super::metadata::StatFs, FsError> {
+        if matches!(node, Node::Proc(_)) {
+            Err(FsError::Unsupported("proc filesystem statistics"))
+        } else {
+            self.lower.statfs(node)
+        }
+    }
+
     fn mount_vfat(&mut self, source: &[u8], target: &[u8]) -> Result<(), FsError> {
         let (node, target) = self.resolve_target(target)?;
         if matches!(node, Node::Proc(_)) {

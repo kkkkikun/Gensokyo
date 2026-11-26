@@ -1,3 +1,13 @@
+# 最新检查点（2026-11-25，文件系统容量）
+
+在原 WSL 工作树核对 HEAD `572f673fac35421ba259ad7d90bd52814f874935`、空暂存区及 `logs/handoff-2026-11-25-statfs.json`。先读 AGENTS.md、[RAMFS 设计](design/bounded-ramfs.md)和[本轮证据](stages/2026-11-25-statfs.md)。此前各轮和本轮均保留为未提交增量。当前无在途任务。
+
+基线 `run.i2ZOjXjp` 的四个 fstatfs 样本失败于缺失的 44 号调用。`statfs/fstatfs` 已返回 RAM 真正配额与 ext4 只读几何。双架构 `fd-check` `run.I0F785Uc` 通过。原 LA `run.L3CUSLIM` 有 8/8 退出 0，12 TPASS。`musl/fsync02` 已执行同步并退出 0。`glibc/fsync02` 已执行同步并退出 0。
+
+保留真实的 RAMFS 单文件约束、只读原盘和服务器任务串行。后续测试继续从这份逐项结果选择独立的小批。Git 操作按范围授权。
+
+---
+
 # 最新检查点（2026-11-25，RAM 文件同步）
 
 在原 WSL 工作树核对 HEAD `572f673fac35421ba259ad7d90bd52814f874935`、空暂存区与 `logs/handoff-2026-11-25-file-sync.json`。先读 AGENTS.md、[可写文件设计](design/writable-files.md)与[本轮证据](stages/2026-11-25-file-sync.md)。FD、向量 v2、截断、预分配及本轮同步均保留为工作树增量。当前无在途任务。

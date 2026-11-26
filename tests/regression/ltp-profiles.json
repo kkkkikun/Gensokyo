@@ -13,7 +13,8 @@
     "offset-vector": 15,
     "truncate-base": 15,
     "fallocate-base": 15,
-    "file-sync": 15
+    "file-sync": 15,
+    "fs-stat": 15
   },
   "profiles": {
     "core": [
@@ -133,6 +134,12 @@
       "fsync02",
       "fallocate01",
       "truncate02"
+    ],
+    "fs-stat": [
+      "fstatfs02",
+      "fstatfs02_64",
+      "fsync02",
+      "fdatasync01"
     ]
   }
 }

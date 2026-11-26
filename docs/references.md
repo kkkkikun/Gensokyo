@@ -1,5 +1,7 @@
 # 参考来源
 
+2026-11-25 参照 [Linux v6.12 statfs UAPI](https://github.com/torvalds/linux/blob/v6.12/include/uapi/asm-generic/statfs.h)、[fs/statfs.c](https://github.com/torvalds/linux/blob/v6.12/fs/statfs.c)、[ext4 盘上布局](https://www.kernel.org/doc/html/v6.12/filesystems/ext4/globals.html) 与 [LTP fstatfs](https://github.com/linux-test-project/ltp/tree/20240524/testcases/kernel/syscalls/fstatfs)。按项目实际 VFS 和 RAMFS 配额独立实现。[原盘资产和观察](stages/2026-11-25-statfs.md)
+
 2026-11-25 参照 [Linux v6.12 sync.c](https://github.com/torvalds/linux/blob/v6.12/fs/sync.c)、[shmem.c](https://github.com/torvalds/linux/blob/v6.12/mm/shmem.c)、[libfs.c](https://github.com/torvalds/linux/blob/v6.12/fs/libfs.c) 和 [LTP 20240524 fsync](https://github.com/linux-test-project/ltp/tree/20240524/testcases/kernel/syscalls/fsync) / [fdatasync](https://github.com/linux-test-project/ltp/tree/20240524/testcases/kernel/syscalls/fdatasync)。用于核对适用对象和前置依赖。内核代码按本项目既有 inode 及 VFS 机制独立实现。[原盘证据](stages/2026-11-25-file-sync.md)
 
 2026-11-25 参照 [Linux v6.12 open.c](https://github.com/torvalds/linux/blob/v6.12/fs/open.c)、[预分配 flags](https://github.com/torvalds/linux/blob/v6.12/include/uapi/linux/falloc.h) 及 [LTP 20240524 fallocate](https://github.com/linux-test-project/ltp/tree/20240524/testcases/kernel/syscalls/fallocate)。独立复用项目 RAMFS 配额与 VFS 持有逻辑，未引入外部实现。实际原盘与 ELF 指纹见[阶段](stages/2026-11-25-fallocate.md)。

@@ -162,6 +162,73 @@ static void check_file_sync(void)
     out("FD RAM inode sync, unlinked ownership and unsupported targets OK\n");
 }
 
+struct statfs_info {
+    unsigned long type, bsize, blocks, bfree, bavail, files, ffree;
+    unsigned int fsid[2];
+    unsigned long namelen, frsize, flags, spare[4];
+};
+
+_Static_assert(sizeof(struct statfs_info) == 120, "LP64 statfs size");
+
+static void check_statfs(void)
+{
+    enum { STATFS = 43, FSTATFS = 44, FALLOCATE = 47, KEEP_SIZE = 1 };
+    struct {
+        struct statfs_info info;
+        volatile unsigned long guard;
+    } disk;
+    disk.guard = 0xa55a555aUL;
+    long sample = openat(-100, "/sample.bin", 0);
+    require(sample >= 0 && call(FSTATFS, sample, (long)&disk.info, 0, 0) == 0
+            && disk.info.type == 0xef53 && disk.info.bsize == 4096
+            && disk.info.frsize == disk.info.bsize && disk.info.namelen == 255
+            && disk.info.blocks == 4096 && disk.info.bfree > 0
+            && disk.info.bfree <= disk.info.blocks && disk.info.bavail == 0
+            && disk.info.files > disk.info.ffree && disk.info.ffree > 0
+            && disk.info.flags == 0x21 && disk.guard == 0xa55a555aUL,
+            "FD FAIL statfs disk geometry and ABI\n");
+    for (int i = 0; i < 4; ++i) {
+        require(disk.info.spare[i] == 0, "FD FAIL statfs reserved words\n");
+    }
+
+    const char *directory = "/tmp/statfs-probe";
+    const char *path = "/tmp/statfs-probe/file";
+    struct statfs_info before, during, after;
+    require(call(34, -100, (long)directory, 0700, 0) == 0
+            && call(STATFS, (long)directory, (long)&before, 0, 0) == 0
+            && before.type == 0x858458f6UL && before.bsize == 4096
+            && before.frsize == before.bsize && before.flags == 0x20
+            && before.namelen == 255 && before.bavail == before.bfree
+            && before.bfree >= 2 && before.ffree > 0
+            && before.bfree <= before.blocks && before.ffree <= before.files
+            && before.fsid[0] != disk.info.fsid[0],
+            "FD FAIL statfs RAM volume\n");
+    long fd = call(56, -100, (long)path, 0xc2, 0600);
+    require(fd >= 0 && call(62, fd, 5, 0, 0) == 5
+            && call(FALLOCATE, fd, KEEP_SIZE, 0, 8192) == 0
+            && call(FSTATFS, fd, (long)&during, 0, 0) == 0
+            && during.bfree + 2 == before.bfree && during.bavail + 2 == before.bavail
+            && during.ffree + 1 == before.ffree && during.fsid[0] == before.fsid[0]
+            && call(62, fd, 0, 1, 0) == 5, "FD FAIL statfs charged quota\n");
+    require(call(35, -100, (long)path, 0, 0) == 0
+            && call(FSTATFS, fd, (long)&after, 0, 0) == 0
+            && after.bfree == during.bfree && after.ffree == during.ffree,
+            "FD FAIL statfs unlinked live charge\n");
+    require(call(FSTATFS, -1, 1, 0, 0) == -9
+            && call(FSTATFS, fd, 1, 0, 0) == -14
+            && call(STATFS, 1, (long)&after, 0, 0) == -14
+            && call(STATFS, (long)path, (long)&after, 0, 0) == -2
+            && call(FSTATFS, 1, (long)&after, 0, 0) == -95,
+            "FD FAIL statfs error ordering\n");
+    require(call(57, fd, 0, 0, 0) == 0
+            && call(STATFS, (long)directory, (long)&after, 0, 0) == 0
+            && before.bfree == after.bfree && before.ffree == after.ffree
+            && call(57, sample, 0, 0, 0) == 0
+            && call(35, -100, (long)directory, 0x200, 0) == 0,
+            "FD FAIL statfs quota return and cleanup\n");
+    out("FD statfs live quota, read-only disk geometry and LP64 ABI OK\n");
+}
+
 __attribute__((noreturn)) void _start(void) {
     char cwd[64];
     require(call(49,(long)"/",0,0,0)==0,"FD FAIL initial chdir\n");
@@ -241,6 +308,7 @@ __attribute__((noreturn)) void _start(void) {
     check_path_truncate();
     check_fallocate();
     check_file_sync();
+    check_statfs();
     out("FD PROBE COMPLETE\n");
     end(0);
 }

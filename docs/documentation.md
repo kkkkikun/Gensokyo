@@ -1,5 +1,7 @@
 # 文档资产维护指南
 
+2026-11-25 [文件系统容量阶段](stages/2026-11-25-statfs.md)记录后端容量来源、ABI 测试与 `fsync02` 越过 fstatvfs 后的结果。
+
 2026-11-25 [RAM 文件同步阶段](stages/2026-11-25-file-sync.md)记录 RAM 数据可见性、VFS 支持边界和原始 ELF 的返回值与失败位置。
 
 2026-11-25 [RAMFS 文件预分配证据](stages/2026-11-25-fallocate.md)记录 KEEP_SIZE 容量与逻辑 EOF 区分、映射转换及原始样本的基线和复测。相关接口见[有界 RAMFS](design/bounded-ramfs.md)。

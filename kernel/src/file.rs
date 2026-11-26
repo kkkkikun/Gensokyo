@@ -1459,6 +1459,22 @@ impl<'a> Files<'a> {
                 }
                 Ok(0)
             }
+            crate::syscall::SYS_STATFS | crate::syscall::SYS_FSTATFS => {
+                let stats = if request.number == crate::syscall::SYS_STATFS {
+                    let path = self.path(fs, space, a[0], AT_FDCWD)?;
+                    let filesystem = fs.as_deref_mut().ok_or(-19)?;
+                    let node = filesystem.lookup(&path).map_err(fs_error)?;
+                    filesystem.statfs(&node)
+                } else {
+                    let description = self.table.description(descriptor).map_err(fd_error)?;
+                    let Target::Node { node, .. } = &description.object else {
+                        return Err(-95);
+                    };
+                    fs.as_deref_mut().ok_or(-19)?.statfs(node)
+                }
+                .map_err(fs_error)?;
+                Self::write_stat_bytes(space, a[1], &metadata::statfs_bytes(stats))
+            }
             crate::syscall::SYS_TRUNCATE => {
                 let size = a[1] as i64;
                 if size < 0 {

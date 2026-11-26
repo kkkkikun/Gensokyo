@@ -62,6 +62,8 @@ pub fn report_audit() {
     }
 }
 
+pub const SYS_STATFS: usize = 43;
+pub const SYS_FSTATFS: usize = 44;
 pub const SYS_TRUNCATE: usize = 45;
 pub const SYS_FALLOCATE: usize = 47;
 /// `write(2)`.
@@ -258,15 +260,14 @@ pub fn dispatch(request: &SyscallRequest, user: &mut UserAddressSpace<'_, '_>) -
             number: request.number,
             args: request.args,
         }),
-        17 | 23 | 24 | 25 | 29 | 34 | 35 | 39 | 40 | SYS_TRUNCATE | 46 | SYS_FALLOCATE | 48
-        | 49 | 52 | 53 | 54 | 55 | 56 | 57 | 59 | 61 | 62 | 63 | 67 | 68 | SYS_PREADV
-        | SYS_PWRITEV | 79 | 80 | SYS_FSYNC | SYS_FDATASYNC | 166 | SYS_STATX | SYS_WRITE
-        | SYS_READV | SYS_WRITEV | SYS_PSELECT6 | SYS_PPOLL | SYS_PREADV2 | SYS_PWRITEV2 => {
-            SyscallOutcome::File(FileRequest {
-                number: request.number,
-                args: request.args,
-            })
-        }
+        17 | 23 | 24 | 25 | 29 | 34 | 35 | 39 | 40 | SYS_STATFS | SYS_FSTATFS | SYS_TRUNCATE
+        | 46 | SYS_FALLOCATE | 48 | 49 | 52 | 53 | 54 | 55 | 56 | 57 | 59 | 61 | 62 | 63 | 67
+        | 68 | SYS_PREADV | SYS_PWRITEV | 79 | 80 | SYS_FSYNC | SYS_FDATASYNC | 166 | SYS_STATX
+        | SYS_WRITE | SYS_READV | SYS_WRITEV | SYS_PSELECT6 | SYS_PPOLL | SYS_PREADV2
+        | SYS_PWRITEV2 => SyscallOutcome::File(FileRequest {
+            number: request.number,
+            args: request.args,
+        }),
         174 | 175 => SyscallOutcome::Return(
             gensokyo::task::current::identity()
                 .map_or(ERRNO_ESRCH, |_| i64::from(gensokyo::task::ROOT_UID)),
