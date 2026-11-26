@@ -1,5 +1,9 @@
 # 验证与调试记录
 
+2026-11-26 `c7b28fc` 官网评测复盘与 Phase 0 对齐（未提交）：
+1. 核对 `logs/officer/Riscv输出 (2).txt`（SHA `324faea9...`）与 `logs/officer/LoongArch输出 (2).txt`（SHA `948e4321...`）及平台总分 `448.410007155637`：四组 `(riscv64/loongarch64 × musl/glibc)` `basic = 92` 精确对应 `30/32` 全过、`92/97` 断言（唯 `mount`/`umount` 因单盘无 `/dev/vda2` 报 `-2`）；LTP `32/32` 全 `exited=0`、0 `TFAIL`/`TBROK`/`TCONF`，其中 6 个带 `Summary: passed` 块的新 API 测例之和精确等于平台 `113`，2 个无 `Summary:` 旧 API 测例（`exit01`/`fdatasync01`）仅计入日志 `TPASS` 合计（`115`）而不计入平台分。LA64 全 82 次运行 `unsupported=0`，RV64 12 次新 API LTP 观测 `unsupported=[2, 103, 103]`（`setitimer` 此前只开在 LA64）。
+2. 完成 RV64 `getitimer`/`setitimer` (`102`/`103`) 与 LA64 对齐后，中间失败快照 `run.0YjDqlWT`（`watchdog-check`）在 RV64 `disk-suite.sh` 与 6 项原 checker 全过前提下暴露 `scripts/check-disk-suite.py:48` 失败（`watchdog syscall boundary: ` 计数 0）；确认根因为基线 `c7b28fc` 已将 `SYS_NANOSLEEP` (`101`) 接入 `Family` `ClockSleeping`，使 `long-sleep` 于 `process.rs:1223` 协作成睡循环头超时而非经 `trap.rs` 打印该日志。更新 `check-disk-suite.py` 后，同一冻结快照（`eabce882...`）串行通过 `run.Vlzlv44J`（`watchdog-check`）、`run.b6bnupdM`（`proc-stat-check`）与 `run.LfG4FYZR`（`la-itimer-check`，覆盖双架构 `itimer` 5 场景、`la-fp-probe` 及 `contest,syscall-audit-detail`），默认内核 SHA256 跨三轮逐字节一致（`kernel-rv` `1221a3b1...`、`kernel-la` `e5a8562f...`）。详情见[官网评测与 Phase 0 记录](stages/2026-11-26-official-eval.md)。
+
 2026-11-26，原盘 LTP 目录使用 HTree，LA musl 目录额外需要 depth-1 extent，原子集探针绕开了两处。默认入口采用有界索引查找和同盘加载器绑定后，用原盘对照串口和输入指纹。冻结与集成证据为 `run.nk0mnCUl` 和 `run.OUXVQt2c`。[记录](stages/2026-11-26-dual-candidate.md)
 
 2026-11-26，原 LA 基线 `run.gpANZBXy` 的两个 `clone302` 记录 TCONF 后退出 0，实际未进入错误矩阵。接入私有 fork 与请求校验后，`run.no5jXaEv` 原样本退出 0，校验进入全部定向分支，glibc 对照回退仍保持。[证据](stages/2026-11-26-clone3.md)

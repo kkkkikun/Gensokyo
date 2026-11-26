@@ -1,5 +1,7 @@
 # AI 使用记录
 
+2026-11-26（Phase 0 接手：`c7b28fc` 官网评测分析与 RV64 `itimer` 对齐，Antigravity）：核对用户提供的首轮官网成绩截图（`448.41`）与 `logs/officer/` 两份官方串口日志（RV64 `92` `basic` / `113` `ltp` 与 `unsupported=103`、LA64 `92` `basic` / `113` `ltp` 与全 `82` 项 `unsupported=0`），定位 `ltp` 计分差异（`113` `Summary: passed` vs `115` `TPASS`）与单盘缺 `/dev/vda2` 根因；在保持 `HEAD = c7b28fc` 与空暂存区前提下实现 RV64 `watchdog.rs`/`trap.rs`/`time.rs` 与共用 `itimer` 门禁对齐，扩展 [la64-itimer.c](file:///w:/home/kikun/Competition/core/Gensokyo/tests/user/la64-itimer.c) 与 [la-itimer-probe.sh](file:///w:/home/kikun/Competition/core/Gensokyo/scripts/la-itimer-probe.sh) 至双架构，定位前序 `c7b28fc` 在 `watchdog-check` (`run.0YjDqlWT`) 暴露的 `check-disk-suite.py` 与协作 `SYS_NANOSLEEP` 断言失配并修正；在同一冻结源码归档完成 `watchdog-check`（`run.Vlzlv44J`）、`proc-stat-check`（`run.b6bnupdM`）与 `la-itimer-check`（`run.LfG4FYZR`）串行通过及双内核 SHA 一致性验证，同步更新阶段与规划文档及交接锚点。未伪造过程或成绩，未执行 `git add`/`commit`/`push`。
+
 2026-11-26，Codex 盘点八阶段和冻结源码，核对区域赛材料与原盘脚本，设计并实现有界入口、索引目录查找与解释器绑定，并执行服务器与离线验证。[记录](stages/2026-11-26-dual-candidate.md)
 
 2026-11-26，Codex 核对原 LA 样本与 libc 回退，实现并审查 clone3 有界解码，完成双架构 probe、原盘串行复测和阶段文档。[阶段](stages/2026-11-26-clone3.md)

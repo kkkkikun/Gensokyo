@@ -1,3 +1,14 @@
+# 最新检查点（2026-11-26，Phase 0：`c7b28fc` 官网基线归档与 RV64 `itimer` 对齐）
+
+本工作区基线 `HEAD = c7b28fc7732666efb68df95b751bc5dc794d9cf3`，暂存区为空，无在途后台任务。当前改动为 Phase 0 未提交增量，已形成后续 Phase 1–4 总体路线（见 [roadmap.md](roadmap.md) 与 [2026-11-26 官网评测阶段记录](stages/2026-11-26-official-eval.md)），最新交接锚点 `logs/handoff-2026-11-26-phase0.json`。
+
+- **`c7b28fc` 首轮官网实测基线**：总分 `448.410007155637`，四组 `(riscv64/loongarch64 × musl/glibc)` `basic = 92`（离线精确核对 `30/32`、`92/97` 断言；仅缺 `/dev/vda2` 的 `mount`/`umount` 失败）、`ltp = 113`（`6` 个新 API 测例 `Summary: passed` 合计 `113`，`2` 个无 `Summary:` 旧 API `exit01`/`fdatasync01` 未计入，实际 `32/32` 全 `exited=0`）。LA64 全 82 次运行 `unsupported=0`；RV64 12 次新 API LTP 观测 `unsupported=2 first=103 last=103`（`setitimer`）。
+- **Phase 0 代码与测试增量**：在 [arch/riscv64/{watchdog,trap,time}.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/arch/riscv64/watchdog.rs) 接入单次 `ITIMER_REAL` 与 SBI `TIME` 闹钟复用，`main.rs`/`syscall.rs`/`process.rs` 放开 RV64 `102`/`103`；扩展 [la64-itimer.c](file:///w:/home/kikun/Competition/core/Gensokyo/tests/user/la64-itimer.c) 与 [la-itimer-probe.sh](file:///w:/home/kikun/Competition/core/Gensokyo/scripts/la-itimer-probe.sh) 覆盖双架构；保留 `run.0YjDqlWT` 失败记录并将 [check-disk-suite.py](file:///w:/home/kikun/Competition/core/Gensokyo/scripts/check-disk-suite.py) 第 48 行对齐前序协作 `SYS_NANOSLEEP` 超时语义。
+- **同冻结快照串行验证（源码归档 `eabce8821f62b8f7a9992387161065180227d337e5c3553971e258e315e1f94f`、`Restored vendor inputs: 0`）**：`run.Vlzlv44J`（`watchdog-check`）、`run.b6bnupdM`（`proc-stat-check`）与 `run.LfG4FYZR`（`la-itimer-check`，覆盖双架构 `itimer` 5 场景、`la-fp-probe` 及 `contest,syscall-audit-detail`）均以 `Status: 0` 通过，`310` 宿主单测、29 项 Python regression 与多组 Clippy 通过，恢复默认产物 `kernel-rv`（`1221a3b146df045c0b0e1fa9417f822d010a9f658ce228d808c117e7a8556da9`）与 `kernel-la`（`e5a8562fb6f82fbcadc272488bb654005d1c3ecb7b9b957478936541870393f6`）跨三轮逐字节一致。
+- **下一步**：按批准路线进入 **Phase 1（11/28–12/04）**，先只读盘点官方盘中 `busybox` 测试脚本、`lua` ELF 与动态依赖、以及当前 `2 MiB` 固定堆/`RAMFS` 帧后端重构需求，再推进 `busybox`/`lua` 与后续 `CLONE_THREAD`、COW `fork` 及更多 `Summary: passed` LTP 用例。仍严守未经明确授权不 `git add`/`commit`/`push`。
+
+---
+
 # 最新检查点（2026-11-26，比赛候选）
 
 本候选在本地 main 按九个功能单元整理。上一个基底为 `572f673fac35421ba259ad7d90bd52814f874935`。具体提交以 `git log` 为准。用户已授权本候选的提交与比赛仓库 main 的推送，官网评测由用户手动发起。后续开发仍按 AGENTS.md 逐次授权。

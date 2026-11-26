@@ -1,3 +1,13 @@
+2026-11-26（Phase 0 完成，基于官网首轮结果 `448.41` 校准至 2026-12-27 总规划）：`c7b28fc` 官网已实证双架构 `basic 92`（仅单盘缺 `/dev/vda2` 的 `mount`/`umount`）与 `ltp 113`（总分 `448.410007155637`）；未提交 Phase 0 已将 RV64 `getitimer`/`setitimer` (`102`/`103`) 与 LA64 对齐并通过同快照双架构串行门（`run.Vlzlv44J`/`run.b6bnupdM`/`run.LfG4FYZR`）。围绕工程质量（宏内核通用语义、代码注释、完整阶段文档）与前十目标，未来 4 周按以下阶段推进（均保持单核、只读原盘与实际验证口径）：
+
+| 阶段 | 时间窗口 | 主线能力与验证范围 | 核心约束与止损 |
+| --- | --- | --- | --- |
+| Phase 0（已完成） | `11.26–11.27` | 沉淀 `c7b28fc` 官网数据与 LTP 计分口径差异；RV64 `102/103` `itimer` 对齐与 `check-disk-suite` 协作睡眠超时修正；双架构回归 | 仅限文档与双架构单次 `ITIMER_REAL`，未下发新提交 |
+| Phase 1 | `11.28–12.04` | 官方盘 `busybox` 与 `lua` 只读盘点及打通（真实目录、重定向、管道、子进程与通用 VFS/路径缺失）；将 RAMFS 文件载荷迁离固定 `2 MiB` 堆改用 `FramePool` 物理页 | 优先真实 POSIX/shell 语义与内存解耦，不做测例特判；若 `lua` 浮点/时间缺口超期先收 `busybox` |
+| Phase 2 | `12.05–12.11` | `Process`（地址空间/FD/信号表）与 `Thread`（上下文/TID/调度状态）显式拆分，接入 `CLONE_VM \| CLONE_THREAD` 与 `TGID/TID` 边界，推进 `libctest`（musl）与 `libcbench` | 保持共享借用与清零不变量；不引入全面 SMP |
+| Phase 3 | `12.12–12.18` | 页引用计数 COW `fork`、按需分页与时间片抢占调度，支撑 `lmbench`/`cyclictest`/`iozone`，并基于实盘反馈系统扩充 `Summary: passed` LTP 用例至 `boot-plan*.conf` | 每新增一簇须单步回归 `basic` + 既有核心集，防退化 |
+| Phase 4 | `12.19–12.27` | 若前面余时再评估 `iperf`/`netperf` 网络栈或选择直接稳定收口；功能冻结、双构建与完整文档/AI/引用/演示视频材料整理 | `12.20` 起原则上只修正确性与交付阻塞，确保可复现提交 |
+
 2026-11-25，双架构实现原生 pselect6。LA 原 select02/03/04 两套 libc 共六项退出 0，原 poll/ppoll 六项保持。tainted 与原盘缺分区结果保留。[阶段](stages/2026-11-25-pipe-pselect.md)
 
 2026-11-24最新：RV/LA RAM 共享映射 msync 通过定向回归。同六原始 LA ELF 204条 TPASS、exit0、unknown0。原盘缺分区两项历史结果保留。[阶段](stages/2026-11-24-msync.md)
