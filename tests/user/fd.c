@@ -1,14 +1,21 @@
 /* Original raw-ABI file lifecycle probe, not an upstream LTP/basic score. */
 typedef unsigned long word;
 static long call(long number, long x0, long x1, long x2, long x3) {
-    register long a0 __asm__("a0") = x0;
-    register long a1 __asm__("a1") = x1;
-    register long a2 __asm__("a2") = x2;
-    register long a3 __asm__("a3") = x3;
-    register long a4 __asm__("a4") = 0;
-    register long a5 __asm__("a5") = 0;
+#if defined(__loongarch__)
+    register long a0 __asm__("$a0") = x0, a1 __asm__("$a1") = x1;
+    register long a2 __asm__("$a2") = x2, a3 __asm__("$a3") = x3;
+    register long a4 __asm__("$a4") = 0, a5 __asm__("$a5") = 0;
+    register long a7 __asm__("$a7") = number;
+    __asm__ volatile("syscall 0" : "+r"(a0) : "r"(a1), "r"(a2), "r"(a3),
+                     "r"(a4), "r"(a5), "r"(a7) : "memory");
+#else
+    register long a0 __asm__("a0") = x0, a1 __asm__("a1") = x1;
+    register long a2 __asm__("a2") = x2, a3 __asm__("a3") = x3;
+    register long a4 __asm__("a4") = 0, a5 __asm__("a5") = 0;
     register long a7 __asm__("a7") = number;
-    __asm__ volatile("ecall" : "+r"(a0) : "r"(a1),"r"(a2),"r"(a3),"r"(a4),"r"(a5),"r"(a7) : "memory");
+    __asm__ volatile("ecall" : "+r"(a0) : "r"(a1), "r"(a2), "r"(a3),
+                     "r"(a4), "r"(a5), "r"(a7) : "memory");
+#endif
     return a0;
 }
 static void out(const char *p) { long n=0; while(p[n]) ++n; call(64,1,(long)p,n,0); }
@@ -74,6 +81,26 @@ __attribute__((noreturn)) void _start(void) {
     for(int i=0;i<count;++i)require(call(57,ids[i],0,0,0)==0,"FD FAIL exhaust cleanup\n");
     require(call(23,1,0,0,0)==3 && call(57,3,0,0,0)==0,"FD FAIL descriptor reuse\n");
     out("FD capacity/reuse and invalid targets OK\n");
+    int pipe_fds[2];
+    require(call(59,(long)pipe_fds,0,0,0)==0,"FD FAIL pipe for replacement\n");
+    long pipe_read=pipe_fds[0], target=pipe_fds[1];
+    long source=openat(-100,"sample.bin",0);
+    require(source>=0 && call(62,source,2,0,0)==2 && call(25,source,2,1,0)==0,
+            "FD FAIL setup duplicate source\n");
+    require(call(24,-1,target,0,0)==-9 && call(24,source,target,1,0)==-22,
+            "FD FAIL replacement errors\n");
+    require(call(64,target,(long)"x",1,0)==1 && read_one(pipe_read,'x'),
+            "FD FAIL rejected replacements closed original writer\n");
+    require(call(24,source,target,0,0)==target && call(25,target,1,0,0)==0
+            && call(25,source,1,0,0)==1,"FD FAIL replacement CLOEXEC independence\n");
+    char byte=0;
+    require(call(63,pipe_read,(long)&byte,1,0)==0,"FD FAIL replacing last writer did not produce EOF\n");
+    require(read_one(target,'c') && read_one(source,'d'),"FD FAIL replacement offset not shared\n");
+    require(call(24,source,target,0x80000,0)==target && call(25,target,1,0,0)==1
+            && read_one(target,'e'),"FD FAIL O_CLOEXEC replacement of same open description\n");
+    require(call(57,target,0,0,0)==0 && call(57,source,0,0,0)==0
+            && call(57,pipe_read,0,0,0)==0,"FD FAIL replacement cleanup\n");
+    out("FD dup3 atomic replacement, pipe EOF and local CLOEXEC OK\n");
     out("FD PROBE COMPLETE\n");
     end(0);
 }

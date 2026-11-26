@@ -8,7 +8,8 @@
     "pipe-pselect": 25,
     "pipe-io": 15,
     "pipe-sig": 15,
-    "futex-core": 15
+    "futex-core": 15,
+    "fd-dup": 15
   },
   "profiles": {
     "core": [
@@ -93,6 +94,14 @@
       "futex_wait02",
       "futex_wait_bitset01",
       "futex_wake01"
+    ],
+    "fd-dup": [
+      "dup03",
+      "dup06",
+      "dup201",
+      "dup203",
+      "dup206",
+      "dup207"
     ]
   }
 }

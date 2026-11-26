@@ -79,13 +79,13 @@ case "${1:-smoke}" in
     metadata-probe) task='bash scripts/metadata-probe.sh && make all' ;;
     metadata-check) task='make check && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target riscv64imac-unknown-none-elf --features contest -- -D warnings && bash scripts/metadata-probe.sh && bash scripts/fd-probe.sh && bash scripts/basic-baseline.sh' ;;
     fd-baseline) task='make check && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target riscv64imac-unknown-none-elf --features contest -- -D warnings && bash scripts/fd-probe.sh && bash scripts/basic-baseline.sh' ;;
-    fd-check) task='make check && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target riscv64imac-unknown-none-elf --features contest -- -D warnings && bash scripts/fd-probe.sh && make all' ;;
+    fd-check) task='make check && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target riscv64imac-unknown-none-elf --features contest -- -D warnings && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target loongarch64-unknown-none-softfloat --features contest -- -D warnings && bash scripts/fd-probe.sh && make all' ;;
     fd-probe) task='bash scripts/fd-probe.sh && make all' ;;
     process-check) task='make check && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target riscv64imac-unknown-none-elf --features contest -- -D warnings && bash scripts/process-probe.sh && bash scripts/resume-probe.sh && python3 scripts/regression.py clone exit fork wait waitpid yield && python3 scripts/regression.py --group core && bash scripts/probe-user.sh && make all' ;;
     resume-check) task='make check && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target riscv64imac-unknown-none-elf --features contest -- -D warnings && bash scripts/resume-probe.sh && python3 scripts/regression.py --group core && bash scripts/probe-user.sh && make all' ;;
     disk-suite) task='make check && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target riscv64imac-unknown-none-elf --features disk-suite -- -D warnings && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target loongarch64-unknown-none-softfloat --features disk-suite -- -D warnings && bash scripts/disk-suite.sh && make all' ;;
     la-disk-suite) task='make check && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target riscv64imac-unknown-none-elf --features disk-suite -- -D warnings && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target loongarch64-unknown-none-softfloat --features disk-suite -- -D warnings && bash scripts/la-disk-suite.sh && make all' ;;
-    la-platform-probe|la-platform-vfat|ltp-la-core|ltp-la-core-audit|ltp-la-wait4|ltp-la-clock-sleep|ltp-la-nanosleep|ltp-la-kill-group|ltp-la-pipe-poll|ltp-la-pipe-select|ltp-la-pipe-pselect|ltp-la-pipe-io|ltp-la-pipe-sig|ltp-la-futex-core)
+    la-platform-probe|la-platform-vfat|ltp-la-core|ltp-la-core-audit|ltp-la-wait4|ltp-la-clock-sleep|ltp-la-nanosleep|ltp-la-kill-group|ltp-la-pipe-poll|ltp-la-pipe-select|ltp-la-pipe-pselect|ltp-la-pipe-io|ltp-la-pipe-sig|ltp-la-futex-core|ltp-la-fd-dup)
         case "$1" in
             la-platform-probe) task='env QEMU_SMP=1 MEMORY=1G bash scripts/platform-probe.sh loongarch64' ;;
             la-platform-vfat) task='env QEMU_SMP=1 MEMORY=1G bash scripts/platform-probe.sh loongarch64 vfat-fixture' ;;
@@ -101,6 +101,7 @@ case "${1:-smoke}" in
             ltp-la-pipe-io) task='env QEMU_SMP=1 MEMORY=1G bash scripts/ltp-probe.sh pipe-io loongarch64' ;;
             ltp-la-pipe-sig) task='env QEMU_SMP=1 MEMORY=1G bash scripts/ltp-probe.sh pipe-sig loongarch64' ;;
             ltp-la-futex-core) task='env QEMU_SMP=1 MEMORY=1G bash scripts/ltp-probe.sh futex-core loongarch64' ;;
+            ltp-la-fd-dup) task='env QEMU_SMP=1 MEMORY=1G bash scripts/ltp-probe.sh fd-dup loongarch64' ;;
         esac
         la_asset=tests-artifacts/platform/pre-20250615/sdcard-la.img.xz
         la_digest=3cbeae1095d788cd8255e4929bcc6dace96dbe4999b6eaec003ae6fe2cdba42b

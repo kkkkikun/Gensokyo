@@ -1,5 +1,7 @@
 # AI 使用记录
 
+2026-11-25，Codex 选择并核对原 LA dup/dup2 测例、实现和验证双架构 FD 回归、审查串口与资源证据并撰写记录。生产内核沿用上一组提交的实现。[阶段](stages/2026-11-25-fd-dup.md)
+
 2026-11-25 Codex 核对交接文件和原始归档、按阶段拆分已有变更、验证各提交的独立构建并撰写提交说明。各阶段的实现、源码阅读和服务器验证参与者沿用原记录。[提交整理记录](stages/2026-11-25-commit-series.md)
 
 2026-11-25（LA 原 `futex-core`，共享匿名 `MAP_SHARED | MAP_ANONYMOUS`）：AI 在保留前序全部未提交成果（`HEAD = 00cb4ef21366f6438074d85607ccadb671dd72e5`、`index_empty = true`、`Restored vendor inputs: 0`）前提下，协助完成官方 `pre-20250615` LA 盘 `futex_*` 二进制反汇编依赖排查与 `futex-core` 固定清单制定（排除 `pthread_create` 与 55 并发子进程触及固定堆上限的 `futex_wake03`）、基线 `run.mTLs7jTV` 故障定位、在 [mm/user.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/mm/user.rs)/[mm/user_vm.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/mm/user_vm.rs)/[file.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/file.rs) 实现基于 `FramePool` + `Rc<OwnedFrames>` 的共享匿名页及失败回滚、编写 `user_vm.rs` 宿主单测并扩展 [vm.c](file:///w:/home/kikun/Competition/core/Gensokyo/tests/user/vm.c)、[proc-stat.c](file:///w:/home/kikun/Competition/core/Gensokyo/tests/user/proc-stat.c) 与 [proc-stat-probe.sh](file:///w:/home/kikun/Competition/core/Gensokyo/scripts/proc-stat-probe.sh)、留存 `run.dsihui2j`/`run.neTiXJPD` 中间失败并执行同一冻结归档（`6b51e92a`）八轮串行服务器验证（`run.zyMULZlj`、`run.Igl2uQgF`、`run.EAjVZvdU`、`run.9dXBLxEx`、`run.yMNith6M`、`run.cRwQYVY4`、`run.lhe0AzdC`、`run.ud9L1H5s`）与远端残留核查，并同步更新设计/阶段/调试/来源/规划/交接文档及提交草案。未将 AI 实现或验证描述为开发者已独立掌握，未跑全量 LTP 或平台打分，未经授权未执行 Git 暂存、提交或推送。详表见[`futex-core` 阶段](stages/2026-11-25-futex-core.md)。

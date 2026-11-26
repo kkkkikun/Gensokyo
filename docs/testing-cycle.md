@@ -1,5 +1,7 @@
 # 分层构建、测试与修复循环
 
+2026-11-25，`fd-check` 复用同一个 C 探针在 RV64/LA64 串行运行，覆盖 fork/dup 游标、容量、目标替换、最后写端 EOF 和 CLOEXEC。原盘固定小批 `ltp-la-fd-dup run.RDUEbjw6` 每项 15 s。[阶段结果](stages/2026-11-25-fd-dup.md)
+
 2026-11-24 `readv` 入口：`readv-check` 为 `make check`（`fmt`/283 宿主/默认 RV+LA Clippy）、`contest` RV+LA Clippy `-D warnings` 与 `readv-probe`/`pipe-probe`/`positioned-vector-probe`/`fd-probe` 探针及 `make all`；`ltp-readv` 固定 `readv01`/`readv02`×两 libc，与 `ltp-positioned-vector`、`ltp-probe` (`core`) 串行回归且均不重跑全量 LTP 或无关全 `basic`。详见[readv 阶段](stages/2026-11-24-readv.md)。
 
 

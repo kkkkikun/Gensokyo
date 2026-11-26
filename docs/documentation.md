@@ -1,5 +1,7 @@
 # 文档资产维护指南
 
+2026-11-25 [描述符复制阶段](stages/2026-11-25-fd-dup.md)记录 12 项原 LA ELF 和双架构的定向证据、原盘与产物对应关系，以及针对共享打开描述和槽位标志的检查。当前逻辑见[描述符设计](design/files.md)。
+
 2026-11-25 [提交整理记录](stages/2026-11-25-commit-series.md)关联 13 个功能提交、原始服务器归档和本次独立双架构构建。下文的未提交状态描述原开发当时的检查点。
 
 2026-11-25（LA 原 `futex-core`）：新增[共享匿名映射设计](design/shared-anon-futex.md)与[`futex-core` 阶段证据](stages/2026-11-25-futex-core.md)，记录从 `run.mTLs7jTV`（`futex_wait02` `EOPNOTSUPP 95`）到基于 `FramePool` + `Rc<OwnedFrames>` 的 `MAP_SHARED | MAP_ANONYMOUS` 跨 `fork` 共享页帧与 `futex(98)` 同键协同、`304` 宿主单测、RV64 `vm-probe`（`run.Igl2uQgF`）、双架构 `proc-stat-check`（`run.zyMULZlj`，`children=29 reaped=30`）、新 `futex-core` 八项全 `exited=0 / 26 TPASS`（`run.EAjVZvdU`），以及同冻结快照串行回归的 `pipe-sig`（`run.9dXBLxEx`）、`pipe-io`（`run.yMNith6M`）、`pipe-poll`（`run.cRwQYVY4`）、`pipe-select`（`run.lhe0AzdC`）与 `pipe-pselect`（`run.ud9L1H5s`）；同步保留 `run.dsihui2j`/`run.neTiXJPD` 失败快照及已知并发/设备边界，未执行 Git 暂存、提交、全量 LTP 或平台打分。
