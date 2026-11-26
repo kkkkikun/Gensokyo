@@ -66,8 +66,12 @@ pub fn report_audit() {
 pub const SYS_WRITE: usize = 64;
 pub const SYS_READV: usize = 65;
 pub const SYS_WRITEV: usize = 66;
+pub const SYS_PREADV: usize = 69;
+pub const SYS_PWRITEV: usize = 70;
 pub const SYS_PSELECT6: usize = 72;
 pub const SYS_PPOLL: usize = 73;
+pub const SYS_PREADV2: usize = 286;
+pub const SYS_PWRITEV2: usize = 287;
 pub const SYS_STATX: usize = 291;
 pub const SYS_MSYNC: usize = 227;
 /// `getpid(2)`.
@@ -251,8 +255,9 @@ pub fn dispatch(request: &SyscallRequest, user: &mut UserAddressSpace<'_, '_>) -
             args: request.args,
         }),
         17 | 23 | 24 | 25 | 29 | 34 | 35 | 39 | 40 | 46 | 48 | 49 | 52 | 53 | 54 | 55 | 56 | 57
-        | 59 | 61 | 62 | 63 | 67 | 68 | 69 | 70 | 79 | 80 | 166 | SYS_STATX | SYS_WRITE
-        | SYS_READV | SYS_WRITEV | SYS_PSELECT6 | SYS_PPOLL => SyscallOutcome::File(FileRequest {
+        | 59 | 61 | 62 | 63 | 67 | 68 | SYS_PREADV | SYS_PWRITEV | 79 | 80 | 166 | SYS_STATX
+        | SYS_WRITE | SYS_READV | SYS_WRITEV | SYS_PSELECT6 | SYS_PPOLL | SYS_PREADV2
+        | SYS_PWRITEV2 => SyscallOutcome::File(FileRequest {
             number: request.number,
             args: request.args,
         }),

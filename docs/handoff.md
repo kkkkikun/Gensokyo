@@ -1,3 +1,13 @@
+# 最新检查点（2026-11-25，原生定位向量 v2）
+
+在原 WSL 工作树核对 HEAD `572f673fac35421ba259ad7d90bd52814f874935`、空暂存区及 `logs/handoff-2026-11-25-vector-v2.json`。先读 AGENTS.md、[定位向量设计](design/positioned-vector-io.md)与[本轮证据](stages/2026-11-25-vector-v2.md)。上一轮 FD 探针和本轮实现、文档均为工作树增量。当前无在途任务。
+
+`run.V8xtdBs1` 显示 musl 两项因 v2 未接入退出 1，glibc 回退通过但仍出现 286/287 未支持调用。共享文件分流现支持 `preadv2`、`pwritev2` 的零 flags，非负偏移保留共享位置，`-1` 复用 readv/writev。双架构门 `run.psIf1Vno` 通过。原 LA 同批 `run.QOW7h2fa` 14 个 ELF 退出 0，74 TPASS，未支持调用清零。
+
+下一轮继续按真实原 ELF 的缺口选择有界小批。命名 FIFO、稀疏文件以及非零 RWF 能力各自单独立项验证。学校服务器用固定镜像和已有只读原盘串行运行。保留 `wait403`、`pipe13`、LA NX 和原盘缺 `/dev/vda2` 的证据。Git 操作仍按 AGENTS.md 对应范围授权。
+
+---
+
 # 最新检查点（2026-11-25，FD 复制回归）
 
 接手时先读 AGENTS.md、[提交整理](stages/2026-11-25-commit-series.md)、[描述符设计](design/files.md)和[FD 阶段](stages/2026-11-25-fd-dup.md)。在原工作树核对 HEAD `572f673fac35421ba259ad7d90bd52814f874935`、空暂存区和 `logs/handoff-2026-11-25-fd-dup.json`。此前工作已归入 13 个功能提交和 1 个文档提交，本阶段的探针与文档保留为工作树增量，根目录空文件 `72` 和 `73` 已存在。当前无在途任务。

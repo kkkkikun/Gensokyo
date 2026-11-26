@@ -1,8 +1,27 @@
-/* Original RV64 positioned vector IO probe; derives from our positioned.c. Not an upstream/scored test. */
-static long call(long n,long x0,long x1,long x2,long x3){
- register long a0 asm("a0")=x0;register long a1 asm("a1")=x1;register long a2 asm("a2")=x2;register long a3 asm("a3")=x3;
- register long a4 asm("a4")=0x12345678;register long a5 asm("a5")=0;register long a7 asm("a7")=n;
- asm volatile("ecall":"+r"(a0):"r"(a1),"r"(a2),"r"(a3),"r"(a4),"r"(a5),"r"(a7):"memory");return a0;
+/* Original dual-architecture positioned vector I/O ABI probe. */
+static long call_flags(long n, long x0, long x1, long x2, long x3, long flags)
+{
+#ifdef __loongarch__
+    register long a0 asm("$a0") = x0, a1 asm("$a1") = x1;
+    register long a2 asm("$a2") = x2, a3 asm("$a3") = x3;
+    register long a4 asm("$a4") = 0x12345678, a5 asm("$a5") = flags;
+    register long a7 asm("$a7") = n;
+    asm volatile("syscall 0" : "+r"(a0) : "r"(a1), "r"(a2), "r"(a3),
+                 "r"(a4), "r"(a5), "r"(a7) : "memory");
+#else
+    register long a0 asm("a0") = x0, a1 asm("a1") = x1;
+    register long a2 asm("a2") = x2, a3 asm("a3") = x3;
+    register long a4 asm("a4") = 0x12345678, a5 asm("a5") = flags;
+    register long a7 asm("a7") = n;
+    asm volatile("ecall" : "+r"(a0) : "r"(a1), "r"(a2), "r"(a3),
+                 "r"(a4), "r"(a5), "r"(a7) : "memory");
+#endif
+    return a0;
+}
+
+static long call(long n, long x0, long x1, long x2, long x3)
+{
+    return call_flags(n, x0, x1, x2, x3, 0);
 }
 static void out(const char*s){long n=0;while(s[n])++n;call(64,1,(long)s,n,0);}
 __attribute__((noreturn))static void end(long n){call(93,n,0,0,0);for(;;){}}
@@ -16,6 +35,53 @@ static long pwrite(long fd,const void*b,long n,long at){struct vec v[3]={{(void*
 static void checkpos(long fd,long n){require(pos(fd)==n,"shared offset unchanged");}
 static char large[6000],readback[6000];
 static struct vec empty[1024];
+static void check_vector_v2(void)
+{
+    enum { PREADV2 = 286, PWRITEV2 = 287 };
+    char bytes[8] = {0};
+    long fd = open("/tmp/vector-v2", 0xc2);
+    require(fd >= 0 && call(64, fd, (long)"abcdef", 6, 0) == 6
+            && call(62, fd, 2, 0, 0) == 2, "v2 file and cursor setup");
+    long twin = call(23, fd, 0, 0, 0);
+    require(twin >= 0, "v2 duplicate");
+    struct vec in = {bytes, 2}, out_vec = {(void *)"XY", 2};
+    require(call_flags(PREADV2, fd, (long)&in, 1, 1, 1L << 32) == 2
+            && eq(bytes, "bc", 2) && pos(twin) == 2, "v2 explicit read and int flag width");
+    require(call(PREADV2, fd, (long)&in, 1, -1) == 2
+            && eq(bytes, "cd", 2) && pos(twin) == 4, "v2 current read advances shared position");
+    require(call(PWRITEV2, twin, (long)&out_vec, 1, 1) == 2 && pos(fd) == 4,
+            "v2 explicit write preserves shared position");
+    out_vec = (struct vec){(void *)"Z", 1};
+    require(call(PWRITEV2, twin, (long)&out_vec, 1, -1) == 1 && pos(fd) == 5,
+            "v2 current write advances shared position");
+    require(pread(fd, bytes, 6, 0) == 6 && eq(bytes, "aXYdZf", 6), "v2 committed bytes");
+    require(call_flags(PREADV2, twin, (long)&in, 1, -1, 8) == -95
+            && call_flags(PWRITEV2, fd, (long)&out_vec, 1, 0, -1) == -95
+            && call(PREADV2, twin, (long)&in, 1, -2) == -22
+            && call(PWRITEV2, twin, (long)&out_vec, 1, -2) == -22
+            && eq(bytes, "aXYdZf", 6) && pos(fd) == 5, "v2 errors preserve cursor and output");
+    require(pread(fd, bytes, 6, 0) == 6 && eq(bytes, "aXYdZf", 6), "v2 flag errors preserve file");
+    struct vec split[2] = {{(void *)"K", 1}, {(void *)1, 1}};
+    require(call(PWRITEV2, twin, (long)split, 2, -1) == 1 && pos(fd) == 6,
+            "v2 current short write advances only successful prefix");
+    require(pread(fd, bytes, 6, 0) == 6 && eq(bytes, "aXYdZK", 6), "v2 short write bytes");
+    require(call(57, twin, 0, 0, 0) == 0 && call(57, fd, 0, 0, 0) == 0,
+            "v2 close file descriptors");
+
+    int pipe_fds[2];
+    require(call(59, (long)pipe_fds, 0, 0, 0) == 0, "v2 pipe");
+    out_vec = (struct vec){(void *)"pq", 2};
+    require(call(PWRITEV2, pipe_fds[1], (long)&out_vec, 1, 0) == -29
+            && call(PWRITEV2, pipe_fds[1], (long)&out_vec, 1, -1) == 2
+            && call(PREADV2, pipe_fds[0], (long)&in, 1, 0) == -29
+            && call(PREADV2, pipe_fds[0], (long)&in, 1, -1) == 2
+            && eq(bytes, "pq", 2), "v2 pipe dispatch and explicit ESPIPE");
+    require(call(57, pipe_fds[1], 0, 0, 0) == 0
+            && call(PREADV2, pipe_fds[0], (long)&in, 1, -1) == 0
+            && call(57, pipe_fds[0], 0, 0, 0) == 0, "v2 pipe EOF and close");
+    out("VPOSITIONED V2 explicit and current offset, failures and pipe OK\n");
+}
+
 __attribute__((noreturn))void _start(void){
  char b[32]={0};long fd=open("/tmp/vector-data",0xc2);require(fd==3,"create");require(call(64,fd,(long)"abcdef",6,0)==6&&call(62,fd,2,0,0)==2,"initial bytes/seek");
  long duplicate=call(23,fd,0,0,0);require(duplicate==4,"dup");require(pread(fd,b,3,1)==3&&eq(b,"bcd",3),"positioned read content");checkpos(fd,2);checkpos(duplicate,2);
@@ -53,5 +119,7 @@ __attribute__((noreturn))void _start(void){
  checkpos(fd,2);
  out("VPOSITIONED fault rollback and bounded short IO OK\n");
  long child=call(220,17,0,0,0);require(child>=0,"fork");if(!child){require(pwrite(duplicate,"K",1,0)==1&&pread(fd,b,1,0)==1&&b[0]=='K',"child positioned IO");checkpos(fd,2);end(0);}int status;require(call(260,child,(long)&status,0,0)==child&&status==0,"reap child");checkpos(fd,2);require(pread(fd,b,1,0)==1&&b[0]=='K',"shared file content across fork");
- out("VPOSITIONED fork shared description invariants OK\nVPOSITIONED PROBE COMPLETE\n");end(0);
+ out("VPOSITIONED fork shared description invariants OK\n");
+ check_vector_v2();
+ out("VPOSITIONED PROBE COMPLETE\n");end(0);
 }

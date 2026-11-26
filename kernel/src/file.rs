@@ -602,9 +602,33 @@ impl<'a> Files<'a> {
         pool: &'a fd::OpenFiles<Target>,
         fs: &mut Option<&mut dyn FileSystem>,
         space: &mut UserAddressSpace<'_, '_>,
-        request: crate::syscall::FileRequest,
+        mut request: crate::syscall::FileRequest,
         nofile: usize,
     ) -> FileOutcome {
+        use crate::syscall::{
+            SYS_PREADV, SYS_PREADV2, SYS_PWRITEV, SYS_PWRITEV2, SYS_READV, SYS_WRITEV,
+        };
+        if matches!(request.number, SYS_PREADV2 | SYS_PWRITEV2) {
+            // The shared LP64 ABI passes the entire signed offset in a3 and
+            // an int-sized rwf_t in a5. Reject unsupported per-call policies
+            // before consuming buffers or entering a pipe wait.
+            let offset = request.args[3] as i64;
+            if offset < -1 {
+                return FileOutcome::Return(-22);
+            }
+            if request.args[5] as u32 != 0 {
+                return FileOutcome::Return(-95);
+            }
+            // Lower -1 before pipe dispatch so it shares stream semantics as
+            // well as regular-file cursors. A blocked request is still owned
+            // by the process as the original syscall and is lowered on retry.
+            request.number = match (request.number, offset) {
+                (SYS_PREADV2, -1) => SYS_READV,
+                (SYS_PWRITEV2, -1) => SYS_WRITEV,
+                (SYS_PREADV2, _) => SYS_PREADV,
+                _ => SYS_PWRITEV,
+            };
+        }
         if request.number == 59 {
             return FileOutcome::Return(
                 self.create_pipe(pool, space, request.args, nofile)
@@ -1064,7 +1088,7 @@ impl<'a> Files<'a> {
         Ok(copied as i64)
     }
 
-    /// RV64 preadv/pwritev use a full-width pos_l (a3); pos_h (a4) has no
+    /// LP64 preadv/pwritev use a full-width pos_l (a3); pos_h (a4) has no
     /// remaining bits at 64-bit word size. See Linux v6.12 fs/read_write.c
     /// pos_from_hilo/do_preadv/do_pwritev for ABI/error ordering (no code copied).
     /// Snapshot read iovecs: destinations may alias the table. Writes only

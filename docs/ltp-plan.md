@@ -1,5 +1,7 @@
 # LTP 早期接入与定向修复
 
+2026-11-25 原 LA `offset-vector` 小批从 `run.V8xtdBs1` 的 72 TPASS、2 TFAIL 变为 `run.QOW7h2fa` 的 74 TPASS、14 个 ELF 全退出 0。两次用同样的原始样本。需要命名 FIFO、稀疏文件或 `RWF_NOWAIT` 的测试分开验收。[记录](stages/2026-11-25-vector-v2.md)
+
 2026-11-25，追加原 LA `fd-dup` 小批。选择 `dup03`、`dup06`、`dup201`、`dup203`、`dup206`、`dup207`，musl/glibc 各六项均退出 0，合计 26 TPASS（`run.hF2XrYNF`）。[逐项记录](stages/2026-11-25-fd-dup.md)
 
 2026-11-25 LA 原 `futex-core` 小批收口：在 [ltp-profiles.json](file:///w:/home/kikun/Competition/core/Gensokyo/tests/regression/ltp-profiles.json) 新增 `"futex-core": ["futex_wait01", "futex_wait02", "futex_wait_bitset01", "futex_wake01"]`（`15 s` 预算，清单 `feb2b4e1...`，排除 `pthread_create` 依赖的 `futex_wait03`/`futex_wake02` 与 `55` 并发子进程触及固定 `2 MiB` 堆的 `futex_wake03`）。原 ELF 基线 `run.mTLs7jTV` 显示 `futex_wait02` 两套 libc 因缺 `MAP_SHARED | MAP_ANONYMOUS` 报 `EOPNOTSUPP (95)`；补齐 `FramePool` + `Rc<OwnedFrames>` 共享匿名页后，同一冻结快照（`6b51e92a`）串行验证 `ltp-la-futex-core`（`run.EAjVZvdU`，8 项全 `exited=0`、共 `26 TPASS`、`0 TFAIL`/`TBROK`/`TCONF`、`unsupported = 0`、资源全平衡），并保持 `ltp-la-pipe-sig`（`run.9dXBLxEx` `150 TPASS / 2 TBROK`）、`ltp-la-pipe-io`（`run.yMNith6M` `18 TPASS`）、`ltp-la-pipe-poll`（`run.cRwQYVY4` `58 TPASS`）、`ltp-la-pipe-select`（`run.lhe0AzdC` `68 TPASS / 60 TCONF`）与 `ltp-la-pipe-pselect`（`run.ud9L1H5s` `22 TPASS`）零回退。均维持 `ltp_verdict = "not_adjudicated"`、`platform_score_confirmed = false`；`futex_wait03`/`wake02`/`wake03`、`pipe13` 100 子进程、`select01`（`mkfifo`）、两套 `wait403` 与 `/dev/vda2` 缺口保留。详见[`futex-core` 阶段](stages/2026-11-25-futex-core.md)。

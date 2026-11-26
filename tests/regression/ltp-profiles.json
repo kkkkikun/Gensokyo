@@ -9,7 +9,8 @@
     "pipe-io": 15,
     "pipe-sig": 15,
     "futex-core": 15,
-    "fd-dup": 15
+    "fd-dup": 15,
+    "offset-vector": 15
   },
   "profiles": {
     "core": [
@@ -102,6 +103,15 @@
       "dup203",
       "dup206",
       "dup207"
+    ],
+    "offset-vector": [
+      "lseek01",
+      "preadv01",
+      "pwritev01",
+      "preadv201",
+      "preadv202",
+      "pwritev201",
+      "pwritev202"
     ]
   }
 }

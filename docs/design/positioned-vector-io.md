@@ -1,5 +1,7 @@
 # 定位向量 IO（2026-11-24）
 
+2026-11-25 增量。RV64/LA64 共用的 `preadv2` / `pwritev2` 接入系统调用 286、287。非负偏移复用显式位置路径，`-1` 在管道分流前转换至 readv/writev，以继承文件和流语义。有界用户内存校验和传输上限延续。当前仅接受 `flags=0`，其他值统一返回 `EOPNOTSUPP`。本页早期 v2 与 LA 局限属于此前阶段。[设计补充与双架构实证](../stages/2026-11-25-vector-v2.md)
+
 ## 目标与选择
 
 在标量定位 IO 基础上补 RV64 raw preadv=69、pwritev=70。先用原盘 preadv01/02、pwritev01/02 两 libc 共8 ELF确认 ENOSYS 阻塞，再实现通用机制。保持原只读磁盘/RAM可写后端和共享文件描述；不以临时 seek/restore 实现定位，不扩 readv/pipe 读取、设备或挂载。
