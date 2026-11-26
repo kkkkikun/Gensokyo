@@ -45,7 +45,13 @@ for name in ("spinning", "zero-sp", "long-sleep"):
     matches = re.findall(r"Gensokyo: disk suite result: /musl/basic/" + name + r": timed-out deadline=(\d+) observed=(\d+)", text)
     assert len(matches) == 1 and int(matches[0][1]) >= int(matches[0][0]), name
 assert text.count(irq_marker) == 2
-assert text.count("Gensokyo: watchdog syscall boundary: ") == 1
+# `long-sleep` enters Family cooperative ClockSleeping (SYS_NANOSLEEP=101)
+# and expires at the kernel loop head without resuming U-mode or hitting a
+# U-mode timer IRQ (`irq_marker == 2` covers `spinning` and `zero-sp`).
+long_sleep = text.split("Gensokyo: disk suite begin: /musl/basic/long-sleep\n", 1)[1]
+long_sleep = long_sleep.split("Gensokyo: disk suite begin: ", 1)[0]
+assert irq_marker not in long_sleep and "watchdog trap stack:" not in long_sleep
+assert "Gensokyo: user elf: context resumptions: 0\n" in long_sleep
 assert text.count("Gensokyo: watchdog armed: ") == expected_total_pids
 assert text.count(f"Gensokyo: watchdog disarmed: {disarm_field}") == expected_total_pids
 frames = re.findall(r"watchdog trap stack: frame=(0x[0-9a-f]+) size=(\d+) low=(0x[0-9a-f]+) high=(0x[0-9a-f]+) interrupted-sp=(0x[0-9a-f]+)", text)
