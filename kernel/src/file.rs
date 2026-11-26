@@ -1459,6 +1459,27 @@ impl<'a> Files<'a> {
                 }
                 Ok(0)
             }
+            crate::syscall::SYS_TRUNCATE => {
+                let size = a[1] as i64;
+                if size < 0 {
+                    return Err(-22);
+                }
+                let path = self.path(fs, space, a[0], AT_FDCWD)?;
+                let filesystem = fs.as_deref_mut().ok_or(-19)?;
+                let node = filesystem.lookup(&path).map_err(fs_error)?;
+                if node.is_directory() {
+                    return Err(-21);
+                }
+                if !node.is_regular() {
+                    return Err(-22);
+                }
+                // Bootstrap credentials are root. The backend checks mount
+                // writability and owns resize, quota and failure atomicity.
+                // Operating on the node avoids allocating a descriptor or
+                // touching any open description's cursor.
+                filesystem.truncate(&node, size as u64).map_err(fs_error)?;
+                Ok(0)
+            }
             46 => {
                 let description = self.table.description(descriptor).map_err(fd_error)?;
                 if description.status_flags & 3 == 0 {

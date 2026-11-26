@@ -1,3 +1,13 @@
+# 最新检查点（2026-11-25，路径截断）
+
+在同一个 WSL 工作树核对 HEAD `572f673fac35421ba259ad7d90bd52814f874935`、空暂存区与 `logs/handoff-2026-11-25-path-truncate.json`。先读 AGENTS.md、[可写文件设计](design/writable-files.md)及[路径截断证据](stages/2026-11-25-path-truncate.md)。上一轮 FD 与定位向量 v2 和本轮路径截断均为未提交增量。当前无在途任务。
+
+原 LA 基线 `run.SnnOSV0p` 的四个 pathname 样本因 45 号调用缺失失败，四个 FD 样本通过。RV64/LA64 现在按路径查找普通文件并复用 VFS 截断。双架构 `fd-check` `run.zKqSDZXq` 通过，原 LA 同批 `run.y4OZa5UH` 八个 ELF 全退出 0、16 TPASS、未支持调用清零。
+
+下一轮继续从原盘选有界小批。含 socket、挂载、降权和链接环的截断样本需要各自前置能力。学校服务器沿用固定镜像、串行任务和只读原盘。Git 保留逐次授权。
+
+---
+
 # 最新检查点（2026-11-25，原生定位向量 v2）
 
 在原 WSL 工作树核对 HEAD `572f673fac35421ba259ad7d90bd52814f874935`、空暂存区及 `logs/handoff-2026-11-25-vector-v2.json`。先读 AGENTS.md、[定位向量设计](design/positioned-vector-io.md)与[本轮证据](stages/2026-11-25-vector-v2.md)。上一轮 FD 探针和本轮实现、文档均为工作树增量。当前无在途任务。

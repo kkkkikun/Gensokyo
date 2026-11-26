@@ -1,5 +1,7 @@
 # 分层构建、测试与修复循环
 
+2026-11-25，`fd-check` 双架构探针补入路径截断边界，`ltp-la-truncate-base run.RDUEbjw6` 运行原盘两套 libc 的路径与 FD 截断，共八个 ELF，每项 15 s。[阶段](stages/2026-11-25-path-truncate.md)
+
 2026-11-25 `positioned-vector-check` 增加 LA64 原生偏移 v1/v2 探针。原 LA `ltp-la-offset-vector run.RDUEbjw6` 固定七个程序与两套 libc，每项 15 s，含 seek、旧版和 v2 对照。[验证记录](stages/2026-11-25-vector-v2.md)
 
 2026-11-25，`fd-check` 复用同一个 C 探针在 RV64/LA64 串行运行，覆盖 fork/dup 游标、容量、目标替换、最后写端 EOF 和 CLOEXEC。原盘固定小批 `ltp-la-fd-dup run.RDUEbjw6` 每项 15 s。[阶段结果](stages/2026-11-25-fd-dup.md)

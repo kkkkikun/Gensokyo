@@ -10,7 +10,8 @@
     "pipe-sig": 15,
     "futex-core": 15,
     "fd-dup": 15,
-    "offset-vector": 15
+    "offset-vector": 15,
+    "truncate-base": 15
   },
   "profiles": {
     "core": [
@@ -112,6 +113,12 @@
       "preadv202",
       "pwritev201",
       "pwritev202"
+    ],
+    "truncate-base": [
+      "truncate02",
+      "truncate02_64",
+      "ftruncate01",
+      "ftruncate01_64"
     ]
   }
 }

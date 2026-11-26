@@ -13,6 +13,7 @@ for label in (
     'high descriptor output',
     'capacity/reuse and invalid targets',
     'dup3 atomic replacement, pipe EOF and local CLOEXEC',
+    'pathname truncate size, zero fill, shared cursor and errors',
 ):
     assert text.count('FD ' + label + ' OK\n') == 1, label
 assert text.count('FD PROBE COMPLETE\n') == 1

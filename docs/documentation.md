@@ -1,5 +1,7 @@
 # 文档资产维护指南
 
+2026-11-25 [路径截断阶段](stages/2026-11-25-path-truncate.md)记录名称到 inode 的分流、只读限制和原 LA 基线/复测。共享后端边界见[可写文件设计](design/writable-files.md)。
+
 2026-11-25 [原生定位向量 v2 阶段](stages/2026-11-25-vector-v2.md)记录原始 ELF 基线、用户态回退、共享游标与管道边界以及两架构定向验证。当前设计见[定位向量 IO](design/positioned-vector-io.md)。
 
 2026-11-25 [描述符复制阶段](stages/2026-11-25-fd-dup.md)记录 12 项原 LA ELF 和双架构的定向证据、原盘与产物对应关系，以及针对共享打开描述和槽位标志的检查。当前逻辑见[描述符设计](design/files.md)。

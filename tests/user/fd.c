@@ -25,6 +25,52 @@ static int equal(const char *a,const char *b) { while(*a && *a==*b){++a;++b;} re
 static long openat(long fd,const char *p,long flags) {return call(56,fd,(long)p,flags,0);}
 static int read_one(long fd,char expected) {char byte=0;return call(63,fd,(long)&byte,1,0)==1 && byte==expected;}
 
+static void check_path_truncate(void)
+{
+    enum { TRUNCATE = 45 };
+    const char *directory = "/tmp/truncate-probe";
+    const char *absolute = "/tmp/truncate-probe/state";
+    require(call(34, -100, (long)directory, 0700, 0) == 0
+            && call(49, (long)directory, 0, 0, 0) == 0, "FD FAIL truncate directory setup\n");
+    long file = call(56, -100, (long)"state", 0xc2, 0600);
+    require(file >= 0 && call(64, file, (long)"abcdefgh", 8, 0) == 8
+            && call(62, file, 5, 0, 0) == 5, "FD FAIL truncate file setup\n");
+    long twin = call(23, file, 0, 0, 0);
+    require(twin >= 0, "FD FAIL truncate duplicate\n");
+
+    unsigned long stat[16];
+    require(call(TRUNCATE, (long)"./state", 3, 0, 0) == 0
+            && call(80, twin, (long)stat, 0, 0) == 0 && stat[6] == 3
+            && call(62, file, 0, 1, 0) == 5 && call(62, twin, 0, 1, 0) == 5,
+            "FD FAIL relative truncate size and cursor\n");
+    char bytes[8] = {0};
+    require(call(67, twin, (long)bytes, sizeof(bytes), 0) == 3
+            && bytes[0] == 'a' && bytes[1] == 'b' && bytes[2] == 'c',
+            "FD FAIL truncate kept prefix and reached EOF\n");
+    require(call(TRUNCATE, (long)absolute, 6, 0, 0) == 0
+            && call(80, file, (long)stat, 0, 0) == 0 && stat[6] == 6,
+            "FD FAIL absolute truncate growth\n");
+    require(call(TRUNCATE, (long)absolute, 0x7fffffffffffffffL, 0, 0) == -27
+            && call(TRUNCATE, 1, 1, 0, 0) == -14
+            && call(TRUNCATE, 1, -1, 0, 0) == -22
+            && call(TRUNCATE, (long)"missing", 1, 0, 0) == -2
+            && call(TRUNCATE, (long)"state/", 1, 0, 0) == -20
+            && call(TRUNCATE, (long)directory, 1, 0, 0) == -21
+            && call(TRUNCATE, (long)"/sample.bin", 1, 0, 0) == -30,
+            "FD FAIL truncate errno boundaries\n");
+    require(call(67, twin, (long)bytes, sizeof(bytes), 0) == 6
+            && bytes[0] == 'a' && bytes[1] == 'b' && bytes[2] == 'c'
+            && bytes[3] == 0 && bytes[4] == 0 && bytes[5] == 0
+            && call(62, file, 0, 1, 0) == 5,
+            "FD FAIL truncate zero fill or failure preservation\n");
+    require(call(57, file, 0, 0, 0) == 0 && call(57, twin, 0, 0, 0) == 0
+            && call(35, -100, (long)"state", 0, 0) == 0
+            && call(49, (long)"/", 0, 0, 0) == 0
+            && call(35, -100, (long)directory, 0x200, 0) == 0,
+            "FD FAIL truncate cleanup\n");
+    out("FD pathname truncate size, zero fill, shared cursor and errors OK\n");
+}
+
 __attribute__((noreturn)) void _start(void) {
     char cwd[64];
     require(call(49,(long)"/",0,0,0)==0,"FD FAIL initial chdir\n");
@@ -101,6 +147,7 @@ __attribute__((noreturn)) void _start(void) {
     require(call(57,target,0,0,0)==0 && call(57,source,0,0,0)==0
             && call(57,pipe_read,0,0,0)==0,"FD FAIL replacement cleanup\n");
     out("FD dup3 atomic replacement, pipe EOF and local CLOEXEC OK\n");
+    check_path_truncate();
     out("FD PROBE COMPLETE\n");
     end(0);
 }
