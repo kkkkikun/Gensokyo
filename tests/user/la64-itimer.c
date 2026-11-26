@@ -1,6 +1,18 @@
-/* Original raw LA64 one-shot wall-timer probe. */
+/* Dual-arch (riscv64 / loongarch64) one-shot ITIMER_REAL probe. */
 static long call(long number, long x0, long x1, long x2, long x3)
 {
+#if defined(__riscv)
+    register long a0 asm("a0") = x0;
+    register long a1 asm("a1") = x1;
+    register long a2 asm("a2") = x2;
+    register long a3 asm("a3") = x3;
+    register long a4 asm("a4") = 0;
+    register long a5 asm("a5") = 0;
+    register long a7 asm("a7") = number;
+    asm volatile("ecall" : "+r"(a0) : "r"(a1), "r"(a2), "r"(a3),
+                 "r"(a4), "r"(a5), "r"(a7) : "memory");
+    return a0;
+#else
     register long a0 asm("$a0") = x0;
     register long a1 asm("$a1") = x1;
     register long a2 asm("$a2") = x2;
@@ -11,6 +23,7 @@ static long call(long number, long x0, long x1, long x2, long x3)
     asm volatile("syscall 0" : "+r"(a0) : "r"(a1), "r"(a2), "r"(a3),
                  "r"(a4), "r"(a5), "r"(a7) : "memory");
     return a0;
+#endif
 }
 
 struct timeval { long sec, usec; };

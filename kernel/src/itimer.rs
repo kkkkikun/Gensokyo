@@ -1,5 +1,6 @@
-//! LA64 single-shot ITIMER_REAL in the disk-suite process family. This state
-//! owns a logical deadline only. The family multiplexes the hardware timer.
+//! Single-shot `ITIMER_REAL` in the `disk-suite` process family (`riscv64` and
+//! `loongarch64`). This state owns a logical deadline only; the process family
+//! multiplexes the hardware timer.
 
 use crate::syscall::ThreadRequest;
 use gensokyo::{

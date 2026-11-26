@@ -335,7 +335,7 @@ pub fn dispatch(request: &SyscallRequest, user: &mut UserAddressSpace<'_, '_>) -
             number: request.number,
             args: request.args,
         }),
-        #[cfg(all(target_arch = "loongarch64", feature = "disk-suite"))]
+        #[cfg(feature = "disk-suite")]
         102 | 103 => SyscallOutcome::Thread(ThreadRequest {
             number: request.number,
             args: [request.args[0], request.args[1], request.args[2], 0, 0, 0],

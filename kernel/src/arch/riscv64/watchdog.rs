@@ -22,6 +22,8 @@ const STIE: usize = 1 << 5;
 const SIE: usize = 1 << 1;
 static OWNED: AtomicBool = AtomicBool::new(false);
 static DEADLINE: AtomicU64 = AtomicU64::new(0);
+static ALARM_DEADLINE: AtomicU64 = AtomicU64::new(0);
+static CURRENT_FATAL_ALARM: AtomicU64 = AtomicU64::new(0);
 
 /// Not Send/Sync: this guard owns the timer of the only running hart.
 pub struct Budget {
@@ -78,6 +80,8 @@ pub fn arm(duration: &Timespec) -> Result<Budget, &'static str> {
         return Err("watchdog is already owned");
     }
     DEADLINE.store(deadline, Ordering::Release);
+    ALARM_DEADLINE.store(0, Ordering::Relaxed);
+    CURRENT_FATAL_ALARM.store(0, Ordering::Relaxed);
     if let Err(error) = set_timer(deadline) {
         DEADLINE.store(0, Ordering::Release);
         OWNED.store(false, Ordering::Release);
@@ -112,22 +116,71 @@ pub fn expired() -> Option<UserEnd> {
     }
 }
 
+pub fn can_schedule_alarm() -> bool {
+    OWNED.load(Ordering::Acquire)
+}
+
+fn next_interrupt() -> u64 {
+    let budget = DEADLINE.load(Ordering::Relaxed);
+    let alarm = ALARM_DEADLINE.load(Ordering::Relaxed);
+    if alarm == 0 {
+        budget
+    } else {
+        budget.min(alarm)
+    }
+}
+
+/// The family publishes deadlines on the inactive kernel root, IRQs off.
+/// A task alarm cannot change the independent supervisor budget.
+pub fn publish_alarm(earliest: Option<u64>, current_fatal: Option<u64>) {
+    let previous = next_interrupt();
+    ALARM_DEADLINE.store(earliest.unwrap_or(0), Ordering::Relaxed);
+    CURRENT_FATAL_ALARM.store(current_fatal.unwrap_or(0), Ordering::Relaxed);
+    let next = next_interrupt();
+    if can_schedule_alarm() && previous != next && set_timer(next).is_err() {
+        crate::println!("Gensokyo: watchdog failed to program alarm interrupt");
+        crate::arch::shutdown(true);
+    }
+}
+
+pub fn current_fatal_alarm_due() -> bool {
+    let alarm = CURRENT_FATAL_ALARM.load(Ordering::Relaxed);
+    alarm != 0 && super::time::ticks() >= alarm
+}
+
+pub enum TimerInterrupt {
+    BudgetExpired(UserEnd),
+    PollAlarms,
+    Continue,
+}
+
 /// Handle scause.Interrupt=1/code=5 on the trusted user trap stack. An early
 /// pending delivery is rearmed and resumes at the same sepc, not skipped.
-pub fn timer_interrupt() -> Option<UserEnd> {
+pub fn timer_interrupt() -> TimerInterrupt {
     if !OWNED.load(Ordering::Acquire) {
         crate::println!("Gensokyo: watchdog invariant failed: unowned timer interrupt");
         crate::arch::shutdown(true);
     }
     if let Some(outcome) = expired() {
         crate::println!("Gensokyo: watchdog interrupt: code=5 {:?}", outcome);
-        return Some(outcome);
+        return TimerInterrupt::BudgetExpired(outcome);
     }
-    if set_timer(DEADLINE.load(Ordering::Acquire)).is_err() {
+    let alarm = ALARM_DEADLINE.load(Ordering::Relaxed);
+    if alarm != 0 && super::time::ticks() >= alarm {
+        // The kernel polls the affected tasks and republishes the next
+        // deadline before resuming any slice.
+        ALARM_DEADLINE.store(0, Ordering::Relaxed);
+        if set_timer(DEADLINE.load(Ordering::Acquire)).is_err() {
+            crate::println!("Gensokyo: watchdog failed to rearm after alarm interrupt");
+            crate::arch::shutdown(true);
+        }
+        return TimerInterrupt::PollAlarms;
+    }
+    if set_timer(next_interrupt()).is_err() {
         crate::println!("Gensokyo: watchdog failed to rearm an early interrupt");
         crate::arch::shutdown(true);
     }
-    None
+    TimerInterrupt::Continue
 }
 
 impl Drop for Budget {
@@ -149,6 +202,8 @@ impl Drop for Budget {
             crate::arch::shutdown(true);
         }
         DEADLINE.store(0, Ordering::Release);
+        ALARM_DEADLINE.store(0, Ordering::Relaxed);
+        CURRENT_FATAL_ALARM.store(0, Ordering::Relaxed);
         unsafe {
             asm!("csrw sie, {0}", in(reg) self.prior_sie, options(nostack));
         }

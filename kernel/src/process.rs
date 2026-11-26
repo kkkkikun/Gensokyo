@@ -66,7 +66,7 @@ struct Task<'pool, 'storage, 'files> {
     /// Bounds nested delivery and ties sigreturn to this task's live frames.
     /// Zero is a vacant slot, never a valid user frame address.
     signal_frames: [usize; 4],
-    #[cfg(all(target_arch = "loongarch64", feature = "disk-suite"))]
+    #[cfg(feature = "disk-suite")]
     real_timer: crate::itimer::RealTimer,
     nofile: gensokyo::task::resource::NoFile,
     usage: gensokyo::task::accounting::Usage,
@@ -1017,10 +1017,7 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
                                             signals,
                                             signal_frames: parent.signal_frames,
                                             // Interval timers are not inherited by fork.
-                                            #[cfg(all(
-                                                target_arch = "loongarch64",
-                                                feature = "disk-suite"
-                                            ))]
+                                            #[cfg(feature = "disk-suite")]
                                             real_timer: Default::default(),
                                             nofile: parent.nofile,
                                             usage: Default::default(),
@@ -1207,7 +1204,7 @@ pub fn run<'pool, 'storage>(
         thread: gensokyo::task::thread::ThreadState::new(),
         signals: gensokyo::task::signal::SignalState::new(),
         signal_frames: [0; 4],
-        #[cfg(all(target_arch = "loongarch64", feature = "disk-suite"))]
+        #[cfg(feature = "disk-suite")]
         real_timer: Default::default(),
         nofile: Default::default(),
         usage: Default::default(),
@@ -1235,7 +1232,7 @@ pub fn run<'pool, 'storage>(
                 if matches!(task.state, State::Zombie(_)) {
                     None
                 } else {
-                    #[cfg(all(target_arch = "loongarch64", feature = "disk-suite"))]
+                    #[cfg(feature = "disk-suite")]
                     if task.real_timer.take_due(now) {
                         task.signals.raise_alarm();
                     }
@@ -1345,7 +1342,7 @@ pub fn run<'pool, 'storage>(
             continue;
         };
         cursor = (index + 1) % family.slots.len();
-        #[cfg(all(target_arch = "loongarch64", feature = "disk-suite"))]
+        #[cfg(feature = "disk-suite")]
         {
             let earliest = family
                 .slots
@@ -1674,7 +1671,7 @@ pub fn run<'pool, 'storage>(
                             }
                         }
                     }
-                    #[cfg(all(target_arch = "loongarch64", feature = "disk-suite"))]
+                    #[cfg(feature = "disk-suite")]
                     102 | 103 => {
                         let task = family.slots[index].as_mut().expect("timer caller");
                         let space = task.space.as_ref().expect("live space");

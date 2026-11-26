@@ -11,7 +11,7 @@ mod arch;
 mod block_probe;
 mod console;
 mod heap;
-#[cfg(all(target_arch = "loongarch64", feature = "disk-suite"))]
+#[cfg(feature = "disk-suite")]
 mod itimer;
 mod memory;
 mod paging;

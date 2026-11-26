@@ -201,20 +201,24 @@ fn handle_user_trap(frame: &mut TrapFrame) -> usize {
             address >= stack
                 && address + size_of::<TrapFrame>() <= stack + super::user::TRAP_STACK_SIZE
         );
-        crate::println!(
-            "Gensokyo: watchdog trap stack: frame={:#x} size={} low={:#x} high={:#x} interrupted-sp={:#x}",
-            address,
-            size_of::<TrapFrame>(),
-            stack,
-            stack + super::user::TRAP_STACK_SIZE,
-            frame.registers[2]
-        );
         return match super::watchdog::timer_interrupt() {
-            Some(outcome) => {
+            super::watchdog::TimerInterrupt::BudgetExpired(outcome) => {
+                crate::println!(
+                    "Gensokyo: watchdog trap stack: frame={:#x} size={} low={:#x} high={:#x} interrupted-sp={:#x}",
+                    address,
+                    size_of::<TrapFrame>(),
+                    stack,
+                    stack + super::user::TRAP_STACK_SIZE,
+                    frame.registers[2]
+                );
                 crate::user::record_outcome(outcome);
                 TERMINATE
             }
-            None => RESUME,
+            super::watchdog::TimerInterrupt::PollAlarms => {
+                crate::user::record_yield(frame.to_user_context());
+                TERMINATE
+            }
+            super::watchdog::TimerInterrupt::Continue => RESUME,
         };
     }
     #[cfg(feature = "user-probe")]
@@ -278,6 +282,11 @@ fn handle_user_trap(frame: &mut TrapFrame) -> usize {
                 frame.registers[10] = value as usize;
                 // Skip the `ecall` instruction so the program continues after it.
                 frame.sepc += 4;
+                #[cfg(feature = "disk-suite")]
+                if super::watchdog::current_fatal_alarm_due() {
+                    crate::user::record_yield(frame.to_user_context());
+                    return TERMINATE;
+                }
                 RESUME
             }
             SyscallOutcome::Exit(code) => {
