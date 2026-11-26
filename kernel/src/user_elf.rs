@@ -36,21 +36,16 @@ use crate::user::UserEnd;
 
 /// The page size of the user mapping.
 const PAGE_SIZE: u64 = 4096;
-/// Largest program the loader reads, in bytes.
-///
-/// The bound belongs to the entry that takes the bytes: the adapter of the
-/// initrd and the adapter of the disk both go through it, so that no source
-/// of a program can hand more bytes to the loader than it accepts.
+/// Largest initrd program the legacy single-buffer adapter reads, in bytes.
+#[cfg(feature = "user-elf")]
 pub const MAX_PROGRAM_BYTES: usize = 1024 * 1024;
+/// Largest program streamed directly from a filesystem node into user frames.
+pub const MAX_STREAMED_PROGRAM_BYTES: u64 = 16 * 1024 * 1024;
 /// Initial private pages for the main image, interpreter and stack. Runtime
-/// VM has its own limits. The LA64 musl images take at most 276 initial pages
-/// (81 main + 179 interpreter + 16 stack), so allow 1 MiB plus 128 KiB there.
-/// RISC-V keeps the original 1 MiB initial budget.
-const MAX_STARTUP_PAGES: usize = if cfg!(target_arch = "loongarch64") {
-    288
-} else {
-    256
-};
+/// VM has its own limits. Static contest binaries (e.g. LA64 glibc busybox at
+/// 814 loadable pages) plus dynamic interpreters and 16 stack pages fit inside
+/// 2048 pages (8 MiB) while still bounding malformed images before mapping.
+const MAX_STARTUP_PAGES: usize = 2048;
 // Deterministic placement inside the restricted user window, not ASLR.
 const MAIN_PIE_BIAS: u64 = 0x0100_0000;
 const INTERPRETER_BIAS: u64 = 0x2000_0000;
@@ -140,21 +135,24 @@ fn open_interpreter(
 
 /// Read one validated range from the same owned node. The loader runs on
 /// the kernel root without another user task running or mutating the file.
-fn read_interpreter_at(
+fn read_file_at(
     filesystem: &mut dyn crate::file::FileSystem,
     node: &crate::file::Node,
     offset: u64,
     out: &mut [u8],
+    nomem_error: &'static str,
+    read_error: &'static str,
+    short_error: &'static str,
 ) -> Result<(), &'static str> {
     let got = filesystem.read_at(node, offset, out).map_err(|error| {
         if crate::file::fs_error(error) == -12 {
-            "no interpreter memory"
+            nomem_error
         } else {
-            "interpreter read failed"
+            read_error
         }
     })?;
     if got != out.len() {
-        return Err("short interpreter read");
+        return Err(short_error);
     }
     Ok(())
 }
@@ -223,12 +221,18 @@ pub fn run(
     )
 }
 
-/// Load a user program from owned bytes and run it.
-///
-/// Both adapters hand owned [`Vec<u8>`] buffers by value so [`prepare_image`]
-/// drops the main ELF buffer immediately after copying its loadable segments
-/// and releases the interpreter's scratch and node before entering the
-/// process family runner.
+/// Source of a main ELF image loaded by [`prepare_image`].
+pub(crate) enum ImageSource {
+    #[cfg(feature = "user-elf")]
+    Memory(Vec<u8>),
+    File {
+        node: crate::file::Node,
+        file_len: u64,
+    },
+}
+
+/// Load a user program from owned bytes and run it (initrd adapter).
+#[cfg(feature = "user-elf")]
 pub fn run_bytes(
     pool: &FramePool<'_>,
     ram: &IdentityRam,
@@ -238,7 +242,40 @@ pub fn run_bytes(
     tasks: &mut gensokyo::task::TaskTable,
     filesystem: Option<&mut dyn crate::file::FileSystem>,
 ) -> LoadOutcome {
-    run_image(pool, ram, kernel, bytes, options, tasks, filesystem)
+    run_image(
+        pool,
+        ram,
+        kernel,
+        ImageSource::Memory(bytes),
+        options,
+        tasks,
+        filesystem,
+    )
+}
+
+/// Stream a validated regular ELF file from a filesystem node directly into
+/// user frames without staging the entire file on the kernel heap.
+#[cfg(feature = "disk-elf")]
+#[allow(clippy::too_many_arguments)]
+pub fn run_file(
+    pool: &FramePool<'_>,
+    ram: &IdentityRam,
+    kernel: &crate::paging::KernelPaging<'_, '_>,
+    node: crate::file::Node,
+    file_len: u64,
+    options: RunOptions<'_>,
+    tasks: &mut gensokyo::task::TaskTable,
+    filesystem: &mut dyn crate::file::FileSystem,
+) -> LoadOutcome {
+    run_image(
+        pool,
+        ram,
+        kernel,
+        ImageSource::File { node, file_len },
+        options,
+        tasks,
+        Some(filesystem),
+    )
 }
 
 pub(crate) struct PreparedImage<'pool, 'storage> {
@@ -252,7 +289,7 @@ pub(crate) fn prepare_image<'pool, 'storage>(
     pool: &'pool FramePool<'storage>,
     ram: &'pool IdentityRam,
     kernel: &crate::paging::KernelPaging<'_, '_>,
-    bytes: Vec<u8>,
+    source: ImageSource,
     options: &RunOptions<'_>,
     filesystem: &mut Option<&mut dyn crate::file::FileSystem>,
     exec: Option<&gensokyo::exec::Input>,
@@ -262,29 +299,77 @@ pub(crate) fn prepare_image<'pool, 'storage>(
     macro_rules! image_log {
         ($($arg:tt)*) => { if exec.is_none() { crate::println!($($arg)*); } };
     }
-    if bytes.len() > MAX_PROGRAM_BYTES {
-        image_log!(
-            "Gensokyo: user elf: the image is too large: {} bytes",
-            bytes.len()
-        );
-        return Err("image too large");
-    }
     let limits = Limits::kernel_user_elf();
-    let program = gensokyo::elf::parse_image(
-        &bytes,
-        &limits,
-        ImageRole::Main {
-            pie_bias: MAIN_PIE_BIAS,
-        },
-    )
-    .map_err(|error| {
-        image_log!("Gensokyo: user elf: the image was rejected: {:?}", error);
-        if error == gensokyo::elf::ElfError::NoMemory {
-            "no ELF metadata memory"
-        } else {
-            "validator rejected the image"
+    let program = match &source {
+        #[cfg(feature = "user-elf")]
+        ImageSource::Memory(bytes) => {
+            if bytes.len() > MAX_PROGRAM_BYTES {
+                image_log!(
+                    "Gensokyo: user elf: the image is too large: {} bytes",
+                    bytes.len()
+                );
+                return Err("image too large");
+            }
+            gensokyo::elf::parse_image(
+                bytes,
+                &limits,
+                ImageRole::Main {
+                    pie_bias: MAIN_PIE_BIAS,
+                },
+            )
+            .map_err(|error| {
+                image_log!("Gensokyo: user elf: the image was rejected: {:?}", error);
+                if error == gensokyo::elf::ElfError::NoMemory {
+                    "no ELF metadata memory"
+                } else {
+                    "validator rejected the image"
+                }
+            })?
         }
-    })?;
+        ImageSource::File { node, file_len } => {
+            if *file_len == 0 || *file_len > MAX_STREAMED_PROGRAM_BYTES {
+                image_log!(
+                    "Gensokyo: user elf: the image is too large: {} bytes",
+                    file_len
+                );
+                return Err("image too large");
+            }
+            let fs = filesystem
+                .as_deref_mut()
+                .ok_or("image needs a filesystem")?;
+            let mut read_failure = None;
+            gensokyo::elf::parse_image_from(
+                *file_len,
+                &limits,
+                ImageRole::Main {
+                    pie_bias: MAIN_PIE_BIAS,
+                },
+                |offset, out| {
+                    read_file_at(
+                        fs,
+                        node,
+                        offset,
+                        out,
+                        "no image memory",
+                        "image read failed",
+                        "short image read",
+                    )
+                    .inspect_err(|&reason| read_failure = Some(reason))
+                    .map_err(|_| gensokyo::elf::ElfError::ReadFailed)
+                },
+            )
+            .map_err(|error| {
+                image_log!("Gensokyo: user elf: the image was rejected: {:?}", error);
+                if let Some(reason) = read_failure {
+                    reason
+                } else if error == gensokyo::elf::ElfError::NoMemory {
+                    "no ELF metadata memory"
+                } else {
+                    "validator rejected the image"
+                }
+            })?
+        }
+    };
     if let Err(reason) = reject_shared_pages(&program) {
         image_log!("Gensokyo: user elf: the image is not supported: {}", reason);
         return Err("unsupported segment layout");
@@ -332,22 +417,58 @@ pub(crate) fn prepare_image<'pool, 'storage>(
         image_log!("Gensokyo: user elf: no kernel half: {:?}", error);
         "no kernel half"
     })?;
-    for segment in program.loads() {
-        if let Err(error) =
-            map_segment(&mut space, ram, &mut SegmentSource::Memory(&bytes), segment)
-        {
-            image_log!(
-                "Gensokyo: user elf: the segment at {:#x} was not mapped: {}",
-                segment.vaddr,
-                error
-            );
-            return Err("segment not mapped");
+    let mut scratch: Option<Vec<u8>> = match source {
+        #[cfg(feature = "user-elf")]
+        ImageSource::Memory(bytes) => {
+            for segment in program.loads() {
+                if let Err(error) =
+                    map_segment(&mut space, ram, &mut SegmentSource::Memory(&bytes), segment)
+                {
+                    image_log!(
+                        "Gensokyo: user elf: the segment at {:#x} was not mapped: {}",
+                        segment.vaddr,
+                        error
+                    );
+                    return Err("segment not mapped");
+                }
+            }
+            // Owned main ELF bytes are fully copied into physical frames above; drop
+            // them before reading any dynamic interpreter to keep the heap available
+            // for its metadata, scratch page and the eventual process family.
+            drop(bytes);
+            None
         }
-    }
-    // Owned main ELF bytes are fully copied into physical frames above; drop
-    // them before reading any dynamic interpreter to keep the heap available
-    // for its metadata, scratch page and the eventual process family.
-    drop(bytes);
+        ImageSource::File { node, .. } => {
+            let fs = filesystem
+                .as_deref_mut()
+                .ok_or("image needs a filesystem")?;
+            let mut page_scratch = Vec::new();
+            page_scratch
+                .try_reserve_exact(PAGE_SIZE as usize)
+                .map_err(|_| "no image memory")?;
+            page_scratch.resize(PAGE_SIZE as usize, 0);
+            let mut seg_source = SegmentSource::File {
+                filesystem: fs,
+                node: &node,
+                scratch: &mut page_scratch,
+                nomem_error: "no image memory",
+                read_error: "image read failed",
+                short_error: "short image read",
+            };
+            for segment in program.loads() {
+                if let Err(error) = map_segment(&mut space, ram, &mut seg_source, segment) {
+                    image_log!(
+                        "Gensokyo: user elf: the segment at {:#x} was not mapped: {}",
+                        segment.vaddr,
+                        error
+                    );
+                    return Err("segment not mapped");
+                }
+            }
+            drop(node);
+            Some(page_scratch)
+        }
+    };
 
     let (base, entry, interpreter_pages, total_pages) =
         if let Some(path) = program.interpreter.as_deref() {
@@ -365,9 +486,17 @@ pub(crate) fn prepare_image<'pool, 'storage>(
                     pie_bias: INTERPRETER_BIAS,
                 },
                 |offset, out| {
-                    read_interpreter_at(fs, &node, offset, out)
-                        .inspect_err(|&reason| read_failure = Some(reason))
-                        .map_err(|_| gensokyo::elf::ElfError::ReadFailed)
+                    read_file_at(
+                        fs,
+                        &node,
+                        offset,
+                        out,
+                        "no interpreter memory",
+                        "interpreter read failed",
+                        "short interpreter read",
+                    )
+                    .inspect_err(|&reason| read_failure = Some(reason))
+                    .map_err(|_| gensokyo::elf::ElfError::ReadFailed)
                 },
             )
             .map_err(|error| {
@@ -394,15 +523,24 @@ pub(crate) fn prepare_image<'pool, 'storage>(
                     }
                 }
             }
-            let mut scratch = Vec::new();
-            scratch
-                .try_reserve_exact(PAGE_SIZE as usize)
-                .map_err(|_| "no interpreter memory")?;
-            scratch.resize(PAGE_SIZE as usize, 0);
-            let mut source = SegmentSource::Interpreter {
+            let interp_scratch = match scratch.as_mut() {
+                Some(buf) => buf,
+                None => {
+                    let mut page_scratch = Vec::new();
+                    page_scratch
+                        .try_reserve_exact(PAGE_SIZE as usize)
+                        .map_err(|_| "no interpreter memory")?;
+                    page_scratch.resize(PAGE_SIZE as usize, 0);
+                    scratch.insert(page_scratch)
+                }
+            };
+            let mut source = SegmentSource::File {
                 filesystem: fs,
                 node: &node,
-                scratch: &mut scratch,
+                scratch: interp_scratch,
+                nomem_error: "no interpreter memory",
+                read_error: "interpreter read failed",
+                short_error: "short interpreter read",
             };
             for segment in parsed.loads() {
                 map_segment(&mut space, ram, &mut source, segment).inspect_err(|&reason| {
@@ -429,6 +567,7 @@ pub(crate) fn prepare_image<'pool, 'storage>(
         } else {
             (0, program.entry, 0, main_and_stack)
         };
+    drop(scratch);
     crate::arch::paging::flush_instructions();
     image_log!(
         "Gensokyo: user elf: the image is valid, entry={:#x}, {} loadable segments",
@@ -473,7 +612,7 @@ fn run_image(
     pool: &FramePool<'_>,
     ram: &IdentityRam,
     kernel: &crate::paging::KernelPaging<'_, '_>,
-    bytes: Vec<u8>,
+    source: ImageSource,
     options: RunOptions<'_>,
     tasks: &mut gensokyo::task::TaskTable,
     mut filesystem: Option<&mut dyn crate::file::FileSystem>,
@@ -483,7 +622,7 @@ fn run_image(
         entry,
         stack,
         free_before,
-    } = match prepare_image(pool, ram, kernel, bytes, &options, &mut filesystem, None) {
+    } = match prepare_image(pool, ram, kernel, source, &options, &mut filesystem, None) {
         Ok(prepared) => prepared,
         Err(reason) => return LoadOutcome::Rejected(reason),
     };
@@ -707,11 +846,15 @@ fn heap_start(program: &Program) -> Option<usize> {
 }
 
 enum SegmentSource<'a> {
+    #[cfg(feature = "user-elf")]
     Memory(&'a [u8]),
-    Interpreter {
+    File {
         filesystem: &'a mut dyn crate::file::FileSystem,
         node: &'a crate::file::Node,
         scratch: &'a mut [u8],
+        nomem_error: &'static str,
+        read_error: &'static str,
+        short_error: &'static str,
     },
 }
 
@@ -719,6 +862,7 @@ impl SegmentSource<'_> {
     /// At most one page after validating the complete segment and file range.
     fn bytes(&mut self, offset: u64, count: usize) -> Result<&[u8], &'static str> {
         match self {
+            #[cfg(feature = "user-elf")]
             Self::Memory(image) => {
                 let start = usize::try_from(offset).map_err(|_| "segment offset overflow")?;
                 let end = start.checked_add(count).ok_or("segment offset overflow")?;
@@ -726,13 +870,24 @@ impl SegmentSource<'_> {
                     .get(start..end)
                     .ok_or("the segment reaches outside the image")
             }
-            Self::Interpreter {
+            Self::File {
                 filesystem,
                 node,
                 scratch,
+                nomem_error,
+                read_error,
+                short_error,
             } => {
                 let out = &mut scratch[..count];
-                read_interpreter_at(*filesystem, node, offset, out)?;
+                read_file_at(
+                    *filesystem,
+                    node,
+                    offset,
+                    out,
+                    nomem_error,
+                    read_error,
+                    short_error,
+                )?;
                 Ok(out)
             }
         }

@@ -1,5 +1,7 @@
 # PIE、解释器、命名空间与启动向量
 
+2026-11-26（Phase 1a）：基于既有的 `parse_image_from` 与单页 `4 KiB` 流式读路径，将磁盘入口（[disk_elf.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/disk_elf.rs)）和 `execve`（[process.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/process.rs)）的主 ELF 读取统一改为 [user_elf.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/user_elf.rs) `ImageSource::File` + `run_file()` 直接流式写入用户物理页帧，移除整文件 `Vec<u8>` 堆缓冲（传统 initrd `user-elf` 保留 `ImageSource::Memory`），使主映像与动态解释器共用同一块 `4 KiB` 暂存页；同步将流式文件上限扩至 `MAX_STREAMED_PROGRAM_BYTES = 16 MiB`、双架构 `MAX_STARTUP_PAGES` 提升至 `2048`（`8 MiB`），以接纳官方盘最大 `5.89 MiB` / `814` 页的 `busybox`/`lua` 静态 ELF。详情与验证见[流式主 ELF 阶段记录](../stages/2026-11-26-streaming-elf.md)。
+
 2026-11-26，LA64 glibc LTP 组可在启动栈提供原盘库目录的 LD_LIBRARY_PATH。boot 和 exec 复用同一参数/环境编码，未配置的启动路径继续采用原语义。[双架构验收](../stages/2026-11-26-dual-candidate.md)
 
 后续的解释器实现与证据见[有界分段读取设计](elf-interpreter-reads.md)。以下保留原阶段历史布局和验证边界。

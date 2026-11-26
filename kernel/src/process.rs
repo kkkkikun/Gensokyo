@@ -1477,13 +1477,13 @@ pub fn run<'pool, 'storage>(
                         copy_exec_path(&input.path)?,
                         -100,
                     )?;
-                    let bytes = read_exec_image(&mut view, &path)?;
+                    let (node, file_len) = open_exec_image(&mut view, &path)?;
                     let options = crate::user_elf::RunOptions::named(&input.path);
                     crate::user_elf::prepare_image(
                         pool,
                         ram,
                         kernel,
-                        bytes,
+                        crate::user_elf::ImageSource::File { node, file_len },
                         &options,
                         &mut view,
                         Some(&input),
@@ -1850,12 +1850,12 @@ fn copy_exec_path(path: &[u8]) -> Result<Vec<u8>, i64> {
     out.extend_from_slice(path);
     Ok(out)
 }
-/// Read without allocating an FD (NOFILE does not prevent exec). Sole-hart,
-/// inactive old mm; owned inode handle pins RAM bytes throughout the read.
-fn read_exec_image(
+/// Open and validate the executable node without reading the whole image into
+/// the kernel heap; the loader streams headers and segments into user frames.
+fn open_exec_image(
     fs: &mut Option<&mut dyn crate::file::FileSystem>,
     path: &[u8],
-) -> Result<Vec<u8>, i64> {
+) -> Result<(crate::file::Node, u64), i64> {
     let fs = fs.as_deref_mut().ok_or(-2i64)?;
     let node = fs.lookup(path).map_err(crate::file::fs_error)?;
     if !node.is_regular() {
@@ -1868,23 +1868,10 @@ fn read_exec_image(
     if metadata.mode & 0o6000 != 0 {
         return Err(-95);
     }
-    let size = usize::try_from(metadata.size).map_err(|_| -8i64)?;
-    if size == 0 || size > crate::user_elf::MAX_PROGRAM_BYTES {
+    if metadata.size == 0 || metadata.size > crate::user_elf::MAX_STREAMED_PROGRAM_BYTES {
         return Err(-8);
     }
-    let mut bytes = Vec::new();
-    bytes.try_reserve_exact(size).map_err(|_| -12i64)?;
-    bytes.resize(size, 0);
-    for start in (0..size).step_by(gensokyo::fs::ext4_file::MAX_READ) {
-        let end = size.min(start + gensokyo::fs::ext4_file::MAX_READ);
-        let got = fs
-            .read_at(&node, start as u64, &mut bytes[start..end])
-            .map_err(crate::file::fs_error)?;
-        if got != end - start {
-            return Err(-5);
-        }
-    }
-    Ok(bytes)
+    Ok((node, metadata.size))
 }
 fn exec_load_error(reason: &str) -> i64 {
     match reason {
@@ -1894,13 +1881,18 @@ fn exec_load_error(reason: &str) -> i64 {
         "unsupported interpreter filesystem" => -95,
         "interpreter lookup I/O failed" => -5,
         "interpreter is not a regular file" => -13,
-        "interpreter read failed" | "short interpreter read" | "interpreter metadata failed" => -5,
+        "image read failed"
+        | "short image read"
+        | "interpreter read failed"
+        | "short interpreter read"
+        | "interpreter metadata failed" => -5,
         "interpreter permission denied" => -13,
         "unsupported interpreter credentials" => -95,
         "no startup entropy for interpreter" => -11,
         // Explicit adapter for the existing bootstrap loader's stable reasons;
         // no errno inferred from arbitrary diagnostic wording.
         "no ELF metadata memory"
+        | "no image memory"
         | "no interpreter memory"
         | "no auxiliary vector memory"
         | "no exec vector memory"

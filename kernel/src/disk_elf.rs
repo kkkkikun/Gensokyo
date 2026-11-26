@@ -15,10 +15,9 @@
 //! program from a disk does not contain a probe that takes the device over.
 
 use alloc::string::String;
-use alloc::vec::Vec;
 
 use gensokyo::boot::BootInfo;
-use gensokyo::fs::ext4_file::{ReadOnlyVolume, MAX_READ};
+use gensokyo::fs::ext4_file::ReadOnlyVolume;
 use gensokyo::mm::owned::FramePool;
 use gensokyo::mm::phys::IdentityRam;
 use gensokyo::task::TaskTable;
@@ -41,11 +40,8 @@ pub const PROGRAM_PATH: &[u8] = b"/init";
 #[cfg(not(feature = "disk-suite"))]
 const PROGRAM_NAME: &[u8] = user_elf::DEFAULT_PROGRAM_NAME;
 
-/// The largest program that this entry reads from the disk.
-///
-/// The bound is the bound of the loader, so that the bytes of a program on a
-/// disk and the bytes of a program in the initrd are bounded the same way.
-pub const MAX_PROGRAM_BYTES: u64 = user_elf::MAX_PROGRAM_BYTES as u64;
+/// The largest program that this entry streams from the disk.
+pub const MAX_PROGRAM_BYTES: u64 = user_elf::MAX_STREAMED_PROGRAM_BYTES;
 
 pub struct FilePolicy<'a> {
     pub options: RunOptions<'a>,
@@ -186,44 +182,9 @@ pub fn run_path(
     );
 
     crate::heap::reset_peak();
-    let mut bytes: Vec<u8> = Vec::new();
-    if bytes.try_reserve(size as usize).is_err() {
-        crate::println!("Gensokyo: disk elf: no memory for the program");
-        return LoadOutcome::Rejected("no memory for the program");
-    }
-    bytes.resize(size as usize, 0);
-    let mut offset = 0u64;
-    while offset < size {
-        let want = core::cmp::min(MAX_READ as u64, size - offset) as usize;
-        let start = offset as usize;
-        let read = match volume.read_at(&node, offset, &mut bytes[start..start + want]) {
-            Ok(read) => read,
-            Err(error) => {
-                crate::println!(
-                    "Gensokyo: disk elf: the program could not be read at {}: {}",
-                    offset,
-                    error
-                );
-                return LoadOutcome::Rejected("the program could not be read");
-            }
-        };
-        if read != want {
-            crate::println!(
-                "Gensokyo: disk elf: the program was read short: {} byte(s) instead of {}",
-                read,
-                want
-            );
-            return LoadOutcome::Rejected("the program was read short");
-        }
-        offset += read as u64;
-    }
-    crate::println!(
-        "Gensokyo: disk elf: the program was read: {} byte(s), the device received {} request(s)",
-        bytes.len(),
-        volume.device().submitted()
-    );
+    let disk_node = gensokyo::fs::vfs::Node::Disk(node);
 
-    // The same loader that the initrd uses.
+    // The same loader handles validation and segment mapping via streaming reads.
     let mut namespace =
         match gensokyo::fs::namespace::ReadOnlyNamespace::new(volume, options.bindings) {
             Ok(namespace) => namespace,
@@ -243,33 +204,49 @@ pub fn run_path(
         Err(_) => return LoadOutcome::Rejected("temporary RAM mount failed"),
     };
     #[cfg(not(feature = "writable-tmp"))]
-    {
-        if let Some(state) = policy.additions {
-            let mut overlay = gensokyo::fs::overlay::RootOverlay::new(&mut namespace, state);
-            return user_elf::run_bytes(
-                pool,
-                ram,
-                kernel,
-                bytes,
-                options,
-                tasks,
-                Some(&mut overlay),
-            );
-        }
-        user_elf::run_bytes(
+    let outcome = if let Some(state) = policy.additions {
+        let mut overlay = gensokyo::fs::overlay::RootOverlay::new(&mut namespace, state);
+        user_elf::run_file(
             pool,
             ram,
             kernel,
-            bytes,
+            disk_node,
+            size,
             options,
             tasks,
-            Some(&mut namespace),
+            &mut overlay,
         )
-    }
+    } else {
+        user_elf::run_file(
+            pool,
+            ram,
+            kernel,
+            disk_node,
+            size,
+            options,
+            tasks,
+            &mut namespace,
+        )
+    };
     #[cfg(feature = "writable-tmp")]
-    {
+    let outcome = {
         let _ = policy.additions;
         // The development mount is scoped to the family, unlike root state.
-        user_elf::run_bytes(pool, ram, kernel, bytes, options, tasks, Some(&mut mounted))
-    }
+        user_elf::run_file(
+            pool,
+            ram,
+            kernel,
+            disk_node,
+            size,
+            options,
+            tasks,
+            &mut mounted,
+        )
+    };
+    crate::println!(
+        "Gensokyo: disk elf: the program was read: {} byte(s), the device received {} request(s)",
+        size,
+        volume.device().submitted()
+    );
+    outcome
 }

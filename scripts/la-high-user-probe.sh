@@ -26,10 +26,10 @@ assert len(loads) == 1
 load = loads[0]
 vaddr, = struct.unpack_from("<Q", image, load + 16)
 filesz, old_memsz = struct.unpack_from("<QQ", image, load + 32)
-assert vaddr % 4096 == 0 and filesz <= old_memsz < 272 * 4096
+assert vaddr % 4096 == 0 and filesz <= old_memsz < 2032 * 4096
 # Original synthetic probe, unchanged instructions. Grow only its zero-fill
-# tail. The 16-page stack makes these totals 288 and 289 respectively.
-for name, pages in (("probe.elf", 272), ("over-budget.elf", 273)):
+# tail. The 16-page stack makes these totals 2048 and 2049 respectively.
+for name, pages in (("probe.elf", 2032), ("over-budget.elf", 2033)):
     struct.pack_into("<Q", image, load + 40, pages * 4096)
     path = directory / name
     path.write_bytes(image)
@@ -59,7 +59,7 @@ directory = Path(sys.argv[1])
 text = (directory / "serial-1G.log").read_text()
 assert "LA HIGH FAIL" not in text and "Gensokyo: PANIC:" not in text
 assert "main-entry=0x120" in text
-assert "startup pages main=272 interpreter=0 stack=16 total=288 limit=288" in text
+assert "startup pages main=2032 interpreter=0 stack=16 total=2048 limit=2048" in text
 assert text.count("LA HIGH ELF AND CLONE TID OK\n") == 1
 assert "process family children=1 reaped=2" in text
 assert "unsupported syscalls count=0 first=0 last=0" in text
@@ -68,7 +68,7 @@ assert "live processes after the run: 0" in text
 terminal = re.search(r"the program ended with Exited\(0\), free frames before=(\d+) after=(\d+)", text)
 assert terminal and terminal[1] == terminal[2]
 frames = re.search(r"fork frames max-child-charge=(\d+) min-free-after-publication=(\d+)", text)
-assert frames and int(frames[1]) >= 288 and int(frames[2]) > 0
+assert frames and int(frames[1]) >= 2048 and int(frames[2]) > 0
 assert "disk suite result: /musl/basic/high_user: exited=0" in text
 collision = (directory / "serial-4G.log").read_text()
 assert "RAM 0x80000000..0x170000000" in collision
@@ -77,10 +77,10 @@ assert "disk suite result: /musl/basic/high_user: rejected=segment not mapped" i
 for log in (text, collision):
     assert "balanced=true" in log and "Gensokyo: PANIC:" not in log
     assert "boot ok (arch=loongarch64)" in log and "Gensokyo: shutdown" in log
-    assert "startup budget refused: main=273 interpreter=0 stack=16 total=289 limit=288" in log
+    assert "startup budget refused: main=2033 interpreter=0 stack=16 total=2049 limit=2048" in log
     assert "disk suite result: /musl/basic/over_startup_budget: rejected=too many pages" in log
     accounts = re.findall(r"frames=(\d+)->(\d+) live=(\d+) heap=(.+)->(.+)$", log, re.M)
     assert len(accounts) == 2 and all(a == b and live == "0" for a, b, live, _, _ in accounts)
-print("PASS: LA 288-page ELF and fork, 289-page rejection, split window and reclamation")
+print("PASS: LA 2048-page ELF and fork, 2049-page rejection, split window and reclamation")
 PY
 echo "LA HIGH USER PROBE OK ($directory)"

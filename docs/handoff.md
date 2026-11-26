@@ -1,3 +1,36 @@
+# 最新检查点（2026-11-26，Phase 1a：流式主 ELF 加载器与 `2048` 启动页预算）
+
+本工作区基线 `HEAD = 4711bb3ad955d564aefa0e2b1e7e58f7d46a2898`（包含已授权本地提交的 Phase 0 三笔 commit：`90e034e`、`6d1f80a`、`4711bb3`，未 `git push`），暂存区为空，无在途后台任务。当前改动为 Phase 1a 未提交增量，详情见 [2026-11-26 流式主 ELF 阶段记录](stages/2026-11-26-streaming-elf.md)，最新交接锚点 `logs/handoff-2026-11-26-phase1a.json`。
+
+- **官方盘 `busybox`/`lua` 盘点**：`sdcard-rv.img`/`sdcard-la.img` 上的 8 个 `busybox`/`lua` 均为静态 `ET_EXEC`、ext4 `Level 0/0` extent，文件大小 `476 KB`–`5.89 MB`（`la/glibc/busybox` `PT_LOAD` 达 `814` 页），被旧 `1 MiB` 整文件堆缓冲与 `256/288` 页上限阻塞。
+- **Phase 1a 代码与测试增量**：在 [user_elf.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/user_elf.rs)、[disk_elf.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/disk_elf.rs)、[process.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/process.rs) 实现主 ELF `ImageSource::File` + 可复用 `4 KiB` 暂存页流式映射（取消整文件 `Vec<u8>` 分配），`MAX_STREAMED_PROGRAM_BYTES = 16 MiB`、双架构 `MAX_STARTUP_PAGES = 2048`；升级 [la-high-user-probe.sh](file:///w:/home/kikun/Competition/core/Gensokyo/scripts/la-high-user-probe.sh) 至 `2048`/`2049` 页并在 [exec-probe.sh](file:///w:/home/kikun/Competition/core/Gensokyo/scripts/exec-probe.sh) 验证 `1.25 MiB` `/exec_target` 流式 `execve`。
+- **同冻结快照串行验证（源码归档 `ae3db6c8576851d9dc2b4982485029d0e340b912e47f7128a7df8280e11ae983`、`Restored vendor inputs: 0`；保留先导 Clippy 失败 `run.E5Qfn2xY`）**：
+  - `run.M4b3UWve`（`la-ltp-startup-check`，`Status: 0`）：`310` 宿主、`fmt`、Clippy、`la-high-user-probe`（`2048` 页 + `fork` 通过、`2049` 页与 `4G` 冲突拒绝）、`la-user-probe`（含 `user-elf` initrd）、`abi-probe`（`elf_lifetime` 953 KB `before-family-free=2069424`）与 `make all` 全通过。
+  - `run.bVtQAjeZ`（`exec-check`，`Status: 0`）：`exec-probe`（`1.25 MiB` `execve`）、`nofile`、`abi`、`job`、`fp` 与 `make all` 全通过。
+  - `run.ZdBj8OYs`（`watchdog-check`，`Status: 0`）：3 组 `disk-suite` Clippy、`disk-suite.sh`、`regression.py --group core`（6/6 initrd）、`probe-user.sh` 与 `make all` 全通过。
+  - 三轮默认产物逐字节一致：`kernel-rv` `7617724aa2dcf0e120114cbc981e0889dd587a4a16239da8507d38236fe522fe`、`kernel-la` `1dd2af1d66b5d6e83a92f8e8ad43fe5045fa35140c80aeb53c96ba9d6c1a3e66`。
+- **下一步（Phase 1b）**：继续推进 Phase 1——为 `boot-plan` 增加带参数的启动命令（如执行 `/musl/busybox sh /musl/busybox_testcode.sh` 与 `/musl/lua_testcode.sh`）并评估 `#!` 脚本直启、shell 管道/重定向/目录与文件操作及 `RAMFS` 文件载荷向 `FramePool` 物理页迁移。仍严守未经明确授权不 `git add`/`commit`/`push`。
+
+## 给下一接手代理的接续提示词
+
+```text
+请在同一个工作树（Windows: w:\home\kikun\Competition\core\Gensokyo，WSL: /home/kikun/Competition/core/Gensokyo）接手。
+
+先阅读 AGENTS.md、docs/handoff.md、docs/roadmap.md、docs/stages/2026-11-26-official-eval.md、docs/stages/2026-11-26-streaming-elf.md 与 logs/handoff-2026-11-26-phase1a.json，并核对当前 HEAD（4711bb3ad955d564aefa0e2b1e7e58f7d46a2898，已包含 Phase 0 的 3 笔本地提交 90e034e / 6d1f80a / 4711bb3，尚未 git push）、空暂存区、工作树 diff 与预存未跟踪文件 72 / 73。保留现有未提交工作树、vendor/ 与全部只读测试盘资产；禁止重新 clone、reset、stash 或 clean；未经用户明确逐范围授权，不执行 git add、commit、push 或官网提交。当前无在途后台任务。
+
+已完成且待审阅的未提交增量（Phase 1a：流式主 ELF 加载器 + 2048 启动页预算）：
+- 官方盘只读盘点确认 sdcard-rv.img / sdcard-la.img 上 8 个 busybox / lua 二进制均为静态 ET_EXEC（ext4 Level 0/0 extent），大小 476 KB–5.89 MB，la/glibc/busybox 可装载段达 814 页，受旧 1 MiB 整文件堆缓冲与 256/288 页上限阻塞。
+- 在 kernel/src/user_elf.rs、disk_elf.rs、process.rs 实现 ImageSource::File + 可复用 4 KiB 暂存页流式映射（取消整文件 Vec 堆缓冲），流式文件上限扩至 16 MiB（initrd user-elf 保持 1 MiB），双架构 MAX_STARTUP_PAGES 统一提升至 2048（8 MiB）。
+- 更新 scripts/la-high-user-probe.sh（2048 页 + fork 通过 / 2049 页拒绝 / 4G 冲突回滚）与 scripts/exec-probe.sh（1.25 MiB /exec_target 流式 execve），保留先导 Clippy 失败 run.E5Qfn2xY 后，同一冻结源码归档 ae3db6c8576851d9dc2b4982485029d0e340b912e47f7128a7df8280e11ae983（Restored vendor inputs: 0）串行通过 run.M4b3UWve（la-ltp-startup-check）、run.bVtQAjeZ（exec-check）与 run.ZdBj8OYs（watchdog-check），恢复默认内核逐字节一致（kernel-rv 7617724a...、kernel-la 1dd2af1d...）。
+
+下一阶段（Phase 1b）建议与注意事项：
+1. 先向用户确认是否要先提交当前未提交的 Phase 1a，还是继续在此未提交工作区上推进 Phase 1b。
+2. 推进 Phase 1b（官方 busybox 与 lua 真实原盘基线）：为 boot-plan/RunOptions 增加带参数启动指令及 execve 的 #! 脚本解析，在只读官方盘（已有本地副本 logs/candidate-2026-11-26.RLEd2DuW/protocol/sdcard-{rv,la}.img 与 tests-artifacts/platform/pre-20250615/）实跑 /musl/busybox sh /musl/busybox_testcode.sh 与 /musl/lua_testcode.sh（musl/glibc，双架构），按真实失败逐项补齐 POSIX/VFS/shell 语义（并按 roadmap 将 RAMFS 文件载荷迁离固定 2 MiB 堆改用 FramePool 物理页）。
+3. 远端验证继续使用 WSL 串行执行 bash scripts/remote.sh <task>，严禁重复复制/遗留 4 GiB 镜像目录，不打印任何 SSH 连接参数或凭据；在 Windows PowerShell 调 WSL 运行复杂命令时优先用 here-string 管道给 wsl python3 以防双引号被剥离。
+```
+
+---
+
 # 最新检查点（2026-11-26，Phase 0：`c7b28fc` 官网基线归档与 RV64 `itimer` 对齐）
 
 本工作区基线 `HEAD = c7b28fc7732666efb68df95b751bc5dc794d9cf3`，暂存区为空，无在途后台任务。当前改动为 Phase 0 未提交增量，已形成后续 Phase 1–4 总体路线（见 [roadmap.md](roadmap.md) 与 [2026-11-26 官网评测阶段记录](stages/2026-11-26-official-eval.md)），最新交接锚点 `logs/handoff-2026-11-26-phase0.json`。

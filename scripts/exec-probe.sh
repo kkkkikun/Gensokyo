@@ -11,6 +11,8 @@ for kind in caller target; do
         -Wl,--no-relax,--build-id=none -T tests/user/user.ld "${flags[@]}" tests/user/exec.c -o "$directory/$kind.elf"
 done
 riscv64-linux-gnu-gcc -O2 -ffreestanding -fno-builtin -fno-stack-protector -nostdlib -nostartfiles -static -no-pie -march=rv64imafdc -mabi=lp64 -mno-relax -msmall-data-limit=0 -Wl,--no-relax,--build-id=none -DTARGET tests/user/exec.c -o "$directory/interp-base.elf"
+# Grow /exec_target beyond the old 1 MiB heap-buffer limit so execve proves streaming >1 MiB ELFs.
+truncate -s 1310720 "$directory/target.elf"
 python3 - "$directory" <<'PY'
 from pathlib import Path
 import sys,struct
