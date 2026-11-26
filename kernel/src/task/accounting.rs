@@ -40,23 +40,47 @@ impl Usage {
     /// RUSAGE_BOTH for a reaped child, including already waited descendants.
     /// CPU time and RSS high-water are measured, other counters currently zero.
     pub fn wait4_rusage(self, frequency: u64) -> Result<[u8; RUSAGE_SIZE], i64> {
+        let mut combined = self.own;
+        combined.add(self.children);
+        Self::rusage_bytes(combined, self.family_peak_pages(), frequency)
+    }
+
+    /// Snapshot the current single-thread task or its already reaped tree.
+    /// The caller supplies the active CPU interval and current image peak,
+    /// neither of which has necessarily been folded into the stored ledger.
+    pub fn getrusage(
+        self,
+        who: i32,
+        live: Cpu,
+        current_peak_pages: usize,
+        frequency: u64,
+    ) -> Result<[u8; RUSAGE_SIZE], i64> {
+        match who {
+            -1 => Self::rusage_bytes(self.children, self.waited_peak_pages, frequency),
+            0 | 1 => {
+                let mut own = self.own;
+                own.add(live);
+                Self::rusage_bytes(own, self.peak_pages.max(current_peak_pages), frequency)
+            }
+            _ => Err(-22),
+        }
+    }
+
+    fn rusage_bytes(cpu: Cpu, peak_pages: usize, frequency: u64) -> Result<[u8; RUSAGE_SIZE], i64> {
         if frequency == 0 {
             return Err(-5);
         }
-        let mut combined = self.own;
-        combined.add(self.children);
         let mut out = [0; RUSAGE_SIZE];
-        for (index, ticks) in [combined.user, combined.system].into_iter().enumerate() {
+        for (index, ticks) in [cpu.user, cpu.system].into_iter().enumerate() {
             let seconds = i64::try_from(ticks / frequency).map_err(|_| -75i64)?;
             let micros = (u128::from(ticks % frequency) * 1_000_000 / u128::from(frequency)) as i64;
             let offset = index * 16;
             out[offset..offset + 8].copy_from_slice(&seconds.to_le_bytes());
             out[offset + 8..offset + 16].copy_from_slice(&micros.to_le_bytes());
         }
-        let resident_kib = i64::try_from(
-            self.family_peak_pages() as u128 * (crate::mm::paging::PAGE_SIZE / 1024) as u128,
-        )
-        .map_err(|_| -75i64)?;
+        let resident_kib =
+            i64::try_from(peak_pages as u128 * (crate::mm::paging::PAGE_SIZE / 1024) as u128)
+                .map_err(|_| -75i64)?;
         out[32..40].copy_from_slice(&resident_kib.to_le_bytes());
         Ok(out)
     }
@@ -203,6 +227,37 @@ mod tests {
         assert!(bytes[40..].iter().all(|&byte| byte == 0));
         assert_eq!(child.wait4_rusage(0), Err(-5));
     }
+    #[test]
+    fn getrusage_keeps_live_self_and_waited_children_separate() {
+        let stored = Usage {
+            own: Cpu {
+                user: 11,
+                system: 2,
+            },
+            children: Cpu {
+                user: 90,
+                system: 70,
+            },
+            peak_pages: 12,
+            waited_peak_pages: 42,
+        };
+        let live = Cpu { user: 2, system: 1 };
+        let fields = |bytes: [u8; RUSAGE_SIZE]| {
+            core::array::from_fn::<_, 5, _>(|i| {
+                i64::from_le_bytes(bytes[i * 8..(i + 1) * 8].try_into().unwrap())
+            })
+        };
+        let own = stored.getrusage(0, live, 19, 10).unwrap();
+        assert_eq!(fields(own), [1, 300_000, 0, 300_000, 76]);
+        assert_eq!(stored.getrusage(1, live, 19, 10), Ok(own));
+        assert_eq!(
+            fields(stored.getrusage(-1, live, 19, 10).unwrap()),
+            [9, 0, 7, 0, 168]
+        );
+        assert_eq!(stored.getrusage(-2, live, 19, 10), Err(-22));
+        assert!(own[40..].iter().all(|&b| b == 0));
+    }
+
     #[test]
     fn raw_subticks_accumulate_and_signed_abi_overflow_is_checked() {
         let mut u = Usage::default();

@@ -1,5 +1,7 @@
 # wait4 的资源统计回写
 
+2026-11-26 增量。已接入 `getrusage`。它复用编码，按自身、当前线程和已回收子树选择账本，读取不会消费资源。下文关于 getrusage 未实现的描述属于原阶段。[新增设计与验证](../stages/2026-11-26-getrusage.md)
+
 RV64/LA64 原始 wait4(260) 支持非空 rusage。请求仍由 trap 保存原始用户地址，在父子都已切回内核根后由 Family 处理。匹配 PID/组和已退出子进程的既有规则保持。缺少匹配子进程的 ECHILD、存活子进程的 WNOHANG=0 以及未完成的阻塞等待均不写用户缓冲。
 
 找到 zombie 后，Family 取出资源样本，回收 PID，然后把子进程和它已等待的后代用量传给父进程。回写顺序与 Linux v6.12 kernel_wait4/sys_wait4 一致，先状态、后 rusage。若 status 无效，rusage 不写。若 rusage 无效，已经写入的状态保留。两种 EFAULT 均不会重新产生 zombie，账本只转移一次。用户区间由现有 copy_to_user 全范围验证，不重新建映射或新增 unsafe。

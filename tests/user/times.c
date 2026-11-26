@@ -24,8 +24,14 @@ static void waitfor(long p){int s;require(call(260,p,(long)&s,0,0)==p&&s==0,"wai
 static void decimal(char*s,unsigned long n){char b[24];int i=0;do{b[i++]=n%10+'0';n/=10;}while(n);int j=0;while(i)s[j++]=b[--i];s[j]=0;}
 void start(unsigned long*sp){(void)sp;struct tms a,b,c;long wall=snapshot(&a);busy(160);snapshot(&b);
  require(b.u>=a.u+8&&b.cu==0&&b.cs==0,"actual user CPU growth");
- struct ts duration={0,180000000};require(call(101,(long)&duration,0,0,0)==0,"kernel polling sleep");snapshot(&c);
- require(c.s>=b.s+9&&c.u<=b.u+4,"active kernel polling charges S not U");
+ struct ts duration={0,180000000};
+ unsigned long sleep_start=ns();
+ require(call(101,(long)&duration,0,0,0)==0,"scheduled nanosleep");
+ unsigned long slept=ns()-sleep_start;
+ snapshot(&c);
+ require(slept>=180000000UL,"nanosleep elapsed wall time");
+ require(c.s>=b.s&&c.s-b.s<=4&&c.u>=b.u&&c.u-b.u<=4,
+         "suspended nanosleep excludes blocked time from CPU accounting");
  require(call(153,0,0,0,0)>=wall&&call(153,1,0,0,0)==-14,"NULL and bad address");
  long memory=call(222,0,8192,3,0x22);require(memory>0,"map output boundary");unsigned char*tail=(void*)(memory+4096-16);for(int i=0;i<16;i++)tail[i]=0x5a;
  require(call(226,memory+4096,4096,0,0)==0,"protect next page");require(call(153,(long)tail,0,0,0)==-14,"whole output check");for(int i=0;i<16;i++)require(tail[i]==0x5a,"no partial tms output");require(call(215,memory,8192,0,0)==0,"unmap");

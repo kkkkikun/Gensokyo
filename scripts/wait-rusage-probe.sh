@@ -44,6 +44,7 @@ text = Path(sys.argv[1]).read_text()
 arch = sys.argv[2]
 assert "WAIT4 FAIL" not in text and "Gensokyo: PANIC:" not in text
 assert text.count("WAIT4 RUSAGE AND REAP OK\n") == 1
+assert text.count("GETRUSAGE SELF THREAD CHILDREN AND COPYOUT OK\n") == 1
 assert "disk suite result: /musl/basic/wait_rusage_probe: exited=0" in text
 assert "process family children=4 reaped=5" in text
 assert "unsupported syscalls count=0 first=0 last=0" in text

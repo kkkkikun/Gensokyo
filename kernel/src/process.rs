@@ -1550,6 +1550,28 @@ pub fn run<'pool, 'storage>(
                         })();
                         result.unwrap_or_else(|e| e)
                     }
+                    crate::syscall::SYS_GETRUSAGE => {
+                        let task = family.slots[index].as_ref().expect("getrusage caller");
+                        let space = task.space.as_ref().expect("getrusage space");
+                        let result = (|| {
+                            let (frequency, _) = crate::arch::time::CLOCK
+                                .accounting_time()
+                                .map_err(|_| -5i64)?;
+                            // Snapshotting the active interval does not commit it.
+                            // finish() still folds it into the caller exactly once.
+                            let bytes = task.usage.getrusage(
+                                a[0] as u32 as i32,
+                                crate::cpu::snapshot(),
+                                space.peak_resident_pages(),
+                                frequency,
+                            )?;
+                            space
+                                .copy_to_user(a[1], &bytes)
+                                .map_err(|_| crate::syscall::ERRNO_EFAULT)?;
+                            Ok(0)
+                        })();
+                        result.unwrap_or_else(|e| e)
+                    }
                     96 => {
                         let task = family.slots[index].as_mut().expect("thread caller");
                         task.thread.set_tid_address(a[0]);

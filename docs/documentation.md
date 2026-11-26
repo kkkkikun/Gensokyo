@@ -1,5 +1,7 @@
 # 文档资产维护指南
 
+2026-11-26 [getrusage 阶段](stages/2026-11-26-getrusage.md)记录快照的 CPU 与驻留峰值边界、wait4 复用与原始逐项结果。
+
 2026-11-25 [文件系统容量阶段](stages/2026-11-25-statfs.md)记录后端容量来源、ABI 测试与 `fsync02` 越过 fstatvfs 后的结果。
 
 2026-11-25 [RAM 文件同步阶段](stages/2026-11-25-file-sync.md)记录 RAM 数据可见性、VFS 支持边界和原始 ELF 的返回值与失败位置。

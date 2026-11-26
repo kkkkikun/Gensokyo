@@ -14,7 +14,8 @@
     "truncate-base": 15,
     "fallocate-base": 15,
     "file-sync": 15,
-    "fs-stat": 15
+    "fs-stat": 15,
+    "getrusage": 15
   },
   "profiles": {
     "core": [
@@ -140,6 +141,13 @@
       "fstatfs02_64",
       "fsync02",
       "fdatasync01"
+    ],
+    "getrusage": [
+      "getrusage01",
+      "getrusage02",
+      "getrusage04",
+      "wait401",
+      "wait402"
     ]
   }
 }

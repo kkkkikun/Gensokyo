@@ -1,3 +1,13 @@
+# 最新检查点（2026-11-26，getrusage）
+
+在原 WSL 工作树核对 HEAD `572f673fac35421ba259ad7d90bd52814f874935`、空暂存区及 `logs/handoff-2026-11-26-getrusage.json`。先读 AGENTS.md、[wait4 资源设计](design/wait4-rusage.md)和[本轮证据](stages/2026-11-26-getrusage.md)。此前各轮及本轮保留为未提交增量。当前无在途任务。
+
+基线 `run.91wiBTW3` 六个 getrusage ELF 均遇到缺失的 165。已复用实际 CPU 与 RSS 账本接入 SELF、THREAD、CHILDREN。双架构 `wait-rusage-check` `run.wcQJQGN1` 通过。原 LA `run.UvpUV7MC` 有 10/10 退出 0，2 TCONF、20 TPASS。`glibc/getrusage04` 的未支持调用摘要为 `[['3', '435', '435']]`。
+
+后续从原盘选择有界小批，保留已知 `wait403`、`pipe13`、LA NX XFAIL 和原盘缺 `/dev/vda2`。原盘只读、服务器任务串行，Git 操作按范围授权。
+
+---
+
 # 最新检查点（2026-11-25，文件系统容量）
 
 在原 WSL 工作树核对 HEAD `572f673fac35421ba259ad7d90bd52814f874935`、空暂存区及 `logs/handoff-2026-11-25-statfs.json`。先读 AGENTS.md、[RAMFS 设计](design/bounded-ramfs.md)和[本轮证据](stages/2026-11-25-statfs.md)。此前各轮和本轮均保留为未提交增量。当前无在途任务。

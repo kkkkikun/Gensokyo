@@ -78,11 +78,48 @@ static long spawn_exit(long status)
     return pid;
 }
 
+static long getrusage(long who, struct rusage *usage)
+{
+    return call(165, who, (long)usage, 0, 0, 0, 0);
+}
+
+static long micros(struct timeval val)
+{
+    require(val.sec >= 0 && val.usec >= 0 && val.usec < 1000000, "rusage timeval");
+    return val.sec * 1000000 + val.usec;
+}
+
 __attribute__((noreturn)) void _start(void)
 {
+    struct rusage initial, own, thread, children;
+    require(getrusage(0, &initial) == 0 && initial.maxrss > 0, "getrusage SELF");
+    require(getrusage(-1, &children) == 0 && children.maxrss == 0
+            && micros(children.user) == 0 && micros(children.system) == 0,
+            "getrusage empty CHILDREN");
+    children.maxrss = -9;
+    require(getrusage(-2, &children) == -22 && children.maxrss == -9
+            && getrusage(-2, (void *)1) == -22 && getrusage(0, (void *)1) == -14
+            && getrusage(1, 0) == -14, "getrusage selector and copyout errors");
+
+    const long length = 24 * 4096;
+    long map = call(222, 0, length, 3, 0x22, -1, 0);
+    require(map > 0, "getrusage self mmap");
+    volatile char *bytes = (void *)map;
+    for (long off = 0; off < length; off += 4096) {
+        bytes[off] = 'r';
+    }
+    require(call(215, map, length, 0, 0, 0, 0) == 0, "getrusage self munmap");
+    require(getrusage(1L << 32, &own) == 0 && own.maxrss >= initial.maxrss + 96,
+            "getrusage signed int width and peak retained after unmap");
+    require(getrusage(1, &thread) == 0 && thread.maxrss == own.maxrss
+            && micros(thread.user) >= micros(own.user)
+            && micros(thread.system) >= micros(own.system),
+            "getrusage THREAD monotonic and current mm peak");
+
     int pipefd[2];
     int status = -9;
-    struct rusage usage = {{-9, -9}, {-9, -9}, -9, {-9}};
+    struct rusage usage;
+    usage.maxrss = -9;
     require(call(59, (long)pipefd, 0, 0, 0, 0, 0) == 0, "pipe");
     long child = fork();
     if (child == 0) {
@@ -113,6 +150,9 @@ __attribute__((noreturn)) void _start(void)
     require(wait4(child, (void *)1, 1, (void *)1) == 0, "live WNOHANG ignores output");
     require(wait4(child, &status, 1, &usage) == 0 && status == -9 && usage.maxrss == -9,
             "WNOHANG leaves status and rusage unchanged");
+    require(getrusage(-1, &children) == 0 && children.maxrss == 0
+            && micros(children.user) == 0 && micros(children.system) == 0,
+            "getrusage ignores a live child");
     require(call(64, pipefd[1], (long)"s", 1, 0, 0, 0) == 1, "release child");
     require(wait4(child, &status, 0, &usage) == child && status == (7 << 8), "wait4 status");
     require(usage.user.sec >= 0 && usage.user.usec >= 0 && usage.user.usec < 1000000,
@@ -124,6 +164,18 @@ __attribute__((noreturn)) void _start(void)
     for (long i = 0; i < 13; ++i) {
         require(usage.other[i] == 0, "unsupported counters zero");
     }
+    long own_peak = own.maxrss;
+    require(getrusage(-1, &children) == 0 && children.maxrss == usage.maxrss
+            && micros(children.user) == micros(usage.user)
+            && micros(children.system) == micros(usage.system),
+            "getrusage CHILDREN matches waited usage");
+    require(getrusage(-1, &children) == 0 && children.maxrss == usage.maxrss
+            && micros(children.user) == micros(usage.user)
+            && micros(children.system) == micros(usage.system),
+            "getrusage does not consume accounting");
+    require(getrusage(0, &own) == 0 && own.maxrss == own_peak
+            && micros(own.user) >= micros(thread.user), "getrusage SELF excludes descendants");
+    out("GETRUSAGE SELF THREAD CHILDREN AND COPYOUT OK\n");
     require(wait4(child, (void *)1, 0, (void *)1) == -10, "ECHILD before touching output");
 
     child = spawn_exit(3);

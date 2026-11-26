@@ -82,6 +82,7 @@ pub const SYS_STATX: usize = 291;
 pub const SYS_MSYNC: usize = 227;
 /// `getpid(2)`.
 pub const SYS_GETPID: usize = 172;
+pub const SYS_GETRUSAGE: usize = 165;
 pub const SYS_GETPPID: usize = 173;
 /// `uname(2)`.
 pub const SYS_UNAME: usize = 160;
@@ -236,8 +237,8 @@ pub fn dispatch(request: &SyscallRequest, user: &mut UserAddressSpace<'_, '_>) -
             number: request.number,
             args: [request.args[0] as u32 as i32, request.args[1] as u32 as i32],
         }),
-        96 | SYS_FUTEX | 99 | 100 | SYS_CLOCK_NANOSLEEP | 123 | 153 | 163 | 164 | 221 | 261
-        | 278 => SyscallOutcome::Thread(ThreadRequest {
+        96 | SYS_FUTEX | 99 | 100 | SYS_CLOCK_NANOSLEEP | 123 | 153 | 163 | 164 | SYS_GETRUSAGE
+        | 221 | 261 | 278 => SyscallOutcome::Thread(ThreadRequest {
             number: request.number,
             args: request.args,
         }),

@@ -1,5 +1,7 @@
 # times 与单线程 CPU 记账（2026-11-24）
 
+2026-11-26，`getrusage` 复用活动 CPU 区间快照，编码为微秒 timeval。SELF 和 THREAD 读取单线程任务，CHILDREN 查询已转移账本。Family 的 nanosleep 已挂起任务，等待时间不计入该任务 U/S。旧轮询描述按原运行解释。[阶段](../stages/2026-11-26-getrusage.md)
+
 目标：支持真实raw153/tms，而不是因原basic仅验证非负就返回常数。Task持有原始timebase tick的Usage {own(user,system), children(user,system)}；只在ABI读取时换算USER_HZ=100，AT_CLKTCK共用同一常数。累加后再截断，避免短切片逐次取整丢时间。u128中间换算并检查signed64溢出，raw RV64 tms为4×i64/32B，NULL只取返回时钟，坏地址EFAULT且先验证完整输出范围。
 
 ## 采样与边界

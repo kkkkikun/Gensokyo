@@ -1,5 +1,7 @@
 # 分层构建、测试与修复循环
 
+2026-11-26 `wait-rusage-check` 增加双架构 getrusage 裸 ABI 正反例。原 LA `ltp-la-getrusage run.RDUEbjw6` 固定 10 个 ELF，每项 15 s，含两个 wait4 对照。[验证](stages/2026-11-26-getrusage.md)
+
 2026-11-25 `fd-check` 补入 statfs 的 RAM 配额差异、只读 ext4 几何及结构边界。原 LA `ltp-la-fs-stat run.RDUEbjw6` 固定八个 ELF，每项 15 s。[验证](stages/2026-11-25-statfs.md)
 
 2026-11-25，`fd-check` 的双架构定向探针增测 RAM 文件同步及拒绝路径。原盘 `ltp-la-file-sync run.RDUEbjw6` 固定八个 ELF，每项 15 s。[验收记录](stages/2026-11-25-file-sync.md)
