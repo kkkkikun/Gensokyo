@@ -72,6 +72,8 @@ pub const SYS_PREADV: usize = 69;
 pub const SYS_PWRITEV: usize = 70;
 pub const SYS_PSELECT6: usize = 72;
 pub const SYS_PPOLL: usize = 73;
+pub const SYS_FSYNC: usize = 82;
+pub const SYS_FDATASYNC: usize = 83;
 pub const SYS_PREADV2: usize = 286;
 pub const SYS_PWRITEV2: usize = 287;
 pub const SYS_STATX: usize = 291;
@@ -258,8 +260,8 @@ pub fn dispatch(request: &SyscallRequest, user: &mut UserAddressSpace<'_, '_>) -
         }),
         17 | 23 | 24 | 25 | 29 | 34 | 35 | 39 | 40 | SYS_TRUNCATE | 46 | SYS_FALLOCATE | 48
         | 49 | 52 | 53 | 54 | 55 | 56 | 57 | 59 | 61 | 62 | 63 | 67 | 68 | SYS_PREADV
-        | SYS_PWRITEV | 79 | 80 | 166 | SYS_STATX | SYS_WRITE | SYS_READV | SYS_WRITEV
-        | SYS_PSELECT6 | SYS_PPOLL | SYS_PREADV2 | SYS_PWRITEV2 => {
+        | SYS_PWRITEV | 79 | 80 | SYS_FSYNC | SYS_FDATASYNC | 166 | SYS_STATX | SYS_WRITE
+        | SYS_READV | SYS_WRITEV | SYS_PSELECT6 | SYS_PPOLL | SYS_PREADV2 | SYS_PWRITEV2 => {
             SyscallOutcome::File(FileRequest {
                 number: request.number,
                 args: request.args,

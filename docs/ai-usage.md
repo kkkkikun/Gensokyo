@@ -1,5 +1,7 @@
 # AI 使用记录
 
+2026-11-25，Codex 对照 Linux 与原 LA 测例、实现 RAM 同步回调和双架构探针、从基线原运行回收证据并完成服务器复测与记录。[阶段](stages/2026-11-25-file-sync.md)
+
 2026-11-25，Codex 核对预分配 ABI 与原样本依赖、实现和复审 VFS/RAMFS 预分配及映射生命周期、添加定向反例并完成服务器验证与记录。[阶段](stages/2026-11-25-fallocate.md)
 
 2026-11-25，Codex 选取原 LA 样本、核对 Linux 路径与长度约定、实现 pathname 截断、编写双架构探针并对照原盘结果。[阶段](stages/2026-11-25-path-truncate.md)

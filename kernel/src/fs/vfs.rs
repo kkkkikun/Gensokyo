@@ -102,6 +102,11 @@ pub trait FileSystem {
     fn allocate_to(&mut self, _node: &Node, _end: u64, _keep_size: bool) -> Result<(), FsError> {
         Err(FsError::ReadOnly)
     }
+    /// Complete data and required metadata, or all metadata if requested.
+    /// Only backends defining their own completion semantics can succeed.
+    fn sync_node(&mut self, _node: &Node, _data_only: bool) -> Result<(), FsError> {
+        Err(FsError::Unsupported("file sync"))
+    }
     fn chown(&mut self, _node: &Node, _uid: u32, _gid: u32) -> Result<(), FsError> {
         Err(FsError::ReadOnly)
     }
@@ -338,6 +343,13 @@ impl FileSystem for MemoryVolume {
             .allocate_to(&handle, end, keep_size)
             .map_err(ram_error)
     }
+    fn sync_node(&mut self, node: &Node, _data_only: bool) -> Result<(), FsError> {
+        // Validate ownership, including unlinked nodes still held by an FD.
+        // RAM writes and shared aliases update the inode in place. There
+        // is no separate cache, writeback queue or backing block device.
+        self.handle(node)?;
+        Ok(())
+    }
     fn create(&mut self, path: &[u8], kind: Kind, mode: u32) -> Result<Node, FsError> {
         let (parent, name) = parent_path(path)?;
         let parent = self.lookup(parent)?;
@@ -533,6 +545,13 @@ impl FileSystem for RamMount<'_> {
             self.memory.allocate_to(node, end, keep_size)
         } else {
             self.lower.allocate_to(node, end, keep_size)
+        }
+    }
+    fn sync_node(&mut self, node: &Node, data_only: bool) -> Result<(), FsError> {
+        if self.memory.own(node) {
+            self.memory.sync_node(node, data_only)
+        } else {
+            self.lower.sync_node(node, data_only)
         }
     }
     fn create(&mut self, path: &[u8], kind: Kind, mode: u32) -> Result<Node, FsError> {

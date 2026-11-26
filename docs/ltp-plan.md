@@ -1,5 +1,7 @@
 # LTP 早期接入与定向修复
 
+2026-11-25，原 LA `file-sync` 的 8 个 ELF 复测 6 个退出 0，14 TPASS，2 TBROK（`run.XxrU5cZa`）。两项剩余样本均来自 `fsync02` 的 `fstatvfs` 准备阶段。[逐项证据](stages/2026-11-25-file-sync.md)
+
 2026-11-25 原 LA `fallocate-base`（`run.vfAr0ZVd`）八个固定原 ELF 全退出 0，32 TPASS。保留 128 KiB 单文件上限，挂载和稀疏区间操作独立立项。[阶段](stages/2026-11-25-fallocate.md)
 
 2026-11-25 原 LA `truncate-base` 用未修改的同一批 8 个 ELF 对照路径/FD 截断。基线 8 TPASS、8 TFAIL，最终 16 TPASS，8/8 退出 0。挂载、socket 与非 root 依赖分别留待后续。[阶段](stages/2026-11-25-path-truncate.md)

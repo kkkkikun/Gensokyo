@@ -1,5 +1,7 @@
 # 验证与调试记录
 
+2026-11-25 原 LA `file-sync` 基线 `run.VxdPZO3u` 中，`fdatasync01` 受 83 阻塞，`fsync02` 受 `fstatvfs` 的 44 阻塞。回收原服务器证据后接通 RAMFS VFS 回调。`run.XxrU5cZa` 两个 fdatasync 样本恢复，两项 fsync02 仍在准备阶段。[阶段](stages/2026-11-25-file-sync.md)
+
 2026-11-25，原 LA `fallocate-base` 基线 `run.7wH5OI4K` 的四个 fallocate ELF 因 47 未支持退出 32，8 TCONF。添加真实计费分配与 EOF 约束后，同一批 `run.vfAr0ZVd` 八个 ELF 全退出 0，32 TPASS。[证据](stages/2026-11-25-fallocate.md)
 
 2026-11-25，原 LA `truncate-base` 基线 `run.SnnOSV0p` 四个按路径样本因 45 号调用缺失失败，四个 `ftruncate` 对照已通过。共享 VFS 路径接通后，`run.y4OZa5UH` 同一批 8 项全部退出 0、16 TPASS，原缺失调用归零。[阶段](stages/2026-11-25-path-truncate.md)

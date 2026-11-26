@@ -385,6 +385,13 @@ impl FileSystem for RootOverlay<'_> {
             Err(FsError::ReadOnly)
         }
     }
+    fn sync_node(&mut self, node: &Node, data_only: bool) -> Result<(), FsError> {
+        if self.own(node) {
+            self.state.memory.sync_node(node, data_only)
+        } else {
+            self.lower.sync_node(node, data_only)
+        }
+    }
     fn create(&mut self, path: &[u8], kind: Kind, mode: u32) -> Result<Node, FsError> {
         let (base, name) = parent(path)?;
         let directory = self.lookup(base)?;

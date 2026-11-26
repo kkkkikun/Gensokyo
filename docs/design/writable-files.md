@@ -1,5 +1,7 @@
 # 可写文件 syscall 的第一条用户链
 
+2026-11-25，RAM 文件与目录实现 `fsync` / `fdatasync`。文件写入和共享映射更新同一份 inode，无待刷写的持久层。VFS 只在有回调的后端确认完成，FD 游标及 inode 生命周期沿用既有机制。[阶段](../stages/2026-11-25-file-sync.md)
+
 2026-11-25，按路径的 `truncate(45)` 已接入 RV64/LA64。复用当前目录与路径校验，在 inode 上调用原 `FileSystem::truncate`，由后端检查只读、大小和映射状态，保留所有已打开游标。早期单架构与挂载范围为历史。[设计与证据](../stages/2026-11-25-path-truncate.md)
 
 2026-11-22。前置是 [有界 RAMFS/VFS](bounded-ramfs.md)。本阶段让真实用户程序使用一般创建、读写、追加、截断与删除接口，不通过返回常量或测试名判定结果。默认 contest 仍借用只读 ext4 namespace；`contest,writable-tmp` 是显式开发策略，给每个**程序族**一处 `/tmp` RAM 挂载。父子进程共享它，整个族退出、关闭所有 FD/cwd 后释放。它不声称跨两个独立程序持久，也没有写测试磁盘或提供 root overlay。

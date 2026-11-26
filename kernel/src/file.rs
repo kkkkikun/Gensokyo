@@ -1524,6 +1524,22 @@ impl<'a> Files<'a> {
                     .map_err(fs_error)?;
                 Ok(0)
             }
+            crate::syscall::SYS_FSYNC | crate::syscall::SYS_FDATASYNC => {
+                let description = self.table.description(descriptor).map_err(fd_error)?;
+                let Target::Node { node, .. } = &description.object else {
+                    return Err(-22);
+                };
+                let data_only = request.number == crate::syscall::SYS_FDATASYNC;
+                fs.as_deref_mut()
+                    .ok_or(-19)?
+                    .sync_node(node, data_only)
+                    .map_err(|error| match error {
+                        // A target with no sync operation uses Linux's EINVAL.
+                        FsError::Unsupported(_) => -22,
+                        error => fs_error(error),
+                    })?;
+                Ok(0)
+            }
             48 => {
                 let mode = a[2] as u32;
                 if mode & !7 != 0 {

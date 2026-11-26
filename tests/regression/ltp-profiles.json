@@ -12,7 +12,8 @@
     "fd-dup": 15,
     "offset-vector": 15,
     "truncate-base": 15,
-    "fallocate-base": 15
+    "fallocate-base": 15,
+    "file-sync": 15
   },
   "profiles": {
     "core": [
@@ -126,6 +127,12 @@
       "fallocate02",
       "truncate02",
       "ftruncate01"
+    ],
+    "file-sync": [
+      "fdatasync01",
+      "fsync02",
+      "fallocate01",
+      "truncate02"
     ]
   }
 }

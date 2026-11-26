@@ -1,5 +1,7 @@
 # 参考来源
 
+2026-11-25 参照 [Linux v6.12 sync.c](https://github.com/torvalds/linux/blob/v6.12/fs/sync.c)、[shmem.c](https://github.com/torvalds/linux/blob/v6.12/mm/shmem.c)、[libfs.c](https://github.com/torvalds/linux/blob/v6.12/fs/libfs.c) 和 [LTP 20240524 fsync](https://github.com/linux-test-project/ltp/tree/20240524/testcases/kernel/syscalls/fsync) / [fdatasync](https://github.com/linux-test-project/ltp/tree/20240524/testcases/kernel/syscalls/fdatasync)。用于核对适用对象和前置依赖。内核代码按本项目既有 inode 及 VFS 机制独立实现。[原盘证据](stages/2026-11-25-file-sync.md)
+
 2026-11-25 参照 [Linux v6.12 open.c](https://github.com/torvalds/linux/blob/v6.12/fs/open.c)、[预分配 flags](https://github.com/torvalds/linux/blob/v6.12/include/uapi/linux/falloc.h) 及 [LTP 20240524 fallocate](https://github.com/linux-test-project/ltp/tree/20240524/testcases/kernel/syscalls/fallocate)。独立复用项目 RAMFS 配额与 VFS 持有逻辑，未引入外部实现。实际原盘与 ELF 指纹见[阶段](stages/2026-11-25-fallocate.md)。
 
 2026-11-25 对照 [Linux v6.12 open.c](https://github.com/torvalds/linux/blob/v6.12/fs/open.c)、[asm-generic syscall 表](https://github.com/torvalds/linux/blob/v6.12/include/uapi/asm-generic/unistd.h) 与 LTP 20240524 的 [truncate](https://github.com/linux-test-project/ltp/tree/20240524/testcases/kernel/syscalls/truncate) / [ftruncate](https://github.com/linux-test-project/ltp/tree/20240524/testcases/kernel/syscalls/ftruncate)，核对长度优先、文件类型与样本依赖。按项目既有路径/VFS 接口独立实现。[实跑资产与结果](stages/2026-11-25-path-truncate.md)

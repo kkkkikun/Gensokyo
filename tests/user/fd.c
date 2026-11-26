@@ -116,6 +116,52 @@ static void check_fallocate(void)
     out("FD fallocate KEEP_SIZE, growth, bytes and errno OK\n");
 }
 
+static void check_file_sync(void)
+{
+    enum { FSYNC = 82, FDATASYNC = 83 };
+    const char *directory = "/tmp/sync-probe";
+    const char *path = "/tmp/sync-probe/item";
+    require(call(34, -100, (long)directory, 0700, 0) == 0,
+            "FD FAIL sync directory\n");
+    long writer = call(56, -100, (long)path, 0xc2, 0600);
+    long reader = openat(-100, path, 0);
+    long dir = openat(-100, directory, 0x10000);
+    require(writer >= 0 && reader >= 0 && dir >= 0
+            && call(64, writer, (long)"abc", 3, 0) == 3,
+            "FD FAIL sync file setup\n");
+    require(call(FDATASYNC, writer, 0, 0, 0) == 0
+            && call(FSYNC, reader, 0, 0, 0) == 0
+            && call(FSYNC, dir, 0, 0, 0) == 0
+            && call(62, writer, 0, 1, 0) == 3
+            && call(62, reader, 0, 1, 0) == 0, "FD FAIL sync and cursors\n");
+    require(call(35, -100, (long)path, 0, 0) == 0
+            && call(FSYNC, writer, 0, 0, 0) == 0
+            && call(FDATASYNC, reader, 0, 0, 0) == 0
+            && read_one(reader, 'a') && read_one(reader, 'b') && read_one(reader, 'c'),
+            "FD FAIL sync unlinked inode and readback\n");
+    require(call(57, writer, 0, 0, 0) == 0
+            && call(FSYNC, writer, 0, 0, 0) == -9
+            && call(FDATASYNC, -1, 0, 0, 0) == -9,
+            "FD FAIL sync invalid descriptor\n");
+    long disk = openat(-100, "/sample.bin", 0);
+    long proc = openat(-100, "/proc/meminfo", 0);
+    int ends[2];
+    require(disk >= 0 && proc >= 0 && call(59, (long)ends, 0, 0, 0) == 0,
+            "FD FAIL sync unsupported setup\n");
+    require(call(FSYNC, disk, 0, 0, 0) == -22
+            && call(FDATASYNC, proc, 0, 0, 0) == -22
+            && call(FSYNC, ends[0], 0, 0, 0) == -22
+            && call(FDATASYNC, ends[1], 0, 0, 0) == -22
+            && call(FSYNC, 1, 0, 0, 0) == -22,
+            "FD FAIL sync unsupported target errors\n");
+    require(call(57, disk, 0, 0, 0) == 0 && call(57, proc, 0, 0, 0) == 0
+            && call(57, ends[0], 0, 0, 0) == 0 && call(57, ends[1], 0, 0, 0) == 0
+            && call(57, reader, 0, 0, 0) == 0 && call(57, dir, 0, 0, 0) == 0
+            && call(35, -100, (long)directory, 0x200, 0) == 0,
+            "FD FAIL sync cleanup\n");
+    out("FD RAM inode sync, unlinked ownership and unsupported targets OK\n");
+}
+
 __attribute__((noreturn)) void _start(void) {
     char cwd[64];
     require(call(49,(long)"/",0,0,0)==0,"FD FAIL initial chdir\n");
@@ -194,6 +240,7 @@ __attribute__((noreturn)) void _start(void) {
     out("FD dup3 atomic replacement, pipe EOF and local CLOEXEC OK\n");
     check_path_truncate();
     check_fallocate();
+    check_file_sync();
     out("FD PROBE COMPLETE\n");
     end(0);
 }

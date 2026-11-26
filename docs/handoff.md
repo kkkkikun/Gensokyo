@@ -1,3 +1,13 @@
+# 最新检查点（2026-11-25，RAM 文件同步）
+
+在原 WSL 工作树核对 HEAD `572f673fac35421ba259ad7d90bd52814f874935`、空暂存区与 `logs/handoff-2026-11-25-file-sync.json`。先读 AGENTS.md、[可写文件设计](design/writable-files.md)与[本轮证据](stages/2026-11-25-file-sync.md)。FD、向量 v2、截断、预分配及本轮同步均保留为工作树增量。当前无在途任务。
+
+基线 `run.VxdPZO3u` 原服务器证据已找回。两套 libc 的 `fdatasync01` 原因是 83 未支持。RAMFS 接入 82/83 后，双架构 `fd-check` `run.hO0yEMUv` 通过，LA 原盘 `run.XxrU5cZa` 两项转正，同批 6/8 退出 0，14 TPASS。剩余两套 `fsync02` 停在 `fstatvfs`，并未执行同步。
+
+下一轮可用新的固定小批核对 `statfs/fstatfs` 的真实文件系统与配额信息。同步样本中随机大偏移写仍需单独检查当前连续 RAMFS 上限。保留已知失败、学校服务器任务串行和原盘只读。Git 操作保留逐次授权。
+
+---
+
 # 最新检查点（2026-11-25，RAMFS 文件预分配）
 
 在原 WSL 工作树核对 HEAD `572f673fac35421ba259ad7d90bd52814f874935`、空暂存区及 `logs/handoff-2026-11-25-fallocate.json`。先读 AGENTS.md、[有界 RAMFS](design/bounded-ramfs.md)与[本轮证据](stages/2026-11-25-fallocate.md)。此前 FD、向量 v2、路径截断和本轮预分配均是未提交工作树增量。当前无在途任务。

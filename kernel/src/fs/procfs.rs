@@ -675,6 +675,12 @@ impl FileSystem for ReadOnlyProc<'_> {
         self.lower.allocate_to(node, end, keep_size)
     }
 
+    fn sync_node(&mut self, node: &Node, data_only: bool) -> Result<(), FsError> {
+        if matches!(node, Node::Proc(_)) {
+            return Err(FsError::Unsupported("file sync"));
+        }
+        self.lower.sync_node(node, data_only)
+    }
     fn create(&mut self, path: &[u8], kind: Kind, mode: u32) -> Result<Node, FsError> {
         let Some(lower_path) = self.is_proc_mutation_path(path)? else {
             return Err(FsError::ReadOnly);
