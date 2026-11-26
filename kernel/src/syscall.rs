@@ -107,6 +107,7 @@ pub const SYS_EXIT_GROUP: usize = 94;
 /// Voluntarily hand the integer context back to the kernel dispatcher.
 pub const SYS_SCHED_YIELD: usize = 124;
 pub const SYS_CLONE: usize = 220;
+pub const SYS_CLONE3: usize = 435;
 pub const SYS_WAIT4: usize = 260;
 
 /// Bad file descriptor.
@@ -227,6 +228,98 @@ const RELEASE: &str = concat!("5.19.0-gensokyo-abi+", env!("CARGO_PKG_VERSION"))
 /// build remains distinguishable from the advertised ABI baseline.
 const VERSION: &str = concat!("Gensokyo ", env!("CARGO_PKG_VERSION"));
 
+/// Decode Linux clone_args versions 0..2 from owned bytes. Only the
+/// separate-mm SIGCHLD subset reuses the existing transactional fork path.
+fn clone3_request(
+    user: &UserAddressSpace<'_, '_>,
+    address: usize,
+    size: usize,
+) -> Result<SyscallOutcome, i64> {
+    const MIN_SIZE: usize = 64;
+    const KNOWN_SIZE: usize = 88;
+    const E2BIG: i64 = -7;
+    if size > gensokyo::mm::paging::PAGE_SIZE {
+        return Err(E2BIG);
+    }
+    if size < MIN_SIZE {
+        return Err(ERRNO_EINVAL);
+    }
+
+    // The entire extension must be readable and zero. Read it in fixed
+    // chunks so an attacker-controlled argument size never sizes a stack buffer.
+    user.check_readable(address, size)
+        .map_err(|_| ERRNO_EFAULT)?;
+    let mut bytes = [0; KNOWN_SIZE];
+    user.copy_from_user(address, &mut bytes[..size.min(KNOWN_SIZE)])
+        .map_err(|_| ERRNO_EFAULT)?;
+    let mut extension = [0; 64];
+    for offset in (KNOWN_SIZE..size).step_by(extension.len()) {
+        let count = (size - offset).min(extension.len());
+        user.copy_from_user(address + offset, &mut extension[..count])
+            .map_err(|_| ERRNO_EFAULT)?;
+        if extension[..count].iter().any(|&byte| byte != 0) {
+            return Err(E2BIG);
+        }
+    }
+    let field = |index: usize| {
+        u64::from_le_bytes(bytes[index * 8..(index + 1) * 8].try_into().unwrap()) as usize
+    };
+    let flags = field(0);
+    let exit_signal = field(4);
+    let (stack, stack_size) = (field(5), field(6));
+    let (set_tid, set_tid_count) = (field(8), field(9));
+
+    // These are ABI validity checks even if a valid request for the
+    // corresponding feature must fall back to an older libc path.
+    const CLONE_VM: usize = 0x100;
+    const CLONE_FS: usize = 0x200;
+    const CLONE_SIGHAND: usize = 0x800;
+    const CLONE_PIDFD: usize = 0x1000;
+    const CLONE_PARENT: usize = 0x8000;
+    const CLONE_THREAD: usize = 0x10000;
+    const CLONE_NEWNS: usize = 0x20000;
+    const CLONE_DETACHED: usize = 0x400000;
+    const CLONE_NEWUSER: usize = 0x10000000;
+    const CLONE_CLEAR_SIGHAND: usize = 1 << 32;
+    const CLONE_INTO_CGROUP: usize = 1 << 33;
+    const KNOWN_FLAGS: usize = u32::MAX as usize | CLONE_CLEAR_SIGHAND | CLONE_INTO_CGROUP;
+    if flags & !KNOWN_FLAGS != 0
+        || flags & (CLONE_DETACHED | 0x7f) != 0
+        || (flags & CLONE_SIGHAND != 0
+            && (flags & CLONE_VM == 0 || flags & CLONE_CLEAR_SIGHAND != 0))
+        || (flags & CLONE_THREAD != 0 && flags & CLONE_SIGHAND == 0)
+        || (flags & CLONE_FS != 0 && flags & (CLONE_NEWNS | CLONE_NEWUSER) != 0)
+        || exit_signal > gensokyo::task::signal::MAX_SIGNALS
+        || (exit_signal != 0 && flags & (CLONE_THREAD | CLONE_PARENT) != 0)
+        || ((stack == 0) != (stack_size == 0))
+        || stack.checked_add(stack_size).is_none()
+        || set_tid_count > 32
+        || ((set_tid == 0) != (set_tid_count == 0))
+        || (flags & CLONE_INTO_CGROUP != 0 && (size < KNOWN_SIZE || field(10) > i32::MAX as usize))
+    {
+        return Err(ERRNO_EINVAL);
+    }
+    if flags & CLONE_PIDFD != 0 {
+        user.check_writable(field(1), 4).map_err(|_| ERRNO_EFAULT)?;
+    }
+    if flags & !ALLOWED_FORK_TID_FLAGS != 0
+        || exit_signal != CLONE_SIGCHLD
+        || stack != 0
+        || set_tid_count != 0
+    {
+        // glibc's clone-internal fallbacks are keyed to ENOSYS. Keep it
+        // for valid requests needing shared VM, alternate stack or other
+        // behavior this kernel cannot honor.
+        return Err(ERRNO_ENOSYS);
+    }
+    Ok(SyscallOutcome::Fork {
+        stack: 0,
+        flags: flags | CLONE_SIGCHLD,
+        parent_tid: field(3),
+        child_tid: field(2),
+    })
+}
+
 /// Dispatch one system call against the running user address space.
 ///
 /// An unknown call number returns `-ENOSYS`; the kernel never fabricates a
@@ -296,6 +389,14 @@ pub fn dispatch(request: &SyscallRequest, user: &mut UserAddressSpace<'_, '_>) -
         SYS_CLOCK_GETTIME | SYS_CLOCK_GETRES => SyscallOutcome::Return(clock_query(request, user)),
         SYS_EXIT | SYS_EXIT_GROUP => SyscallOutcome::Exit(request.args[0] as i32),
         SYS_SCHED_YIELD => SyscallOutcome::Yield,
+        SYS_CLONE3 => {
+            clone3_request(user, request.args[0], request.args[1]).unwrap_or_else(|error| {
+                if error == ERRNO_ENOSYS {
+                    record_unsupported(SYS_CLONE3);
+                }
+                SyscallOutcome::Return(error)
+            })
+        }
         SYS_CLONE => {
             // Only separate-address-space SIGCHLD children, optionally with
             // non-shared TID write/clear flags used by glibc/musl fork().

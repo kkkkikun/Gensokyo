@@ -1,5 +1,7 @@
 # 参考来源
 
+2026-11-26，核对 clone_args 布局、版本、校验与 libc 回退。实现沿用本项目私有 mm fork。来源为 [Linux v6.12 fork.c](https://github.com/torvalds/linux/blob/v6.12/kernel/fork.c)、[sched.h](https://github.com/torvalds/linux/blob/v6.12/include/uapi/linux/sched.h)、[glibc 2.39 clone-internal.c](https://sourceware.org/git/?p=glibc.git;a=blob;f=sysdeps/unix/sysv/linux/clone-internal.c;hb=glibc-2.39) 和 [LTP 20240524 clone3](https://github.com/linux-test-project/ltp/tree/20240524/testcases/kernel/syscalls/clone3)。[阶段](stages/2026-11-26-clone3.md)
+
 2026-11-26，核对 getrusage 选择器、父子归属和原测例的时间采样。实现复用项目现有账本和 ABI 编码。来源为 [Linux v6.12 sys.c](https://github.com/torvalds/linux/blob/v6.12/kernel/sys.c)、[resource.h](https://github.com/torvalds/linux/blob/v6.12/include/uapi/linux/resource.h) 与 [LTP 20240524 getrusage](https://github.com/linux-test-project/ltp/tree/20240524/testcases/kernel/syscalls/getrusage)。[原盘阶段](stages/2026-11-26-getrusage.md)
 
 2026-11-25 参照 [Linux v6.12 statfs UAPI](https://github.com/torvalds/linux/blob/v6.12/include/uapi/asm-generic/statfs.h)、[fs/statfs.c](https://github.com/torvalds/linux/blob/v6.12/fs/statfs.c)、[ext4 盘上布局](https://www.kernel.org/doc/html/v6.12/filesystems/ext4/globals.html) 与 [LTP fstatfs](https://github.com/linux-test-project/ltp/tree/20240524/testcases/kernel/syscalls/fstatfs)。按项目实际 VFS 和 RAMFS 配额独立实现。[原盘资产和观察](stages/2026-11-25-statfs.md)

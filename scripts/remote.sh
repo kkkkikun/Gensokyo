@@ -85,7 +85,7 @@ case "${1:-smoke}" in
     resume-check) task='make check && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target riscv64imac-unknown-none-elf --features contest -- -D warnings && bash scripts/resume-probe.sh && python3 scripts/regression.py --group core && bash scripts/probe-user.sh && make all' ;;
     disk-suite) task='make check && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target riscv64imac-unknown-none-elf --features disk-suite -- -D warnings && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target loongarch64-unknown-none-softfloat --features disk-suite -- -D warnings && bash scripts/disk-suite.sh && make all' ;;
     la-disk-suite) task='make check && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target riscv64imac-unknown-none-elf --features disk-suite -- -D warnings && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target loongarch64-unknown-none-softfloat --features disk-suite -- -D warnings && bash scripts/la-disk-suite.sh && make all' ;;
-    la-platform-probe|la-platform-vfat|ltp-la-core|ltp-la-core-audit|ltp-la-wait4|ltp-la-clock-sleep|ltp-la-nanosleep|ltp-la-kill-group|ltp-la-pipe-poll|ltp-la-pipe-select|ltp-la-pipe-pselect|ltp-la-pipe-io|ltp-la-pipe-sig|ltp-la-futex-core|ltp-la-fd-dup|ltp-la-offset-vector|ltp-la-truncate-base|ltp-la-fallocate-base|ltp-la-file-sync|ltp-la-fs-stat|ltp-la-getrusage)
+    la-platform-probe|la-platform-vfat|ltp-la-core|ltp-la-core-audit|ltp-la-wait4|ltp-la-clock-sleep|ltp-la-nanosleep|ltp-la-kill-group|ltp-la-pipe-poll|ltp-la-pipe-select|ltp-la-pipe-pselect|ltp-la-pipe-io|ltp-la-pipe-sig|ltp-la-futex-core|ltp-la-fd-dup|ltp-la-offset-vector|ltp-la-truncate-base|ltp-la-fallocate-base|ltp-la-file-sync|ltp-la-fs-stat|ltp-la-getrusage|ltp-la-clone3-base)
         case "$1" in
             la-platform-probe) task='env QEMU_SMP=1 MEMORY=1G bash scripts/platform-probe.sh loongarch64' ;;
             la-platform-vfat) task='env QEMU_SMP=1 MEMORY=1G bash scripts/platform-probe.sh loongarch64 vfat-fixture' ;;
@@ -108,6 +108,7 @@ case "${1:-smoke}" in
             ltp-la-file-sync) task='env QEMU_SMP=1 MEMORY=1G bash scripts/ltp-probe.sh file-sync loongarch64' ;;
             ltp-la-fs-stat) task='env QEMU_SMP=1 MEMORY=1G bash scripts/ltp-probe.sh fs-stat loongarch64' ;;
             ltp-la-getrusage) task='env QEMU_SMP=1 MEMORY=1G bash scripts/ltp-probe.sh getrusage loongarch64' ;;
+            ltp-la-clone3-base) task='env QEMU_SMP=1 MEMORY=1G bash scripts/ltp-probe.sh clone3-base loongarch64' ;;
         esac
         la_asset=tests-artifacts/platform/pre-20250615/sdcard-la.img.xz
         la_digest=3cbeae1095d788cd8255e4929bcc6dace96dbe4999b6eaec003ae6fe2cdba42b

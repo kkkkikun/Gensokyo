@@ -1,5 +1,7 @@
 # 验证与调试记录
 
+2026-11-26，原 LA 基线 `run.gpANZBXy` 的两个 `clone302` 记录 TCONF 后退出 0，实际未进入错误矩阵。接入私有 fork 与请求校验后，`run.no5jXaEv` 原样本退出 0，校验进入全部定向分支，glibc 对照回退仍保持。[证据](stages/2026-11-26-clone3.md)
+
 2026-11-26，原 LA 基线 `run.91wiBTW3` 的六个 getrusage 样本均遇到 165 ENOSYS，wait4 对照通过。复用 CPU 账本与 rusage 编码后，`run.UvpUV7MC` 原盘小批 10/10 退出 0，2 TCONF、20 TPASS。[证据](stages/2026-11-26-getrusage.md)
 
 2026-11-25，原 LA 基线 `run.i2ZOjXjp` 的四个 `fstatfs02` ELF 因 44 缺失失败，两个 `fsync02` 停在 fstatvfs。原生容量查询接入后，`run.L3CUSLIM` 的四个 fstatfs 样本均退出 0。`musl/fsync02` 已执行同步并退出 0。`glibc/fsync02` 已执行同步并退出 0。[阶段](stages/2026-11-25-statfs.md)

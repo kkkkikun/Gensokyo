@@ -1,5 +1,7 @@
 # AI 使用记录
 
+2026-11-26，Codex 核对原 LA 样本与 libc 回退，实现并审查 clone3 有界解码，完成双架构 probe、原盘串行复测和阶段文档。[阶段](stages/2026-11-26-clone3.md)
+
 2026-11-26，Codex 核对原始 rusage 样本、实现与复审资源查询和定向用例，并完成服务器验证与记录。[阶段](stages/2026-11-26-getrusage.md)
 
 2026-11-25，Codex 核对 LP64 statfs 和原样本依赖，完成 VFS 后端统计、ABI 输出和双架构探针，分析原盘复测并更新记录。[阶段](stages/2026-11-25-statfs.md)

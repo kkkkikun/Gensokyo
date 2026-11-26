@@ -1,5 +1,7 @@
 # LTP 早期接入与定向修复
 
+2026-11-26 原 LA `clone3-base`（`run.no5jXaEv`）八个 ELF 全退出 0，共 228 TPASS。两个 `clone302` 从基线配置跳过转为实际完成错误矩阵。[结果](stages/2026-11-26-clone3.md)
+
 2026-11-26 原 LA `getrusage` 小批（`run.UvpUV7MC`）10/10 退出 0，2 TCONF、20 TPASS。`getrusage03` 辅助程序及大映射依赖保留。`wait403` 不在本小批。[结果](stages/2026-11-26-getrusage.md)
 
 2026-11-25 原 LA `fs-stat`（`run.L3CUSLIM`）有 8/8 个 ELF 退出 0，12 TPASS。两套 libc 的 `fstatfs02/02_64` 已转正，`fsync02` 的分项见[阶段](stages/2026-11-25-statfs.md)。

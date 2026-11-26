@@ -1,3 +1,13 @@
+# 最新检查点（2026-11-26，clone3 私有 fork）
+
+在原 WSL 工作树核对 HEAD `572f673fac35421ba259ad7d90bd52814f874935`、空暂存区及 `logs/handoff-2026-11-26-clone3.json`。先读 AGENTS.md、[进程设计](design/process.md)和[本轮证据](stages/2026-11-26-clone3.md)。此前各轮及本阶段均为未提交增量。当前无在途任务。
+
+`clone3` 支持私有 mm、当前栈和 SIGCHLD 子集，复用 fork 和 TID 流程。两架构 `wait-rusage-check` `run.3xTLTXJo` 通过。原 LA `run.no5jXaEv` 八个 ELF 全退出 0、228 TPASS，两套 libc 的 `clone302` 均实际执行错误矩阵。共享 mm、不同栈等有效请求的 ENOSYS 回退保持。
+
+后续据原盘实测选择有界小批，保持服务器串行、原盘只读和逐次 Git 授权。
+
+---
+
 # 最新检查点（2026-11-26，getrusage）
 
 在原 WSL 工作树核对 HEAD `572f673fac35421ba259ad7d90bd52814f874935`、空暂存区及 `logs/handoff-2026-11-26-getrusage.json`。先读 AGENTS.md、[wait4 资源设计](design/wait4-rusage.md)和[本轮证据](stages/2026-11-26-getrusage.md)。此前各轮及本轮保留为未提交增量。当前无在途任务。

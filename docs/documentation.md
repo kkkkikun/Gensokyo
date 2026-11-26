@@ -1,5 +1,7 @@
 # 文档资产维护指南
 
+2026-11-26 [clone3 阶段](stages/2026-11-26-clone3.md)记录版本化 ABI、私有 fork 的复用、libc 回退与原始测例基线。
+
 2026-11-26 [getrusage 阶段](stages/2026-11-26-getrusage.md)记录快照的 CPU 与驻留峰值边界、wait4 复用与原始逐项结果。
 
 2026-11-25 [文件系统容量阶段](stages/2026-11-25-statfs.md)记录后端容量来源、ABI 测试与 `fsync02` 越过 fstatvfs 后的结果。

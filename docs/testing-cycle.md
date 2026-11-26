@@ -1,5 +1,7 @@
 # 分层构建、测试与修复循环
 
+2026-11-26 `wait-rusage-check` 增加双架构 clone3 ABI 与私有子进程探针。原 LA `ltp-la-clone3-base run.RDUEbjw6` 固定八个 ELF，每项 15 s，含 libc 回退对照。[验证](stages/2026-11-26-clone3.md)
+
 2026-11-26 `wait-rusage-check` 增加双架构 getrusage 裸 ABI 正反例。原 LA `ltp-la-getrusage run.RDUEbjw6` 固定 10 个 ELF，每项 15 s，含两个 wait4 对照。[验证](stages/2026-11-26-getrusage.md)
 
 2026-11-25 `fd-check` 补入 statfs 的 RAM 配额差异、只读 ext4 几何及结构边界。原 LA `ltp-la-fs-stat run.RDUEbjw6` 固定八个 ELF，每项 15 s。[验证](stages/2026-11-25-statfs.md)

@@ -89,6 +89,74 @@ static long micros(struct timeval val)
     return val.sec * 1000000 + val.usec;
 }
 
+struct clone_args {
+    unsigned long flags, pidfd, child_tid, parent_tid, exit_signal;
+    unsigned long stack, stack_size, tls, set_tid, set_tid_count, cgroup;
+};
+_Static_assert(sizeof(struct clone_args) == 88, "clone_args v2");
+static struct {
+    struct clone_args args;
+    unsigned char extension[8];
+} clone_input;
+static volatile int clone_parent_tid, clone_child_tid, private_word;
+
+static long clone3(unsigned long size)
+{
+    return call(435, (long)&clone_input, size, 0, 0, 0, 0);
+}
+
+static void check_clone3(void)
+{
+    struct clone_args *args = &clone_input.args;
+    int status;
+    args->exit_signal = 17;
+    require(clone3(63) == -22 && call(435, 1, 4097, 0, 0, 0, 0) == -7
+            && call(435, 1, 64, 0, 0, 0, 0) == -14, "clone3 size and unreadable args");
+    clone_input.extension[0] = 1;
+    require(clone3(sizeof(clone_input)) == -7, "clone3 nonzero extension");
+    clone_input.extension[0] = 0;
+    args->stack_size = 4096;
+    require(clone3(88) == -22, "clone3 incoherent alternate stack");
+    args->stack_size = 0;
+    args->flags = 0x800;
+    require(clone3(88) == -22, "clone3 sighand requires shared VM");
+    args->flags = 0x1000;
+    args->pidfd = 1;
+    require(clone3(88) == -14, "clone3 invalid pidfd output");
+    args->flags = 0x100 | 0x4000;
+    args->pidfd = 0;
+    require(clone3(88) == -38, "clone3 unsupported valid flags permit ENOSYS fallback");
+
+    args->flags = 0x100000 | 0x1000000;
+    args->child_tid = (unsigned long)&clone_child_tid;
+    args->parent_tid = 1;
+    require(clone3(64) == -14 && wait4(-1, 0, 1, 0) == -10,
+            "clone3 bad parent TID creates no child");
+    args->parent_tid = (unsigned long)&clone_parent_tid;
+    clone_parent_tid = -1;
+    clone_child_tid = -1;
+    private_word = 11;
+    long pid = clone3(64);
+    if (pid == 0) {
+        require(clone_child_tid == call(172, 0, 0, 0, 0, 0, 0)
+                && clone_parent_tid == -1 && private_word == 11,
+                "clone3 v0 child TID and copied data");
+        private_word = 20;
+        end(7);
+    }
+    require(pid > 0 && clone_parent_tid == pid && clone_child_tid == -1
+            && wait4(pid, &status, 0, 0) == pid && status == (7 << 8)
+            && private_word == 11, "clone3 parent TID private memory and wait");
+    args->flags = 0;
+    pid = clone3(sizeof(clone_input));
+    if (pid == 0) {
+        end(8);
+    }
+    require(pid > 0 && wait4(pid, &status, 0, 0) == pid && status == (8 << 8),
+            "clone3 zero extension accepted");
+    out("CLONE3 PRIVATE FORK REAP TID AND ABI OK\n");
+}
+
 __attribute__((noreturn)) void _start(void)
 {
     struct rusage initial, own, thread, children;
@@ -191,5 +259,6 @@ __attribute__((noreturn)) void _start(void)
     require(call(57, pipefd[0], 0, 0, 0, 0, 0) == 0 &&
             call(57, pipefd[1], 0, 0, 0, 0, 0) == 0, "close pipe");
     out("WAIT4 RUSAGE AND REAP OK\n");
+    check_clone3();
     end(0);
 }

@@ -1,5 +1,7 @@
 # RV 独立地址空间的进程族
 
+2026-11-26，`clone3` 的私有地址空间 SIGCHLD 子集复用现有 fork 事件与 TID 检查。版本化结构先经过有界拷贝，合法但超出能力的请求保留 ENOSYS，供 libc 回退。[机制与限制](../stages/2026-11-26-clone3.md)
+
 PID stat 的调度状态与身份快照见[进程视图](proc-pid-stat.md)。
 
 [时钟休眠](clock-sleep.md)通过保存的用户上下文和稳定计数器截止挂起单个任务，和 wait/pipe 使用同一个协作式调度器。

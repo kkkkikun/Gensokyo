@@ -15,7 +15,8 @@
     "fallocate-base": 15,
     "file-sync": 15,
     "fs-stat": 15,
-    "getrusage": 15
+    "getrusage": 15,
+    "clone3-base": 15
   },
   "profiles": {
     "core": [
@@ -148,6 +149,12 @@
       "getrusage04",
       "wait401",
       "wait402"
+    ],
+    "clone3-base": [
+      "clone302",
+      "getpid01",
+      "getrusage04",
+      "fsync02"
     ]
   }
 }
