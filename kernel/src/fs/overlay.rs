@@ -3,7 +3,7 @@
 //! Existing lower files are never copied up, modified or removed. New entries
 //! may be created in any resolved directory and retain real open-unlink
 //! lifetimes. Lower-directory identity is preserved; aliases of the same
-//! (device,inode) share additions. No whiteouts, rename, hardlinks or disk writes.
+//! (device,inode) share additions. Renames move RAM entries only.
 //! The owner outlives each borrowed namespace and each process family. Sole
 //! hart, SIE=0 and inactive user roots are required, as for the RAM backend.
 
@@ -12,8 +12,9 @@ use super::{
     fat32,
     metadata::{Metadata, Timestamp},
     ramfs::{Handle, Kind, Limits, Usage},
-    vfs::{Entry, FileSystem, MemoryVolume, Node},
+    vfs::{Entry, FileSystem, MemoryVolume, Mount, Node},
 };
+use crate::mm::shared::PageSource;
 use alloc::{rc::Rc, vec::Vec};
 
 struct Shadow {
@@ -22,6 +23,7 @@ struct Shadow {
 }
 
 struct FatMount {
+    path: Vec<u8>,
     mountpoint: (u64, u64),
     volume: Rc<fat32::Volume>,
 }
@@ -34,18 +36,22 @@ pub struct RootState {
     fat: Option<FatMount>,
 }
 impl RootState {
-    pub fn new() -> Result<Self, FsError> {
+    pub fn new(source: PageSource) -> Result<Self, FsError> {
         Ok(Self {
-            memory: MemoryVolume::new(
+            memory: MemoryVolume::with_backing(
                 Limits {
                     nodes: 256,
                     ..Limits::default()
                 },
                 Timestamp::default(),
+                source,
             )?,
             shadows: Vec::new(),
             fat: None,
         })
+    }
+    pub fn retained_frames(&self) -> usize {
+        self.memory.fs.retained_frames()
     }
     pub fn usage(&self) -> (Usage, usize) {
         (self.memory.fs.usage(), self.shadows.len())
@@ -135,6 +141,18 @@ fn parent(path: &[u8]) -> Result<(&[u8], &[u8]), FsError> {
 }
 
 impl FileSystem for RootOverlay<'_> {
+    fn visit_mounts(&self, visit: &mut dyn FnMut(Mount<'_>)) {
+        self.lower.visit_mounts(visit);
+        if let Some(mount) = &self.state.fat {
+            visit(Mount {
+                source: b"/dev/vda2",
+                at: &mount.path,
+                kind: b"vfat",
+                read_only: true,
+            });
+        }
+    }
+
     fn statfs(&self, node: &Node) -> Result<super::metadata::StatFs, FsError> {
         if self.own(node) {
             self.state.memory.statfs(node)
@@ -171,7 +189,15 @@ impl FileSystem for RootOverlay<'_> {
         }
         // Publish only after both the target and the on-disk geometry validate.
         let volume = fat32::Volume::open(disk, partition)?;
-        self.state.fat = Some(FatMount { mountpoint, volume });
+        let mut path = Vec::new();
+        path.try_reserve_exact(target.len())
+            .map_err(|_| FsError::NoMemory)?;
+        path.extend_from_slice(target);
+        self.state.fat = Some(FatMount {
+            mountpoint,
+            volume,
+            path,
+        });
         Ok(())
     }
 
@@ -194,6 +220,18 @@ impl FileSystem for RootOverlay<'_> {
     fn chmod(&mut self, node: &Node, mode: u32) -> Result<(), FsError> {
         if self.own(node) {
             self.state.memory.chmod(node, mode)
+        } else {
+            Err(FsError::ReadOnly)
+        }
+    }
+    fn set_times(
+        &mut self,
+        node: &Node,
+        times: [Option<Timestamp>; 2],
+        now: Timestamp,
+    ) -> Result<(), FsError> {
+        if self.own(node) {
+            self.state.memory.set_times(node, times, now)
         } else {
             Err(FsError::ReadOnly)
         }
@@ -421,6 +459,35 @@ impl FileSystem for RootOverlay<'_> {
             .map(Node::Memory)
             .map_err(super::vfs::ram_error)
     }
+    fn rename(&mut self, old: &[u8], new: &[u8], no_replace: bool) -> Result<(), FsError> {
+        let (old_base, old_name) = parent(old)?;
+        let (new_base, new_name) = parent(new)?;
+        let old_parent = self.lookup(old_base)?;
+        let new_parent = self.lookup(new_base)?;
+        if !old_parent.is_directory() || !new_parent.is_directory() {
+            return Err(FsError::NotDirectory);
+        }
+        if matches!(old_parent, Node::Fat(_)) != matches!(new_parent, Node::Fat(_)) {
+            return Err(FsError::CrossDevice);
+        }
+        let source = self.lookup(old)?;
+        if !self.own(&source) {
+            return Err(FsError::ReadOnly);
+        }
+        match self.lookup(new) {
+            Ok(_) if no_replace => return Err(FsError::AlreadyExists),
+            Ok(target) if !self.own(&target) => return Err(FsError::ReadOnly),
+            Ok(_) | Err(FsError::NotFound) => {}
+            Err(error) => return Err(error),
+        }
+        let old_parent = self.parent_handle(&old_parent)?;
+        let new_parent = self.parent_handle(&new_parent)?;
+        self.state
+            .memory
+            .fs
+            .rename((&old_parent, old_name), (&new_parent, new_name), no_replace)
+            .map_err(super::vfs::ram_error)
+    }
     fn remove(&mut self, path: &[u8], kind: Kind) -> Result<(), FsError> {
         let (base, name) = parent(path)?;
         let directory = self.lookup(base)?;
@@ -456,7 +523,7 @@ mod tests {
         let mut lower = lower();
         let root = lower.lookup(b"/").unwrap();
         let identity = lower.metadata(&root).unwrap();
-        let mut state = RootState::new().unwrap();
+        let mut state = RootState::new(PageSource::Heap).unwrap();
         let old;
         {
             let mut fs = RootOverlay::new(&mut lower, &mut state);
@@ -497,7 +564,7 @@ mod tests {
         let mut lower = lower();
         let file = lower.create(b"/original", Kind::File, 0o600).unwrap();
         lower.write_at(&file, 0, b"disk").unwrap();
-        let mut state = RootState::new().unwrap();
+        let mut state = RootState::new(PageSource::Heap).unwrap();
         let mut fs = RootOverlay::new(&mut lower, &mut state);
         assert_eq!(fs.write_at(&file, 0, b"bad"), Err(FsError::ReadOnly));
         assert_eq!(fs.remove(b"/original", Kind::File), Err(FsError::ReadOnly));
@@ -542,7 +609,7 @@ mod tests {
     fn lower_aliases_share_the_same_added_children() {
         let mut lower = Alias(lower());
         lower.0.create(b"/base", Kind::Directory, 0o755).unwrap();
-        let mut state = RootState::new().unwrap();
+        let mut state = RootState::new(PageSource::Heap).unwrap();
         let mut fs = RootOverlay::new(&mut lower, &mut state);
         let file = fs.create(b"/alias/new", Kind::File, 0o600).unwrap();
         fs.write_at(&file, 0, b"yes").unwrap();

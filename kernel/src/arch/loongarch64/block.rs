@@ -11,6 +11,8 @@ use core::ptr::NonNull;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use virtio_drivers::device::blk::{BlkReq, BlkResp, VirtIOBlk, SECTOR_SIZE};
+
+use gensokyo::fs::ext4_ro::BLOCK_SIZE;
 use virtio_drivers::transport::pci::bus::{
     BarInfo, Cam, Command, DeviceFunction, MemoryBarType, PciRoot, PCI_CAP_ID_VNDR,
 };
@@ -191,15 +193,17 @@ impl<T: Transport> Transport for FencedTransport<T> {
 struct RequestContext {
     request: BlkReq,
     response: BlkResp,
-    data: [u8; SECTOR_SIZE],
+    data: [u8; BLOCK_SIZE],
+    data_len: usize,
 }
 
 impl RequestContext {
-    fn new() -> Self {
+    fn new(data_len: usize) -> Self {
         Self {
             request: BlkReq::default(),
             response: BlkResp::default(),
-            data: [0; SECTOR_SIZE],
+            data: [0; BLOCK_SIZE],
+            data_len,
         }
     }
 }
@@ -478,7 +482,7 @@ impl BlockDevice {
     pub fn retained_data_bytes(&self) -> usize {
         match &self.state {
             State::Idle => 0,
-            State::Stuck { context } => context.as_ref().map_or(0, |context| context.data.len()),
+            State::Stuck { context } => context.as_ref().map_or(0, |context| context.data_len),
         }
     }
 
@@ -504,13 +508,37 @@ impl BlockDevice {
 
     /// Read one 512-byte sector into `buffer`.
     pub fn read_sector(&mut self, sector: u64, buffer: &mut [u8]) -> Result<(), BlockError> {
+        self.read_request(sector, buffer, SECTOR_SIZE)
+    }
+
+    /// Read one ext4 block from eight contiguous sectors in one request. The
+    /// whole range must fit the device before any descriptor is published.
+    #[cfg(feature = "disk-elf")]
+    pub fn read_block(
+        &mut self,
+        first: u64,
+        buffer: &mut [u8; BLOCK_SIZE],
+    ) -> Result<(), BlockError> {
+        self.read_request(first, buffer, BLOCK_SIZE)
+    }
+
+    fn read_request(
+        &mut self,
+        sector: u64,
+        buffer: &mut [u8],
+        length: usize,
+    ) -> Result<(), BlockError> {
         if matches!(self.state, State::Stuck { .. }) {
             return Err(BlockError::Stuck);
         }
-        if buffer.len() != SECTOR_SIZE {
+        if buffer.len() != length {
             return Err(BlockError::BadLength);
         }
-        if sector >= self.capacity {
+        let sectors = (length / SECTOR_SIZE) as u64;
+        if sector
+            .checked_add(sectors)
+            .is_none_or(|end| end > self.capacity)
+        {
             return Err(BlockError::OutOfRange);
         }
         if !dma::can_serve_request() {
@@ -531,7 +559,7 @@ impl BlockDevice {
         let device = device.as_mut().ok_or(BlockError::NoDevice)?;
         let failures_before = dma::faults();
 
-        let mut context = Box::new(RequestContext::new());
+        let mut context = Box::new(RequestContext::new(length));
         // SAFETY: `context` stays heap-pinned at the same address until either
         // the device confirms completion or the driver transitions to `Stuck`
         // and leaks it deliberately on `Drop`.
@@ -539,7 +567,7 @@ impl BlockDevice {
             device.read_blocks_nb(
                 sector as usize,
                 &mut context.request,
-                &mut context.data,
+                &mut context.data[..context.data_len],
                 &mut context.response,
             )
         }
@@ -569,7 +597,7 @@ impl BlockDevice {
             device.complete_read_blocks(
                 token,
                 &context.request,
-                &mut context.data,
+                &mut context.data[..context.data_len],
                 &mut context.response,
             )
         };
@@ -581,7 +609,7 @@ impl BlockDevice {
         }
         match outcome {
             Ok(()) => {
-                buffer.copy_from_slice(&context.data);
+                buffer.copy_from_slice(&context.data[..context.data_len]);
                 Ok(())
             }
             Err(Error::IoError) | Err(Error::Unsupported) => Err(BlockError::DeviceError),

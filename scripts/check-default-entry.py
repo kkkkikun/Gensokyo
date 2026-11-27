@@ -1,0 +1,369 @@
+#!/usr/bin/env python3
+"""Validate one unmodified default-entry boot serial log against official release disks.
+
+Checks global boot/shutdown/accounting invariants, strict 8-group ordering,
+basic execution + optional upstream offline checkers, LTP subset exit/Summary,
+BusyBox 53/53 plus real `free`/`df`/`hwclock`/`which ls`/`dmesg` outputs,
+and Lua 9/9.
+"""
+from pathlib import Path
+import argparse
+import hashlib
+import json
+import re
+import subprocess
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from resource_accounting import namespace_heap_verified
+
+EXPECTED_GROUPS = [
+    "basic-musl",
+    "basic-glibc",
+    "ltp-musl",
+    "ltp-glibc",
+    "busybox-musl",
+    "busybox-glibc",
+    "lua-musl",
+    "lua-glibc",
+]
+
+EXPECTED_LTP = [
+    "exit01",
+    "fdatasync01",
+    "futex_wait02",
+    "getpid01",
+    "getppid01",
+    "poll01",
+    "preadv201",
+    "pselect02",
+]
+
+
+def parse_case_accounts(text: str) -> list[dict]:
+    begins = list(re.finditer(r"^Gensokyo: disk suite begin: (.+)$", text, re.M))
+    rows = []
+    for index, match in enumerate(begins):
+        start = match.start()
+        end = begins[index + 1].start() if index + 1 < len(begins) else len(text)
+        chunk = text[start:end]
+        path = match.group(1)
+        results = re.findall(
+            r"^Gensokyo: disk suite result: " + re.escape(path) + r": (.+)$",
+            chunk,
+            re.M,
+        )
+        accounts = re.findall(
+            r"^Gensokyo: disk suite accounting: "
+            + re.escape(path)
+            + r": frames=(\d+)->(\d+) live=(\d+) heap=(.+)->(.+)$",
+            chunk,
+            re.M,
+        )
+        audits = re.findall(
+            r"^Gensokyo: user elf: unsupported syscalls count=(\d+) first=(\d+) last=(\d+)$",
+            chunk,
+            re.M,
+        )
+        assert len(results) == 1, f"{path}: expected 1 terminal result, got {results}"
+        assert len(accounts) == 1, f"{path}: expected 1 accounting line, got {accounts}"
+        frames_a, frames_b, live, _, _ = accounts[0]
+        assert frames_a == frames_b, f"{path}: frames leaked {frames_a}->{frames_b}"
+        assert live == "0", f"{path}: live tasks remaining {live}"
+        rows.append(
+            {
+                "start": start,
+                "path": path,
+                "result": results[0],
+                "frames": int(frames_a),
+                "unsupported_calls": list(map(int, audits[0])) if len(audits) == 1 else None,
+            }
+        )
+    return rows
+
+
+def check_basic_group(
+    flavor: str,
+    segment: str,
+    rows: list[dict],
+    checker_dir: Path | None,
+    work_dir: Path,
+) -> dict:
+    root = Path(__file__).resolve().parents[1]
+    manifest = json.loads((root / "tests/regression/basic.json").read_text())
+    by_path = {row["path"]: row for row in rows}
+    expected_paths = [f"/{flavor}/basic/{name}" for name in manifest["cases"]]
+    nonzero_results = {}
+    for name, path in zip(manifest["cases"], expected_paths):
+        assert path in by_path, f"{flavor}: missing basic case {path}"
+        result = by_path[path]["result"]
+        if result != "exited=0":
+            assert name in ("mount", "umount"), f"{path}: unexpected non-zero exit {result}"
+            nonzero_results[name] = result
+        assert by_path[path]["unsupported_calls"] == [0, 0, 0], (
+            f"{path}: {by_path[path]['unsupported_calls']}"
+        )
+
+    group_log = work_dir / f"basic-{flavor}.serial.log"
+    group_log.write_text(segment, encoding="utf-8")
+
+    upstream = {}
+    upstream_passed = 0
+    failed_cases = []
+    if checker_dir is not None and checker_dir.is_dir():
+        for name in manifest["cases"]:
+            proc = subprocess.run(
+                [sys.executable, "-B", str(root / "scripts/official-check.py"), str(group_log), str(checker_dir), name],
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            verdict_lines = [
+                line[len("upstream checker result: "):]
+                for line in proc.stdout.splitlines()
+                if line.startswith("upstream checker result: ")
+            ]
+            verdict = json.loads(verdict_lines[0]) if len(verdict_lines) == 1 else None
+            passed = proc.returncode == 0 and verdict is not None and verdict.get("passed") == verdict.get("all")
+            upstream[name] = {
+                "passed": passed,
+                "verdict": verdict,
+            }
+            if passed:
+                upstream_passed += 1
+            else:
+                failed_cases.append(name)
+        assert set(failed_cases).issubset({"mount", "umount"}), (
+            f"basic-{flavor}: unexpected upstream failures: {failed_cases}"
+        )
+    return {
+        "cases_executed": len(expected_paths),
+        "nonzero_exits": nonzero_results,
+        "upstream_checker_ran": bool(checker_dir is not None and checker_dir.is_dir()),
+        "upstream_passed": upstream_passed if upstream else None,
+        "upstream_failed": failed_cases if upstream else None,
+    }
+
+
+def check_ltp_group(flavor: str, segment: str, rows: list[dict]) -> dict:
+    by_path = {row["path"]: row for row in rows}
+    expected_paths = [f"/{flavor}/ltp/testcases/bin/{name}" for name in EXPECTED_LTP]
+    assert [row["path"] for row in rows] == expected_paths, (
+        f"ltp-{flavor}: unexpected case list {[row['path'] for row in rows]}"
+    )
+    for name, path in zip(EXPECTED_LTP, expected_paths):
+        assert by_path[path]["result"] == "exited=0", f"{path}: {by_path[path]['result']}"
+        assert segment.count(f"RUN LTP CASE {name}\n") == 1, f"{path}: missing RUN marker"
+        assert segment.count(f"FAIL LTP CASE {name} : 0\n") == 1, f"{path}: missing FAIL..:0 marker"
+
+    summaries = re.findall(
+        r"Summary:\s*\npassed\s+(\d+)\s*\nfailed\s+(\d+)\s*\nbroken\s+(\d+)\s*\nskipped\s+(\d+)\s*\nwarnings\s+(\d+)",
+        segment,
+    )
+    assert len(summaries) >= 6, f"ltp-{flavor}: expected >=6 LTP Summary blocks, got {len(summaries)}"
+    totals = {"passed": 0, "failed": 0, "broken": 0, "skipped": 0, "warnings": 0}
+    for p, f, b, s, w in summaries:
+        totals["passed"] += int(p)
+        totals["failed"] += int(f)
+        totals["broken"] += int(b)
+        totals["skipped"] += int(s)
+        totals["warnings"] += int(w)
+    assert totals["failed"] == 0 and totals["broken"] == 0, f"ltp-{flavor}: {totals}"
+    assert all(row["unsupported_calls"] == [0, 0, 0] for row in rows), (
+        f"ltp-{flavor}: unexpected unsupported syscalls {[row['unsupported_calls'] for row in rows]}"
+    )
+    return {
+        "cases_executed": len(expected_paths),
+        "all_exited_zero": True,
+        "summary_blocks": len(summaries),
+        "totals": totals,
+    }
+
+
+def check_busybox_group(flavor: str, segment: str, command_row: dict) -> dict:
+    assert command_row["path"] == f"/{flavor}/busybox", command_row
+    assert command_row["result"] == "exited=0", f"busybox-{flavor}: {command_row}"
+    successes = re.findall(r"^testcase busybox (.+?) success\s*$", segment, re.M)
+    failures = re.findall(r"^testcase busybox (.+?) fail\s*$", segment, re.M)
+    assert len(successes) == 53 and len(failures) == 0, (
+        f"busybox-{flavor}: success={len(successes)} fail={failures}"
+    )
+
+    free_marker = "testcase busybox free success"
+    free_idx = segment.find(free_marker)
+    assert free_idx >= 0, f"busybox-{flavor}: missing free marker"
+    free_window = segment[max(0, free_idx - 600):free_idx]
+    mem_match = re.findall(
+        r"^Mem:\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s*$",
+        free_window,
+        re.M,
+    )
+    swap_match = re.findall(r"^Swap:\s+(\d+)\s+(\d+)\s+(\d+)\s*$", free_window, re.M)
+    assert mem_match and swap_match, f"busybox-{flavor}: missing Mem/Swap output in {free_window!r}"
+    total, used, free, shared, buff_cache, available = map(int, mem_match[-1])
+    stotal, sused, sfree = map(int, swap_match[-1])
+    assert 500_000 <= total <= 1_100_000, f"busybox-{flavor}: unexpected Mem total={total}"
+    assert 0 < used < total and 0 < free < total, f"busybox-{flavor}: bad Mem used={used} free={free} total={total}"
+    assert used + free + buff_cache == total, (
+        f"busybox-{flavor}: used({used})+free({free})+buff({buff_cache}) != total({total})"
+    )
+    assert 0 < available <= total, f"busybox-{flavor}: bad available={available} total={total}"
+    assert (stotal, sused, sfree) == (0, 0, 0), f"busybox-{flavor}: unexpected Swap {(stotal, sused, sfree)}"
+
+    df_match = re.search(
+        r"^/dev/vda\s+([1-9][0-9]*)\s+(\d+)\s+(\d+)\s+(\d+)%\s+/\s*$",
+        segment,
+        re.M,
+    )
+    assert df_match, f"busybox-{flavor}: missing root /dev/vda row in df output"
+
+    hw_idx = segment.find("testcase busybox hwclock success")
+    assert hw_idx >= 0
+    hw_window = segment[max(0, hw_idx - 200):hw_idx]
+    hw_match = re.findall(r"^.*\b2026\b.*$", hw_window, re.M)
+    assert hw_match, f"busybox-{flavor}: missing 2026 hwclock line in {hw_window!r}"
+
+    which_idx = segment.find("testcase busybox which ls success")
+    assert which_idx >= 0
+    which_window = segment[max(0, which_idx - 120):which_idx]
+    assert "/bin/ls" in which_window.splitlines(), f"busybox-{flavor}: missing /bin/ls in {which_window!r}"
+
+    dmesg_lines = re.findall(r"^kernel: .+$", segment, re.M)
+    assert dmesg_lines, f"busybox-{flavor}: expected kernel-prefixed dmesg lines"
+
+    return {
+        "passed": len(successes),
+        "failed": len(failures),
+        "unsupported_calls": command_row["unsupported_calls"],
+        "free": {
+            "total": total,
+            "used": used,
+            "free": free,
+            "shared": shared,
+            "buff_cache": buff_cache,
+            "available": available,
+            "swap": [stotal, sused, sfree],
+        },
+        "df_root": {
+            "blocks_1k": int(df_match.group(1)),
+            "used_1k": int(df_match.group(2)),
+            "available_1k": int(df_match.group(3)),
+            "use_pct": int(df_match.group(4)),
+        },
+        "hwclock_sample": hw_match[-1].strip(),
+        "which_ls": "/bin/ls",
+        "dmesg_kernel_lines": len(dmesg_lines),
+    }
+
+
+def check_lua_group(flavor: str, segment: str, command_row: dict) -> dict:
+    assert command_row["path"] == f"/{flavor}/busybox", command_row
+    assert command_row["result"] == "exited=0", f"lua-{flavor}: {command_row}"
+    successes = re.findall(r"^testcase lua (.+?) success\s*$", segment, re.M)
+    failures = re.findall(r"^testcase lua (.+?) fail\s*$", segment, re.M)
+    assert len(successes) == 9 and len(failures) == 0, (
+        f"lua-{flavor}: success={len(successes)} fail={failures}"
+    )
+    return {
+        "passed": len(successes),
+        "failed": len(failures),
+        "unsupported_calls": command_row["unsupported_calls"],
+    }
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--arch", choices=("riscv64", "loongarch64"), required=True)
+    parser.add_argument("--log", required=True)
+    parser.add_argument("--qemu-status", type=int, required=True)
+    parser.add_argument("--disk-before", required=True)
+    parser.add_argument("--disk-after", required=True)
+    parser.add_argument("--asset-sha256", required=True)
+    parser.add_argument("--basic-checkers", default="")
+    parser.add_argument("--out", required=True)
+    args = parser.parse_args()
+
+    log_path = Path(args.log)
+    raw_bytes = log_path.read_bytes()
+    text = raw_bytes.decode("utf-8", errors="replace").replace("\r\n", "\n")
+
+    assert args.qemu_status == 0, f"QEMU status={args.qemu_status}"
+    assert args.disk_before == args.disk_after, "disk SHA256 changed"
+    assert "Gensokyo: PANIC:" not in text, "panic observed"
+    assert "Gensokyo: TRAP " not in text, "trap observed"
+    assert f"Gensokyo: boot ok (arch={args.arch})" in text, "missing boot ok"
+    assert "Gensokyo: shutdown" in text, "missing shutdown"
+    assert f"Gensokyo: boot plan finished: groups-run={len(EXPECTED_GROUPS)}" in text, (
+        f"expected groups-run={len(EXPECTED_GROUPS)}"
+    )
+    assert namespace_heap_verified(text), "namespace heap check failed"
+    frame_releases = re.findall(
+        r"^Gensokyo: root namespace frames released: free=(\d+)->(\d+) balanced=(true|false)$",
+        text,
+        re.M,
+    )
+    assert len(frame_releases) == 1, f"expected 1 frame release audit, got {frame_releases}"
+    assert frame_releases[0][0] == frame_releases[0][1] and frame_releases[0][2] == "true", (
+        f"root namespace frames unbalanced: {frame_releases[0]}"
+    )
+
+    all_rows = parse_case_accounts(text)
+    assert len(all_rows) == 86, f"expected 86 ELF executions (33+33+8+8+4), got {len(all_rows)}"
+
+    last_end = -1
+    spans = {}
+    for label in EXPECTED_GROUPS:
+        start_marker = f"#### OS COMP TEST GROUP START {label} ####"
+        end_marker = f"#### OS COMP TEST GROUP END {label} ####"
+        assert text.count(start_marker) == 1, f"{label}: start marker count={text.count(start_marker)}"
+        assert text.count(end_marker) == 1, f"{label}: end marker count={text.count(end_marker)}"
+        begin = text.index(start_marker)
+        finish = text.index(end_marker)
+        assert last_end < begin < finish, f"{label}: out of order ({last_end}, {begin}, {finish})"
+        last_end = finish
+        spans[label] = (begin, finish)
+
+    command_labels = [label for label in EXPECTED_GROUPS if label.startswith(("busybox-", "lua-"))]
+    command_markers = re.findall(r"^Gensokyo: boot command: (.+)$", text, re.M)
+    assert command_markers == command_labels, f"boot command order {command_markers} != {command_labels}"
+
+    checker_dir = Path(args.basic_checkers) if args.basic_checkers else None
+    work_dir = Path(args.out).parent
+    groups_summary = {}
+    for label in EXPECTED_GROUPS:
+        kind, flavor = label.split("-", 1)
+        begin, finish = spans[label]
+        segment = text[begin:finish]
+        group_rows = [row for row in all_rows if begin < row["start"] < finish]
+        if kind == "basic":
+            groups_summary[label] = check_basic_group(flavor, segment, group_rows, checker_dir, work_dir)
+        elif kind == "ltp":
+            groups_summary[label] = check_ltp_group(flavor, segment, group_rows)
+        else:
+            cmd_pos = text.index(f"Gensokyo: boot command: {label}\n")
+            matching = [row for row in all_rows if cmd_pos < row["start"] < begin]
+            assert len(matching) == 1, f"{label}: expected 1 command row before START, got {matching}"
+            if kind == "busybox":
+                groups_summary[label] = check_busybox_group(flavor, segment, matching[0])
+            else:
+                groups_summary[label] = check_lua_group(flavor, segment, matching[0])
+
+    summary = {
+        "schema": 1,
+        "arch": args.arch,
+        "asset_sha256": args.asset_sha256,
+        "raw_disk_sha256": args.disk_before,
+        "serial_sha256": hashlib.sha256(raw_bytes).hexdigest(),
+        "qemu_status": args.qemu_status,
+        "total_elf_executions": len(all_rows),
+        "groups_order": EXPECTED_GROUPS,
+        "root_namespace_frames_free": int(frame_releases[0][0]),
+        "groups": groups_summary,
+    }
+    Path(args.out).write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+    print(f"DEFAULT ENTRY PASS ({args.arch}): all 8 groups, free/df/hwclock/dmesg/which_ls & resource reclamation verified")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

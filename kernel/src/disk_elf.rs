@@ -57,7 +57,7 @@ pub struct FilePolicy<'a> {
 /// before a failure are dropped.
 #[cfg(not(feature = "disk-suite"))]
 pub fn run(
-    pool: &FramePool<'_>,
+    pool: &'static FramePool<'static>,
     ram: &IdentityRam,
     kernel: &mut KernelPaging<'_, '_>,
     boot: &BootInfo,
@@ -134,7 +134,7 @@ pub fn open_volume(
 /// the volume and task table for the full call; no file/user-buffer borrow
 /// escapes. A refusal drops partial bytes before another program is tried.
 pub fn run_path(
-    pool: &FramePool<'_>,
+    pool: &'static FramePool<'static>,
     ram: &IdentityRam,
     kernel: &KernelPaging<'_, '_>,
     volume: &mut ReadOnlyVolume<SectorDevice>,
@@ -194,11 +194,12 @@ pub fn run_path(
             }
         };
     #[cfg(feature = "writable-tmp")]
-    let mut mounted = match gensokyo::fs::vfs::RamMount::new(
+    let mut mounted = match gensokyo::fs::vfs::RamMount::with_backing(
         &mut namespace,
         b"/tmp",
         gensokyo::fs::ramfs::Limits::default(),
         gensokyo::fs::metadata::Timestamp::default(),
+        gensokyo::mm::shared::PageSource::Frames(pool, *ram),
     ) {
         Ok(mounted) => mounted,
         Err(_) => return LoadOutcome::Rejected("temporary RAM mount failed"),

@@ -21,7 +21,21 @@ pub enum Node {
     Disk(DiskNode),
     Memory(ramfs::Handle),
     Proc(ProcKind),
+    Device(DeviceKind),
     Fat(super::fat32::Node),
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum DeviceKind {
+    Root,
+    Rtc,
+}
+impl DeviceKind {
+    pub(super) fn inode(self) -> u64 {
+        match self {
+            Self::Root => 1,
+            Self::Rtc => 2,
+        }
+    }
 }
 impl Node {
     pub fn is_directory(&self) -> bool {
@@ -29,6 +43,7 @@ impl Node {
             Self::Disk(n) => n.is_directory(),
             Self::Memory(n) => n.kind() == Kind::Directory,
             Self::Proc(k) => k.is_directory(),
+            Self::Device(k) => *k == DeviceKind::Root,
             Self::Fat(n) => n.is_directory(),
         }
     }
@@ -37,6 +52,7 @@ impl Node {
             Self::Disk(n) => n.is_regular(),
             Self::Memory(n) => n.kind() == Kind::File,
             Self::Proc(k) => !k.is_directory(),
+            Self::Device(_) => false,
             Self::Fat(n) => !n.is_directory(),
         }
     }
@@ -45,6 +61,8 @@ impl Node {
             Self::Disk(n) => n.mode(),
             Self::Memory(n) => n.mode() as u16,
             Self::Fat(n) => n.mode(),
+            Self::Device(DeviceKind::Root) => 0o040555,
+            Self::Device(DeviceKind::Rtc) => 0o020444,
             Self::Proc(kind) => {
                 if kind.is_directory() {
                     0o040555
@@ -73,7 +91,26 @@ impl Entry {
     }
 }
 
+/// One mounted namespace view, as exported to userspace by procfs.
+pub struct Mount<'a> {
+    pub source: &'a [u8],
+    pub at: &'a [u8],
+    pub kind: &'static [u8],
+    pub read_only: bool,
+}
+impl Mount<'static> {
+    fn ext4_root(source: &'static [u8]) -> Self {
+        Self {
+            source,
+            at: b"/",
+            kind: b"ext4",
+            read_only: true,
+        }
+    }
+}
+
 pub trait FileSystem {
+    fn visit_mounts(&self, _visit: &mut dyn FnMut(Mount<'_>)) {}
     fn lookup(&mut self, path: &[u8]) -> Result<Node, FsError>;
     fn read_at(&mut self, node: &Node, offset: u64, out: &mut [u8]) -> Result<usize, FsError>;
     fn metadata(&mut self, node: &Node) -> Result<(u64, Metadata), FsError>;
@@ -116,7 +153,19 @@ pub trait FileSystem {
     fn chmod(&mut self, _node: &Node, _mode: u32) -> Result<(), FsError> {
         Err(FsError::ReadOnly)
     }
+    /// Replace selected timestamps on a writable inode and update its ctime.
+    fn set_times(
+        &mut self,
+        _node: &Node,
+        _times: [Option<Timestamp>; 2],
+        _now: Timestamp,
+    ) -> Result<(), FsError> {
+        Err(FsError::ReadOnly)
+    }
     fn create(&mut self, _path: &[u8], _kind: Kind, _mode: u32) -> Result<Node, FsError> {
+        Err(FsError::ReadOnly)
+    }
+    fn rename(&mut self, _old: &[u8], _new: &[u8], _no_replace: bool) -> Result<(), FsError> {
         Err(FsError::ReadOnly)
     }
     fn remove(&mut self, _path: &[u8], _kind: Kind) -> Result<(), FsError> {
@@ -151,6 +200,9 @@ fn entries(original: Vec<DirEntry>) -> Result<Vec<Entry>, FsError> {
     Ok(out)
 }
 impl<D: BlockRead> FileSystem for ReadOnlyVolume<D> {
+    fn visit_mounts(&self, visit: &mut dyn FnMut(Mount<'_>)) {
+        visit(Mount::ext4_root(self.device().root_source()));
+    }
     fn lookup(&mut self, path: &[u8]) -> Result<Node, FsError> {
         ReadOnlyVolume::lookup(self, path).map(Node::Disk)
     }
@@ -170,6 +222,9 @@ impl<D: BlockRead> FileSystem for ReadOnlyVolume<D> {
     }
 }
 impl<D: BlockRead> FileSystem for ReadOnlyNamespace<'_, '_, D> {
+    fn visit_mounts(&self, visit: &mut dyn FnMut(Mount<'_>)) {
+        visit(Mount::ext4_root(self.root_source()));
+    }
     fn partition_disk(&mut self) -> Option<&mut dyn super::partition::PartitionDisk> {
         ReadOnlyNamespace::partition_disk(self)
     }
@@ -252,16 +307,26 @@ fn canonical_validated(path: &[u8]) -> Result<Vec<u8>, FsError> {
 
 static MEMORY_MINOR: AtomicUsize = AtomicUsize::new(1 << 19);
 pub const PROC_DEVICE_MINOR: u64 = (1 << 20) - 1;
+pub(super) const DEVICE_FS_MINOR: u64 = PROC_DEVICE_MINOR - 1;
+use crate::mm::shared::PageSource;
+
 pub struct MemoryVolume {
     pub(super) fs: RamFs,
     device: u64,
 }
 impl MemoryVolume {
     pub fn new(limits: Limits, now: Timestamp) -> Result<Self, FsError> {
-        let fs = RamFs::new(limits, now).map_err(ram_error)?;
+        Self::with_backing(limits, now, PageSource::Heap)
+    }
+    pub fn with_backing(
+        limits: Limits,
+        now: Timestamp,
+        source: PageSource,
+    ) -> Result<Self, FsError> {
+        let fs = RamFs::with_backing(limits, now, source).map_err(ram_error)?;
         let minor = MEMORY_MINOR
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
-                (n < PROC_DEVICE_MINOR as usize).then_some(n + 1)
+                (n < DEVICE_FS_MINOR as usize).then_some(n + 1)
             })
             .map_err(|_| FsError::Exhausted)?;
         Ok(Self {
@@ -310,6 +375,15 @@ impl FileSystem for MemoryVolume {
     fn chown(&mut self, node: &Node, uid: u32, gid: u32) -> Result<(), FsError> {
         let handle = self.handle(node)?.clone();
         self.fs.chown(&handle, uid, gid).map_err(ram_error)
+    }
+    fn set_times(
+        &mut self,
+        node: &Node,
+        times: [Option<Timestamp>; 2],
+        now: Timestamp,
+    ) -> Result<(), FsError> {
+        let handle = self.handle(node)?.clone();
+        self.fs.set_times(&handle, times, now).map_err(ram_error)
     }
     fn lookup(&mut self, path: &[u8]) -> Result<Node, FsError> {
         valid_path(path)?;
@@ -388,6 +462,20 @@ impl FileSystem for MemoryVolume {
             .map(Node::Memory)
             .map_err(ram_error)
     }
+    fn rename(&mut self, old: &[u8], new: &[u8], no_replace: bool) -> Result<(), FsError> {
+        let (old_parent, old_name) = parent_path(old)?;
+        let (new_parent, new_name) = parent_path(new)?;
+        if matches!(old_name, b"." | b"..") || matches!(new_name, b"." | b"..") {
+            return Err(FsError::InvalidName);
+        }
+        let old_parent = self.lookup(old_parent)?;
+        let new_parent = self.lookup(new_parent)?;
+        let old_parent = self.handle(&old_parent)?.clone();
+        let new_parent = self.handle(&new_parent)?.clone();
+        self.fs
+            .rename((&old_parent, old_name), (&new_parent, new_name), no_replace)
+            .map_err(ram_error)
+    }
     fn remove(&mut self, path: &[u8], kind: Kind) -> Result<(), FsError> {
         let (parent, name) = parent_path(path)?;
         let parent = self.lookup(parent)?;
@@ -410,6 +498,15 @@ impl<'a> RamMount<'a> {
         limits: Limits,
         now: Timestamp,
     ) -> Result<Self, FsError> {
+        Self::with_backing(lower, at, limits, now, PageSource::Heap)
+    }
+    pub fn with_backing(
+        lower: &'a mut dyn FileSystem,
+        at: &[u8],
+        limits: Limits,
+        now: Timestamp,
+        source: PageSource,
+    ) -> Result<Self, FsError> {
         valid_path(at)?;
         if at == b"/"
             || at.ends_with(b"/")
@@ -431,7 +528,7 @@ impl<'a> RamMount<'a> {
         Ok(Self {
             lower,
             at: copy(at)?,
-            memory: MemoryVolume::new(limits, now)?,
+            memory: MemoryVolume::with_backing(limits, now, source)?,
         })
     }
     fn physical(&mut self, path: &[u8]) -> Result<Node, FsError> {
@@ -446,6 +543,16 @@ impl<'a> RamMount<'a> {
     }
 }
 impl FileSystem for RamMount<'_> {
+    fn visit_mounts(&self, visit: &mut dyn FnMut(Mount<'_>)) {
+        self.lower.visit_mounts(visit);
+        visit(Mount {
+            source: b"ramfs",
+            at: &self.at,
+            kind: b"ramfs",
+            read_only: false,
+        });
+    }
+
     fn statfs(&self, node: &Node) -> Result<super::metadata::StatFs, FsError> {
         if self.memory.own(node) {
             self.memory.statfs(node)
@@ -466,6 +573,18 @@ impl FileSystem for RamMount<'_> {
             self.memory.chown(node, uid, gid)
         } else {
             self.lower.chown(node, uid, gid)
+        }
+    }
+    fn set_times(
+        &mut self,
+        node: &Node,
+        times: [Option<Timestamp>; 2],
+        now: Timestamp,
+    ) -> Result<(), FsError> {
+        if self.memory.own(node) {
+            self.memory.set_times(node, times, now)
+        } else {
+            self.lower.set_times(node, times, now)
         }
     }
     fn lookup(&mut self, path: &[u8]) -> Result<Node, FsError> {
@@ -607,6 +726,35 @@ impl FileSystem for RamMount<'_> {
                 .map_err(ram_error)
         } else {
             self.lower.create(&canonical, kind, mode)
+        }
+    }
+    fn rename(&mut self, old: &[u8], new: &[u8], no_replace: bool) -> Result<(), FsError> {
+        let (old_parent, old_name) = parent_path(old)?;
+        let (new_parent, new_name) = parent_path(new)?;
+        if matches!(old_name, b"." | b"..") || matches!(new_name, b"." | b"..") {
+            return Err(FsError::InvalidName);
+        }
+        let old_parent = self.lookup(old_parent)?;
+        let new_parent = self.lookup(new_parent)?;
+        if !old_parent.is_directory() || !new_parent.is_directory() {
+            return Err(FsError::NotDirectory);
+        }
+        let old = canonical_validated(old)?;
+        let new = canonical_validated(new)?;
+        if old == self.at || new == self.at {
+            return Err(FsError::Busy);
+        }
+        match (self.memory.own(&old_parent), self.memory.own(&new_parent)) {
+            (true, true) => {
+                let old_parent = self.memory.handle(&old_parent)?.clone();
+                let new_parent = self.memory.handle(&new_parent)?.clone();
+                self.memory
+                    .fs
+                    .rename((&old_parent, old_name), (&new_parent, new_name), no_replace)
+                    .map_err(ram_error)
+            }
+            (false, false) => self.lower.rename(&old, &new, no_replace),
+            _ => Err(FsError::CrossDevice),
         }
     }
     fn remove(&mut self, path: &[u8], kind: Kind) -> Result<(), FsError> {

@@ -296,6 +296,7 @@ pub struct FamilyResult {
 
 struct Family<'pool, 'storage, 'table, 'files> {
     table: &'table mut TaskTable,
+    pool: &'pool gensokyo::mm::owned::FramePool<'storage>,
     slots: Vec<Option<Task<'pool, 'storage, 'files>>>,
     root: ProcessId,
     root_end: Option<UserEnd>,
@@ -347,6 +348,7 @@ enum ForkFailKind {
 impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
     fn refresh_proc(&self, filesystem: &mut Option<&mut ReadOnlyProc<'_>>) {
         if let Some(proc) = filesystem.as_deref_mut() {
+            proc.refresh_memory(gensokyo::fs::procfs::MemInfo::from_pool(self.pool));
             proc.refresh_tasks(self.slots.iter().flatten().map(|task| {
                 let identity = self.table.lookup(task.pid).expect("proc task identity");
                 ProcTask {
@@ -1175,6 +1177,7 @@ pub fn run<'pool, 'storage>(
     };
     let mut family = Family {
         table,
+        pool,
         slots: Vec::new(),
         root,
         root_end: None,
@@ -1466,18 +1469,19 @@ pub fn run<'pool, 'storage>(
                 let mut view = filesystem_view(&mut filesystem);
                 let task = family.slots[index].as_mut().expect("exec caller");
                 let replacement = (|| {
-                    let input = gensokyo::exec::Input::capture(
+                    let mut input = gensokyo::exec::Input::capture(
                         task.space.as_ref().expect("old mm"),
                         request.args[0],
                         request.args[1],
                         request.args[2],
                     )?;
-                    let path = task.files.as_ref().expect("exec files").resolve_path(
+                    let files = task.files.as_ref().expect("exec files");
+                    let path = files.resolve_path(
                         &mut view,
-                        copy_exec_path(&input.path)?,
+                        gensokyo::exec::copy_bytes(&input.path)?,
                         -100,
                     )?;
-                    let (node, file_len) = open_exec_image(&mut view, &path)?;
+                    let (node, file_len) = resolve_exec_image(&mut view, files, &path, &mut input)?;
                     let options = crate::user_elf::RunOptions::named(&input.path);
                     crate::user_elf::prepare_image(
                         pool,
@@ -1546,6 +1550,31 @@ pub fn run<'pool, 'storage>(
                             Ok(value)
                         })();
                         result.unwrap_or_else(|e| e)
+                    }
+                    crate::syscall::SYS_SYSINFO => {
+                        let result = (|| {
+                            let (seconds, nanos) = crate::arch::time::CLOCK
+                                .now_timespec_signed()
+                                .map_err(crate::syscall::clock_error)?;
+                            let uptime = seconds.checked_add(i64::from(nanos != 0)).ok_or(-75)?;
+                            let raw = gensokyo::sysinfo::encode(
+                                uptime,
+                                pool.total_frames(),
+                                pool.free_frames(),
+                                family.table.live_count(),
+                            )
+                            .ok_or(-75)?;
+                            let space = family.slots[index]
+                                .as_ref()
+                                .expect("sysinfo caller")
+                                .space
+                                .as_ref()
+                                .expect("sysinfo space");
+                            space.check_writable(a[0], raw.len()).map_err(|_| -14)?;
+                            space.copy_to_user(a[0], &raw).map_err(|_| -14)?;
+                            Ok(0)
+                        })();
+                        result.unwrap_or_else(|error| error)
                     }
                     crate::syscall::SYS_GETRUSAGE => {
                         let task = family.slots[index].as_ref().expect("getrusage caller");
@@ -1844,12 +1873,41 @@ pub fn run<'pool, 'storage>(
     Ok(result)
 }
 
-fn copy_exec_path(path: &[u8]) -> Result<Vec<u8>, i64> {
-    let mut out = Vec::new();
-    out.try_reserve_exact(path.len()).map_err(|_| -12i64)?;
-    out.extend_from_slice(path);
-    Ok(out)
+/// Resolve script indirection before touching the candidate address space.
+/// Each path uses the caller's cwd and the same permissions as a direct exec.
+fn resolve_exec_image(
+    view: &mut Option<&mut dyn crate::file::FileSystem>,
+    files: &crate::file::Files<'_>,
+    original_path: &[u8],
+    input: &mut gensokyo::exec::Input,
+) -> Result<(crate::file::Node, u64), i64> {
+    use gensokyo::exec::{script_header, MAX_SCRIPT_DEPTH, SCRIPT_HEADER_BYTES};
+    let (mut node, mut size) = open_exec_image(view, original_path)?;
+    let mut header = [0; SCRIPT_HEADER_BYTES];
+    for depth in 0..=MAX_SCRIPT_DEPTH {
+        let len = size.min(SCRIPT_HEADER_BYTES as u64) as usize;
+        let fs = view.as_deref_mut().ok_or(-2)?;
+        if fs
+            .read_at(&node, 0, &mut header[..len])
+            .map_err(crate::file::fs_error)?
+            != len
+        {
+            return Err(-5);
+        }
+        let Some(script) = script_header(&header[..len], size == len as u64)? else {
+            return Ok((node, size));
+        };
+        if depth == MAX_SCRIPT_DEPTH {
+            return Err(-40);
+        }
+        let path =
+            files.resolve_path(view, gensokyo::exec::copy_bytes(script.interpreter)?, -100)?;
+        (node, size) = open_exec_image(view, &path)?;
+        input.redirect_script(&script, depth != 0)?;
+    }
+    unreachable!("script depth handled in loop")
 }
+
 /// Open and validate the executable node without reading the whole image into
 /// the kernel heap; the loader streams headers and segments into user frames.
 fn open_exec_image(

@@ -291,6 +291,21 @@ impl<'a, 'b> KernelPaging<'a, 'b> {
         result
     }
 
+    /// Install the supported RTC page in the kernel's high half. The low
+    /// physical address can also be a valid user ELF virtual address.
+    #[cfg(feature = "disk-elf")]
+    pub(crate) fn map_rtc(&mut self) -> Result<(), PageError> {
+        let result = self.tables.map(
+            &mut self.store,
+            VirtAddr(crate::rtc::RTC_VA),
+            PhysAddr(crate::rtc::RTC_PA),
+            PAGE_SIZE,
+            Permissions::DEVICE,
+        );
+        crate::arch::paging::flush();
+        result
+    }
+
     /// Translate a mapped virtual address inside the active kernel root.
     #[cfg(target_arch = "loongarch64")]
     #[allow(dead_code)]

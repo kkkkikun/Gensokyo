@@ -62,6 +62,8 @@ pub struct Timestamp {
 pub struct Metadata {
     pub inode: u64,
     pub mode: u32,
+    /// Linux-encoded device number for a device inode.
+    pub rdev: u64,
     pub links: u32,
     pub uid: u32,
     pub gid: u32,
@@ -80,7 +82,7 @@ pub fn anonymous_device(minor: u64) -> Option<u64> {
     (minor < (1 << 20)).then_some((minor & 0xff) | ((minor & !0xff) << 12))
 }
 
-pub fn stat_bytes(metadata: &Metadata, device: u64, rdev: u64) -> Option<[u8; STAT_SIZE]> {
+pub fn stat_bytes(metadata: &Metadata, device: u64) -> Option<[u8; STAT_SIZE]> {
     if metadata.size > i64::MAX as u64
         || metadata.blocks_512 > i64::MAX as u64
         || metadata.block_size > i32::MAX as u32
@@ -94,7 +96,7 @@ pub fn stat_bytes(metadata: &Metadata, device: u64, rdev: u64) -> Option<[u8; ST
     for (offset, value) in [
         (0, device),
         (8, metadata.inode),
-        (32, rdev),
+        (32, metadata.rdev),
         (48, metadata.size),
         (64, metadata.blocks_512),
     ] {
@@ -128,7 +130,7 @@ const fn decode_device(device: u64) -> (u32, u32) {
 
 /// Encode `Metadata` as a 256-byte Linux `struct statx` (`__NR_statx = 291`).
 /// Follows `include/uapi/linux/stat.h`; reserved/padding bytes stay zeroed.
-pub fn statx_bytes(metadata: &Metadata, device: u64, rdev: u64) -> Option<[u8; STATX_SIZE]> {
+pub fn statx_bytes(metadata: &Metadata, device: u64) -> Option<[u8; STATX_SIZE]> {
     if metadata.mode > u16::MAX as u32
         || metadata.size > i64::MAX as u64
         || metadata.blocks_512 > i64::MAX as u64
@@ -140,7 +142,7 @@ pub fn statx_bytes(metadata: &Metadata, device: u64, rdev: u64) -> Option<[u8; S
         return None;
     }
     let (dev_major, dev_minor) = decode_device(device);
-    let (rdev_major, rdev_minor) = decode_device(rdev);
+    let (rdev_major, rdev_minor) = decode_device(metadata.rdev);
     let mut out = [0u8; STATX_SIZE];
     for (offset, value) in [
         (0x00, STATX_BASIC_STATS),
@@ -211,6 +213,7 @@ mod tests {
         let data = Metadata {
             inode: 0x123456789,
             mode: 0o100640,
+            rdev: 0x456,
             links: 7,
             uid: 65537,
             gid: 131074,
@@ -230,7 +233,7 @@ mod tests {
                 nanoseconds: 42,
             },
         };
-        let out = stat_bytes(&data, anonymous_device(0xabcde).unwrap(), 0x456).unwrap();
+        let out = stat_bytes(&data, anonymous_device(0xabcde).unwrap()).unwrap();
         let word = |i| u64::from_le_bytes(out[i..i + 8].try_into().unwrap());
         let int = |i| u32::from_le_bytes(out[i..i + 4].try_into().unwrap());
         assert_eq!(
@@ -257,7 +260,6 @@ mod tests {
                 size: 1 << 63,
                 ..data
             },
-            0,
             0
         )
         .is_none());
@@ -269,6 +271,7 @@ mod tests {
         let data = Metadata {
             inode: 0x123456789,
             mode: 0o100640,
+            rdev: 0x456,
             links: 7,
             uid: 65537,
             gid: 131074,
@@ -288,7 +291,7 @@ mod tests {
                 nanoseconds: 42,
             },
         };
-        let out = statx_bytes(&data, anonymous_device(0xabcde).unwrap(), 0x456).unwrap();
+        let out = statx_bytes(&data, anonymous_device(0xabcde).unwrap()).unwrap();
         let word = |i| u64::from_le_bytes(out[i..i + 8].try_into().unwrap());
         let int = |i| u32::from_le_bytes(out[i..i + 4].try_into().unwrap());
         let half = |i| u16::from_le_bytes(out[i..i + 2].try_into().unwrap());
@@ -325,7 +328,6 @@ mod tests {
                 mode: u32::from(u16::MAX) + 1,
                 ..data
             },
-            0,
             0
         )
         .is_none());

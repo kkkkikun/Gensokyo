@@ -1,12 +1,40 @@
 //! Bounded, borrowed boot configuration. No shell expansion or test oracle.
 //!
 //! A plan selects directories and supplies labels/budgets to the bootstrap
-//! runner, including explicit program selection. It contains no expected output. Parse the
-//! whole plan before claiming a device or emitting any group markers.
+//! runner, including explicit program selection and literal argv for one
+//! command. Parse the whole plan before claiming a device or emitting markers.
 
 const MAX_BYTES: usize = 4096;
 const MAX_GROUPS: usize = 8;
 const MAX_SELECTED: usize = 8;
+use crate::fs::namespace::{Binding, MAX_BINDINGS};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Bindings<'a> {
+    entries: [Binding<'a>; MAX_BINDINGS],
+    len: usize,
+}
+impl<'a> Bindings<'a> {
+    const EMPTY: Self = Self {
+        entries: [Binding {
+            at: b"/",
+            source: b"/",
+            file: false,
+            optional: false,
+        }; MAX_BINDINGS],
+        len: 0,
+    };
+    pub fn as_slice(&self) -> &[Binding<'a>] {
+        &self.entries[..self.len]
+    }
+    fn contains(&self, at: &[u8]) -> bool {
+        self.as_slice().iter().any(|entry| entry.at == at)
+    }
+    fn push(&mut self, entry: Binding<'a>) {
+        self.entries[self.len] = entry;
+        self.len += 1;
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Group<'a> {
@@ -16,6 +44,23 @@ pub struct Group<'a> {
     // Borrow the validated directive line instead of allocating program names.
     selection: Option<&'a str>,
     pub library_env: Option<&'a [u8]>,
+    pub command: Option<Command<'a>>,
+    bindings: Bindings<'a>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Command<'a> {
+    pub executable: &'a [u8],
+    line: &'a str,
+}
+
+impl<'a> Command<'a> {
+    pub fn arguments(self) -> impl Iterator<Item = &'a [u8]> + Clone {
+        self.line
+            .split_ascii_whitespace()
+            .skip(5)
+            .map(str::as_bytes)
+    }
 }
 
 impl<'a> Group<'a> {
@@ -37,13 +82,20 @@ pub struct PlanError {
 pub struct Plan<'a> {
     groups: [Option<Group<'a>>; MAX_GROUPS],
     length: usize,
-    bindings: [crate::fs::namespace::Binding<'a>; crate::fs::namespace::MAX_BINDINGS],
-    binding_count: usize,
+    bindings: Bindings<'a>,
 }
 
 impl<'a> Plan<'a> {
-    pub fn bindings(&self) -> &[crate::fs::namespace::Binding<'a>] {
-        &self.bindings[..self.binding_count]
+    pub fn bindings(&self) -> &[Binding<'a>] {
+        self.bindings.as_slice()
+    }
+    /// A parsed plan has already checked the merged count and target names.
+    pub fn bindings_for(&self, group: &Group<'a>) -> Bindings<'a> {
+        let mut merged = self.bindings;
+        for &entry in group.bindings.as_slice() {
+            merged.push(entry);
+        }
+        merged
     }
     pub fn groups(&self) -> impl Iterator<Item = Group<'a>> + '_ {
         self.groups.iter().flatten().copied()
@@ -80,13 +132,7 @@ pub fn parse(input: &[u8]) -> Result<Plan<'_>, PlanError> {
     let mut plan = Plan {
         groups: [None; MAX_GROUPS],
         length: 0,
-        bindings: [crate::fs::namespace::Binding {
-            at: b"/",
-            source: b"/",
-            file: false,
-            optional: false,
-        }; crate::fs::namespace::MAX_BINDINGS],
-        binding_count: 0,
+        bindings: Bindings::EMPTY,
     };
     for (index, line) in text.lines().enumerate() {
         let fail = |reason| PlanError {
@@ -99,10 +145,18 @@ pub fn parse(input: &[u8]) -> Result<Plan<'_>, PlanError> {
         }
         let mut words = line.split_ascii_whitespace();
         let directive = words.next();
-        if matches!(
-            directive,
-            Some("bind" | "bind-optional" | "bind-file-optional")
-        ) {
+        let scoped = matches!(directive, Some("bind-group" | "bind-group-file"));
+        if scoped
+            || matches!(
+                directive,
+                Some("bind" | "bind-optional" | "bind-file-optional")
+            )
+        {
+            let label = if scoped {
+                Some(words.next().ok_or_else(|| fail("missing binding group"))?)
+            } else {
+                None
+            };
             let at = words.next().ok_or_else(|| fail("missing binding path"))?;
             let source = words.next().ok_or_else(|| fail("missing binding source"))?;
             if words.next().is_some()
@@ -112,29 +166,54 @@ pub fn parse(input: &[u8]) -> Result<Plan<'_>, PlanError> {
             {
                 return Err(fail("invalid binding"));
             }
-            if plan.bindings().iter().any(|b| b.at == at.as_bytes()) {
-                return Err(fail("duplicate binding"));
-            }
-            if plan.binding_count == crate::fs::namespace::MAX_BINDINGS {
-                return Err(fail("too many bindings"));
-            }
-            plan.bindings[plan.binding_count] = crate::fs::namespace::Binding {
+            let entry = Binding {
                 at: at.as_bytes(),
                 source: source.as_bytes(),
-                file: directive == Some("bind-file-optional"),
-                optional: directive != Some("bind"),
+                file: matches!(directive, Some("bind-file-optional" | "bind-group-file")),
+                optional: matches!(directive, Some("bind-optional" | "bind-file-optional")),
             };
-            plan.binding_count += 1;
+            if plan.bindings.contains(entry.at) {
+                return Err(fail("duplicate binding"));
+            }
+            if let Some(label) = label {
+                let group = plan
+                    .groups
+                    .iter_mut()
+                    .flatten()
+                    .find(|group| group.label == label)
+                    .ok_or_else(|| fail("binding requires a declared group"))?;
+                if group.bindings.contains(entry.at) {
+                    return Err(fail("duplicate group binding"));
+                }
+                if plan.bindings.len + group.bindings.len >= MAX_BINDINGS {
+                    return Err(fail("too many bindings for group"));
+                }
+                group.bindings.push(entry);
+            } else {
+                if plan.groups().any(|group| group.bindings.contains(entry.at)) {
+                    return Err(fail("global binding conflicts with group"));
+                }
+                if plan.bindings.len == MAX_BINDINGS
+                    || plan
+                        .groups()
+                        .any(|group| plan.bindings.len + group.bindings.len >= MAX_BINDINGS)
+                {
+                    return Err(fail("too many bindings"));
+                }
+                plan.bindings.push(entry);
+            }
             continue;
         }
         let selected = directive == Some("group-ltp");
-        if directive != Some("group") && !selected {
+        let explicit = directive == Some("group-command");
+        if directive != Some("group") && !selected && !explicit {
             return Err(fail("unknown directive"));
         }
         let label = words.next().ok_or_else(|| fail("missing label"))?;
         let directory = words.next().ok_or_else(|| fail("missing directory"))?;
         let seconds = words.next().ok_or_else(|| fail("missing budget"))?;
         let mut library_env = None;
+        let mut command = None;
         if selected {
             if let Some(word) = words.clone().next() {
                 if let Some(dir) = word.strip_prefix("LD_LIBRARY_PATH=") {
@@ -157,6 +236,20 @@ pub fn parse(input: &[u8]) -> Result<Plan<'_>, PlanError> {
                     return Err(fail("invalid or duplicate program name"));
                 }
             }
+        } else if explicit {
+            let executable = words.next().ok_or_else(|| fail("missing executable"))?;
+            if executable == "/" || !directory_valid(executable) {
+                return Err(fail("invalid executable path"));
+            }
+            if words.clone().count() >= crate::exec::MAX_ENTRIES
+                || words.any(|word| word.bytes().any(|byte| byte < 0x20 || byte == 0x7f))
+            {
+                return Err(fail("invalid command arguments"));
+            }
+            command = Some(Command {
+                executable: executable.as_bytes(),
+                line,
+            });
         } else if words.next().is_some() {
             return Err(fail("unexpected field"));
         }
@@ -174,10 +267,10 @@ pub fn parse(input: &[u8]) -> Result<Plan<'_>, PlanError> {
         if !(1..=300).contains(&budget_seconds) {
             return Err(fail("budget outside 1..300 seconds"));
         }
-        if plan
-            .groups()
-            .any(|g| g.label == label || g.directory == directory.as_bytes())
-        {
+        if plan.groups().any(|g| {
+            g.label == label
+                || (g.command.is_none() && command.is_none() && g.directory == directory.as_bytes())
+        }) {
             return Err(fail("duplicate label or directory"));
         }
         if plan.length == MAX_GROUPS {
@@ -189,6 +282,8 @@ pub fn parse(input: &[u8]) -> Result<Plan<'_>, PlanError> {
             budget_seconds,
             selection: selected.then_some(line),
             library_env,
+            command,
+            bindings: Bindings::EMPTY,
         });
         plan.length += 1;
     }
@@ -224,6 +319,35 @@ mod tests {
     }
 
     #[test]
+    fn group_bindings_are_isolated_and_count_global_entries() {
+        let plan = parse(b"bind /lib /libs\ngroup-command a /a 10 /a/tool\nbind-group a /bin /a\nbind-group-file a /bin/ls /a/tool\ngroup-command b /b 10 /b/tool\nbind-group b /bin /b").unwrap();
+        let mut groups = plan.groups();
+        let a = plan.bindings_for(&groups.next().unwrap());
+        let b = plan.bindings_for(&groups.next().unwrap());
+        assert_eq!(a.as_slice().len(), 3);
+        assert!(a.as_slice()[2].file && !a.as_slice()[2].optional);
+        assert_eq!(a.as_slice()[1].source, b"/a");
+        assert_eq!(b.as_slice()[1].source, b"/b");
+        assert_eq!(plan.bindings().len(), 1);
+        for bad in [
+            "bind-group unknown /bin /a",
+            "bind-group a /bin /a\nbind /bin /b",
+            "bind /bin /b\nbind-group a /bin /a",
+            "bind-group a /bin /a\nbind-group a /bin /b",
+        ] {
+            assert!(
+                parse(alloc::format!("group-command a /a 10 /a/tool\n{bad}").as_bytes()).is_err()
+            );
+        }
+        let mut capacity =
+            alloc::string::String::from("group-command a /a 10 /a/tool\nbind-group a /bin /a\n");
+        for n in 0..MAX_BINDINGS {
+            capacity.push_str(&alloc::format!("bind /dir{n} /a\n"));
+        }
+        assert!(parse(capacity.as_bytes()).is_err());
+    }
+
+    #[test]
     fn plan_order_labels_and_budgets_come_from_input() {
         let plan = parse(b"# policy\ngroup alpha /apps/first 7\ngroup beta /other 23\n").unwrap();
         let groups: alloc::vec::Vec<_> = plan.groups().collect();
@@ -235,6 +359,8 @@ mod tests {
                 budget_seconds: 7,
                 selection: None,
                 library_env: None,
+                command: None,
+                bindings: Bindings::EMPTY,
             }
         );
         assert_eq!(groups[1].budget_seconds, 23);
@@ -258,6 +384,32 @@ mod tests {
             "group-ltp ltp /musl 15 a b c d e f g h i",
         ] {
             assert!(parse(bad.as_bytes()).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn commands_keep_literal_order_and_can_share_working_directory() {
+        let plan = parse(b"group-command suite-a /apps 20 /apps/tool sh /apps/suite.sh $literal\ngroup-command suite-b /apps 20 /apps/other").unwrap();
+        let mut groups = plan.groups();
+        let first = groups.next().unwrap();
+        assert_eq!(first.directory, b"/apps");
+        let command = first.command.unwrap();
+        assert_eq!(command.executable, b"/apps/tool");
+        assert!(command
+            .arguments()
+            .eq([b"sh".as_slice(), b"/apps/suite.sh", b"$literal"]));
+        assert_eq!(
+            groups.next().unwrap().command.unwrap().arguments().count(),
+            0
+        );
+        for line in [
+            "group-command x /apps 5",
+            "group-command x /apps 5 tool",
+            "group-command x /apps 5 /",
+            "group-command x /apps 5 /apps/tool bad\0arg",
+            "group-command x /apps 5 /apps/tool\ngroup-command x /apps 5 /apps/other",
+        ] {
+            assert!(parse(line.as_bytes()).is_err(), "{line}");
         }
     }
 

@@ -15,6 +15,8 @@ mod heap;
 mod itimer;
 mod memory;
 mod paging;
+#[cfg(any(feature = "user-elf", feature = "disk-elf"))]
+mod rtc;
 mod syscall;
 mod trap;
 mod user;
@@ -182,17 +184,18 @@ extern "C" fn rust_main(arg0: usize, arg1: usize, arg2: usize) -> ! {
     #[cfg(feature = "memory-stress")]
     memory::check_exhaustion(&mut frames);
 
-    let pool = gensokyo::mm::owned::FramePool::new(frames);
-    memory::check_owned(&pool);
+    // SAFETY: the sole boot hart publishes the pool once, before handing out leases.
+    let pool = unsafe { memory::pin_pool(frames) };
+    memory::check_owned(pool);
 
     // SAFETY: boot owns all described RAM; the builder preserves the active
     // identity-mapped stack, code, UART, traps and allocator/table storage.
     let mut address_space =
-        unsafe { paging::initialize(&boot_info, &pool) }.expect("kernel page-table initialization");
+        unsafe { paging::initialize(&boot_info, pool) }.expect("kernel page-table initialization");
     address_space.check_aliases();
     // SAFETY: paging preserves exclusive pool RAM as writable identity mappings;
     // this single initialization pins its backing for the rest of the kernel.
-    unsafe { heap::initialize(&pool) };
+    unsafe { heap::initialize(pool) };
     heap::check();
     heap::maybe_trigger_oom();
     #[cfg(feature = "ramfs-probe")]
@@ -200,6 +203,13 @@ extern "C" fn rust_main(arg0: usize, arg1: usize, arg2: usize) -> ! {
         let before = heap::stats();
         gensokyo::fs::ramfs_probe::check().expect("imported RAM filesystem probe");
         gensokyo::fs::ramfs_probe::check_bounded_kernel_heap();
+        // SAFETY: the kernel direct map is active; the pool vouches for its
+        // managed RAM and the probe runs before starting any user or DMA.
+        let ram = unsafe { gensokyo::mm::phys::IdentityRam::new() };
+        gensokyo::fs::ramfs_probe::check_frame_backing(pool, ram);
+        println!(
+            "Gensokyo: frame-backed RAMFS probe passed: 3 MiB/quota/shared-lease/frame-reclamation"
+        );
         gensokyo::fs::vfs::check_mounts();
         let after = heap::stats();
         assert_eq!(before, after, "RAM filesystem component leaked heap");
@@ -217,7 +227,7 @@ extern "C" fn rust_main(arg0: usize, arg1: usize, arg2: usize) -> ! {
         // the pool owns every frame it hands out, and no device or second CPU
         // writes that RAM.
         let identity_ram = unsafe { gensokyo::mm::phys::IdentityRam::new() };
-        user_probe::run(&pool, &identity_ram, &address_space);
+        user_probe::run(pool, &identity_ram, &address_space);
     }
 
     #[cfg(feature = "user-elf")]
@@ -234,7 +244,7 @@ extern "C" fn rust_main(arg0: usize, arg1: usize, arg2: usize) -> ! {
         // when it stops.
         let mut tasks = gensokyo::task::TaskTable::new();
         let outcome = user_elf::run(
-            &pool,
+            pool,
             &identity_ram,
             &address_space,
             &boot_info,
@@ -260,7 +270,7 @@ extern "C" fn rust_main(arg0: usize, arg1: usize, arg2: usize) -> ! {
         // address, the pool owns every frame it hands out, and no device or
         // second CPU writes that RAM.
         let identity_ram = unsafe { gensokyo::mm::phys::IdentityRam::new() };
-        match virtio_probe::run(&pool, &identity_ram, &mut address_space, &boot_info) {
+        match virtio_probe::run(pool, &identity_ram, &mut address_space, &boot_info) {
             Ok(summary) => crate::println!(
                 "Gensokyo: virtio probe: the observation succeeded: {} candidate(s), {} block device(s)",
                 summary.candidates, summary.blocks
@@ -280,10 +290,11 @@ extern "C" fn rust_main(arg0: usize, arg1: usize, arg2: usize) -> ! {
         // address, the pool owns every frame it hands out, and no device or
         // second CPU writes that RAM.
         let identity_ram = unsafe { gensokyo::mm::phys::IdentityRam::new() };
+        rtc::initialize(&mut address_space, &boot_info);
         #[cfg(all(feature = "disk-suite", not(feature = "contest")))]
-        disk_suite::run(&pool, &identity_ram, &mut address_space, &boot_info);
+        disk_suite::run(pool, &identity_ram, &mut address_space, &boot_info);
         #[cfg(feature = "contest")]
-        disk_suite::run_plan(&pool, &identity_ram, &mut address_space, &boot_info);
+        disk_suite::run_plan(pool, &identity_ram, &mut address_space, &boot_info);
         #[cfg(not(feature = "disk-suite"))]
         {
             // The task table lives as long as the boot, so the identity of the
@@ -291,7 +302,7 @@ extern "C" fn rust_main(arg0: usize, arg1: usize, arg2: usize) -> ! {
             // when it stops.
             let mut tasks = gensokyo::task::TaskTable::new();
             let outcome = disk_elf::run(
-                &pool,
+                pool,
                 &identity_ram,
                 &mut address_space,
                 &boot_info,

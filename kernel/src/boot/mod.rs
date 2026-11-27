@@ -242,6 +242,8 @@ pub struct BootInfo {
     /// Optional root-level `pci-host-ecam-generic` host bridge validated against
     /// RAM and reserved regions.
     pub pci_host: Option<PciHostBridge>,
+    /// QEMU virt advertised its fixed Goldfish RTC window (RV64).
+    pub goldfish_rtc: bool,
 }
 
 impl BootInfo {
@@ -366,6 +368,7 @@ mod tests {
             timebase: None,
             virtio_mmio: VirtioMmioSlots::default(),
             pci_host: None,
+            goldfish_rtc: false,
         };
         info.ram
             .push(Region {
@@ -437,6 +440,7 @@ mod tests {
             timebase: None,
             virtio_mmio: VirtioMmioSlots::default(),
             pci_host: None,
+            goldfish_rtc: false,
         };
         info.ram
             .push(Region {

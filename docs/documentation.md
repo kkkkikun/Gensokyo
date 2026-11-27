@@ -1,5 +1,9 @@
 # 文档资产维护指南
 
+2026-11-26 [RAMFS 帧后端](stages/2026-11-26-ramfs-frames.md)记录帧配额、mmap alias 和命名空间端到端回收。[BusyBox 原盘兼容](stages/2026-11-26-busybox-compat.md)记录四项实测缺口、双架构设备路径和原盘重跑。
+
+2026-11-26 [BusyBox/Lua 原盘阶段](stages/2026-11-26-busybox-lua.md)记录真实脚本启动命令、嵌套 shebang、双架构和双 libc 原盘矩阵、首轮超时与 `waitpid` 失败、定向修复和剩余兼容范围。
+
 2026-11-26 [流式主 ELF 加载与 8 MiB 启动页预算（Phase 1a）](stages/2026-11-26-streaming-elf.md)记录 `sdcard-rv.img`/`sdcard-la.img` 中 `busybox`/`lua` 的只读 ELF 与 ext4 extent 盘点、主 ELF 4 KiB 流式加载实现、`2048` 页上限与 `1.25 MiB execve` 探测，以及同一冻结归档三轮串行通过证据。
 
 2026-11-26 [官网评测复盘与 RV64 itimer 对齐（Phase 0）](stages/2026-11-26-official-eval.md)记录 `c7b28fc` 首轮官网完整成绩（`448.41`，四组 `basic 92`、`ltp 113` 与两份官网日志核对）、RV64 `getitimer/setitimer (102/103)` 对齐及 `check-disk-suite.py` 协同睡眠超时修正，并提供同一冻结归档三轮串行通过证据。

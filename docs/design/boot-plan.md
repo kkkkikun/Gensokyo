@@ -1,5 +1,13 @@
 # 默认构建与配置化启动组
 
+## 2026-11-26 带参数的启动命令
+
+`group-command LABEL ABSOLUTE_DIRECTORY BUDGET_SECONDS ABSOLUTE_ELF [ARGS...]` 明确选择一个 ELF。首个参数固定为配置的程序路径，后续 token 原样进入初始 `argv`。配置使用空白分词，参数无引号、转义或展开。cwd 使用配置目录，预算使用原单调时钟。整个计划仍限 4096 字节和八组，显式命令至多 128 个 argv 项。显式命令可共用 cwd，各组标签唯一。
+
+`disk_suite::run_plan` 将显式命令和目录发现交给同一批次执行、预算与回收路径。`RunOptions` 借用已验证命令，`build_args_stack` 复制 ELF 名称和参数到独有用户页。显式命令只打印内核日志 `boot command`，组标记由真实脚本输出。官方原盘探针在服务器快照生成两份 libc 启动计划并恢复默认配置。现有默认 Basic/LTP 和目录发现入口沿用此前策略。[原盘阶段记录](../stages/2026-11-26-busybox-lua.md)
+
+## 2026-11-19 初始默认启动策略
+
 2026-11-19。此前make all只产启动内核，disk-suite全盘找ELF会误选交互程序。本阶段改为默认contest入口，以可审阅的config/boot-plan.conf选择目录、标签与预算；不含单个测例白名单、期望输出或成功判定。
 
 ## 当前策略与不变量

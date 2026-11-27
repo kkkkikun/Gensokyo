@@ -5,6 +5,27 @@ use gensokyo::{
     mm::{FrameAllocator, FreeError, PhysAddr, FRAME_SIZE},
 };
 
+/// Publish the sole boot allocator at a stable address for filesystem leases.
+///
+/// # Safety
+/// Called once during single-hart bootstrap with interrupts masked. The
+/// allocator cannot be moved or initialized again after publication. An
+/// allocator borrow must never run concurrently with another hart or IRQ.
+pub unsafe fn pin_pool(
+    allocator: FrameAllocator<'static>,
+) -> &'static gensokyo::mm::owned::FramePool<'static> {
+    use core::mem::MaybeUninit;
+    use gensokyo::mm::owned::FramePool;
+    static mut POOL: MaybeUninit<FramePool<'static>> = MaybeUninit::uninit();
+    let slot = (&raw mut POOL).cast::<FramePool<'static>>();
+    // SAFETY: this is the only initialization. The slot is aligned, exclusive
+    // until publication, and remains reserved with the kernel image forever.
+    unsafe {
+        slot.write(FramePool::new(allocator));
+        &*slot
+    }
+}
+
 pub fn check_owned(pool: &gensokyo::mm::owned::FramePool<'_>) {
     let before = pool.free_frames();
     let first = pool.allocate().expect("owned test frame");

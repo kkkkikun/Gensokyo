@@ -61,6 +61,7 @@ pub const DEFAULT_PROGRAM_NAME: &[u8] = b"init";
 pub struct RunOptions<'a> {
     pub program_name: &'a [u8],
     pub directory: &'a [u8],
+    pub command: Option<gensokyo::boot_plan::Command<'a>>,
     pub library_env: Option<&'a [u8]>,
     #[cfg(feature = "disk-elf")]
     pub bindings: &'a [gensokyo::fs::namespace::Binding<'a>],
@@ -73,6 +74,7 @@ impl<'a> RunOptions<'a> {
         Self {
             program_name,
             directory: b"/",
+            command: None,
             library_env: None,
             #[cfg(feature = "disk-elf")]
             bindings: &[],
@@ -655,10 +657,7 @@ fn run_image(
         identity.parent().map_or(0, gensokyo::task::ProcessId::get)
     );
     crate::syscall::reset_audit();
-    let meminfo = gensokyo::fs::procfs::MemInfo {
-        total_kib: (pool.total_frames() as u64).saturating_mul(4),
-        available_kib: (pool.free_frames() as u64).saturating_mul(4),
-    };
+    let meminfo = gensokyo::fs::procfs::MemInfo::from_pool(pool);
     let cpuinfo = gensokyo::fs::procfs::CpuInfo {
         architecture: crate::arch::NAME,
         timebase_hz: crate::arch::time::CLOCK
@@ -668,7 +667,7 @@ fn run_image(
     };
     let mut proc_fs = match filesystem {
         Some(lower) => match gensokyo::fs::procfs::ReadOnlyProc::new(lower, meminfo, cpuinfo) {
-            Ok(proc_fs) => Some(proc_fs),
+            Ok(proc_fs) => Some(proc_fs.with_rtc(crate::rtc::available())),
             Err(_) => {
                 tasks
                     .exit(identity.pid())
@@ -1007,12 +1006,17 @@ fn build_stack(
         );
     }
     let program_name = options.program_name;
-    if let Some(env) = options.library_env {
+    if options.command.is_some() || options.library_env.is_some() {
         return build_args_stack(
             space,
             program_name,
-            core::iter::once(program_name),
-            core::iter::once(env),
+            core::iter::once(program_name).chain(
+                options
+                    .command
+                    .into_iter()
+                    .flat_map(|command| command.arguments()),
+            ),
+            options.library_env.into_iter(),
             auxiliary,
             random,
         );
@@ -1142,7 +1146,7 @@ fn verify_startup_block(
 fn build_args_stack<'a>(
     space: &mut UserAddressSpace<'_, '_>,
     path: &[u8],
-    argv: impl ExactSizeIterator<Item = &'a [u8]>,
+    argv: impl Iterator<Item = &'a [u8]> + Clone,
     env: impl ExactSizeIterator<Item = &'a [u8]>,
     mut aux: Vec<(u64, u64)>,
     random: Option<[u8; 16]>,
@@ -1173,7 +1177,7 @@ fn build_args_stack<'a>(
             .expect("random aux")
             .1 = a as u64;
     }
-    let argc = argv.len();
+    let argc = argv.clone().count();
     let envc = env.len();
     let mut pointers = Vec::new();
     pointers

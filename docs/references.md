@@ -1,5 +1,11 @@
 # 参考来源
 
+2026-11-26 RTC、日志和 applet 查找资料。只核对设备地址、寄存器位域、用户 ABI 和 BusyBox 路径策略，Gensokyo 访问和回收代码为独立实现。
+
+- QEMU `v10.0.2` 的 RV64 virt Goldfish RTC 地址、DTB 与低位读取锁存高位契约。[virt 地址表](https://github.com/qemu/qemu/blob/v10.0.2/hw/riscv/virt.c) [RTC 模型](https://github.com/qemu/qemu/blob/v10.0.2/hw/rtc/goldfish_rtc.c)
+- QEMU `v10.0.2` 的 LA64 virt RTC MMIO 布局与时间寄存器，Linux `v6.12` 对 LS7A 相同控制位和日历字段的读取约定。[LS7A 地址表](https://github.com/qemu/qemu/blob/v10.0.2/include/hw/pci-host/ls7a.h) [RTC 模型](https://github.com/qemu/qemu/blob/v10.0.2/hw/rtc/ls7a_rtc.c) [Linux RTC 驱动](https://github.com/torvalds/linux/blob/v6.12/drivers/rtc/rtc-loongson.c)
+- Linux `v6.12` 的 `RTC_RD_TIME`、`SYSLOG_ACTION_READ_ALL` 和 `SYSLOG_ACTION_SIZE_BUFFER`，以及 BusyBox `1_36_1` `which` 的 PATH 回退。实际原盘行为单独从串口核对。[RTC UAPI](https://github.com/torvalds/linux/blob/v6.12/include/uapi/linux/rtc.h) [syslog 常量](https://github.com/torvalds/linux/blob/v6.12/include/linux/syslog.h) [BusyBox which](https://github.com/mirror/busybox/blob/1_36_1/debianutils/which.c)
+
 2026-11-26，比赛入口依据用户提供的本届区域赛技术方案和首轮实测，LTP 输出格式以两张固定发布盘内脚本为准。ext4 索引结构按项目已有只读机制扩展。来源 [发布资产](https://github.com/oscomp/testsuits-for-oskernel/releases/tag/pre-20250615) · [Linux v6.12 directory.rst](https://github.com/torvalds/linux/blob/v6.12/Documentation/filesystems/ext4/directory.rst) · [ifork.rst](https://github.com/torvalds/linux/blob/v6.12/Documentation/filesystems/ext4/ifork.rst)。[验收](stages/2026-11-26-dual-candidate.md)
 
 2026-11-26，核对 clone_args 布局、版本、校验与 libc 回退。实现沿用本项目私有 mm fork。来源为 [Linux v6.12 fork.c](https://github.com/torvalds/linux/blob/v6.12/kernel/fork.c)、[sched.h](https://github.com/torvalds/linux/blob/v6.12/include/uapi/linux/sched.h)、[glibc 2.39 clone-internal.c](https://sourceware.org/git/?p=glibc.git;a=blob;f=sysdeps/unix/sysv/linux/clone-internal.c;hb=glibc-2.39) 和 [LTP 20240524 clone3](https://github.com/linux-test-project/ltp/tree/20240524/testcases/kernel/syscalls/clone3)。[阶段](stages/2026-11-26-clone3.md)

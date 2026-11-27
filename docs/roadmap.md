@@ -1,3 +1,7 @@
+2026-11-26 Phase 1 验证完成。RAMFS 帧后端通过 `run.XP1lsSe3`，BusyBox/Lua 原盘四组在 `run.wdQm3pvG` 各得 53/53 和 9/9，四项实测缺口均核对到真实输出。证据和范围见[帧后端](stages/2026-11-26-ramfs-frames.md)及[原盘复测](stages/2026-11-26-busybox-compat.md)。
+
+2026-11-26 Phase 1 进展。Phase 1a 已本地提交 `67a6aff`。双架构双 libc 原盘矩阵在 `run.Io3yz2tC` 每组 BusyBox 49/53、Lua 9/9，原盘验证入口可复用。剩余 `df`、`dmesg`、`which ls`、`hwclock` 和 RAMFS 文件载荷 FramePool 后端仍列 Phase 1 后续。[阶段](stages/2026-11-26-busybox-lua.md)
+
 2026-11-26（Phase 0 完成，基于官网首轮结果 `448.41` 校准至 2026-12-27 总规划）：`c7b28fc` 官网已实证双架构 `basic 92`（仅单盘缺 `/dev/vda2` 的 `mount`/`umount`）与 `ltp 113`（总分 `448.410007155637`）；未提交 Phase 0 已将 RV64 `getitimer`/`setitimer` (`102`/`103`) 与 LA64 对齐并通过同快照双架构串行门（`run.Vlzlv44J`/`run.b6bnupdM`/`run.LfG4FYZR`）。围绕工程质量（宏内核通用语义、代码注释、完整阶段文档）与前十目标，未来 4 周按以下阶段推进（均保持单核、只读原盘与实际验证口径）：
 
 | 阶段 | 时间窗口 | 主线能力与验证范围 | 核心约束与止损 |

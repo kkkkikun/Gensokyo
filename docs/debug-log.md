@@ -1,5 +1,11 @@
 # 验证与调试记录
 
+2026-11-26，`run.bPsYMURf` 的 `df` 只有表头，虽原脚本标记成功。通用 FD 读取以 st_size 为上界，procfs 新挂载表缺少实时长度。复用渲染长度并让运行器检查根卷容量行后，`run.wdQm3pvG` 四组都打印物理根卷容量，与 `dumpe2fs` 对账。[阶段记录](stages/2026-11-26-busybox-compat.md)
+
+2026-11-26，`run.Io3yz2tC` 四组残留同样的 `df`、`dmesg`、`which ls`、`hwclock` 失败。分别定位为挂载表缺失、116 号日志 syscall 缺失、原盘缺 applet 查询路径、RTC 节点缺失。RV64 使用 DTB 校验的 Goldfish 窗口，LA64 使用 LS7A 窗口与 TOY 振荡器。先通过 `run.XP1lsSe3` 验证 FramePool RAMFS，再串行验证这些独立修复。原始失败与复测见[阶段记录](stages/2026-11-26-busybox-compat.md)。
+
+2026-11-26 Phase 1b 原盘诊断。`run.bC4M9HGO` 四组 BusyBox 都在 90 秒预算内截断，RV64 musl 在第 26 条脚本结果后累计 1,270,481 次块设备请求。原适配器每读一个 ext4 块提交八次设备请求，流式 ELF 分段又反复读取 inode 元数据。双架构改为单次 4 KiB VirtIO 请求，本地 RV64 musl 过完 53 条命令并正常退出。首轮 LA 两套 libc 反复报 `waitpid: Invalid argument`，复查 `wait4` 入口只接受 WNOHANG，接入 WUNTRACED/WCONTINUED 与现有可等待退出事件。复测还针对 `touch` 的 `utimensat` 缺口和 `mv` 的 `renameat2` 缺口补齐 RAMFS 路径。保留本地旧 QEMU 的无启动熵负例与正式镜像复测分界。[阶段记录](stages/2026-11-26-busybox-lua.md)
+
 2026-11-26 `c7b28fc` 官网评测复盘与 Phase 0 对齐（未提交）：
 1. 核对 `logs/officer/Riscv输出 (2).txt`（SHA `324faea9...`）与 `logs/officer/LoongArch输出 (2).txt`（SHA `948e4321...`）及平台总分 `448.410007155637`：四组 `(riscv64/loongarch64 × musl/glibc)` `basic = 92` 精确对应 `30/32` 全过、`92/97` 断言（唯 `mount`/`umount` 因单盘无 `/dev/vda2` 报 `-2`）；LTP `32/32` 全 `exited=0`、0 `TFAIL`/`TBROK`/`TCONF`，其中 6 个带 `Summary: passed` 块的新 API 测例之和精确等于平台 `113`，2 个无 `Summary:` 旧 API 测例（`exit01`/`fdatasync01`）仅计入日志 `TPASS` 合计（`115`）而不计入平台分。LA64 全 82 次运行 `unsupported=0`，RV64 12 次新 API LTP 观测 `unsupported=[2, 103, 103]`（`setitimer` 此前只开在 LA64）。
 2. 完成 RV64 `getitimer`/`setitimer` (`102`/`103`) 与 LA64 对齐后，中间失败快照 `run.0YjDqlWT`（`watchdog-check`）在 RV64 `disk-suite.sh` 与 6 项原 checker 全过前提下暴露 `scripts/check-disk-suite.py:48` 失败（`watchdog syscall boundary: ` 计数 0）；确认根因为基线 `c7b28fc` 已将 `SYS_NANOSLEEP` (`101`) 接入 `Family` `ClockSleeping`，使 `long-sleep` 于 `process.rs:1223` 协作成睡循环头超时而非经 `trap.rs` 打印该日志。更新 `check-disk-suite.py` 后，同一冻结快照（`eabce882...`）串行通过 `run.Vlzlv44J`（`watchdog-check`）、`run.b6bnupdM`（`proc-stat-check`）与 `run.LfG4FYZR`（`la-itimer-check`，覆盖双架构 `itimer` 5 场景、`la-fp-probe` 及 `contest,syscall-audit-detail`），默认内核 SHA256 跨三轮逐字节一致（`kernel-rv` `1221a3b1...`、`kernel-la` `e5a8562f...`）。详情见[官网评测与 Phase 0 记录](stages/2026-11-26-official-eval.md)。

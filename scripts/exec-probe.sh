@@ -32,6 +32,15 @@ mke2fs -t ext4 -b 4096 -F "$image" 4096 >"$directory/mkfs.log" 2>&1
 printf abcdef >"$directory/sample.bin"
 printf invalid >"$directory/bad-elf"
 printf 'mkdir /musl\nmkdir /musl/basic\nwrite %s /sample.bin\nwrite %s /bad-elf\nwrite %s /bad-interp\nwrite %s /musl/basic/exec_probe\nwrite %s /exec_target\nset_inode_field /bad-elf mode 0100755\nset_inode_field /bad-interp mode 0100755\n' "$directory/sample.bin" "$directory/bad-elf" "$directory/bad-interp.elf" "$directory/caller.elf" "$directory/target.elf" >"$directory/debugfs.commands"
+printf '#! /exec_middle inner words\n' >"$directory/script"
+printf '#!/exec_target outer words\n' >"$directory/middle"
+printf '#!/script_missing\n' >"$directory/missing"
+printf '#!/script_loop\n' >"$directory/loop"
+printf '#! \t\n' >"$directory/malformed"
+for spec in 'script /musl/basic/exec_script' 'middle /exec_middle' 'missing /script_missing_interpreter' 'loop /script_loop' 'malformed /script_malformed'; do
+    read -r file path <<<"$spec"
+    printf 'write %s %s\nset_inode_field %s mode 0100755\n' "$directory/$file" "$path" "$path"
+done >>"$directory/debugfs.commands"
 debugfs -w -f "$directory/debugfs.commands" "$image" >"$directory/debugfs.log" 2>&1
 sha256sum kernel-rv "$image" "$directory/"*.elf >"$directory/inputs.sha256"
 before=$(sha256sum "$image" | cut -d' ' -f1)

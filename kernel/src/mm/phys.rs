@@ -41,6 +41,7 @@ pub fn virt_to_phys(address: usize) -> PhysAddr {
 /// Creating the marker is the single place that asserts the physical-view
 /// mapping, the ownership of the frames and the absence of concurrent writers.
 /// Every later physical access is justified by this marker.
+#[derive(Clone, Copy)]
 pub struct IdentityRam {
     _private: (),
 }

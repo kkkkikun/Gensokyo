@@ -1,5 +1,7 @@
 # RV 独立地址空间的进程族
 
+2026-11-26，`wait4` 接受 `WUNTRACED`、`WCONTINUED` 与 `WNOHANG` 的组合，双架构共用参数解码。当前进程模型只产生退出事件。该接口保持匹配 PID/进程组、真实终止状态、回收和 rusage 规则。LoongArch 原盘 shell 的反复 EINVAL 由此解除。[原盘阶段](../stages/2026-11-26-busybox-lua.md)
+
 2026-11-26，`clone3` 的私有地址空间 SIGCHLD 子集复用现有 fork 事件与 TID 检查。版本化结构先经过有界拷贝，合法但超出能力的请求保留 ENOSYS，供 libc 回退。[机制与限制](../stages/2026-11-26-clone3.md)
 
 PID stat 的调度状态与身份快照见[进程视图](proc-pid-stat.md)。

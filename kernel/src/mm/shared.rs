@@ -1,25 +1,54 @@
-//! Dedicated heap pages for canonical RAM-file bytes, never allocator metadata.
-//! Unlike FramePool leases these own their storage without borrowing a boot
-//! allocator. Rc users remain single-hart (!Send/!Sync); no Rust byte reference
-//! escapes an operation or survives return to user mode. Kernel heap RAM is
-//! identity mapped and reserved from FramePool for the entire boot.
-use super::{PhysAddr, FRAME_SIZE};
+//! Canonical RAM-file pages shared by descriptor IO and user mappings.
+//! Rc owners stay on one hart. No Rust byte reference survives a copy or
+//! escapes to user mode. Production uses zeroed FramePool leases.
+use super::{
+    owned::{FramePool, OwnedFrames},
+    phys::{self, IdentityRam},
+    PhysAddr, FRAME_SIZE,
+};
 use alloc::{
     alloc::{alloc_zeroed, dealloc},
     rc::Rc,
 };
 use core::{alloc::Layout, cell::UnsafeCell, ptr::NonNull};
 
+#[derive(Clone, Copy)]
+pub enum PageSource {
+    /// Heap-backed pages for portable filesystem fixtures and component probes.
+    Heap,
+    Frames(&'static FramePool<'static>, IdentityRam),
+}
+
 pub struct SharedPage {
     bytes: NonNull<UnsafeCell<[u8; FRAME_SIZE]>>,
+    frame: Option<OwnedFrames<'static, 'static>>,
 }
+impl PageSource {
+    pub(crate) fn allocate(self) -> Option<Rc<SharedPage>> {
+        let Self::Frames(pool, ram) = self else {
+            return SharedPage::new_heap();
+        };
+        let frame = pool.allocate()?;
+        let address = frame.address();
+        // SAFETY: the owned lease covers exactly one aligned, exclusive frame
+        // in the active kernel direct map. No user mapping or DMA owns it yet.
+        unsafe { phys::zero_identity(&ram, address, FRAME_SIZE) };
+        let bytes = NonNull::new(phys::phys_to_virt(address) as *mut _)?;
+        Rc::try_new(SharedPage {
+            bytes,
+            frame: Some(frame),
+        })
+        .ok()
+    }
+}
+
 impl SharedPage {
-    pub fn new() -> Option<Rc<Self>> {
+    fn new_heap() -> Option<Rc<Self>> {
         let layout = Layout::from_size_align(FRAME_SIZE, FRAME_SIZE).ok()?;
         // SAFETY: one complete aligned, zero-initialized allocation. The owning
         // value frees exactly this layout, also when Rc allocation fails.
         let bytes = NonNull::new(unsafe { alloc_zeroed(layout) })?.cast();
-        Rc::try_new(Self { bytes }).ok()
+        Rc::try_new(Self { bytes, frame: None }).ok()
     }
     /// No shared/mutable Rust reference into the page is ever constructed.
     /// Caller scheduling excludes hardware/device writers during this copy.
@@ -48,15 +77,21 @@ impl SharedPage {
         };
     }
     /// # Safety
-    /// Kernel heap must be backed by direct-mapped real RAM, reserved from
-    /// FramePool. Keep an owning Rc alive for every installed user leaf; stop
-    /// user execution and invalidate TLBs before dropping the last map owner.
+    /// Keep an owner alive for every installed leaf and invalidate its TLB
+    /// entries before dropping the last owner. Heap fixtures may only be
+    /// mapped when their heap lives in the kernel RAM direct map.
     pub unsafe fn identity_address(&self) -> PhysAddr {
-        super::phys::virt_to_phys(self.bytes.as_ptr() as usize)
+        self.frame.as_ref().map_or_else(
+            || phys::virt_to_phys(self.bytes.as_ptr() as usize),
+            OwnedFrames::address,
+        )
     }
 }
 impl Drop for SharedPage {
     fn drop(&mut self) {
+        if self.frame.is_some() {
+            return; // The field returns this frame to the pool after Drop.
+        }
         // SAFETY: last Rc, all mapping leases are gone; matching live allocation.
         unsafe {
             dealloc(

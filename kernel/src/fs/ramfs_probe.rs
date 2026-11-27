@@ -73,8 +73,8 @@ pub fn check_bounded_kernel_heap() {
         let mut fs = RamFs::new(
             Limits {
                 nodes: 4,
-                data_capacity: 16,
-                file_bytes: 32,
+                data_capacity: crate::mm::FRAME_SIZE,
+                file_bytes: 2 * crate::mm::FRAME_SIZE,
             },
             Timestamp::default(),
         )
@@ -83,7 +83,10 @@ pub fn check_bounded_kernel_heap() {
         let old = fs.create(&root, b"old", Kind::File, 0o600).unwrap();
         fs.write_at(&old, 0, b"0123456789abcdef").unwrap();
         let before = fs.usage();
-        assert_eq!(fs.write_at(&old, 16, b"x"), Err(Error::NoSpace));
+        assert_eq!(
+            fs.write_at(&old, crate::mm::FRAME_SIZE as u64, b"x"),
+            Err(Error::NoSpace)
+        );
         assert_eq!(fs.usage(), before);
         fs.remove(&root, b"old", Kind::File).unwrap();
         let new = fs.create(&root, b"old", Kind::File, 0o644).unwrap();
@@ -117,6 +120,65 @@ pub fn check_bounded_kernel_heap() {
     let mut bytes = [0; 4];
     assert_eq!(fs.read_at(&file, 0, &mut bytes), Ok(4));
     assert_eq!(&bytes, b"keep");
+}
+
+/// Exercise real boot-pool storage beyond the size of the kernel heap.
+pub fn check_frame_backing(
+    pool: &'static crate::mm::owned::FramePool<'static>,
+    ram: crate::mm::phys::IdentityRam,
+) {
+    use super::metadata::Timestamp;
+    use super::ramfs::{Error, Kind, Limits, RamFs};
+    use crate::mm::{shared::PageSource, FRAME_SIZE};
+    const SIZE: usize = 3 * 1024 * 1024;
+    let free = pool.free_frames();
+    let mut fs = RamFs::with_backing(
+        Limits {
+            nodes: 3,
+            data_capacity: SIZE,
+            file_bytes: 4 * 1024 * 1024,
+        },
+        Timestamp::default(),
+        PageSource::Frames(pool, ram),
+    )
+    .unwrap();
+    let root = fs.root();
+    let file = fs.create(&root, b"payload", Kind::File, 0o600).unwrap();
+    fs.write_at(&file, (FRAME_SIZE - 1) as u64, b"xy").unwrap();
+    fs.allocate_to(&file, SIZE as u64, true).unwrap();
+    assert_eq!(free - pool.free_frames(), SIZE / FRAME_SIZE);
+    assert_eq!(fs.metadata(&file).unwrap().size, FRAME_SIZE as u64 + 1);
+    assert_eq!(fs.metadata(&file).unwrap().blocks_512, (SIZE / 512) as u64);
+    let before = fs.usage();
+    assert_eq!(
+        fs.allocate_to(&file, SIZE as u64 + 1, true),
+        Err(Error::NoSpace)
+    );
+    assert_eq!(fs.usage(), before);
+    let shared = file.shared_pages(0, 3 * FRAME_SIZE, true).unwrap();
+    let repeated = file.shared_pages(0, FRAME_SIZE, false).unwrap();
+    // SAFETY: both calls only compare the addressed live pages, with owners
+    // kept in the leases. No hardware mappings or users exist in this probe.
+    unsafe { assert_eq!(shared[0].identity_address(), repeated[0].identity_address()) };
+    assert!(shared[2].beyond_eof());
+    assert_eq!(fs.truncate(&file, 0), Err(Error::Busy));
+    drop((repeated, shared));
+    fs.truncate(&file, SIZE as u64).unwrap();
+    let mut bytes = [0xff; 4];
+    assert_eq!(
+        fs.read_at(&file, (FRAME_SIZE - 1) as u64, &mut bytes),
+        Ok(4)
+    );
+    assert_eq!(&bytes, b"xy\0\0");
+    fs.truncate(&file, 2).unwrap();
+    assert_eq!(free - pool.free_frames(), 1);
+    let lease = file.shared_pages(0, FRAME_SIZE, true).unwrap();
+    fs.remove(&root, b"payload", Kind::File).unwrap();
+    drop(file);
+    assert_eq!(free - pool.free_frames(), 1);
+    drop(lease);
+    assert_eq!(fs.usage().data_capacity, 0);
+    assert_eq!(pool.free_frames(), free);
 }
 
 #[cfg(test)]

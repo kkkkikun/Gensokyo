@@ -1,5 +1,7 @@
 # 可写文件 syscall 的第一条用户链
 
+2026-11-26，`utimensat` 支持相对路径和描述符，RAM inode 按 `UTIME_NOW`、`UTIME_OMIT` 或显式纳秒时间更新，并使用现有 boot-relative 时钟记录 ctime。两项 OMIT 直接成功，普通下层文件仍只读。`renameat` 和 `renameat2` 的 0 及 `RENAME_NOREPLACE` 在 RAM 层移动目录项，保留已打开句柄及 inode 身份。移走目录时更新 `..`，禁止移入自身后代，替换对象由最后一个句柄释放，跨挂载返回 `EXDEV`。被改名的已有 cwd/dirfd 仍受下文的路径身份复核限制。[原盘阶段记录](../stages/2026-11-26-busybox-lua.md)
+
 2026-11-25，RAM 文件与目录实现 `fsync` / `fdatasync`。文件写入和共享映射更新同一份 inode，无待刷写的持久层。VFS 只在有回调的后端确认完成，FD 游标及 inode 生命周期沿用既有机制。[阶段](../stages/2026-11-25-file-sync.md)
 
 2026-11-25，按路径的 `truncate(45)` 已接入 RV64/LA64。复用当前目录与路径校验，在 inode 上调用原 `FileSystem::truncate`，由后端检查只读、大小和映射状态，保留所有已打开游标。早期单架构与挂载范围为历史。[设计与证据](../stages/2026-11-25-path-truncate.md)

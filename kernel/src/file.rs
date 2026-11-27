@@ -65,6 +65,7 @@ fn fd_error(error: fd::Error) -> i64 {
 pub(crate) fn fs_error(error: FsError) -> i64 {
     match error {
         FsError::ReadOnly => -30,
+        FsError::CrossDevice => -18,
         FsError::AlreadyExists => -17,
         FsError::DirectoryNotEmpty => -39,
         FsError::NoSpace => -28,
@@ -438,6 +439,89 @@ impl<'a> Files<'a> {
         Ok(joined)
     }
 
+    fn utimensat(
+        &self,
+        fs: &mut Option<&mut dyn FileSystem>,
+        space: &UserAddressSpace<'_, '_>,
+        a: [usize; 6],
+    ) -> Result<i64, i64> {
+        // asm-generic Linux timespec flags and the LP64 syscall layout.
+        const NOW: i64 = (1 << 30) - 1;
+        const OMIT: i64 = (1 << 30) - 2;
+        let mut values = [(0, NOW); 2];
+        if a[2] != 0 {
+            let mut buffer = [0; 32];
+            space.copy_from_user(a[2], &mut buffer).map_err(|_| -14)?;
+            for ((seconds, nanos), bytes) in values.iter_mut().zip(buffer.chunks_exact(16)) {
+                *seconds = i64::from_le_bytes(bytes[..8].try_into().expect("timespec seconds"));
+                *nanos = i64::from_le_bytes(bytes[8..].try_into().expect("timespec nanoseconds"));
+            }
+        }
+        // Linux treats two OMIT values as a no-op even for an absent path.
+        if values.iter().all(|&(_, nanos)| nanos == OMIT) {
+            return Ok(0);
+        }
+        let flags = a[3] as u32;
+        if flags & !(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH) != 0 || (a[1] == 0 && flags != 0) {
+            return Err(-22);
+        }
+        if values
+            .iter()
+            .any(|&(_, ns)| !(0..1_000_000_000).contains(&ns) && ns != NOW && ns != OMIT)
+        {
+            return Err(-22);
+        }
+        let dirfd = a[0] as i32;
+        let raw = if a[1] == 0 {
+            if dirfd == AT_FDCWD {
+                return Err(-14);
+            }
+            Vec::new()
+        } else {
+            self.read_user_path(space, a[1])?
+        };
+        let node = if raw.is_empty() {
+            if a[1] != 0 && flags & AT_EMPTY_PATH == 0 {
+                return Err(-2);
+            }
+            if dirfd == AT_FDCWD {
+                self.cwd_node.clone().ok_or(-19)?
+            } else {
+                let description = self.table.description(dirfd as usize).map_err(fd_error)?;
+                let Target::Node { node, .. } = &description.object else {
+                    return Err(-95);
+                };
+                node.clone()
+            }
+        } else {
+            let path = self.resolve_path(fs, raw, dirfd)?;
+            fs.as_deref_mut()
+                .ok_or(-19)?
+                .lookup(&path)
+                .map_err(fs_error)?
+        };
+        let (seconds, nanoseconds) = crate::arch::time::CLOCK
+            .now_timespec_signed()
+            .map_err(crate::syscall::clock_error)?;
+        let now = metadata::Timestamp {
+            seconds,
+            nanoseconds: nanoseconds as u32,
+        };
+        let times = values.map(|(seconds, nanoseconds)| match nanoseconds {
+            OMIT => None,
+            NOW => Some(now),
+            _ => Some(metadata::Timestamp {
+                seconds,
+                nanoseconds: nanoseconds as u32,
+            }),
+        });
+        fs.as_deref_mut()
+            .ok_or(-19)?
+            .set_times(&node, times, now)
+            .map_err(fs_error)?;
+        Ok(0)
+    }
+
     fn path(
         &self,
         fs: &mut Option<&mut dyn FileSystem>,
@@ -504,7 +588,7 @@ impl<'a> Files<'a> {
         device: u64,
         data: &Metadata,
     ) -> Result<i64, i64> {
-        let out = metadata::stat_bytes(data, device, 0).ok_or(-75)?;
+        let out = metadata::stat_bytes(data, device).ok_or(-75)?;
         Self::write_stat_bytes(space, address, &out)
     }
 
@@ -514,7 +598,7 @@ impl<'a> Files<'a> {
         device: u64,
         data: &Metadata,
     ) -> Result<i64, i64> {
-        let out = metadata::statx_bytes(data, device, 0).ok_or(-75)?;
+        let out = metadata::statx_bytes(data, device).ok_or(-75)?;
         Self::write_stat_bytes(space, address, &out)
     }
 
@@ -1426,6 +1510,20 @@ impl<'a> Files<'a> {
                     .map_err(fs_error)?;
                 Ok(0)
             }
+            38 | crate::syscall::SYS_RENAMEAT2 => {
+                let flags = if request.number == 38 { 0 } else { a[4] as u32 };
+                if flags & !1 != 0 {
+                    return Err(-22);
+                }
+                let old = self.path(fs, space, a[1], a[0] as i32)?;
+                let new = self.path(fs, space, a[3], a[2] as i32)?;
+                fs.as_deref_mut()
+                    .ok_or(-19)?
+                    .rename(&old, &new, flags == 1)
+                    .map_err(fs_error)?;
+                Ok(0)
+            }
+            crate::syscall::SYS_UTIMENSAT => self.utimensat(fs, space, a),
             166 => {
                 let old = self.umask;
                 self.umask = a[0] as u32 & 0o777;
@@ -1589,7 +1687,19 @@ impl<'a> Files<'a> {
                             .map_err(|_| -14)?;
                         Ok(0)
                     }
-                    // No terminal or other device ioctls exist for pipes, files, or console.
+                    (
+                        crate::rtc::RTC_RD_TIME,
+                        Target::Node {
+                            node: Node::Device(gensokyo::fs::vfs::DeviceKind::Rtc),
+                            ..
+                        },
+                    ) => {
+                        space.check_writable(a[2], 36).map_err(|_| -14)?;
+                        space
+                            .copy_to_user(a[2], &crate::rtc::read()?)
+                            .map_err(|_| -14)?;
+                        Ok(0)
+                    }
                     _ => Err(-25),
                 }
             }

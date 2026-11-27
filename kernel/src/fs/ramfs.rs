@@ -13,6 +13,10 @@
 //! reference, disk IO, persistence or Linux mount syscall is provided here.
 
 use super::metadata::{Metadata, Timestamp};
+use crate::mm::{
+    shared::{PageSource, SharedPage},
+    FRAME_SIZE,
+};
 use alloc::{
     rc::{Rc, Weak},
     vec::Vec,
@@ -47,7 +51,7 @@ pub enum Kind {
 pub struct Limits {
     /// Includes unlinked nodes kept alive by handles, and the root.
     pub nodes: usize,
-    /// Compact Vec capacity or canonical payload pages, not logical length.
+    /// Allocated payload frame bytes, rounded up independently per file.
     /// Metadata/alignment overhead is additionally checked by final heap audit.
     pub data_capacity: usize,
     pub file_bytes: usize,
@@ -74,60 +78,50 @@ struct Quota {
     bytes: Cell<usize>,
     next_inode: Cell<u64>,
     now: Cell<Timestamp>,
+    source: PageSource,
 }
 
 enum Contents {
     File(FileData),
     Directory(Vec<Entry>),
 }
-// Compact files retain the old byte quota behavior until first shared mmap.
-// Canonical paged storage then serves both fd IO and every user alias.
-enum FileData {
-    Compact(Vec<u8>),
-    Paged {
-        pages: Vec<Rc<crate::mm::shared::SharedPage>>,
-        length: usize,
-    },
+#[derive(Default)]
+struct FileData {
+    pages: Vec<Rc<SharedPage>>,
+    length: usize,
 }
 impl FileData {
     fn len(&self) -> usize {
-        match self {
-            Self::Compact(v) => v.len(),
-            Self::Paged { length, .. } => *length,
-        }
+        self.length
     }
     fn capacity(&self) -> usize {
-        match self {
-            Self::Compact(v) => v.capacity(),
-            Self::Paged { pages, .. } => pages.len() * 4096,
-        }
+        self.pages.len() * FRAME_SIZE
     }
     fn read(&self, start: usize, out: &mut [u8]) {
-        match self {
-            Self::Compact(v) => out.copy_from_slice(&v[start..start + out.len()]),
-            Self::Paged { pages, .. } => {
-                let mut done = 0;
-                while done < out.len() {
-                    let at = start + done;
-                    let n = (4096 - at % 4096).min(out.len() - done);
-                    pages[at / 4096].read(at % 4096, &mut out[done..done + n]);
-                    done += n;
-                }
-            }
+        let mut done = 0;
+        while done < out.len() {
+            let at = start + done;
+            let n = (FRAME_SIZE - at % FRAME_SIZE).min(out.len() - done);
+            self.pages[at / FRAME_SIZE].read(at % FRAME_SIZE, &mut out[done..done + n]);
+            done += n;
         }
     }
-    fn write(&mut self, start: usize, input: &[u8]) {
-        match self {
-            Self::Compact(v) => v[start..start + input.len()].copy_from_slice(input),
-            Self::Paged { pages, .. } => {
-                let mut done = 0;
-                while done < input.len() {
-                    let at = start + done;
-                    let n = (4096 - at % 4096).min(input.len() - done);
-                    pages[at / 4096].write(at % 4096, &input[done..done + n]);
-                    done += n;
-                }
-            }
+    fn write(&self, start: usize, input: &[u8]) {
+        let mut done = 0;
+        while done < input.len() {
+            let at = start + done;
+            let n = (FRAME_SIZE - at % FRAME_SIZE).min(input.len() - done);
+            self.pages[at / FRAME_SIZE].write(at % FRAME_SIZE, &input[done..done + n]);
+            done += n;
+        }
+    }
+    fn clear(&self, mut start: usize, end: usize) {
+        const ZEROS: [u8; FRAME_SIZE] = [0; FRAME_SIZE];
+        while start < end {
+            let offset = start % FRAME_SIZE;
+            let n = (FRAME_SIZE - offset).min(end - start);
+            self.pages[start / FRAME_SIZE].write(offset, &ZEROS[..n]);
+            start += n;
         }
     }
 }
@@ -149,7 +143,7 @@ impl Drop for MappingLease {
 }
 #[derive(Clone)]
 pub struct SharedFilePage {
-    page: Option<Rc<crate::mm::shared::SharedPage>>,
+    page: Option<Rc<SharedPage>>,
     _lease: Rc<MappingLease>,
     pub writable: bool,
 }
@@ -158,7 +152,7 @@ impl SharedFilePage {
         self.page.is_none()
     }
     /// # Safety
-    /// Same identity-heap and inactive-root lifetime contract as SharedPage.
+    /// Keep the mapping lease alive and invalidate old hardware leaves before dropping it.
     /// EOF reservations have no leaf and return zero only as an unused marker.
     pub unsafe fn identity_address(&self) -> crate::mm::PhysAddr {
         self.page
@@ -180,8 +174,8 @@ struct Node {
     uid: Cell<u32>,
     gid: Cell<u32>,
     linked: Cell<bool>,
-    parent: Option<Weak<Node>>,
-    parent_inode: u64,
+    parent: RefCell<Option<Weak<Node>>>,
+    parent_inode: Cell<u64>,
     atime: Cell<Timestamp>,
     mtime: Cell<Timestamp>,
     ctime: Cell<Timestamp>,
@@ -223,23 +217,24 @@ impl Handle {
     /// Canonical RAM-file pages. Changing EOF is explicitly EBUSY while any
     /// lease survives (including PROT_NONE/fork/whole-EOF reservations), since
     /// this stage has no reverse-mapping invalidation. Unlink remains legal.
-    /// Conversion is transactional; retained page cache is charged to inode.
+    /// Mappings borrow the same pages used by descriptor IO; no conversion.
     pub fn shared_pages(
         &self,
         offset: u64,
         length: usize,
         writable: bool,
     ) -> Result<Vec<SharedFilePage>> {
-        if offset % 4096 != 0 || length == 0 || length > crate::mm::user::MAX_MAP_BYTES {
+        if offset % FRAME_SIZE as u64 != 0 || length == 0 || length > crate::mm::user::MAX_MAP_BYTES
+        {
             return Err(Error::Invalid);
         }
         let start = usize::try_from(offset).map_err(|_| Error::Overflow)?;
         start.checked_add(length).ok_or(Error::Overflow)?;
-        let mut contents = self.0.contents.try_borrow_mut().map_err(|_| Error::Busy)?;
-        let Contents::File(data) = &mut *contents else {
+        let contents = self.0.contents.try_borrow().map_err(|_| Error::Busy)?;
+        let Contents::File(data) = &*contents else {
             return Err(Error::IsDirectory);
         };
-        let count = length.div_ceil(4096);
+        let count = length.div_ceil(FRAME_SIZE);
         let mut out = Vec::new();
         out.try_reserve_exact(count).map_err(|_| Error::NoMemory)?;
         // Rc::try_new drops its value on failure; precharge for balanced Drop.
@@ -251,42 +246,11 @@ impl Handle {
                 .ok_or(Error::Overflow)?,
         );
         let lease = Rc::try_new(MappingLease(self.clone())).map_err(|_| Error::NoMemory)?;
-        if let FileData::Compact(v) = data {
-            let charge = v.len().max(self.0.reserved_end.get()).div_ceil(4096) * 4096;
-            let base = self
-                .0
-                .quota
-                .bytes
-                .get()
-                .checked_sub(v.capacity())
-                .expect("RAM charge");
-            if charge > self.0.quota.limits.data_capacity.saturating_sub(base) {
-                return Err(Error::NoSpace);
-            }
-            let mut pages = Vec::new();
-            pages
-                .try_reserve_exact(charge / 4096)
-                .map_err(|_| Error::NoMemory)?;
-            for start in (0..charge).step_by(4096) {
-                let page = crate::mm::shared::SharedPage::new().ok_or(Error::NoMemory)?;
-                if start < v.len() {
-                    page.write(0, &v[start..(start + 4096).min(v.len())]);
-                }
-                pages.push(page);
-            }
-            let length = v.len();
-            *data = FileData::Paged { pages, length };
-            self.0.quota.bytes.set(base + charge);
-        }
-        let FileData::Paged { pages, length } = data else {
-            unreachable!()
-        };
-        // A reserved physical page wholly past EOF must still fault on
-        // access. Expose only pages intersecting the current file size.
-        let visible = &pages[..length.div_ceil(4096)];
+        // A reserved page wholly past EOF still faults on access.
+        let visible = &data.pages[..data.len().div_ceil(FRAME_SIZE)];
         for index in 0..count {
             out.push(SharedFilePage {
-                page: visible.get(start / 4096 + index).cloned(),
+                page: visible.get(start / FRAME_SIZE + index).cloned(),
                 _lease: lease.clone(),
                 writable,
             });
@@ -338,6 +302,10 @@ impl RamFs {
         Rc::ptr_eq(&self.quota, &node.0.quota)
     }
     pub fn new(limits: Limits, now: Timestamp) -> Result<Self> {
+        Self::with_backing(limits, now, PageSource::Heap)
+    }
+
+    pub fn with_backing(limits: Limits, now: Timestamp, source: PageSource) -> Result<Self> {
         if limits.nodes == 0
             || limits.nodes > 256
             || limits.data_capacity > 16 * 1024 * 1024
@@ -352,6 +320,7 @@ impl RamFs {
             bytes: Cell::new(0),
             next_inode: Cell::new(1),
             now: Cell::new(now),
+            source,
         })
         .map_err(|_| Error::NoMemory)?;
         let root = Self::allocate(&quota, None, 1, Kind::Directory, 0o755)?;
@@ -382,15 +351,15 @@ impl RamFs {
             uid: Cell::new(0),
             gid: Cell::new(0),
             linked: Cell::new(true),
-            parent,
-            parent_inode,
+            parent: RefCell::new(parent),
+            parent_inode: Cell::new(parent_inode),
             atime: Cell::new(now),
             mtime: Cell::new(now),
             ctime: Cell::new(now),
             mappings: Cell::new(0),
             reserved_end: Cell::new(0),
             contents: RefCell::new(match kind {
-                Kind::File => Contents::File(FileData::Compact(Vec::new())),
+                Kind::File => Contents::File(FileData::default()),
                 Kind::Directory => Contents::Directory(Vec::new()),
             }),
         })
@@ -409,6 +378,12 @@ impl RamFs {
     }
     pub(super) fn limits(&self) -> Limits {
         self.quota.limits
+    }
+    pub(super) fn retained_frames(&self) -> usize {
+        match self.quota.source {
+            PageSource::Frames(..) => self.quota.bytes.get() / FRAME_SIZE,
+            PageSource::Heap => 0,
+        }
     }
     pub fn usage(&self) -> Usage {
         Usage {
@@ -435,7 +410,7 @@ impl RamFs {
             return Ok(directory.clone());
         }
         if name == b".." {
-            return match &directory.0.parent {
+            return match &*directory.0.parent.borrow() {
                 Some(parent) => parent.upgrade().map(Handle).ok_or(Error::NotFound),
                 None => Ok(self.root.clone()),
             };
@@ -502,6 +477,17 @@ impl RamFs {
             .position(|entry| entry.name == name)
             .ok_or(Error::NotFound)?;
         let node = &entries[index].node.0;
+        Self::check_removal(node, expected)?;
+        node.linked.set(false);
+        let now = self.quota.now.get();
+        node.ctime.set(now);
+        entries.remove(index);
+        parent.0.mtime.set(now);
+        parent.0.ctime.set(now);
+        Ok(())
+    }
+
+    fn check_removal(node: &Node, expected: Kind) -> Result<()> {
         if node.kind != expected {
             return Err(if expected == Kind::Directory {
                 Error::NotDirectory
@@ -513,14 +499,101 @@ impl RamFs {
         if matches!(&*data,Contents::Directory(children) if !children.is_empty()) {
             return Err(Error::NotEmpty);
         }
-        drop(data);
-        node.linked.set(false);
-        node.ctime.set(self.quota.now.get());
-        entries.remove(index);
-        parent.0.mtime.set(self.quota.now.get());
-        parent.0.ctime.set(self.quota.now.get());
         Ok(())
     }
+
+    /// Move a linked entry within this volume without replacing its inode.
+    /// Prepare allocatable names/slots before unpublishing either entry.
+    pub fn rename(
+        &mut self,
+        (old_parent, old_name): (&Handle, &[u8]),
+        (new_parent, new_name): (&Handle, &[u8]),
+        no_replace: bool,
+    ) -> Result<()> {
+        name_valid(old_name, false)?;
+        name_valid(new_name, false)?;
+        let source = self.lookup(old_parent, old_name)?;
+        if !new_parent.0.linked.get() {
+            return Err(Error::NotFound);
+        }
+        let target = match self.lookup(new_parent, new_name) {
+            Ok(_) if no_replace => return Err(Error::Exists),
+            Ok(node) if Rc::ptr_eq(&source.0, &node.0) => return Ok(()),
+            Ok(node) => {
+                Self::check_removal(&node.0, source.kind())?;
+                Some(node)
+            }
+            Err(Error::NotFound) => None,
+            Err(error) => return Err(error),
+        };
+        if source.kind() == Kind::Directory {
+            let mut ancestor = Some(new_parent.0.clone());
+            while let Some(node) = ancestor {
+                if Rc::ptr_eq(&source.0, &node) {
+                    return Err(Error::Invalid);
+                }
+                ancestor = node.parent.borrow().as_ref().and_then(Weak::upgrade);
+            }
+        }
+        let name = copy_name(new_name)?;
+        let mut old_contents = old_parent
+            .0
+            .contents
+            .try_borrow_mut()
+            .map_err(|_| Error::Busy)?;
+        let Contents::Directory(old_entries) = &mut *old_contents else {
+            return Err(Error::NotDirectory);
+        };
+        let old_index = old_entries
+            .iter()
+            .position(|entry| entry.name == old_name)
+            .expect("looked up source");
+        if Rc::ptr_eq(&old_parent.0, &new_parent.0) {
+            if let Some(index) = old_entries.iter().position(|entry| entry.name == new_name) {
+                old_entries.swap(old_index, index);
+                old_entries.remove(old_index);
+            }
+            let entry = old_entries
+                .iter_mut()
+                .find(|entry| entry.name == old_name)
+                .expect("source still linked");
+            entry.name = name;
+        } else {
+            let mut new_contents = new_parent
+                .0
+                .contents
+                .try_borrow_mut()
+                .map_err(|_| Error::Busy)?;
+            let Contents::Directory(new_entries) = &mut *new_contents else {
+                return Err(Error::NotDirectory);
+            };
+            let new_index = new_entries.iter().position(|entry| entry.name == new_name);
+            if new_index.is_none() {
+                new_entries.try_reserve(1).map_err(|_| Error::NoMemory)?;
+            }
+            let mut entry = old_entries.remove(old_index);
+            entry.name = name;
+            if let Some(index) = new_index {
+                new_entries[index] = entry;
+            } else {
+                new_entries.push(entry);
+            }
+            *source.0.parent.borrow_mut() = Some(Rc::downgrade(&new_parent.0));
+            source.0.parent_inode.set(new_parent.0.inode);
+        }
+        let now = self.quota.now.get();
+        if let Some(target) = target {
+            target.0.linked.set(false);
+            target.0.ctime.set(now);
+        }
+        source.0.ctime.set(now);
+        for parent in [old_parent, new_parent] {
+            parent.0.mtime.set(now);
+            parent.0.ctime.set(now);
+        }
+        Ok(())
+    }
+
     pub fn read_at(&self, node: &Handle, offset: u64, out: &mut [u8]) -> Result<usize> {
         self.validate(node)?;
         let contents = node.0.contents.try_borrow().map_err(|_| Error::Busy)?;
@@ -548,57 +621,50 @@ impl RamFs {
         if node.mappings.get() != 0 {
             return Err(Error::Busy);
         }
-        if let FileData::Compact(v) = data {
-            if length <= v.capacity() {
-                v.resize(length, 0);
-                return Ok(());
-            }
+        let old = data.len();
+        let capacity = if length < old {
+            length
+        } else {
+            length.max(node.reserved_end.get())
+        };
+        self.set_capacity(data, capacity)?;
+        // User mappings of the last page can have written beyond the old EOF.
+        // Clear that tail on growth, and the retained partial page on shrink.
+        if length < old {
+            data.clear(length, data.capacity());
+        } else {
+            data.clear(old, length);
         }
-        if let FileData::Paged { pages, length: old } = data {
-            if *old < length && length <= node.reserved_end.get() {
-                // No live mapping remains. Grow into the charged reservation
-                // in place, clearing any bytes written in the old EOF tail.
-                const ZEROS: [u8; 4096] = [0; 4096];
-                let mut start = *old;
-                while start < length {
-                    let page_offset = start % 4096;
-                    let count = (4096 - page_offset).min(length - start);
-                    pages[start / 4096].write(page_offset, &ZEROS[..count]);
-                    start += count;
-                }
-                *old = length;
-                return Ok(());
-            }
-        }
-        self.replace_compact(data, length, length)
+        data.length = length;
+        Ok(())
     }
 
-    /// Replace unleased backing only after reserving and initializing all
-    /// needed storage. The visible size may be shorter than the new capacity.
-    fn replace_compact(&self, data: &mut FileData, length: usize, capacity: usize) -> Result<()> {
-        let existing = self
-            .quota
-            .bytes
-            .get()
-            .checked_sub(data.capacity())
-            .expect("RAM capacity ledger");
-        if capacity > self.quota.limits.data_capacity.saturating_sub(existing) {
+    /// Charge physical capacity only on success. A partial allocation drops
+    /// the new leases without publishing pages or changing the old EOF.
+    fn set_capacity(&self, data: &mut FileData, capacity: usize) -> Result<()> {
+        let pages = capacity.div_ceil(FRAME_SIZE);
+        let existing = self.quota.bytes.get() - data.capacity();
+        let charge = pages * FRAME_SIZE;
+        if charge > self.quota.limits.data_capacity - existing {
             return Err(Error::NoSpace);
         }
-        // No mappings remain: a length change may demote canonical pages to
-        // compact bytes. Build the entire replacement before changing ledger.
-        let mut replacement = Vec::new();
-        replacement
-            .try_reserve_exact(capacity)
-            .map_err(|_| Error::NoMemory)?;
-        if replacement.capacity() > self.quota.limits.data_capacity.saturating_sub(existing) {
-            return Err(Error::NoSpace);
+        if pages > data.pages.len() {
+            let growth = pages - data.pages.len();
+            let mut pending = Vec::new();
+            pending
+                .try_reserve_exact(growth)
+                .map_err(|_| Error::NoMemory)?;
+            for _ in 0..growth {
+                pending.push(self.quota.source.allocate().ok_or(Error::NoMemory)?);
+            }
+            data.pages
+                .try_reserve(growth)
+                .map_err(|_| Error::NoMemory)?;
+            data.pages.extend(pending);
+        } else {
+            data.pages.truncate(pages);
         }
-        replacement.resize(length, 0);
-        let n = data.len().min(length);
-        data.read(0, &mut replacement[..n]);
-        self.quota.bytes.set(existing + replacement.capacity());
-        *data = FileData::Compact(replacement);
+        self.quota.bytes.set(existing + charge);
         Ok(())
     }
     pub fn write_at(&mut self, node: &Handle, offset: u64, input: &[u8]) -> Result<usize> {
@@ -661,8 +727,7 @@ impl RamFs {
                 if node.0.mappings.get() != 0 {
                     return Err(Error::Busy);
                 }
-                let size = data.len();
-                self.replace_compact(data, size, end)?;
+                self.set_capacity(data, end)?;
             }
             node.0.reserved_end.set(node.0.reserved_end.get().max(end));
         }
@@ -699,17 +764,45 @@ impl RamFs {
         node.0.ctime.set(self.quota.now.get());
         Ok(())
     }
+    pub fn set_times(
+        &mut self,
+        node: &Handle,
+        times: [Option<Timestamp>; 2],
+        now: Timestamp,
+    ) -> Result<()> {
+        self.validate(node)?;
+        if now.nanoseconds >= 1_000_000_000
+            || times
+                .iter()
+                .flatten()
+                .any(|ts| ts.nanoseconds >= 1_000_000_000)
+        {
+            return Err(Error::Invalid);
+        }
+        if let [None, None] = times {
+            return Ok(());
+        }
+        if let Some(atime) = times[0] {
+            node.0.atime.set(atime);
+        }
+        if let Some(mtime) = times[1] {
+            node.0.mtime.set(mtime);
+        }
+        node.0.ctime.set(now);
+        Ok(())
+    }
     pub fn metadata(&self, node: &Handle) -> Result<Metadata> {
         self.validate(node)?;
         let contents = node.0.contents.try_borrow().map_err(|_| Error::Busy)?;
-        let (size, links) = match &*contents {
-            Contents::File(data) => (data.len() as u64, 1),
+        let (size, links, blocks_512) = match &*contents {
+            Contents::File(data) => (data.len() as u64, 1, (data.capacity() / 512) as u64),
             Contents::Directory(entries) => (
                 0,
                 2 + entries
                     .iter()
                     .filter(|entry| entry.node.0.kind == Kind::Directory)
                     .count() as u32,
+                0,
             ),
         };
         Ok(Metadata {
@@ -719,13 +812,14 @@ impl RamFs {
                     Kind::File => 0o100000,
                     Kind::Directory => 0o040000,
                 },
+            rdev: 0,
             links: if node.0.linked.get() { links } else { 0 },
             uid: node.0.uid.get(),
             gid: node.0.gid.get(),
             size,
             block_size: 4096,
-            // RAMFS owns heap bytes, not allocated sectors of a block device.
-            blocks_512: 0,
+            // Report actual payload capacity in the stat ABI's 512-byte units.
+            blocks_512,
             atime: node.0.atime.get(),
             mtime: node.0.mtime.get(),
             ctime: node.0.ctime.get(),
@@ -746,7 +840,7 @@ impl RamFs {
             name: copy_name(b".")?,
         });
         out.push(DirectoryEntry {
-            inode: node.0.parent_inode,
+            inode: node.0.parent_inode.get(),
             kind: Kind::Directory,
             name: copy_name(b"..")?,
         });
@@ -767,6 +861,70 @@ mod tests {
     fn fs() -> RamFs {
         RamFs::new(Limits::default(), Timestamp::default()).unwrap()
     }
+    #[test]
+    fn rename_preserves_identity_reparents_and_keeps_replaced_handles() {
+        let mut fs = fs();
+        let root = fs.root();
+        let dir = fs.create(&root, b"dir", Kind::Directory, 0o755).unwrap();
+        let child = fs.create(&dir, b"child", Kind::Directory, 0o755).unwrap();
+        assert_eq!(
+            fs.rename((&root, b"dir"), (&child, b"loop"), false),
+            Err(Error::Invalid)
+        );
+        let to = fs.create(&root, b"to", Kind::Directory, 0o755).unwrap();
+        fs.rename((&dir, b"child"), (&to, b"moved"), false).unwrap();
+        assert!(matches!(fs.lookup(&dir, b"child"), Err(Error::NotFound)));
+        assert!(Rc::ptr_eq(&fs.lookup(&child, b"..").unwrap().0, &to.0));
+        assert_eq!(
+            fs.read_dir(&child).unwrap()[1].inode,
+            fs.metadata(&to).unwrap().inode
+        );
+        let a = fs.create(&root, b"a", Kind::File, 0o600).unwrap();
+        let b = fs.create(&root, b"b", Kind::File, 0o600).unwrap();
+        fs.write_at(&b, 0, b"old").unwrap();
+        assert_eq!(
+            fs.rename((&root, b"a"), (&root, b"b"), true),
+            Err(Error::Exists)
+        );
+        fs.rename((&root, b"a"), (&root, b"b"), false).unwrap();
+        assert!(Rc::ptr_eq(&fs.lookup(&root, b"b").unwrap().0, &a.0));
+        assert_eq!(fs.metadata(&b).unwrap().links, 0);
+        let mut bytes = [0; 3];
+        assert_eq!(fs.read_at(&b, 0, &mut bytes), Ok(3));
+        assert_eq!(&bytes, b"old");
+    }
+
+    #[test]
+    fn set_times_is_atomic_and_preserves_omitted_fields() {
+        let mut fs = fs();
+        let file = fs.create(&fs.root(), b"file", Kind::File, 0o600).unwrap();
+        let now = Timestamp {
+            seconds: 9,
+            nanoseconds: 8,
+        };
+        let explicit = Timestamp {
+            seconds: -4,
+            nanoseconds: 5,
+        };
+        fs.set_times(&file, [None, Some(explicit)], now).unwrap();
+        let after = fs.metadata(&file).unwrap();
+        assert_eq!(
+            (after.atime, after.mtime, after.ctime),
+            (Timestamp::default(), explicit, now)
+        );
+        let invalid = Timestamp {
+            seconds: 0,
+            nanoseconds: 1_000_000_000,
+        };
+        assert_eq!(
+            fs.set_times(&file, [Some(explicit), Some(invalid)], now),
+            Err(Error::Invalid)
+        );
+        fs.set_times(&file, [None, None], Timestamp::default())
+            .unwrap();
+        assert_eq!(fs.metadata(&file).unwrap(), after);
+    }
+
     #[test]
     fn canonical_shared_pages_fd_io_eof_and_last_lease() {
         let mut fs = fs();
@@ -846,7 +1004,7 @@ mod tests {
     }
 
     #[test]
-    fn shared_conversion_quota_failure_is_atomic_and_eof_guard_clones() {
+    fn subpage_quota_rejects_writes_and_eof_guard_clones() {
         let mut fs = RamFs::new(
             Limits {
                 nodes: 4,
@@ -858,20 +1016,18 @@ mod tests {
         .unwrap();
         let root = fs.root();
         let f = fs.create(&root, b"x", Kind::File, 0o600).unwrap();
-        fs.write_at(&f, 0, b"abc").unwrap();
         let before = fs.usage();
-        assert_eq!(f.shared_pages(0, 4096, true).err(), Some(Error::NoSpace));
+        assert_eq!(fs.write_at(&f, 0, b"abc"), Err(Error::NoSpace));
         assert_eq!(fs.usage(), before);
-        fs.truncate(&f, 0).unwrap();
         let eof = f.shared_pages(4096, 4096, true).unwrap();
         let inherited = eof[0].clone();
         drop(eof);
         assert_eq!(fs.truncate(&f, 1), Err(Error::Busy));
         drop(inherited);
-        fs.truncate(&f, 1).unwrap();
+        assert_eq!(fs.truncate(&f, 1), Err(Error::NoSpace));
     }
     #[test]
-    fn shared_unmapped_length_change_rebuilds_and_zeroes() {
+    fn shared_unmapped_length_change_zeroes_the_retained_page() {
         let mut fs = fs();
         let root = fs.root();
         let f = fs.create(&root, b"x", Kind::File, 0o600).unwrap();
@@ -906,12 +1062,12 @@ mod tests {
         assert_eq!(fs.metadata(&file).unwrap().mode, 0o100640);
     }
     #[test]
-    fn quota_failure_rolls_back_and_truncate_keeps_capacity_charged() {
+    fn quota_failure_preserves_pages_and_truncate_releases_them() {
         let mut fs = RamFs::new(
             Limits {
                 nodes: 3,
-                data_capacity: 8,
-                file_bytes: 16,
+                data_capacity: FRAME_SIZE,
+                file_bytes: FRAME_SIZE * 2,
             },
             Timestamp::default(),
         )
@@ -920,13 +1076,16 @@ mod tests {
         let file = fs.create(&root, b"file", Kind::File, 0o600).unwrap();
         fs.write_at(&file, 0, b"12345678").unwrap();
         let before = fs.usage();
-        assert_eq!(fs.write_at(&file, 8, b"x"), Err(Error::NoSpace));
+        assert_eq!(
+            fs.write_at(&file, FRAME_SIZE as u64, b"x"),
+            Err(Error::NoSpace)
+        );
         assert_eq!(fs.usage(), before);
         assert_eq!(fs.metadata(&file).unwrap().size, 8);
         fs.truncate(&file, 0).unwrap();
-        assert_eq!(fs.usage(), before);
+        assert_eq!(fs.usage().data_capacity, 0);
         fs.remove(&root, b"file", Kind::File).unwrap();
-        assert_eq!(fs.usage(), before);
+        assert_eq!(fs.usage().nodes, before.nodes);
         drop(file);
         assert_eq!(
             fs.usage(),

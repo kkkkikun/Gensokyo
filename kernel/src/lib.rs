@@ -22,6 +22,7 @@ pub mod mm;
 pub mod pipe;
 pub mod random;
 pub mod random_io;
+pub mod sysinfo;
 pub mod task;
 pub mod time;
 pub mod uname;

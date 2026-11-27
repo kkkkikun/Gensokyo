@@ -18,6 +18,7 @@ image=docker.educg.net/cg/os-contest@sha256:8d501be54f4d8391d53037ef4d0dba746311
 }
 la_asset=
 la_asset_run=
+dual_asset_run=
 case "${1:-smoke}" in
     la-pci-check) task='make check && make check-virtio && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target riscv64imac-unknown-none-elf --features contest -- -D warnings && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target loongarch64-unknown-none-softfloat --features contest -- -D warnings && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target loongarch64-unknown-none-softfloat --features virtio-probe -- -D warnings && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target loongarch64-unknown-none-softfloat --features block-probe -- -D warnings && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target loongarch64-unknown-none-softfloat --features block-budget -- -D warnings && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target loongarch64-unknown-none-softfloat --features block-timeout -- -D warnings && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target loongarch64-unknown-none-softfloat --features ext4-probe -- -D warnings && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target loongarch64-unknown-none-softfloat --features ext4-file-probe -- -D warnings && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target riscv64imac-unknown-none-elf --features virtio-probe -- -D warnings && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target riscv64imac-unknown-none-elf --features block-budget -- -D warnings && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target riscv64imac-unknown-none-elf --features block-timeout -- -D warnings && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target riscv64imac-unknown-none-elf --features ext4-probe -- -D warnings && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target riscv64imac-unknown-none-elf --features ext4-file-probe -- -D warnings && bash scripts/la-pci-probe.sh && bash scripts/block-probe.sh && bash scripts/virtio-probe.sh && make all' ;;
     la-pci-probe) task='bash scripts/la-pci-probe.sh && make all' ;;
@@ -58,8 +59,23 @@ case "${1:-smoke}" in
     vfs-check) task='make check && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target riscv64imac-unknown-none-elf --features contest -- -D warnings && cargo +nightly-2025-05-20 test --lib --config config/cargo.toml --offline --locked --features ramfs-probe && bash scripts/ramfs-probe.sh && bash scripts/fd-probe.sh && bash scripts/metadata-probe.sh && bash scripts/vm-probe.sh && bash scripts/elf-chain-probe.sh && bash scripts/basic-baseline.sh' ;;
     ramfs-delivery) task='python3 -m unittest discover -s tests/regression -v && bash scripts/check-delivery.sh ramfs' ;;
     ramfs-check) task='python3 scripts/prepare-vendor.py && cargo +nightly-2025-05-20 generate-lockfile --config config/cargo.toml --offline && make check && cargo +nightly-2025-05-20 test --lib --config config/cargo.toml --offline --locked --features ramfs-probe && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target riscv64imac-unknown-none-elf --features ramfs-probe -- -D warnings && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target loongarch64-unknown-none-softfloat --features ramfs-probe -- -D warnings && bash scripts/ramfs-probe.sh && make all' ;;
+    ramfs-frame-check) task='make check && cargo +nightly-2025-05-20 test --lib --config config/cargo.toml --offline --locked --features ramfs-probe && bash scripts/ramfs-probe.sh && bash scripts/msync-probe.sh && bash scripts/shared-probe.sh && bash scripts/persistent-probe.sh && make all' ;;
     candidate-check) task='python3 -m unittest discover -s tests/regression -v && bash scripts/check-delivery.sh platform' ;;
     contest-boot) task='bash scripts/contest-boot.sh' ;;
+    busybox-lua-baseline)
+        dual_asset_run=${2:-}
+        [[ "$dual_asset_run" =~ ^run\.[a-zA-Z0-9]{8}$ ]] || {
+            echo 'Expected a previous run.XXXXXXXX with both official compressed disks' >&2; exit 2;
+        }
+        task='bash scripts/busybox-lua-baseline.sh dual'
+        ;;
+    default-entry-check)
+        dual_asset_run=${2:-}
+        [[ "$dual_asset_run" =~ ^run\.[a-zA-Z0-9]{8}$ ]] || {
+            echo 'Expected a previous run.XXXXXXXX with both official compressed disks' >&2; exit 2;
+        }
+        task='bash scripts/default-entry-check.sh'
+        ;;
     thread-core) task='make check && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target riscv64imac-unknown-none-elf --features contest -- -D warnings && bash scripts/probe-user.sh && make all' ;;
     thread-probe) task='bash scripts/thread-probe.sh && make all' ;;
     thread-check) task='bash scripts/thread-probe.sh && bash scripts/process-probe.sh && bash scripts/resume-probe.sh && bash scripts/vm-probe.sh && bash scripts/basic-baseline.sh' ;;
@@ -165,7 +181,7 @@ case "${1:-smoke}" in
     # Build the official basic programs and run them from the initrd with the
     # upstream checkers, without the other gates.
     official-exec) task='make all && bash scripts/official-basic.sh && bash scripts/official-run.sh' ;;
-    # The same, with the three programs of this stage, followed by the user
+    # The same, with the three programs of this stage, followed by the use
     # mode probes.
     official-three) task='make all && bash scripts/official-basic.sh write getpid uname && bash scripts/official-run.sh write getpid uname && bash scripts/probe-user.sh' ;;
     # The four programs of the earlier stage, with the user mode probes.
@@ -267,6 +283,13 @@ if [[ -n "${la_asset:-}" ]]; then
     else
         ssh_run "cat > '$run_dir/official-la.img.xz' && cd '$run_dir' && printf '%s  official-la.img.xz\\n' '$la_digest' | sha256sum -c - && chmod 444 official-la.img.xz" <"$la_asset"
     fi
+fi
+
+if [[ -n "$dual_asset_run" ]]; then
+    for disk in official-rv.img.xz official-la.img.xz; do
+        prior_asset="$remote_root/runs/$dual_asset_run/$disk"
+        ssh_run "test -f '$prior_asset' && test ! -L '$prior_asset' && ln '$prior_asset' '$run_dir/$disk'"
+    done
 fi
 
 status=0

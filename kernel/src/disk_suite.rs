@@ -39,7 +39,7 @@ impl fmt::Display for Path<'_> {
 
 #[cfg(not(feature = "contest"))]
 pub fn run(
-    pool: &FramePool<'_>,
+    pool: &'static FramePool<'static>,
     ram: &IdentityRam,
     kernel: &mut KernelPaging<'_, '_>,
     boot: &BootInfo,
@@ -74,7 +74,7 @@ pub fn run(
         ram,
         kernel,
         &mut volume,
-        &discovery,
+        discovery.programs.iter().map(alloc::vec::Vec::as_slice),
         &mut tasks,
         BatchPolicy {
             budget,
@@ -82,6 +82,7 @@ pub fn run(
             additions: None,
             ltp_root: None,
             library_env: None,
+            command: None,
         },
     )
     .is_none()
@@ -95,7 +96,7 @@ pub fn run(
 /// the same generic loader and reports actual attempts, not oracle results.
 #[cfg(feature = "contest")]
 pub fn run_plan(
-    pool: &FramePool<'_>,
+    pool: &'static FramePool<'static>,
     ram: &IdentityRam,
     kernel: &mut KernelPaging<'_, '_>,
     boot: &BootInfo,
@@ -124,16 +125,18 @@ pub fn run_plan(
     };
     let mut tasks = TaskTable::new();
     let mut groups_run = 0;
-    // Retained filesystem data may grow between families. Check pages/tasks
-    // each time, but audit the entire heap at the namespace lifetime boundary.
-    // This does not relabel every per-program heap delta as filesystem memory.
+    // Per-family checks include filesystem-owned frames. After the namespace
+    // is dropped there must be no residual frame or heap charge at all.
     let namespace_before = crate::heap::stats();
+    let namespace_frames_before = pool.free_frames();
     let mut additions = if cfg!(all(
         feature = "writable-root",
         not(feature = "writable-tmp")
     )) {
         crate::println!("Gensokyo: root namespace active: additive RAM, lower files readonly");
-        match gensokyo::fs::overlay::RootState::new() {
+        match gensokyo::fs::overlay::RootState::new(gensokyo::mm::shared::PageSource::Frames(
+            pool, *ram,
+        )) {
             Ok(mut state) => {
                 if let Ok(mut ns) =
                     gensokyo::fs::namespace::ReadOnlyNamespace::new(&mut volume, plan.bindings())
@@ -160,6 +163,45 @@ pub fn run_plan(
     };
     let persistent = additions.is_some();
     for group in plan.groups() {
+        let bindings = plan.bindings_for(&group);
+        let budget = gensokyo::time::Timespec::new(i64::from(group.budget_seconds), 0)
+            .expect("validated boot budget");
+        if let Some(command) = group.command {
+            if matches!(
+                volume.lookup(command.executable),
+                Err(gensokyo::fs::ext4_ro::FsError::NotFound)
+            ) {
+                crate::println!(
+                    "Gensokyo: boot group not run: {}: command unavailable",
+                    group.label
+                );
+                continue;
+            }
+            // The command owns any userspace test protocol markers.
+            crate::println!("Gensokyo: boot command: {}", group.label);
+            if run_batch(
+                pool,
+                ram,
+                kernel,
+                &mut volume,
+                core::iter::once(command.executable),
+                &mut tasks,
+                BatchPolicy {
+                    budget,
+                    bindings: bindings.as_slice(),
+                    additions: additions.as_mut(),
+                    ltp_root: None,
+                    library_env: None,
+                    command: Some((group.directory, command)),
+                },
+            )
+            .is_none()
+            {
+                crate::arch::shutdown(true);
+            }
+            groups_run += 1;
+            continue;
+        }
         let (selection, ltp_root) = match group.selected() {
             Some(names) => (
                 boot_programs::discover_ltp(&mut volume, group.directory, names),
@@ -194,22 +236,24 @@ pub fn run_plan(
             );
             continue;
         }
-        let budget = gensokyo::time::Timespec::new(i64::from(group.budget_seconds), 0)
-            .expect("validated boot budget");
-        crate::println!("#### OS COMP TEST GROUP START {} ####", group.label);
+        crate::console::protocol(format_args!(
+            "#### OS COMP TEST GROUP START {} ####\n",
+            group.label
+        ));
         if run_batch(
             pool,
             ram,
             kernel,
             &mut volume,
-            &discovery,
+            discovery.programs.iter().map(alloc::vec::Vec::as_slice),
             &mut tasks,
             BatchPolicy {
                 budget,
-                bindings: plan.bindings(),
+                bindings: bindings.as_slice(),
                 additions: additions.as_mut(),
                 ltp_root,
                 library_env: group.library_env,
+                command: None,
             },
         )
         .is_none()
@@ -220,7 +264,10 @@ pub fn run_plan(
             );
             crate::arch::shutdown(true);
         }
-        crate::println!("#### OS COMP TEST GROUP END {} ####", group.label);
+        crate::console::protocol(format_args!(
+            "#### OS COMP TEST GROUP END {} ####\n",
+            group.label
+        ));
         groups_run += 1;
     }
     drop(additions);
@@ -233,7 +280,10 @@ pub fn run_plan(
             namespace_after,
             balanced
         );
-        if !balanced {
+        let namespace_frames_after = pool.free_frames();
+        let frames_balanced = namespace_frames_after == namespace_frames_before;
+        crate::println!("Gensokyo: root namespace frames released: free={namespace_frames_before}->{namespace_frames_after} balanced={frames_balanced}");
+        if !balanced || !frames_balanced {
             crate::arch::shutdown(true);
         }
     }
@@ -248,14 +298,15 @@ struct BatchPolicy<'a> {
     additions: Option<&'a mut gensokyo::fs::overlay::RootState>,
     ltp_root: Option<&'a [u8]>,
     library_env: Option<&'a [u8]>,
+    command: Option<(&'a [u8], gensokyo::boot_plan::Command<'a>)>,
 }
 
-fn run_batch(
-    pool: &FramePool<'_>,
+fn run_batch<'a>(
+    pool: &'static FramePool<'static>,
     ram: &IdentityRam,
     kernel: &KernelPaging<'_, '_>,
     volume: &mut ReadOnlyVolume<SectorDevice>,
-    discovery: &boot_programs::Discovery,
+    paths: impl IntoIterator<Item = &'a [u8]>,
     tasks: &mut TaskTable,
     mut policy: BatchPolicy<'_>,
 ) -> Option<()> {
@@ -263,8 +314,12 @@ fn run_batch(
     let mut failed = 0;
     let mut rejected = 0;
     let mut timed_out = 0;
-    for path in &discovery.programs {
-        let frames_before = pool.free_frames();
+    for path in paths {
+        let free_before = pool.free_frames();
+        let retained_before = policy
+            .additions
+            .as_deref()
+            .map_or(0, |state| state.retained_frames());
         let heap_before = crate::heap::stats();
         crate::println!("Gensokyo: disk suite begin: {}", Path(path));
         // No mutable space or trap-frame borrow survives the shared loader.
@@ -280,7 +335,11 @@ fn run_batch(
             // The release runs the script from the flavor root with relative
             // argv[0]. Keep the actual ELF path absolute for disk lookup.
             options.program_name = &path[if root == b"/" { 1 } else { root.len() + 1 }..];
-            crate::println!("RUN LTP CASE {}", Path(name));
+            crate::console::protocol(format_args!("RUN LTP CASE {}\n", Path(name)));
+        }
+        if let Some((directory, command)) = policy.command {
+            options.directory = directory;
+            options.command = Some(command);
         }
         options.budget = Some(policy.budget);
         options.bindings = policy.bindings;
@@ -300,7 +359,7 @@ fn run_batch(
                 #[cfg(feature = "user-elf")]
                 LoadOutcome::NoInitrd => unreachable!(),
             };
-            crate::println!("FAIL LTP CASE {} : {}", Path(name), code);
+            crate::console::protocol(format_args!("FAIL LTP CASE {} : {}\n", Path(name), code));
         }
         match outcome {
             LoadOutcome::Ran(UserEnd::TimedOut { deadline, observed }) => {
@@ -332,7 +391,16 @@ fn run_batch(
             LoadOutcome::NoInitrd => unreachable!(),
         }
         let heap_after = crate::heap::stats();
-        let frames_after = pool.free_frames();
+        let free_after = pool.free_frames();
+        let retained_after = policy
+            .additions
+            .as_deref()
+            .map_or(0, |state| state.retained_frames());
+        // The established `frames=` field checks the balance of allocatable
+        // plus filesystem-owned frames. Log each raw component for audit.
+        let frames_before = free_before + retained_before;
+        let frames_after = free_after + retained_after;
+        crate::println!("Gensokyo: disk suite frames: {}: free={free_before}->{free_after} ramfs={retained_before}->{retained_after}", Path(path));
         crate::println!(
             "Gensokyo: disk suite accounting: {}: frames={}->{} live={} heap={:?}->{:?}",
             Path(path),

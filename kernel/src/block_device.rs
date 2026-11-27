@@ -1,7 +1,6 @@
 //! The block device of the platform as a device of blocks.
 //!
-//! The driver of the platform reads one sector at a time, so a block of the
-//! file system is eight requests of the driver. The module finds the block
+//! The module finds the block
 //! device behind a slot of the platform and adapts it to the reader of the
 //! file system.
 //!
@@ -102,9 +101,8 @@ impl fmt::Display for DeviceFailure {
 
 /// The block device of the platform, seen as a device of blocks.
 ///
-/// The driver of the platform reads one sector at a time, so a block of the
-/// file system is eight requests of the driver. The requests are not larger
-/// than the ones of the other probes.
+/// A filesystem block occupies eight contiguous sectors in one request.
+/// Partition-sector reads use the same driver and retain sector granularity.
 pub struct SectorDevice {
     device: BlockDevice,
     root_start: u64,
@@ -151,6 +149,14 @@ impl SectorDevice {
 }
 
 impl BlockRead for SectorDevice {
+    fn root_source(&self) -> &'static [u8] {
+        if self.root_start == 0 {
+            b"/dev/vda"
+        } else {
+            b"/dev/vda1"
+        }
+    }
+
     fn partition_disk(&mut self) -> Option<&mut dyn PartitionDisk> {
         Some(self)
     }
@@ -164,14 +170,9 @@ impl BlockRead for SectorDevice {
             return Err(FsError::OutsideDevice);
         }
         let first = self.root_start + block * SECTORS_PER_BLOCK;
-        for index in 0..SECTORS_PER_BLOCK {
-            let sector = first + index;
-            let start = index as usize * SECTOR_SIZE;
-            self.device
-                .read_sector(sector, &mut out[start..start + SECTOR_SIZE])
-                .map_err(|_| FsError::IoError)?;
-        }
-        Ok(())
+        self.device
+            .read_block(first, out)
+            .map_err(|_| FsError::IoError)
     }
 }
 

@@ -1,5 +1,7 @@
 # wait4 的资源统计回写
 
+2026-11-26，`wait4` 接受 `WUNTRACED`、`WCONTINUED` 与 `WNOHANG` 的组合，双架构共用参数解码。当前进程模型只产生退出事件。该接口保持匹配 PID/进程组、真实终止状态、回收和 rusage 规则。LoongArch 原盘 shell 的反复 EINVAL 由此解除。[原盘阶段](../stages/2026-11-26-busybox-lua.md)
+
 2026-11-26 增量。已接入 `getrusage`。它复用编码，按自身、当前线程和已回收子树选择账本，读取不会消费资源。下文关于 getrusage 未实现的描述属于原阶段。[新增设计与验证](../stages/2026-11-26-getrusage.md)
 
 RV64/LA64 原始 wait4(260) 支持非空 rusage。请求仍由 trap 保存原始用户地址，在父子都已切回内核根后由 Family 处理。匹配 PID/组和已退出子进程的既有规则保持。缺少匹配子进程的 ECHILD、存活子进程的 WNOHANG=0 以及未完成的阻塞等待均不写用户缓冲。

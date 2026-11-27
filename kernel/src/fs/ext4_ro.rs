@@ -191,6 +191,7 @@ const FILE_TYPE_MAX: u8 = 7;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FsError {
     ReadOnly,
+    CrossDevice,
     AlreadyExists,
     DirectoryNotEmpty,
     NoSpace,
@@ -241,6 +242,7 @@ impl core::fmt::Display for FsError {
     fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::ReadOnly => write!(formatter, "the mount is read-only"),
+            Self::CrossDevice => write!(formatter, "the operation crosses a mount boundary"),
             Self::AlreadyExists => write!(formatter, "the entry already exists"),
             Self::DirectoryNotEmpty => write!(formatter, "the directory is not empty"),
             Self::NoSpace => write!(formatter, "the filesystem quota is exhausted"),
@@ -295,6 +297,11 @@ pub trait BlockRead {
     }
 
     /// The number of the blocks of the device.
+    /// Name of the block backend in the root mount table.
+    fn root_source(&self) -> &'static [u8] {
+        b"ext4"
+    }
+
     fn block_count(&self) -> u64;
 
     /// Read one block of the device into the buffer.
@@ -930,6 +937,7 @@ fn inode_metadata(
     Ok(Metadata {
         inode: u64::from(number),
         mode: u32::from(raw.u16(0)?),
+        rdev: 0,
         links: u32::from(raw.u16(0x1a)?),
         uid: u32::from(raw.u16(2)?) | (u32::from(raw.u16(0x78)?) << 16),
         gid: u32::from(raw.u16(0x18)?) | (u32::from(raw.u16(0x7a)?) << 16),

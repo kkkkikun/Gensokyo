@@ -76,13 +76,16 @@ pub const SYS_PSELECT6: usize = 72;
 pub const SYS_PPOLL: usize = 73;
 pub const SYS_FSYNC: usize = 82;
 pub const SYS_FDATASYNC: usize = 83;
+pub const SYS_UTIMENSAT: usize = 88;
 pub const SYS_PREADV2: usize = 286;
 pub const SYS_PWRITEV2: usize = 287;
 pub const SYS_STATX: usize = 291;
+pub const SYS_RENAMEAT2: usize = 276;
 pub const SYS_MSYNC: usize = 227;
 /// `getpid(2)`.
 pub const SYS_GETPID: usize = 172;
 pub const SYS_GETRUSAGE: usize = 165;
+pub const SYS_SYSINFO: usize = 179;
 pub const SYS_GETPPID: usize = 173;
 /// `uname(2)`.
 pub const SYS_UNAME: usize = 160;
@@ -99,6 +102,7 @@ pub const SYS_CLOCK_GETTIME: usize = 113;
 pub const SYS_CLOCK_GETRES: usize = 114;
 /// `clock_nanosleep(2)` on the shared 64-bit asm-generic ABI.
 pub const SYS_CLOCK_NANOSLEEP: usize = 115;
+const SYS_SYSLOG: usize = 116;
 pub const SYS_RT_SIGRETURN: usize = 139;
 /// `exit(2)`; the official basic user library terminates with this number.
 pub const SYS_EXIT: usize = 93;
@@ -331,7 +335,7 @@ pub fn dispatch(request: &SyscallRequest, user: &mut UserAddressSpace<'_, '_>) -
             args: [request.args[0] as u32 as i32, request.args[1] as u32 as i32],
         }),
         96 | SYS_FUTEX | 99 | 100 | SYS_CLOCK_NANOSLEEP | 123 | 153 | 163 | 164 | SYS_GETRUSAGE
-        | 221 | 261 | 278 => SyscallOutcome::Thread(ThreadRequest {
+        | SYS_SYSINFO | 221 | 261 | 278 => SyscallOutcome::Thread(ThreadRequest {
             number: request.number,
             args: request.args,
         }),
@@ -354,14 +358,16 @@ pub fn dispatch(request: &SyscallRequest, user: &mut UserAddressSpace<'_, '_>) -
             number: request.number,
             args: request.args,
         }),
-        17 | 23 | 24 | 25 | 29 | 34 | 35 | 39 | 40 | SYS_STATFS | SYS_FSTATFS | SYS_TRUNCATE
-        | 46 | SYS_FALLOCATE | 48 | 49 | 52 | 53 | 54 | 55 | 56 | 57 | 59 | 61 | 62 | 63 | 67
-        | 68 | SYS_PREADV | SYS_PWRITEV | 79 | 80 | SYS_FSYNC | SYS_FDATASYNC | 166 | SYS_STATX
-        | SYS_WRITE | SYS_READV | SYS_WRITEV | SYS_PSELECT6 | SYS_PPOLL | SYS_PREADV2
-        | SYS_PWRITEV2 => SyscallOutcome::File(FileRequest {
-            number: request.number,
-            args: request.args,
-        }),
+        17 | 23 | 24 | 25 | 29 | 34 | 35 | 38 | 39 | 40 | SYS_STATFS | SYS_FSTATFS
+        | SYS_TRUNCATE | 46 | SYS_FALLOCATE | 48 | 49 | 52 | 53 | 54 | 55 | 56 | 57 | 59 | 61
+        | 62 | 63 | 67 | 68 | SYS_PREADV | SYS_PWRITEV | 79 | 80 | SYS_FSYNC | SYS_FDATASYNC
+        | SYS_UTIMENSAT | 166 | SYS_STATX | SYS_WRITE | SYS_READV | SYS_WRITEV | SYS_PSELECT6
+        | SYS_PPOLL | SYS_PREADV2 | SYS_PWRITEV2 | SYS_RENAMEAT2 => {
+            SyscallOutcome::File(FileRequest {
+                number: request.number,
+                args: request.args,
+            })
+        }
         174 | 175 => SyscallOutcome::Return(
             gensokyo::task::current::identity()
                 .map_or(ERRNO_ESRCH, |_| i64::from(gensokyo::task::ROOT_UID)),
@@ -387,6 +393,15 @@ pub fn dispatch(request: &SyscallRequest, user: &mut UserAddressSpace<'_, '_>) -
         }
         SYS_NANOSLEEP => SyscallOutcome::Return(nanosleep(request, user)),
         SYS_CLOCK_GETTIME | SYS_CLOCK_GETRES => SyscallOutcome::Return(clock_query(request, user)),
+        SYS_SYSLOG => SyscallOutcome::Return(
+            crate::console::syslog(
+                request.args[0] as i32,
+                request.args[1],
+                request.args[2] as i32,
+                user,
+            )
+            .map_or_else(|error| error, |count| count as i64),
+        ),
         SYS_EXIT | SYS_EXIT_GROUP => SyscallOutcome::Exit(request.args[0] as i32),
         SYS_SCHED_YIELD => SyscallOutcome::Yield,
         SYS_CLONE3 => {
@@ -425,15 +440,21 @@ pub fn dispatch(request: &SyscallRequest, user: &mut UserAddressSpace<'_, '_>) -
                 return SyscallOutcome::Return(ERRNO_ESRCH);
             }
             let pid = pid as isize;
+            // Linux wait4 always includes exit events. WUNTRACED and
+            // WCONTINUED also request job-control transitions, which this
+            // process model cannot currently produce.
+            const WNOHANG: u32 = 1;
+            const WUNTRACED: u32 = 2;
+            const WCONTINUED: u32 = 8;
             let options = request.args[2] as u32;
-            if options & !1 != 0 {
+            if options & !(WNOHANG | WUNTRACED | WCONTINUED) != 0 {
                 return SyscallOutcome::Return(ERRNO_EINVAL);
             }
             SyscallOutcome::Wait {
                 pid,
                 status: request.args[1],
                 rusage: request.args[3],
-                nohang: options == 1,
+                nohang: options & WNOHANG != 0,
             }
         }
         _ => {
@@ -847,7 +868,7 @@ fn uname(request: &SyscallRequest, user: &mut UserAddressSpace<'_, '_>) -> i64 {
     0
 }
 
-fn clock_error(error: gensokyo::time::ClockError) -> i64 {
+pub(crate) fn clock_error(error: gensokyo::time::ClockError) -> i64 {
     match error {
         gensokyo::time::ClockError::NoTimebase => ERRNO_ENOSYS,
         gensokyo::time::ClockError::Overflow => ERRNO_EOVERFLOW,

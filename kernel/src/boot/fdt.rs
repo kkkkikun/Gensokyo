@@ -131,6 +131,7 @@ pub fn parse(bytes: &[u8], address: usize) -> Result<BootInfo, BootError> {
         timebase: None,
         virtio_mmio: VirtioMmioSlots::default(),
         pci_host: None,
+        goldfish_rtc: false,
     };
     loop {
         let start = double_word(bytes, reserve_offset)?;
@@ -157,6 +158,7 @@ pub fn parse(bytes: &[u8], address: usize) -> Result<BootInfo, BootError> {
     let mut timebase = None;
     let mut pci_host = None;
     let mut pci_host_count = 0usize;
+    let mut rtc_nodes = 0usize;
     // The boot has no heap yet, so the candidates live in a fixed array.
     let mut candidates = [None; MAX_VIRTIO_MMIO_SLOTS];
     let mut candidate_count = 0usize;
@@ -248,6 +250,28 @@ pub fn parse(bytes: &[u8], address: usize) -> Result<BootInfo, BootError> {
                             // Fail closed if the DTB declares more than one
                             // root-level ECAM PCIe host bridge.
                             pci_host = None;
+                        }
+                    }
+                    if compatible_contains(compatible, b"google,goldfish-rtc") {
+                        rtc_nodes += 1;
+                        // QEMU v10.0.2 hw/riscv/virt.c advertises one page
+                        // at 0x101000 on the untranslated platform bus.
+                        if node.soc_child && !node.ancestor_translated && !node.ambiguous {
+                            if let Some(reg) = node.reg {
+                                let mut entries = 0;
+                                let decoded = for_each_reg(
+                                    reg,
+                                    node.reg_address_cells,
+                                    node.reg_size_cells,
+                                    |region| {
+                                        entries += 1;
+                                        info.goldfish_rtc =
+                                            region.start == 0x101000 && region.end == 0x102000;
+                                        Ok(())
+                                    },
+                                );
+                                info.goldfish_rtc &= decoded.is_ok() && entries == 1;
+                            }
                         }
                     }
                     if compatible_contains(compatible, b"virtio,mmio") {
@@ -493,6 +517,11 @@ pub fn parse(bytes: &[u8], address: usize) -> Result<BootInfo, BootError> {
         slots.push(*candidate)?;
     }
     info.virtio_mmio = slots;
+    info.goldfish_rtc &= rtc_nodes == 1
+        && !info.overlaps_memory_or_reserved(Region {
+            start: 0x101000,
+            end: 0x102000,
+        });
     if pci_host_count == 1 {
         if let Some(host) = pci_host {
             let mut valid = !info.overlaps_memory_or_reserved(host.ecam);

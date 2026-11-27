@@ -22,12 +22,14 @@ static void state(void){struct limit n;require(call(261,0,7,0,(long)&n)==0&&n.so
 #ifdef TARGET
 void start(unsigned long *sp){
  unsigned long argc=sp[0];char**argv=(void*)(sp+1);char**env=argv+argc+1;
- require(((unsigned long)sp&15)==0&&argc==5&&argv[argc]==0,"aligned argc argv terminator");
- require(eq(argv[0],"renamed")&&eq(argv[1],"")&&number(argv[2])==(unsigned long)call(172,0,0,0,0),"argv and same pid");
+ require(((unsigned long)sp&15)==0&&argc==9&&argv[argc]==0,"aligned argc argv terminator");
+ require(eq(argv[0],"/exec_target")&&eq(argv[1],"outer words")&&eq(argv[2],"/exec_middle")&&eq(argv[3],"inner words"),"nested script argv prefix");
+ argv+=4;
+ require(eq(argv[0],"./exec_script")&&eq(argv[1],"")&&number(argv[2])==(unsigned long)call(172,0,0,0,0),"argv and same pid");
  require(number(argv[3])==(unsigned long)call(155,0,0,0,0)&&number(argv[4])==(unsigned long)call(156,0,0,0,0),"group session retained");
  require(eq(env[0],"K=exec")&&env[1][0]==0&&env[2][4999]=='q'&&env[2][5000]==0&&env[3]==0,"env across stack pages");
  unsigned long*aux=(void*)(env+4);int execfn=0,random=0;
- for(;aux[0];aux+=2){if(aux[0]==31)execfn=eq((char*)aux[1],"/exec_target");if(aux[0]==25)random=aux[1]!=0;}
+ for(;aux[0];aux+=2){if(aux[0]==31)execfn=eq((char*)aux[1],"./exec_script");if(aux[0]==25)random=aux[1]!=0;}
  require(execfn&&random,"aux execfn and random");
  unsigned long f;asm volatile("fmv.x.d %0, f31":"=r"(f));require(f==0,"FP reset");state();
  out("EXEC replacement argv/env/aux/identity/FD/signals OK\nEXEC USER PAYLOAD END\n");
@@ -47,6 +49,9 @@ void start(unsigned long *sp){(void)sp;
  require(call(221,(long)"/bad-elf",(long)av,(long)ev,0)==-8,"invalid ELF rollback");
  require(call(221,(long)"/bad-interp",(long)av,(long)ev,0)==-2,"interpreter failure rollback");
  }
+ require(call(221,(long)"/script_missing_interpreter",(long)av,0,0)==-2,"missing script interpreter rollback");
+ require(call(221,(long)"/script_loop",(long)av,0,0)==-40,"script recursion bound rollback");
+ require(call(221,(long)"/script_malformed",(long)av,0,0)==-8,"malformed script rollback");
  require(call(221,(long)"/sample.bin",(long)av,0,0)==-13,"non-executable permission");
  require(call(221,1,(long)av,0,0)==-14&&call(221,(long)"/exec_target",1,0,0)==-14,"path/vector EFAULT");
  for(int i=0;i<16385;i++)over[i]='x';char*longav[]={over,0};require(call(221,(long)"/exec_target",(long)longav,0,0)==-7,"byte budget E2BIG");
@@ -62,10 +67,10 @@ void start(unsigned long *sp){(void)sp;
  for(int i=0;i<5000;i++)big[i]='q';big[5000]=0;char*args[]={"renamed","",ids[0],ids[1],ids[2],0};char*env[]={"K=exec","",big,0};
  out("EXEC USER PAYLOAD BEGIN\n");
  asm volatile("li t0, 123; fmv.d.x f31,t0":::"t0","f31");
- call(221,(long)"/exec_target",(long)args,(long)env,0);require(0,"exec returned after success");}
+ call(221,(long)"./exec_script",(long)args,(long)env,0);require(0,"exec returned after success");}
  require(call(63,3,(long)&b,1,0)==1,"wait child after exec");require(call(154,child,0,0,0)==-13,"parent setpgid after child exec");
  require(call(25,101,1,0,0)==1,"parent descriptor unchanged");require(call(64,6,(long)"y",1,0)==1,"release child");int status;
- require(call(260,child,(long)&status,0,0)==child&&status==(23<<8),"same child PID status");
+ require(call(260,child,(long)&status,2|8,0)==child&&status==(23<<8),"same child PID status with WUNTRACED and WCONTINUED");
  out("EXEC fork/exec parent isolation/setpgid/reap OK\nEXEC PROBE COMPLETE\n");end(0);
 }
 #endif

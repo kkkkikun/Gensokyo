@@ -1,3 +1,34 @@
+# 接续开发换手（2026-11-26，默认 BusyBox/Lua 入口）
+
+工作树仍为 `w:/home/kikun/Competition/core/Gensokyo` / WSL `/home/kikun/Competition/core/Gensokyo`，基线 HEAD `67a6aff41c8e77cb961b40c731bbc1d44df5802f`。开始本轮时已核对上一轮交接 JSON 中的工作树状态和文件 SHA-256。暂存区为空，预存 `72`、`73`、`vendor/` 和只读原盘保持。未经用户逐范围授权，不执行暂存、提交、推送或官网操作。
+
+- 已验收的 RAMFS 帧后端在 `run.XP1lsSe3`，官方原盘专用计划的最终矩阵在 `run.wdQm3pvG`，四组各 BusyBox 53/53 和 Lua 9/9。证据索引在 `logs/handoff-2026-11-26-ramfs-busybox.json`。开始本轮时无在途任务。[RAMFS 阶段](stages/2026-11-26-ramfs-frames.md) [原盘阶段](stages/2026-11-26-busybox-compat.md)
+- 先核对 `free` 数值来源与 glibc BusyBox 的原始 179 号调用，做可对账的内存修复。再在 `config/boot-plan*.conf` 加入真实 BusyBox/Lua 入口，保留 Basic/LTP 次序和原路径，避免 glibc/musl 的 applet/解释器绑定跨组串用。
+- 最终用默认内核和现有只读发布盘做 RV64、LA64 两次串行引导，分别核对两套 libc 的组标记、退出状态、`free` 数值和文件系统实际帧/堆回收。压缩原盘复用 `run.OUXVQt2c` 的服务器硬链接，按架构一次解压，退出清理。不要用脚本退出码替代具体输出检查。
+
+---
+
+# 最新检查点（2026-11-26，RAMFS 帧后端与 BusyBox 原盘兼容）
+
+相同工作树，HEAD `67a6aff41c8e77cb961b40c731bbc1d44df5802f`，空暂存区。此轮代码和文档继续作为未提交增量，`72`、`73` 与原盘资产保留。远端任务已经结束。
+
+- `run.XP1lsSe3` 同快照验证双架构物理帧 RAMFS 的 3 MiB 分配、配额、共享 mmap/msync、跨进程族持久性及回收。源码归档 `451a28202ee98a266a89a2be1b0db1b7f62ec35c31cbbc2eea068f6f5c97a858`。[RAMFS 阶段](stages/2026-11-26-ramfs-frames.md)
+- `run.bPsYMURf` 初轮原脚本报 `df` 成功，实际只有表头。修正动态挂载表长度后，`run.wdQm3pvG`（归档 `1e56cf49eb15cf291b6366c0816dbf8ba4c51b82f94f73995b6fecdcf823f563`）四组各 BusyBox 53/53 和 Lua 9/9。分别核对 `df` 根卷容量、内核日志、`/bin/ls` 绑定和两架构 RTC 输出。默认启动、嵌套 exec 和 VFAT 同快照通过。[BusyBox 阶段](stages/2026-11-26-busybox-compat.md)
+
+交接 JSON 为 `logs/handoff-2026-11-26-ramfs-busybox.json`。原盘使用验证计划，交付入口沿用既有 Basic/LTP。此轮没有暂存、提交或发布。
+
+---
+
+# 最新检查点（2026-11-26，Phase 1b BusyBox/Lua 原盘矩阵）
+
+HEAD 为 `67a6aff41c8e77cb961b40c731bbc1d44df5802f`，即用户授权的 Phase 1a 本地提交。Phase 1b 增量仍在同一工作树，暂存区为空，`72`、`73` 保留。两轮服务器任务均已结束。`logs/handoff-2026-11-26-phase1b.json` 记录快照与逐组串口入口。
+
+`run.bC4M9HGO` 首轮四组 BusyBox 超时，LoongArch shell 等待出错。`run.Io3yz2tC` 使用未提交快照 `04bb80650b54578c650ec6b33eb30451583e406c32630a64328dfc7e2dd9b622`，固定镜像下四组 BusyBox 各 49/53、Lua 各 9/9。合并 VirtIO 4 KiB 读取，接入 shebang、`wait4` 选项、`utimensat` 和 RAMFS 改名。双架构默认启动与嵌套 exec 探针同快照通过。[阶段说明](stages/2026-11-26-busybox-lua.md)
+
+后续按四项真实失败推进，RAMFS 载荷的 FramePool 迁移保留独立验证。继续复用原始资产和逐范围 Git 授权。
+
+---
+
 # 最新检查点（2026-11-26，Phase 1a：流式主 ELF 加载器与 `2048` 启动页预算）
 
 本工作区基线 `HEAD = 4711bb3ad955d564aefa0e2b1e7e58f7d46a2898`（包含已授权本地提交的 Phase 0 三笔 commit：`90e034e`、`6d1f80a`、`4711bb3`，未 `git push`），暂存区为空，无在途后台任务。当前改动为 Phase 1a 未提交增量，详情见 [2026-11-26 流式主 ELF 阶段记录](stages/2026-11-26-streaming-elf.md)，最新交接锚点 `logs/handoff-2026-11-26-phase1a.json`。

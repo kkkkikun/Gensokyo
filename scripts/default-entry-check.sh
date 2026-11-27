@@ -1,0 +1,76 @@
+#!/usr/bin/env bash
+# Verify the unmodified default build and default boot-plan*.conf on both
+# official pre-20250615 disks (Basic, LTP, BusyBox and Lua in one boot per arch).
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+make all
+
+mkdir -p logs
+evidence=$(mktemp -d logs/default-entry.XXXXXXXX)
+chmod 755 "$evidence"
+runtime=$(mktemp -d)
+cleanup() {
+    rm -f -- "$runtime/disk.img"
+    rmdir -- "$runtime" 2>/dev/null || true
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+sha256sum kernel-rv kernel-la >"$evidence/kernels.sha256"
+{
+    qemu-system-riscv64 --version
+    qemu-system-loongarch64 --version
+    rustc +nightly-2025-05-20 --version
+    xz --version
+} >"$evidence/versions.log"
+
+checkers=tests-artifacts/official-basic/basic/user/src/oscomp
+status=0
+for arch in riscv64 loongarch64; do
+    case "$arch" in
+        riscv64)
+            asset=official-rv.img.xz
+            digest=2b59aee4d26681b2d78a8faa615ac216f723a8ea157544e7867bbc8c77aac087
+            ;;
+        loongarch64)
+            asset=official-la.img.xz
+            digest=3cbeae1095d788cd8255e4929bcc6dace96dbe4999b6eaec003ae6fe2cdba42b
+            ;;
+    esac
+    printf '%s  %s\n' "$digest" "$asset" | sha256sum -c - >"$evidence/$arch-asset.sha256"
+    image="$runtime/disk.img"
+    xz -dc -- "$asset" >"$image"
+    chmod 444 "$image"
+    [[ $(stat -c %s "$image") == 4294967296 ]]
+    before=$(sha256sum "$image" | cut -d ' ' -f 1)
+    printf '%s\n' "$before" >"$evidence/$arch-disk-before.sha256"
+
+    boot=0
+    env DISK="$image" INITRD= QEMU_CONTEST_DEVICES=1 QEMU_DISK_READONLY=1 MEMORY=1G QEMU_SMP=1 \
+        timeout --foreground --kill-after=2s 450s bash scripts/run.sh "$arch" \
+        >"$evidence/$arch.serial.log" 2>&1 || boot=$?
+    printf '%s\n' "$boot" >"$evidence/$arch.status"
+
+    after=$(sha256sum "$image" | cut -d ' ' -f 1)
+    printf '%s\n' "$after" >"$evidence/$arch-disk-after.sha256"
+    rm -f -- "$image"
+
+    echo "Default entry observation: $arch QEMU=$boot ($evidence)"
+    grep -E 'Gensokyo: (boot ok|boot plan finished|root namespace (active|released|frames released)|PANIC:|shutdown)|^#### OS COMP TEST GROUP |^testcase (busybox|lua) |^(Mem|Swap):|^/dev/vda ' \
+        "$evidence/$arch.serial.log" || true
+
+    python3 -B scripts/check-default-entry.py \
+        --arch "$arch" \
+        --log "$evidence/$arch.serial.log" \
+        --qemu-status "$boot" \
+        --disk-before "$before" \
+        --disk-after "$after" \
+        --asset-sha256 "$digest" \
+        --basic-checkers "$checkers" \
+        --out "$evidence/$arch.summary.json" || status=1
+done
+
+echo "DEFAULT ENTRY CHECK COMPLETE ($evidence, status=$status)"
+exit "$status"

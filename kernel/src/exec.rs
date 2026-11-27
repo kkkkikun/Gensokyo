@@ -1,10 +1,52 @@
-//! Owned, bounded RV64 exec input. No user pointer survives capture.
+//! Owned, bounded exec input. No user pointer survives capture.
 //! Strings and vectors are copied while the old private mm is frozen on the
 //! kernel root. Bounds are project policy: 4096-byte path, 128 total entries,
 //! 16KiB total argument/environment bytes including NULs. No shared-mm exec.
 use alloc::vec::Vec;
 pub const MAX_BYTES: usize = 16384;
 pub const MAX_ENTRIES: usize = 128;
+pub const SCRIPT_HEADER_BYTES: usize = 256;
+pub const MAX_SCRIPT_DEPTH: usize = 4;
+
+pub struct Script<'a> {
+    pub interpreter: &'a [u8],
+    pub argument: Option<&'a [u8]>,
+}
+
+/// A full header without a newline may truncate a path or an argument.
+/// The optional argument is one byte string, including internal whitespace.
+pub fn script_header(header: &[u8], complete: bool) -> Result<Option<Script<'_>>, i64> {
+    let Some(body) = header.strip_prefix(b"#!") else {
+        return Ok(None);
+    };
+    let mut line = match body.iter().position(|&b| b == b'\n') {
+        Some(end) => &body[..end],
+        None if complete => body,
+        None => return Err(-8),
+    };
+    if line.contains(&0) {
+        return Err(-8);
+    }
+    let blank = |b| matches!(b, b' ' | b'\t');
+    fn trim_blanks(bytes: &[u8]) -> &[u8] {
+        let is_text = |b| !matches!(b, b' ' | b'\t');
+        let Some(start) = bytes.iter().position(|&b| is_text(b)) else {
+            return &[];
+        };
+        let end = bytes.iter().rposition(|&b| is_text(b)).expect("has text");
+        &bytes[start..=end]
+    }
+    line = trim_blanks(line);
+    if line.is_empty() {
+        return Err(-8);
+    }
+    let split = line.iter().position(|&b| blank(b)).unwrap_or(line.len());
+    let argument = trim_blanks(&line[split..]);
+    Ok(Some(Script {
+        interpreter: &line[..split],
+        argument: (!argument.is_empty()).then_some(argument),
+    }))
+}
 pub trait Memory {
     fn read(&self, address: usize, bytes: &mut [u8]) -> bool;
 }
@@ -18,6 +60,13 @@ pub struct Input {
     pub argv: Vec<Vec<u8>>,
     pub env: Vec<Vec<u8>>,
 }
+pub fn copy_bytes(bytes: &[u8]) -> Result<Vec<u8>, i64> {
+    let mut out = Vec::new();
+    out.try_reserve_exact(bytes.len()).map_err(|_| -12)?;
+    out.extend_from_slice(bytes);
+    Ok(out)
+}
+
 fn string(m: &impl Memory, a: usize, cap: usize, full: i64) -> Result<Vec<u8>, i64> {
     let mut s = Vec::new();
     for i in 0..cap {
@@ -64,6 +113,37 @@ fn vector(
     Err(-7)
 }
 impl Input {
+    /// Replace argv[0] and prepend the interpreter, its optional argument and
+    /// the current script spelling. Preserve the original path for AT_EXECFN.
+    pub fn redirect_script(&mut self, script: &Script<'_>, nested: bool) -> Result<(), i64> {
+        let spelling = if nested { &self.argv[0] } else { &self.path };
+        let tail = self.argv.iter().skip(1).chain(&self.env);
+        let added = [Some(script.interpreter), script.argument, Some(spelling)]
+            .into_iter()
+            .flatten();
+        if added.clone().count() + tail.clone().count() > MAX_ENTRIES
+            || added
+                .map(|s| s.len() + 1)
+                .chain(tail.map(|s| s.len() + 1))
+                .sum::<usize>()
+                > MAX_BYTES
+        {
+            return Err(-7);
+        }
+        let interpreter = copy_bytes(script.interpreter)?;
+        let argument = script.argument.map(copy_bytes).transpose()?;
+        let filename = copy_bytes(spelling)?;
+        self.argv
+            .try_reserve(1 + usize::from(argument.is_some()))
+            .map_err(|_| -12)?;
+        self.argv[0] = filename;
+        if let Some(argument) = argument {
+            self.argv.insert(0, argument);
+        }
+        self.argv.insert(0, interpreter);
+        Ok(())
+    }
+
     pub fn capture(m: &impl Memory, path: usize, argv: usize, env: usize) -> Result<Self, i64> {
         let path = string(m, path, 4096, -36)?;
         if path.is_empty() {
@@ -112,6 +192,38 @@ mod tests {
         assert_eq!(empty.argv.len(), 1);
         assert!(empty.argv[0].is_empty());
     }
+    #[test]
+    fn script_rewrites_argv_and_preserves_execfn_and_environment() {
+        let mut input = Input {
+            path: b"./script".to_vec(),
+            argv: alloc::vec![b"ignored".to_vec(), b"argument".to_vec()],
+            env: alloc::vec![b"A=B".to_vec()],
+        };
+        let sh = script_header(b"#! \t/bin/busybox sh  -e \t\nbody", false)
+            .unwrap()
+            .unwrap();
+        input.redirect_script(&sh, false).unwrap();
+        assert!(input.argv.iter().map(Vec::as_slice).eq([
+            b"/bin/busybox".as_slice(),
+            b"sh  -e",
+            b"./script",
+            b"argument"
+        ]));
+        let next = script_header(b"#!/second", true).unwrap().unwrap();
+        input.redirect_script(&next, true).unwrap();
+        assert_eq!(input.argv[0], b"/second");
+        assert_eq!(input.argv[1], b"/bin/busybox");
+        assert_eq!(input.path, b"./script");
+        assert_eq!(input.env[0], b"A=B");
+        assert!(matches!(script_header(b"#! /no-newline", false), Err(-8)));
+        assert!(matches!(script_header(b"#! \t\n", true), Err(-8)));
+        assert!(matches!(script_header(b"#!/a\0b\n", true), Err(-8)));
+        assert!(script_header(b"\x7fELF", false).unwrap().is_none());
+        input.argv.resize(MAX_ENTRIES - 1, Vec::new());
+        assert_eq!(input.redirect_script(&sh, false), Err(-7));
+        assert_eq!(input.argv[0], b"/second");
+    }
+
     #[test]
     fn byte_and_entry_bounds_are_shared_across_vectors() {
         let mut m = Mem(alloc::vec![b'a';MAX_BYTES+8192]);

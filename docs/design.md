@@ -1,5 +1,9 @@
 # 内核分阶段设计
 
+2026-11-26，RAMFS 将文件页交给帧池，FD I/O 与共享映射使用同一份分页载荷。原盘兼容链增加挂载表、内核日志与 QEMU virt RTC，原盘计划用只读文件绑定提供 BusyBox applet 路径。[RAMFS 帧后端](stages/2026-11-26-ramfs-frames.md) [BusyBox 兼容阶段](stages/2026-11-26-busybox-compat.md)
+
+2026-11-26（Phase 1b，未提交），复用流式 ELF 装载器执行带参数的 boot-plan 命令，并为 `execve` 增加有界 shebang。原盘定位后合并 ext4 的 4 KiB VirtIO 读，接入 shell 需要的 `wait4` 选项和 RAMFS 时间戳、目录项改名语义。设计和实际观测见[BusyBox/Lua 原盘记录](stages/2026-11-26-busybox-lua.md)。
+
 2026-11-26（Phase 1a，未提交增量）：打通[流式主 ELF 加载器](stages/2026-11-26-streaming-elf.md)并放宽启动页上限：在 [user_elf.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/user_elf.rs) 新增 `ImageSource::{Memory, File}` 与 `run_file()`，将 [disk_elf.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/disk_elf.rs) 与 [process.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/process.rs)（`execve`）统一迁至 `parse_image_from` + 可复用 `4 KiB` 暂存页流式映射物理帧，彻底移除主 ELF 的整文件 `Vec<u8>` 堆占用；流式文件上限提升至 `16 MiB`（`initrd` 保持 `1 MiB`），双架构 `MAX_STARTUP_PAGES` 提升至 `2048`（`8 MiB`），覆盖官方盘 `1.39–5.89 MiB` / 最多 `814` 页的静态 `busybox`/`lua` 二进制。已更新 [elf-runtime.md](design/elf-runtime.md)。
 
 2026-11-26（Phase 0，`c7b28fc` 官网基线后未提交增量）：将 [单次 ITIMER_REAL](design/la64-itimer.md) 从 LoongArch64 独占扩展到 RV64/LA64 双架构统一支持（`#[cfg(feature = "disk-suite")]`），在 [arch/riscv64/watchdog.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/arch/riscv64/watchdog.rs) 通过 SBI `TIME` 复用意图相同的 `ALARM_DEADLINE`/`CURRENT_FATAL_ALARM` 与 `TimerInterrupt` 三态分流，更新 [arch/riscv64/trap.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/arch/riscv64/trap.rs)（仅预算超时打印 `watchdog trap stack:`、`PollAlarms` 原样让出上下文、系统调用返回前核对致命闹钟）与 [arch/riscv64/time.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/arch/riscv64/time.rs)（`wait_until()` 响应闹钟）。双架构共享 `kernel/src/itimer.rs` 与 `Process` `real_timer` 生命周期；`c7b28fc` 官网基线已确认总分 `448.410007155637`（四组 `basic 92`、`ltp 113`）。证据见 [官网评测与 Phase 0 阶段记录](stages/2026-11-26-official-eval.md)。

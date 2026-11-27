@@ -1,8 +1,8 @@
-//! Read-only `/proc` overlay exposing CPU, memory and process snapshots.
+//! Read-only kernel namespace for `/proc` snapshots and available device nodes.
 //!
 //! `/proc/meminfo` and `/proc/sys/kernel/pid_max` use bounded inline text.
-//! Meminfo is fixed inline formatting
-//! from a program family's physical frame-pool snapshot. Text/node storage is
+//! Meminfo is formatted inline from the physical frame pool at the inactive
+//! root boundary. Text/node storage is
 //! inline; path resolution still uses fallible temporary Vec allocations.
 //! No lower ext4 or RAMFS nodes are modified, and mutations inside
 //! `/proc` return `ReadOnly` (`-EROFS`).
@@ -13,9 +13,9 @@ use core::fmt::{self, Write};
 
 use super::{
     ext4_ro::FsError,
-    metadata::{anonymous_device, Metadata},
+    metadata::{anonymous_device, Metadata, Timestamp},
     ramfs::Kind,
-    vfs::{Entry, FileSystem, Node, PROC_DEVICE_MINOR},
+    vfs::{DeviceKind, Entry, FileSystem, Mount, Node, DEVICE_FS_MINOR, PROC_DEVICE_MINOR},
 };
 
 const PROC_ROOT_INODE: u64 = 1;
@@ -84,6 +84,7 @@ pub enum ProcKind {
     Kernel,
     PidMax,
     Cpuinfo,
+    Mounts,
     Pid(ProcKey),
     Stat(ProcKey),
 }
@@ -100,6 +101,7 @@ impl ProcKind {
             Self::Kernel => 4,
             Self::PidMax => 5,
             Self::Cpuinfo => 6,
+            Self::Mounts => 7,
             Self::Pid(key) => 16 + key.incarnation as u64 * 2,
             Self::Stat(key) => 17 + key.incarnation as u64 * 2,
         }
@@ -107,7 +109,9 @@ impl ProcKind {
     fn parent(self) -> Option<Self> {
         match self {
             Self::Root => None,
-            Self::Meminfo | Self::Cpuinfo | Self::Sys | Self::Pid(_) => Some(Self::Root),
+            Self::Meminfo | Self::Cpuinfo | Self::Mounts | Self::Sys | Self::Pid(_) => {
+                Some(Self::Root)
+            }
             Self::Kernel => Some(Self::Sys),
             Self::PidMax => Some(Self::Kernel),
             Self::Stat(key) => Some(Self::Pid(key)),
@@ -118,6 +122,7 @@ impl ProcKind {
             Self::Root => &[
                 (b"cpuinfo", Self::Cpuinfo),
                 (b"meminfo", Self::Meminfo),
+                (b"mounts", Self::Mounts),
                 (b"sys", Self::Sys),
             ],
             Self::Sys => &[(b"kernel", Self::Kernel)],
@@ -131,6 +136,15 @@ impl ProcKind {
 pub struct MemInfo {
     pub total_kib: u64,
     pub available_kib: u64,
+}
+impl MemInfo {
+    pub fn from_pool(pool: &crate::mm::owned::FramePool<'_>) -> Self {
+        const KIB_PER_FRAME: u64 = (crate::mm::FRAME_SIZE / 1024) as u64;
+        Self {
+            total_kib: pool.total_frames() as u64 * KIB_PER_FRAME,
+            available_kib: pool.free_frames() as u64 * KIB_PER_FRAME,
+        }
+    }
 }
 
 /// Identity of the single logical CPU the kernel actually runs, with the
@@ -224,6 +238,9 @@ pub struct ReadOnlyProc<'a> {
     device: u64,
     lower_root_dev: u64,
     lower_root_inode: u64,
+    rtc: bool,
+    lower_dev: Option<(u64, u64)>,
+    memory: MemInfo,
     meminfo: [u8; MEMINFO_BUF_LEN],
     meminfo_len: usize,
     cpuinfo: [u8; CPUINFO_BUF_LEN],
@@ -276,6 +293,9 @@ impl<'a> ReadOnlyProc<'a> {
             device,
             lower_root_dev,
             lower_root_inode: root_meta.inode,
+            rtc: false,
+            lower_dev: None,
+            memory: info,
             meminfo,
             meminfo_len,
             cpuinfo,
@@ -284,6 +304,13 @@ impl<'a> ReadOnlyProc<'a> {
             pid_max_len,
             tasks,
         })
+    }
+
+    pub fn refresh_memory(&mut self, info: MemInfo) {
+        if self.memory != info {
+            self.memory = info;
+            (self.meminfo, self.meminfo_len) = format_meminfo(info);
+        }
     }
 
     /// Replace the value snapshot while no filesystem operation is active.
@@ -353,6 +380,33 @@ impl<'a> ReadOnlyProc<'a> {
         Ok(writer.len)
     }
 
+    /// Publish rtc0 only when the hardware service initialized. A real
+    /// lower /dev directory retains its identity and all other entries.
+    pub fn with_rtc(mut self, available: bool) -> Self {
+        if available {
+            match self.lower.lookup(b"/dev") {
+                Ok(node) if node.is_directory() => {
+                    if let Ok((device, meta)) = self.lower.metadata(&node) {
+                        self.lower_dev = Some((device, meta.inode));
+                        self.rtc = true;
+                    }
+                }
+                Err(FsError::NotFound) => self.rtc = true,
+                _ => {}
+            }
+        }
+        self
+    }
+
+    fn physical(&mut self, path: &[u8]) -> Result<Node, FsError> {
+        match path {
+            b"/proc" => Ok(Node::Proc(ProcKind::Root)),
+            b"/dev" if self.rtc && self.lower_dev.is_none() => Ok(Node::Device(DeviceKind::Root)),
+            b"/dev/rtc0" if self.rtc => Ok(Node::Device(DeviceKind::Rtc)),
+            _ => self.lower.lookup(path),
+        }
+    }
+
     fn resolve_target(&mut self, path: &[u8]) -> Result<(Node, Vec<u8>), FsError> {
         valid_path(path)?;
         let mut logical = Vec::new();
@@ -361,8 +415,7 @@ impl<'a> ReadOnlyProc<'a> {
             .map_err(|_| FsError::NoMemory)?;
         logical.push(b'/');
         let mut current = self.lower.lookup(b"/")?;
-        let mut proc_kind: Option<ProcKind> = None;
-        let mut count = 0usize;
+        let mut count = 0;
         for part in path.split(|&b| b == b'/').skip(1) {
             if !current.is_directory() {
                 return Err(FsError::NotDirectory);
@@ -375,60 +428,43 @@ impl<'a> ReadOnlyProc<'a> {
                 return Err(FsError::InvalidPath("component count"));
             }
             if part == b".." {
-                match proc_kind {
-                    Some(ProcKind::Root) => {
-                        proc_kind = None;
-                        logical.truncate(1);
-                        current = self.lower.lookup(b"/")?;
+                let cut = logical.iter().rposition(|&b| b == b'/').unwrap_or(0).max(1);
+                logical.truncate(cut);
+                current = match current {
+                    Node::Proc(kind) if kind != ProcKind::Root => {
+                        Node::Proc(kind.parent().ok_or(FsError::NotDirectory)?)
                     }
-                    Some(kind) => {
-                        let parent = kind.parent().ok_or(FsError::NotDirectory)?;
-                        let cut = logical
-                            .iter()
-                            .rposition(|&b| b == b'/')
-                            .expect("proc parent");
-                        logical.truncate(cut);
-                        proc_kind = Some(parent);
-                        current = Node::Proc(parent);
-                    }
-                    None => {
-                        let cut = logical.iter().rposition(|&b| b == b'/').unwrap_or(0).max(1);
-                        logical.truncate(cut);
-                        current = self.lower.lookup(&logical)?;
-                    }
-                }
+                    _ => self.physical(&logical)?,
+                };
                 continue;
             }
             if part.len() > 255 {
                 return Err(FsError::InvalidPath("component length"));
             }
-            match proc_kind {
-                Some(kind) => {
-                    let child = self.child(kind, part)?;
-                    proc_kind = Some(child);
-                    current = Node::Proc(child);
-                    logical.push(b'/');
-                    logical.extend_from_slice(part);
-                }
-                None => {
-                    if logical == b"/" && part == b"proc" {
-                        proc_kind = Some(ProcKind::Root);
-                        current = Node::Proc(ProcKind::Root);
-                        logical.extend_from_slice(b"proc");
-                    } else {
-                        if logical.len() > 1 {
-                            logical.push(b'/');
-                        }
-                        logical.extend_from_slice(part);
-                        current = self.lower.lookup(&logical)?;
-                    }
-                }
+            if logical.len() > 1 {
+                logical.push(b'/');
             }
+            logical.extend_from_slice(part);
+            current = match current {
+                Node::Proc(kind) => Node::Proc(self.child(kind, part)?),
+                _ => self.physical(&logical)?,
+            };
         }
         if path.ends_with(b"/") && !current.is_directory() {
             return Err(FsError::NotDirectory);
         }
         Ok((current, logical))
+    }
+
+    fn mount_table(&self, offset: u64, out: &mut [u8]) -> (u64, usize) {
+        let mut writer = MountWriter {
+            offset,
+            position: 0,
+            written: 0,
+            out,
+        };
+        self.visit_mounts(&mut |mount| writer.mount(mount));
+        (writer.position, writer.written)
     }
 
     fn content(&self, kind: ProcKind) -> Option<&[u8]> {
@@ -446,7 +482,10 @@ impl<'a> ReadOnlyProc<'a> {
         if !parent.is_directory() {
             return Err(FsError::NotDirectory);
         }
-        if matches!(parent, Node::Proc(_)) || (canonical_parent == b"/" && name == b"proc") {
+        if matches!(parent, Node::Proc(_) | Node::Device(_))
+            || (canonical_parent == b"/" && (name == b"proc" || self.rtc && name == b"dev"))
+            || (self.rtc && canonical_parent == b"/dev" && name == b"rtc0")
+        {
             return Ok(None);
         }
         let needed = canonical_parent.len() + usize::from(canonical_parent != b"/") + name.len();
@@ -465,18 +504,126 @@ impl<'a> ReadOnlyProc<'a> {
     }
 }
 
-impl FileSystem for ReadOnlyProc<'_> {
-    fn statfs(&self, node: &Node) -> Result<super::metadata::StatFs, FsError> {
-        if matches!(node, Node::Proc(_)) {
-            Err(FsError::Unsupported("proc filesystem statistics"))
-        } else {
-            self.lower.statfs(node)
+fn device_fs_id() -> u64 {
+    anonymous_device(DEVICE_FS_MINOR).expect("device fs minor in range")
+}
+
+fn add_entry(
+    entries: &mut Vec<Entry>,
+    inode: u64,
+    file_type: u8,
+    name: &[u8],
+) -> Result<(), FsError> {
+    let mut owned = Vec::new();
+    owned
+        .try_reserve_exact(name.len())
+        .map_err(|_| FsError::NoMemory)?;
+    owned.extend_from_slice(name);
+    let entry = Entry {
+        inode,
+        file_type,
+        name: owned,
+    };
+    if let Some(old) = entries.iter_mut().find(|e| e.name() == name) {
+        *old = entry;
+    } else {
+        entries.try_reserve(1).map_err(|_| FsError::NoMemory)?;
+        entries.push(entry);
+    }
+    Ok(())
+}
+
+/// Write the requested slice of the live mount table without allocating a
+/// second buffer. Mount paths may contain whitespace or non-UTF-8 bytes.
+struct MountWriter<'a> {
+    offset: u64,
+    position: u64,
+    written: usize,
+    out: &'a mut [u8],
+}
+impl MountWriter<'_> {
+    fn append(&mut self, data: &[u8]) {
+        let start = self
+            .offset
+            .saturating_sub(self.position)
+            .min(data.len() as u64) as usize;
+        let count = (data.len() - start).min(self.out.len() - self.written);
+        self.out[self.written..self.written + count].copy_from_slice(&data[start..start + count]);
+        self.written += count;
+        self.position += data.len() as u64;
+    }
+
+    fn field(&mut self, data: &[u8]) {
+        for &byte in data {
+            if matches!(byte, b' ' | b'\t' | b'\n' | b'\\') {
+                self.append(&[
+                    b'\\',
+                    b'0' + (byte >> 6),
+                    b'0' + ((byte >> 3) & 7),
+                    b'0' + (byte & 7),
+                ]);
+            } else {
+                self.append(&[byte]);
+            }
         }
+    }
+    fn mount(&mut self, mount: Mount<'_>) {
+        self.field(mount.source);
+        self.append(b" ");
+        self.field(mount.at);
+        self.append(b" ");
+        self.append(mount.kind);
+        self.append(if mount.read_only {
+            b" ro 0 0\n"
+        } else {
+            b" rw 0 0\n"
+        });
+    }
+}
+
+impl FileSystem for ReadOnlyProc<'_> {
+    fn visit_mounts(&self, visit: &mut dyn FnMut(Mount<'_>)) {
+        self.lower.visit_mounts(visit);
+        visit(Mount {
+            source: b"proc",
+            at: b"/proc",
+            kind: b"proc",
+            read_only: true,
+        });
+        if self.rtc && self.lower_dev.is_none() {
+            visit(Mount {
+                source: b"devtmpfs",
+                at: b"/dev",
+                kind: b"devtmpfs",
+                read_only: true,
+            });
+        }
+    }
+
+    fn statfs(&self, node: &Node) -> Result<super::metadata::StatFs, FsError> {
+        // Linux magic values for procfs and its synthetic device view.
+        let (magic, id) = match node {
+            Node::Proc(_) => (0x9fa0, self.device),
+            Node::Device(_) => (0x01021994, device_fs_id()),
+            _ => return self.lower.statfs(node),
+        };
+        Ok(super::metadata::StatFs {
+            magic,
+            id,
+            block_size: 4096,
+            blocks: 0,
+            free_blocks: 0,
+            available_blocks: 0,
+            inodes: 0,
+            free_inodes: 0,
+            name_max: 255,
+            read_only: true,
+        })
     }
 
     fn mount_vfat(&mut self, source: &[u8], target: &[u8]) -> Result<(), FsError> {
         let (node, target) = self.resolve_target(target)?;
-        if matches!(node, Node::Proc(_)) {
+        if matches!(node, Node::Proc(_) | Node::Device(_)) {
             return Err(FsError::Busy);
         }
         drop(node);
@@ -485,7 +632,7 @@ impl FileSystem for ReadOnlyProc<'_> {
 
     fn umount(&mut self, target: &[u8]) -> Result<(), FsError> {
         let (node, target) = self.resolve_target(target)?;
-        if matches!(node, Node::Proc(_)) {
+        if matches!(node, Node::Proc(_) | Node::Device(_)) {
             return Err(FsError::Busy);
         }
         // The resolution itself must not hold a FAT lease during unmount.
@@ -494,14 +641,26 @@ impl FileSystem for ReadOnlyProc<'_> {
     }
 
     fn chmod(&mut self, node: &Node, mode: u32) -> Result<(), FsError> {
-        if matches!(node, Node::Proc(_)) {
+        if matches!(node, Node::Proc(_) | Node::Device(_)) {
             Err(FsError::ReadOnly)
         } else {
             self.lower.chmod(node, mode)
         }
     }
+    fn set_times(
+        &mut self,
+        node: &Node,
+        times: [Option<Timestamp>; 2],
+        now: Timestamp,
+    ) -> Result<(), FsError> {
+        if matches!(node, Node::Proc(_) | Node::Device(_)) {
+            Err(FsError::ReadOnly)
+        } else {
+            self.lower.set_times(node, times, now)
+        }
+    }
     fn chown(&mut self, node: &Node, uid: u32, gid: u32) -> Result<(), FsError> {
-        if matches!(node, Node::Proc(_)) {
+        if matches!(node, Node::Proc(_) | Node::Device(_)) {
             Err(FsError::ReadOnly)
         } else {
             self.lower.chown(node, uid, gid)
@@ -513,6 +672,7 @@ impl FileSystem for ReadOnlyProc<'_> {
 
     fn read_at(&mut self, node: &Node, offset: u64, out: &mut [u8]) -> Result<usize, FsError> {
         match node {
+            Node::Proc(ProcKind::Mounts) => Ok(self.mount_table(offset, out).1),
             Node::Proc(kind) => {
                 let mut snapshot = [0; PROC_STAT_BUF_LEN];
                 let content = match *kind {
@@ -534,6 +694,8 @@ impl FileSystem for ReadOnlyProc<'_> {
                 out[..count].copy_from_slice(&content[start..start + count]);
                 Ok(count)
             }
+            Node::Device(DeviceKind::Root) => Err(FsError::IsDirectory),
+            Node::Device(DeviceKind::Rtc) => Err(FsError::Unsupported("RTC read without ioctl")),
             _ => self.lower.read_at(node, offset, out),
         }
     }
@@ -542,6 +704,9 @@ impl FileSystem for ReadOnlyProc<'_> {
         match node {
             Node::Proc(kind) => {
                 let size = match *kind {
+                    // The common descriptor read limits by st_size before
+                    // asking the backend. Use the live rendering length.
+                    ProcKind::Mounts => self.mount_table(0, &mut []).0 as usize,
                     ProcKind::Stat(key) => self.stat_content(key, &mut [0; PROC_STAT_BUF_LEN])?,
                     ProcKind::Pid(key) => {
                         self.task(key)?;
@@ -570,6 +735,22 @@ impl FileSystem for ReadOnlyProc<'_> {
                     },
                 ))
             }
+            Node::Device(kind) => Ok((
+                device_fs_id(),
+                Metadata {
+                    inode: kind.inode(),
+                    mode: u32::from(node.mode()),
+                    // Linux misc RTC device number (major 10, RTC_MINOR 135).
+                    rdev: if *kind == DeviceKind::Rtc {
+                        (10 << 8) | 135
+                    } else {
+                        0
+                    },
+                    links: if node.is_directory() { 2 } else { 1 },
+                    block_size: 4096,
+                    ..Metadata::default()
+                },
+            )),
             _ => self.lower.metadata(node),
         }
     }
@@ -633,26 +814,25 @@ impl FileSystem for ReadOnlyProc<'_> {
                 }
                 Ok(entries)
             }
+            Node::Device(DeviceKind::Rtc) => Err(FsError::NotDirectory),
+            Node::Device(DeviceKind::Root) => {
+                let mut entries = Vec::new();
+                add_entry(&mut entries, DeviceKind::Root.inode(), 2, b".")?;
+                add_entry(&mut entries, self.lower_root_inode, 2, b"..")?;
+                add_entry(&mut entries, DeviceKind::Rtc.inode(), 3, b"rtc0")?;
+                Ok(entries)
+            }
             _ => {
                 let mut entries = self.lower.read_dir(node, path)?;
                 let (dev, meta) = self.lower.metadata(node)?;
-                if (dev, meta.inode) == (self.lower_root_dev, self.lower_root_inode) {
-                    let mut proc_name = Vec::new();
-                    proc_name
-                        .try_reserve_exact(4)
-                        .map_err(|_| FsError::NoMemory)?;
-                    proc_name.extend_from_slice(b"proc");
-                    let synthetic = Entry {
-                        inode: PROC_ROOT_INODE,
-                        file_type: 2,
-                        name: proc_name,
-                    };
-                    if let Some(existing) = entries.iter_mut().find(|e| e.name() == b"proc") {
-                        *existing = synthetic;
-                    } else {
-                        entries.try_reserve(1).map_err(|_| FsError::NoMemory)?;
-                        entries.push(synthetic);
+                let identity = (dev, meta.inode);
+                if identity == (self.lower_root_dev, self.lower_root_inode) {
+                    add_entry(&mut entries, PROC_ROOT_INODE, 2, b"proc")?;
+                    if self.rtc && self.lower_dev.is_none() {
+                        add_entry(&mut entries, DeviceKind::Root.inode(), 2, b"dev")?;
                     }
+                } else if self.lower_dev == Some(identity) {
+                    add_entry(&mut entries, DeviceKind::Rtc.inode(), 3, b"rtc0")?;
                 }
                 Ok(entries)
             }
@@ -660,31 +840,31 @@ impl FileSystem for ReadOnlyProc<'_> {
     }
 
     fn writable(&self, node: &Node) -> bool {
-        !matches!(node, Node::Proc(_)) && self.lower.writable(node)
+        !matches!(node, Node::Proc(_) | Node::Device(_)) && self.lower.writable(node)
     }
 
     fn write_at(&mut self, node: &Node, offset: u64, input: &[u8]) -> Result<usize, FsError> {
-        if matches!(node, Node::Proc(_)) {
+        if matches!(node, Node::Proc(_) | Node::Device(_)) {
             return Err(FsError::ReadOnly);
         }
         self.lower.write_at(node, offset, input)
     }
 
     fn truncate(&mut self, node: &Node, size: u64) -> Result<(), FsError> {
-        if matches!(node, Node::Proc(_)) {
+        if matches!(node, Node::Proc(_) | Node::Device(_)) {
             return Err(FsError::ReadOnly);
         }
         self.lower.truncate(node, size)
     }
     fn allocate_to(&mut self, node: &Node, end: u64, keep_size: bool) -> Result<(), FsError> {
-        if matches!(node, Node::Proc(_)) {
+        if matches!(node, Node::Proc(_) | Node::Device(_)) {
             return Err(FsError::ReadOnly);
         }
         self.lower.allocate_to(node, end, keep_size)
     }
 
     fn sync_node(&mut self, node: &Node, data_only: bool) -> Result<(), FsError> {
-        if matches!(node, Node::Proc(_)) {
+        if matches!(node, Node::Proc(_) | Node::Device(_)) {
             return Err(FsError::Unsupported("file sync"));
         }
         self.lower.sync_node(node, data_only)
@@ -694,6 +874,12 @@ impl FileSystem for ReadOnlyProc<'_> {
             return Err(FsError::ReadOnly);
         };
         self.lower.create(&lower_path, kind, mode)
+    }
+
+    fn rename(&mut self, old: &[u8], new: &[u8], no_replace: bool) -> Result<(), FsError> {
+        let old = self.is_proc_mutation_path(old)?.ok_or(FsError::ReadOnly)?;
+        let new = self.is_proc_mutation_path(new)?.ok_or(FsError::ReadOnly)?;
+        self.lower.rename(&old, &new, no_replace)
     }
 
     fn remove(&mut self, path: &[u8], kind: Kind) -> Result<(), FsError> {
@@ -714,6 +900,74 @@ mod tests {
         architecture: "riscv64",
         timebase_hz: Some(10_000_000),
     };
+
+    #[test]
+    fn mount_writer_escapes_fields_and_honors_read_offset() {
+        let row = || Mount {
+            source: b"/dev/vda2",
+            at: b"/media/tab\t\\",
+            kind: b"vfat",
+            read_only: true,
+        };
+        let expected = b"/dev/vda2 /media/tab\\011\\134 vfat ro 0 0\n";
+        let mut whole = [0; 64];
+        let mut writer = MountWriter {
+            offset: 0,
+            position: 0,
+            written: 0,
+            out: &mut whole,
+        };
+        writer.mount(row());
+        assert_eq!(&writer.out[..writer.written], expected);
+        let mut part = [0; 8];
+        let mut writer = MountWriter {
+            offset: 19,
+            position: 0,
+            written: 0,
+            out: &mut part,
+        };
+        writer.mount(row());
+        assert_eq!(writer.written, 8);
+        assert_eq!(&part, &expected[19..27]);
+    }
+
+    #[test]
+    fn rtc_node_augments_existing_dev_directory() {
+        let mut lower = MemoryVolume::new(Limits::default(), Timestamp::default()).unwrap();
+        let dev = lower.create(b"/dev", Kind::Directory, 0o755).unwrap();
+        let identity = lower.metadata(&dev).unwrap().1.inode;
+        lower.create(b"/dev/existing", Kind::File, 0o600).unwrap();
+        let mut fs = ReadOnlyProc::new(
+            &mut lower,
+            MemInfo {
+                total_kib: 4,
+                available_kib: 4,
+            },
+            CPU,
+        )
+        .unwrap()
+        .with_rtc(true);
+        let mounts = fs.lookup(b"/proc/mounts").unwrap();
+        let mut buf = [0; 64];
+        let len = fs.metadata(&mounts).unwrap().1.size as usize;
+        assert_eq!(len, b"proc /proc proc ro 0 0\n".len());
+        assert_eq!(fs.read_at(&mounts, 0, &mut buf[..len]).unwrap(), len);
+        assert_eq!(&buf[..len], b"proc /proc proc ro 0 0\n");
+        let dev = fs.lookup(b"/dev").unwrap();
+        assert_eq!(fs.metadata(&dev).unwrap().1.inode, identity);
+        let rtc = fs.lookup(b"/dev/./rtc0").unwrap();
+        assert_eq!(fs.metadata(&rtc).unwrap().1.mode, 0o020444);
+        assert!(matches!(
+            fs.lookup(b"/dev/rtc0/.."),
+            Err(FsError::NotDirectory)
+        ));
+        assert_eq!(fs.remove(b"/dev/rtc0", Kind::File), Err(FsError::ReadOnly));
+        let names = fs.read_dir(&dev, b"/dev").unwrap();
+        assert!(names.iter().any(|entry| entry.name() == b"existing"));
+        assert!(names
+            .iter()
+            .any(|entry| entry.name() == b"rtc0" && entry.file_type() == 3));
+    }
 
     #[test]
     fn pid_stat_changes_with_snapshot_and_reaped_nodes_do_not_follow_reuse() {

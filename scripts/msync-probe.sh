@@ -5,7 +5,11 @@ mkdir -p logs
 directory=$(mktemp -d logs/msync-probe.XXXXXXXX)
 chmod 755 "$directory"
 
-for arch in riscv64 loongarch64; do
+if [[ $# == 0 ]]; then
+    set -- riscv64 loongarch64
+fi
+for arch in "$@"; do
+    [[ "$arch" == riscv64 || "$arch" == loongarch64 ]] || exit 2
     output="$directory/$arch"
     mkdir "$output"
     if [[ "$arch" == riscv64 ]]; then
@@ -44,6 +48,7 @@ text = Path(sys.argv[1]).read_text()
 arch = sys.argv[2]
 assert "MSYNC FAIL" not in text and "Gensokyo: PANIC:" not in text
 assert text.count("MSYNC RANGE AND SHARED DATA OK\n") == 1
+assert text.count("SYSINFO ABI AND FRAME ACCOUNTING OK\n") == 1
 assert "disk suite result: /musl/basic/msync_probe: exited=0" in text
 assert "process family children=1 reaped=2" in text
 assert "unsupported syscalls count=0 first=0 last=0" in text
@@ -51,7 +56,7 @@ assert namespace_heap_verified(text)
 accounts = re.findall(r"frames=(\d+)->(\d+) live=(\d+) heap=(.+)->(.+)$", text, re.M)
 assert len(accounts) == 1 and accounts[0][0] == accounts[0][1] and accounts[0][2] == "0"
 assert f"boot ok (arch={arch})" in text and "Gensokyo: shutdown" in text
-print(f"PASS: {arch} msync mapped range, canonical bytes, private and fork isolation, cleanup")
+print(f"PASS: {arch} sysinfo memory/ABI and msync shared/private/fork aliases and cleanup")
 PY
 done
 echo "MSYNC PROBE OK ($directory)"
