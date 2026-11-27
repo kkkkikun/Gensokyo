@@ -51,18 +51,20 @@ for flavor in musl glibc; do
     cat >"$plan" <<PLAN
 bind /lib /glibc/lib
 bind-optional /lib64 /glibc/lib
+bind-optional /usr /glibc
+bind-optional /usr/lib64 /glibc/lib
 bind-file-optional /lib/ld-musl-riscv64-sf.so.1 /musl/lib/libc.so
 bind-file-optional /lib/ld-musl-riscv64.so.1 /musl/lib/libc.so
 bind-file-optional /lib64/ld-musl-loongarch-lp64d.so.1 /musl/lib/libc.so
 group-command iozone-auto /$flavor 180 /$flavor/iozone -a -r 1k -s 4m
-group-command iozone-throughput /$flavor 30 /$flavor/iozone -t 4 -i 0 -i 1 -r 1k -s 1m
+group-command iozone-throughput /$flavor 120 /$flavor/iozone -t 4 -i 0 -i 1 -r 1k -s 1m
 PLAN
     cp -- "$plan" "$evidence/$flavor.plan"
     make build ARCH="$arch" FEATURES=contest,syscall-audit-detail
     sha256sum "$kernel" >>"$evidence/kernels.sha256"
     boot=0
     env DISK="$image" INITRD= QEMU_CONTEST_DEVICES=1 QEMU_DISK_READONLY=1 MEMORY=1G QEMU_SMP=1 \
-        timeout --foreground --kill-after=2s 240s bash scripts/run.sh "$arch" \
+        timeout --foreground --kill-after=2s 360s bash scripts/run.sh "$arch" \
         >"$evidence/$flavor.serial.log" 2>&1 || boot=$?
     printf '%s\n' "$boot" >"$evidence/$flavor.status"
     echo "iozone observation: $arch $flavor QEMU=$boot ($evidence)"

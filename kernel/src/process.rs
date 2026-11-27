@@ -91,6 +91,7 @@ struct Process<'pool, 'storage, 'files> {
     incarnation: usize,
     futex_image: usize,
     membarrier: gensokyo::membarrier::Membarrier,
+    shm_attaches: Vec<gensokyo::shm::ShmAttach>,
     comm: ProcComm,
     exec_path: Vec<u8>,
     space: Option<UserAddressSpace<'pool, 'storage>>,
@@ -385,6 +386,8 @@ pub struct FamilyResult {
 struct Family<'pool, 'storage, 'table, 'files> {
     table: &'table mut TaskTable,
     pool: &'pool gensokyo::mm::owned::FramePool<'storage>,
+    ram: &'pool gensokyo::mm::phys::IdentityRam,
+    shm: gensokyo::shm::ShmTable<'pool, 'storage>,
     processes: Vec<Option<Process<'pool, 'storage, 'files>>>,
     threads: Vec<Option<Thread<'pool, 'storage>>>,
     root: ProcessId,
@@ -749,10 +752,13 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
         }
         process.signals.clear();
         drop(process.files.take());
+        let mut shm_attaches = core::mem::take(&mut process.shm_attaches);
         process.live_threads = 0;
         process.zombie = Some(status);
         let child = process.tgid;
         let cpu = process.usage.own;
+        self.shm
+            .detach_all(&mut shm_attaches, child.get() as i32, shm_now_secs());
         // Notification carries a value snapshot and leaves reaping to wait4.
         self.notify_child_exit(child, status, cpu);
         // Parent exit and PID reaping are distinct transitions.
@@ -1687,11 +1693,21 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
                                                 child_exec_path
                                                     .extend_from_slice(&parent.exec_path);
                                             }
+                                            let mut child_shm_attaches = Vec::new();
+                                            if child_shm_attaches
+                                                .try_reserve_exact(parent.shm_attaches.len())
+                                                .is_ok()
+                                            {
+                                                child_shm_attaches
+                                                    .extend_from_slice(&parent.shm_attaches);
+                                            }
+                                            self.shm.record_fork_attaches(&child_shm_attaches);
                                             self.processes[proc_slot] = Some(Process {
                                                 tgid: identity.pid(),
                                                 incarnation,
                                                 futex_image: 0,
                                                 membarrier: parent.membarrier,
+                                                shm_attaches: child_shm_attaches,
                                                 comm: parent_comm,
                                                 exec_path: child_exec_path,
                                                 space: Some(space),
@@ -1766,6 +1782,72 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
             .set_return(result as usize);
         caller.state = State::Ready;
     }
+    fn service_shm(&mut self, proc_idx: usize, request: crate::syscall::MemoryRequest) -> i64 {
+        let a = request.args;
+        let now = shm_now_secs();
+        let process = self.processes[proc_idx].as_mut().expect("shm caller");
+        let pid = process.tgid.get() as i32;
+        let space = process.space.as_mut().expect("live shm space");
+        match request.number {
+            crate::syscall::SYS_SHMGET => self
+                .shm
+                .shmget(
+                    self.pool,
+                    *self.ram,
+                    a[0] as u32 as i32,
+                    a[1],
+                    a[2] as u32 as i32,
+                    pid,
+                    now,
+                )
+                .map_or_else(|e| e, i64::from),
+            crate::syscall::SYS_SHMAT => {
+                // SAFETY: called on the sole hart with SIE=0, kernel root active,
+                // and `space` inactive after trap exit.
+                let result = unsafe {
+                    self.shm.shmat(
+                        space,
+                        &mut process.shm_attaches,
+                        a[0] as u32 as i32,
+                        a[1],
+                        a[2] as u32 as i32,
+                        pid,
+                        now,
+                    )
+                };
+                match result {
+                    Ok(addr) => {
+                        crate::arch::paging::flush_instructions();
+                        addr as i64
+                    }
+                    Err(e) => e,
+                }
+            }
+            crate::syscall::SYS_SHMDT => {
+                // SAFETY: same inactive-root contract as shmat.
+                let result = unsafe {
+                    self.shm
+                        .shmdt(space, &mut process.shm_attaches, a[0], pid, now)
+                };
+                match result {
+                    Ok(()) => {
+                        crate::arch::paging::flush_instructions();
+                        0
+                    }
+                    Err(e) => e,
+                }
+            }
+            crate::syscall::SYS_SHMCTL => self
+                .shm
+                .shmctl(space, a[0] as u32 as i32, a[1] as u32 as i32, a[2], now)
+                .map_or_else(|e| e, |()| 0),
+            _ => unreachable!("decoded shm request"),
+        }
+    }
+}
+
+fn shm_now_secs() -> i64 {
+    crate::wall_clock::now().map_or(0, |(secs, _)| secs)
 }
 
 pub(crate) fn wait_status(end: UserEnd) -> i32 {
@@ -1843,6 +1925,8 @@ pub fn run<'pool, 'storage>(
     let mut family = Family {
         table,
         pool,
+        ram,
+        shm: gensokyo::shm::ShmTable::new(),
         processes: Vec::new(),
         threads: Vec::new(),
         root,
@@ -1876,6 +1960,7 @@ pub fn run<'pool, 'storage>(
         incarnation: 0,
         futex_image: 0,
         membarrier: Default::default(),
+        shm_attaches: Vec::new(),
         comm: ProcComm::from_path(entry.name),
         exec_path: root_exec_path,
         space: Some(space),
@@ -2331,6 +2416,10 @@ pub fn run<'pool, 'storage>(
                         // an old address-space key after this mm is replaced.
                         process.futex_image = process.futex_image.wrapping_add(1);
                         process.membarrier = Default::default();
+                        let mut old_shm = core::mem::take(&mut process.shm_attaches);
+                        family
+                            .shm
+                            .detach_all(&mut old_shm, tgid.get() as i32, shm_now_secs());
                         family.table.mark_exec(tgid);
                     }
                 }
@@ -2638,6 +2727,24 @@ pub fn run<'pool, 'storage>(
                 family.threads[index]
                     .as_mut()
                     .expect("signal thread")
+                    .context = Some(context);
+            }
+            UserEvent::Memory {
+                mut context,
+                request,
+            } if matches!(
+                request.number,
+                crate::syscall::SYS_SHMGET
+                    | crate::syscall::SYS_SHMCTL
+                    | crate::syscall::SYS_SHMAT
+                    | crate::syscall::SYS_SHMDT
+            ) =>
+            {
+                let value = family.service_shm(proc_idx, request);
+                context.set_return(value as usize);
+                family.threads[index]
+                    .as_mut()
+                    .expect("shm memory thread")
                     .context = Some(context);
             }
             UserEvent::Memory {

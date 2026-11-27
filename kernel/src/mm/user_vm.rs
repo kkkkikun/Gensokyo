@@ -558,6 +558,99 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
                 anonymous,
             });
         }
+        self.commit_mapped_pages(address, end, replace, old_count, fresh)
+    }
+
+    /// Map existing reference-counted pool frames (for SysV shared memory) into
+    /// `[address, address + pages.len() * PAGE_SIZE)`.
+    ///
+    /// # Safety
+    /// Same inactive-root / sole-hart / flushed-TLB contract as `map_region`.
+    pub unsafe fn map_shared_frames(
+        &mut self,
+        address: usize,
+        pages: &[Rc<OwnedFrames<'pool, 'storage>>],
+        mut permissions: Permissions,
+        replace: bool,
+    ) -> Result<(), UserError> {
+        let length = pages
+            .len()
+            .checked_mul(PAGE_SIZE)
+            .ok_or(UserError::Overflow)?;
+        let end = Self::vm_range(address, length)?;
+        self.check_restorer_overlap(address, end)?;
+        validate_user_range(address, end - address)?;
+        if length > MAX_MAP_BYTES {
+            return Err(UserError::OutOfRange);
+        }
+        if permissions.device {
+            return Err(UserError::DeviceMapping);
+        }
+        permissions.user = true;
+        if permissions.write {
+            permissions.read = true;
+        }
+        let mut old_count = 0;
+        for a in (address..end).step_by(PAGE_SIZE) {
+            if let Some(page) = self.owned_page(a) {
+                self.verify_owned_page(page)?;
+                if !replace {
+                    return Err(UserError::AlreadyMapped);
+                }
+                old_count += 1;
+            } else if let Some(mapping) = self.mapping_at(a) {
+                return Err(if !mapping.permissions.user {
+                    UserError::NotUser
+                } else {
+                    UserError::HeapInvariant
+                });
+            }
+        }
+        let count = pages.len();
+        if self
+            .data_pages()
+            .checked_sub(old_count)
+            .and_then(|n| n.checked_add(count))
+            .is_none_or(|n| n > MAX_VM_PAGES)
+        {
+            return Err(UserError::OutOfMemory);
+        }
+        self.pages
+            .try_reserve(count)
+            .map_err(|_| UserError::OutOfMemory)?;
+        if let Some(heap) = self.heap.as_mut() {
+            let hi = page_ceil(heap.break_address).min(end);
+            let lo = heap.start.max(address);
+            if lo < hi {
+                heap.pages
+                    .try_reserve((hi - lo) / PAGE_SIZE)
+                    .map_err(|_| UserError::OutOfMemory)?;
+            }
+        }
+        let mut fresh = Vec::new();
+        fresh
+            .try_reserve_exact(count)
+            .map_err(|_| UserError::OutOfMemory)?;
+        for (index, frame) in pages.iter().enumerate() {
+            fresh.push(UserPage {
+                address: address + index * PAGE_SIZE,
+                frame: UserFrame::SharedAnon(Rc::clone(frame)),
+                permissions,
+                beyond_eof: false,
+                anonymous: false,
+            });
+        }
+        self.commit_mapped_pages(address, end, replace, old_count, fresh)
+    }
+
+    fn commit_mapped_pages(
+        &mut self,
+        address: usize,
+        end: usize,
+        replace: bool,
+        old_count: usize,
+        fresh: Vec<UserPage<'pool, 'storage>>,
+    ) -> Result<(), UserError> {
         if self.use_shadow_tables() {
             let (mut tables, mut store) = self.shadow_tables()?;
             for a in (address..end).step_by(PAGE_SIZE) {

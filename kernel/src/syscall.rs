@@ -74,9 +74,14 @@ pub const SYS_PREADV: usize = 69;
 pub const SYS_PWRITEV: usize = 70;
 pub const SYS_PSELECT6: usize = 72;
 pub const SYS_PPOLL: usize = 73;
+pub const SYS_SYNC: usize = 81;
 pub const SYS_FSYNC: usize = 82;
 pub const SYS_FDATASYNC: usize = 83;
 pub const SYS_UTIMENSAT: usize = 88;
+pub const SYS_SHMGET: usize = 194;
+pub const SYS_SHMCTL: usize = 195;
+pub const SYS_SHMAT: usize = 196;
+pub const SYS_SHMDT: usize = 197;
 pub const SYS_PREADV2: usize = 286;
 pub const SYS_PWRITEV2: usize = 287;
 pub const SYS_STATX: usize = 291;
@@ -390,10 +395,16 @@ pub fn dispatch(request: &SyscallRequest, user: &mut UserAddressSpace<'_, '_>) -
             })
         }
         178 => SyscallOutcome::Return(gettid()),
-        215 | 222 | 226 | SYS_MSYNC | SYS_MADVISE => SyscallOutcome::Memory(MemoryRequest {
+        215 | 222 | 226 | SYS_MSYNC | SYS_MADVISE | SYS_SHMGET | SYS_SHMCTL | SYS_SHMAT
+        | SYS_SHMDT => SyscallOutcome::Memory(MemoryRequest {
             number: request.number,
             args: request.args,
         }),
+        SYS_SYNC => {
+            // All writable files reside in memory-backed RAMFS; lower ext4 is read-only.
+            core::sync::atomic::fence(Ordering::SeqCst);
+            SyscallOutcome::Return(0)
+        }
         17
         | 23
         | 24

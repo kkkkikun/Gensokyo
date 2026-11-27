@@ -1407,6 +1407,59 @@ static void test_boot_file_quota(void)
     out("BOOT RAMFS FOUR MIB AND AGGREGATE QUOTA OK\n");
 }
 
+static void test_sysv_shm_and_sync(void)
+{
+    require(call(81, 0, 0, 0, 0) == 0, "sync succeeds");
+    require(call(194, 0, 0, 01000 | 0600, 0) == -22, "zero-sized shmget rejected");
+    require(call(194, 0x1234, 4096, 0600, 0) == -2, "missing keyed shmget ENOENT");
+
+    long keyed = call(194, 0x1234, 8192, 01000 | 0600, 0);
+    require(keyed > 0, "create keyed shm segment");
+    require(call(194, 0x1234, 8192, 01000 | 02000 | 0600, 0) == -17, "IPC_EXCL EEXIST");
+    require(call(194, 0x1234, 8193, 0, 0) == -22, "oversized lookup EINVAL");
+    require(call(194, 0x1234, 4096, 0, 0) == keyed, "existing keyed lookup matches");
+
+    long addr = call(196, keyed, 0, 0, 0);
+    require(addr > 0 && (addr & 4095) == 0, "shmat returns page-aligned address");
+    volatile unsigned long *slot = (volatile unsigned long *)addr;
+    require(slot[0] == 0 && slot[512] == 0, "shm pages start zeroed");
+    slot[0] = 0x1122334455667788UL;
+    slot[512] = 0xabcdef0123456789UL;
+
+    long child = fork();
+    if (child == 0) {
+        require(slot[0] == 0x1122334455667788UL && slot[512] == 0xabcdef0123456789UL,
+                "child observes parent shm writes");
+        slot[0] = 0x55aa55aa12345678UL;
+        slot[512] = 0xfeedfacecafebeefUL;
+        end(0);
+    }
+    int status = -1;
+    require(call(260, child, (long)&status, 0, 0) == child && status == 0, "wait shm child");
+    require(slot[0] == 0x55aa55aa12345678UL && slot[512] == 0xfeedfacecafebeefUL,
+            "parent observes child shm writes");
+
+    unsigned char ds[112];
+    for (int i = 0; i < 112; ++i) {
+        ds[i] = 0xaa;
+    }
+    require(call(195, keyed, 2, (long)ds, 0) == 0, "shmctl IPC_STAT");
+    unsigned long segsz = *(unsigned long *)(ds + 48);
+    unsigned long nattch = *(unsigned long *)(ds + 88);
+    require(segsz == 8192 && nattch == 1, "IPC_STAT size and nattch after child exit");
+
+    long ro = call(196, keyed, 0, 010000, 0);
+    require(ro > 0 && ro != addr && *(volatile unsigned long *)ro == 0x55aa55aa12345678UL,
+            "SHM_RDONLY attach reads shared data");
+    require(call(197, ro, 0, 0, 0) == 0, "detach readonly shm");
+    require(call(195, keyed, 0, 0, 0) == 0, "shmctl IPC_RMID while attached");
+    require(slot[0] == 0x55aa55aa12345678UL, "attached mapping survives RMID");
+    require(call(197, addr, 0, 0, 0) == 0, "shmdt succeeds");
+    require(call(197, addr, 0, 0, 0) == -22, "second shmdt EINVAL");
+    require(call(195, keyed, 2, (long)ds, 0) == -22, "removed shm reclaimed after last detach");
+    out("SYSV SHM SYNC FORK STAT RMID AND REAP OK\n");
+}
+
 __attribute__((noreturn)) void _start(void)
 {
     long me = call(172, 0, 0, 0, 0);
@@ -1450,6 +1503,7 @@ __attribute__((noreturn)) void _start(void)
     test_dev_shm();
     test_loopback_sockets();
     test_boot_file_quota();
+    test_sysv_shm_and_sync();
     test_clock_environment();
     test_realtime_clock();
     test_clock_sleep(me);
