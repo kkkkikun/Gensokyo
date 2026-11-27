@@ -289,8 +289,12 @@ fn handle_user_trap(frame: &mut TrapFrame) -> usize {
                 }
                 RESUME
             }
-            SyscallOutcome::Exit(code) => {
-                crate::user::record_outcome(UserEnd::Exited(code));
+            SyscallOutcome::Exit { code, group } => {
+                if group {
+                    crate::user::record_outcome(UserEnd::Exited(code));
+                } else {
+                    crate::user::record_exit_thread(code);
+                }
                 TERMINATE
             }
             SyscallOutcome::Yield => {
@@ -329,12 +333,14 @@ fn handle_user_trap(frame: &mut TrapFrame) -> usize {
                         flags,
                         parent_tid,
                         child_tid,
+                        tls,
                     } => crate::user::UserEvent::Fork {
                         context,
                         stack,
                         flags,
                         parent_tid,
                         child_tid,
+                        tls,
                     },
                     SyscallOutcome::Wait {
                         pid,
@@ -361,6 +367,18 @@ fn handle_user_trap(frame: &mut TrapFrame) -> usize {
         fault_address: frame.stval,
         program_counter: frame.sepc,
     };
+    if !interrupt
+        && matches!(code, 13 | 15)
+        && frame.stval >= gensokyo::mm::user::STACK_GROW_LOW
+        && frame.stval < gensokyo::mm::user::USER_VA_END
+        && frame.stval >= frame.registers[2].saturating_sub(4096)
+    {
+        crate::user::record_process_event(crate::user::UserEvent::PageFault {
+            context: frame.to_user_context(),
+            fault,
+        });
+        return TERMINATE;
+    }
     crate::user::record_outcome(UserEnd::Faulted(fault));
     TERMINATE
 }

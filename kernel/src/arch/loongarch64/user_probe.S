@@ -357,7 +357,7 @@ loongarch64_user_probe_entry:
     syscall 0
     bne $a0, $s1, .Lfail_brk
     li.d $a7, 214
-    li.d $t1, 0x200000
+    li.d $t1, 0x5000000
     add.d $t1, $s0, $t1
     move $a0, $t1
     syscall 0

@@ -8,8 +8,9 @@
 use super::*;
 
 pub const MMAP_BASE: usize = 0x3000_0000;
-pub const MAX_MAP_BYTES: usize = 16 * 1024 * 1024;
-const MAX_VM_PAGES: usize = 8192;
+const MMAP_END: usize = STACK_GROW_LOW;
+pub const MAX_MAP_BYTES: usize = 128 * 1024 * 1024;
+pub(super) const MAX_VM_PAGES: usize = 65536;
 
 pub enum MemoryBacking {
     Anonymous,
@@ -26,6 +27,26 @@ impl UserPage<'_, '_> {
 }
 
 impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
+    /// Virtual, resident, and private writable memory totals in KiB.
+    pub fn memory_stats_kib(&self) -> (u64, u64, u64) {
+        let mut virt = 0u64;
+        let mut rss = 0u64;
+        let mut dirty = 0u64;
+        for page in self
+            .pages
+            .iter()
+            .chain(self.heap.iter().flat_map(|h| h.pages.iter()))
+        {
+            virt += 4;
+            if page.visible() {
+                rss += 4;
+                if page.permissions.write && matches!(page.frame, UserFrame::Private(_)) {
+                    dirty += 4;
+                }
+            }
+        }
+        (virt, rss, dirty)
+    }
     /// Install one private RX page at a free VA. VM replacement and
     /// protection operations leave this mapping intact until exec or drop.
     ///
@@ -91,24 +112,106 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
         Ok(())
     }
 
-    fn data_pages(&self) -> usize {
+    /// Apply Linux `madvise(2)` semantics on a page-aligned mapped range at
+    /// the inactive root. When `dontneed` is true (`MADV_DONTNEED`), zero
+    /// private anonymous pages (excluding `signal_restorer`); always validate
+    /// alignment and full range mapping before mutating any page.
+    pub fn madvise_range(
+        &mut self,
+        address: usize,
+        length: usize,
+        dontneed: bool,
+    ) -> Result<(), UserError> {
+        if !address.is_multiple_of(PAGE_SIZE) {
+            return Err(UserError::OutOfRange);
+        }
+        if length == 0 {
+            return Ok(());
+        }
+        let rounded = length
+            .checked_add(PAGE_SIZE - 1)
+            .ok_or(UserError::OutOfRange)?
+            & !(PAGE_SIZE - 1);
+        validate_user_range(address, rounded).map_err(|_| UserError::NotMapped)?;
+        let end = address + rounded;
+        for va in (address..end).step_by(PAGE_SIZE) {
+            if self.owned_page(va).is_none() {
+                return Err(UserError::NotMapped);
+            }
+        }
+        if dontneed {
+            for va in (address..end).step_by(PAGE_SIZE) {
+                if self.signal_restorer == Some(va) {
+                    continue;
+                }
+                let page = if let Ok(idx) = self.pages.binary_search_by_key(&va, |p| p.address) {
+                    Some(&mut self.pages[idx])
+                } else if let Some(heap) = self.heap.as_mut() {
+                    heap.pages
+                        .binary_search_by_key(&va, |p| p.address)
+                        .ok()
+                        .map(|idx| &mut heap.pages[idx])
+                } else {
+                    None
+                };
+                let Some(page) = page else {
+                    continue;
+                };
+                if !page.anonymous || page.beyond_eof {
+                    continue;
+                }
+                if let UserFrame::Private(frame) = &page.frame {
+                    // SAFETY: caller runs on the sole hart with the user root
+                    // inactive and no live user references; `frame` owns a
+                    // full aligned identity-mapped RAM page.
+                    unsafe {
+                        phys::zero_identity(self.store.ram, frame.address(), PAGE_SIZE);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn data_pages(&self) -> usize {
         self.pages.len() + self.heap.as_ref().map_or(0, |h| h.pages.len())
     }
     pub(super) fn owned_page(&self, address: usize) -> Option<&UserPage<'pool, 'storage>> {
-        self.pages
-            .iter()
-            .chain(self.heap.iter().flat_map(|h| h.pages.iter()))
-            .find(|p| p.address == address)
+        if let Ok(index) = self.pages.binary_search_by_key(&address, |p| p.address) {
+            return Some(&self.pages[index]);
+        }
+        let heap = self.heap.as_ref()?;
+        let index = heap
+            .pages
+            .binary_search_by_key(&address, |p| p.address)
+            .ok()?;
+        Some(&heap.pages[index])
+    }
+
+    fn use_shadow_tables(&self) -> bool {
+        #[cfg(feature = "user-probe")]
+        {
+            self.vm_table_budget.is_some()
+        }
+        #[cfg(not(feature = "user-probe"))]
+        {
+            false
+        }
     }
     pub(super) fn verify_owned_page(&self, page: &UserPage<'_, '_>) -> Result<(), UserError> {
         if !page.permissions.user || page.permissions.device {
+            return Err(UserError::HeapInvariant);
+        }
+        if matches!(page.frame, UserFrame::Reserved)
+            && (!page.anonymous || page.beyond_eof || page.visible())
+        {
             return Err(UserError::HeapInvariant);
         }
         match self.tables.translate(&self.store, VirtAddr(page.address)) {
             Ok(m)
                 if page.visible()
                     && m.size == PAGE_SIZE
-                    && m.physical == page.frame.address()
+                    && page.frame.address() == Some(m.physical)
                     && m.permissions == page.permissions =>
             {
                 Ok(())
@@ -120,11 +223,12 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
     pub(super) fn publish_owned_page(
         &mut self,
         address: usize,
-        physical: PhysAddr,
+        physical: Option<PhysAddr>,
         permissions: Permissions,
         beyond_eof: bool,
     ) -> Result<(), UserError> {
         if !beyond_eof && (permissions.read || permissions.write || permissions.execute) {
+            let physical = physical.ok_or(UserError::HeapInvariant)?;
             self.tables
                 .map(
                     &mut self.store,
@@ -175,46 +279,156 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
     }
     /// Check both ownership records (including PROT_NONE) and kernel leaves.
     /// The entire future brk reservation is excluded from nonfixed placement.
+    fn page_range_free(&self, address: usize, end: usize) -> bool {
+        let lo = self.pages.partition_point(|p| p.address < address);
+        if self.pages.get(lo).is_some_and(|p| p.address < end) {
+            return false;
+        }
+        if let Some(h) = &self.heap {
+            if address < h.limit && h.start < end {
+                return false;
+            }
+        }
+        true
+    }
     fn region_free(&self, address: usize, length: usize) -> bool {
         let Ok(end) = Self::vm_range(address, length) else {
             return false;
         };
-        if address < USER_VA_START {
-            return false;
-        }
-        if self
-            .heap
-            .as_ref()
-            .is_some_and(|h| address < h.limit && h.start < end)
-        {
+        if address < USER_VA_START || !self.page_range_free(address, end) {
             return false;
         }
         (address..end)
             .step_by(PAGE_SIZE)
-            .all(|a| self.owned_page(a).is_none() && self.mapping_at(a).is_none())
+            .all(|a| self.mapping_at(a).is_none())
+    }
+    fn next_free_in_window(
+        &self,
+        window_low: usize,
+        window_high: usize,
+        rounded: usize,
+        align: usize,
+    ) -> Option<usize> {
+        let mut cursor = window_low.checked_next_multiple_of(align)?;
+        let mut idx = self.pages.partition_point(|p| p.address < cursor);
+        while cursor
+            .checked_add(rounded)
+            .is_some_and(|end| end <= window_high)
+        {
+            let end = cursor + rounded;
+            if let Some(h) = &self.heap {
+                if cursor < h.limit && h.start < end {
+                    let next = page_ceil(h.limit).checked_next_multiple_of(align)?;
+                    if next <= cursor {
+                        return None;
+                    }
+                    cursor = next;
+                    while self.pages.get(idx).is_some_and(|p| p.address < cursor) {
+                        idx += 1;
+                    }
+                    continue;
+                }
+            }
+            if let Some(page) = self.pages.get(idx) {
+                if page.address < end {
+                    cursor = page
+                        .address
+                        .checked_add(PAGE_SIZE)?
+                        .checked_next_multiple_of(align)?;
+                    idx += 1;
+                    while self.pages.get(idx).is_some_and(|p| p.address < cursor) {
+                        idx += 1;
+                    }
+                    continue;
+                }
+            }
+            if let Some(conflict) = (cursor..end)
+                .step_by(PAGE_SIZE)
+                .find(|&a| self.mapping_at(a).is_some())
+            {
+                cursor = conflict
+                    .checked_add(PAGE_SIZE)?
+                    .checked_next_multiple_of(align)?;
+                while self.pages.get(idx).is_some_and(|p| p.address < cursor) {
+                    idx += 1;
+                }
+                continue;
+            }
+            return Some(cursor);
+        }
+        None
     }
     pub fn find_mapping(&self, hint: usize, length: usize) -> Result<usize, UserError> {
         if length == 0 || length > MAX_MAP_BYTES {
             return Err(UserError::OutOfRange);
         }
         let hint = hint & !(PAGE_SIZE - 1);
-        if hint != 0 && self.region_free(hint, length) {
+        if hint != 0
+            && !(STACK_GROW_LOW..USER_VA_END).contains(&hint)
+            && self.region_free(hint, length)
+        {
             return Ok(hint);
         }
         let rounded = length
             .checked_add(PAGE_SIZE - 1)
             .ok_or(UserError::Overflow)?
             & !(PAGE_SIZE - 1);
-        for (low, high) in [(MMAP_BASE, USER_VA_END), (USER_VA_START, MMAP_BASE)] {
-            let mut address = low;
-            while address.checked_add(rounded).is_some_and(|e| e <= high) {
-                if self.region_free(address, rounded) {
+        let cursor = self.mmap_cursor.clamp(MMAP_BASE, MMAP_END);
+        let windows = [
+            (cursor, MMAP_END),
+            (MMAP_BASE, cursor),
+            (USER_VA_START, MMAP_BASE),
+        ];
+        if rounded >= 64 * 1024 * 1024 && rounded.is_power_of_two() {
+            let align = 64 * 1024 * 1024;
+            for (low, high) in windows {
+                if low < high {
+                    if let Some(address) = self.next_free_in_window(low, high, rounded, align) {
+                        return Ok(address);
+                    }
+                }
+            }
+        }
+        for (low, high) in windows {
+            if low < high {
+                if let Some(address) = self.next_free_in_window(low, high, rounded, PAGE_SIZE) {
                     return Ok(address);
                 }
-                address = address.checked_add(PAGE_SIZE).ok_or(UserError::Overflow)?;
             }
         }
         Err(UserError::NoFrames)
+    }
+
+    fn commit_fresh_pages(
+        &mut self,
+        address: usize,
+        end: usize,
+        fresh: Vec<UserPage<'pool, 'storage>>,
+    ) {
+        let lo = self.pages.partition_point(|p| p.address < address);
+        let hi = self.pages.partition_point(|p| p.address < end);
+        let overlaps_heap = self
+            .heap
+            .as_ref()
+            .is_some_and(|h| address < page_ceil(h.break_address) && end > h.start);
+        if overlaps_heap {
+            self.pages.drain(lo..hi);
+            let h = self.heap.as_mut().expect("heap range");
+            let hlo = h.pages.partition_point(|p| p.address < address);
+            let hhi = h.pages.partition_point(|p| p.address < end);
+            h.pages.drain(hlo..hhi);
+            let hstart = h.start;
+            let hbrk = page_ceil(h.break_address);
+            for page in fresh {
+                if page.address >= hstart && page.address < hbrk {
+                    Self::insert_page_sorted(&mut self.heap.as_mut().expect("heap").pages, page);
+                } else {
+                    Self::insert_page_sorted(&mut self.pages, page);
+                }
+            }
+        } else {
+            self.pages.splice(lo..hi, fresh);
+        }
     }
 
     /// Commit eager private frames or explicit canonical shared leases, replacing user
@@ -276,9 +490,15 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
         {
             return Err(UserError::OutOfMemory);
         }
-        self.pages
-            .try_reserve(count)
-            .map_err(|_| UserError::OutOfMemory)?;
+        if count >= 1024 {
+            self.pages
+                .try_reserve_exact(count)
+                .map_err(|_| UserError::OutOfMemory)?;
+        } else {
+            self.pages
+                .try_reserve(count)
+                .map_err(|_| UserError::OutOfMemory)?;
+        }
         if let Some(heap) = self.heap.as_mut() {
             let hi = page_ceil(heap.break_address).min(end);
             let lo = heap.start.max(address);
@@ -288,13 +508,15 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
                     .map_err(|_| UserError::OutOfMemory)?;
             }
         }
+        let no_access = !permissions.read && !permissions.write && !permissions.execute;
         let mut fresh = Vec::new();
         fresh
             .try_reserve_exact(count)
             .map_err(|_| UserError::OutOfMemory)?;
+        let mut buffer = [0u8; PAGE_SIZE];
         for (index, a) in (address..end).step_by(PAGE_SIZE).enumerate() {
-            let mut buffer = [0u8; PAGE_SIZE];
             let backing = initialize(index * PAGE_SIZE, &mut buffer)?;
+            let anonymous = matches!(backing, MemoryBacking::Anonymous);
             let beyond_eof = match &backing {
                 MemoryBacking::FilePrivate { beyond_eof } => *beyond_eof,
                 MemoryBacking::FileShared(p) => p.beyond_eof(),
@@ -305,8 +527,10 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
                     if permissions.write && !p.writable {
                         return Err(UserError::AccessDenied);
                     }
+                    buffer.fill(0);
                     UserFrame::Shared(p)
                 }
+                MemoryBacking::Anonymous if no_access => UserFrame::Reserved,
                 MemoryBacking::Anonymous
                 | MemoryBacking::SharedAnonymous
                 | MemoryBacking::FilePrivate { .. } => {
@@ -316,6 +540,7 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
                     unsafe {
                         phys::copy_to_identity(self.store.ram, frame.address(), &buffer);
                     }
+                    buffer.fill(0);
                     if matches!(backing, MemoryBacking::SharedAnonymous) {
                         UserFrame::SharedAnon(
                             Rc::try_new(frame).map_err(|_| UserError::OutOfMemory)?,
@@ -330,49 +555,90 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
                 frame,
                 permissions,
                 beyond_eof,
+                anonymous,
             });
         }
-        let (mut tables, mut store) = self.shadow_tables()?;
-        for a in (address..end).step_by(PAGE_SIZE) {
-            if self.owned_page(a).is_some_and(UserPage::visible) {
-                tables
-                    .unmap(&mut store, VirtAddr(a))
-                    .map_err(UserError::Page)?;
+        if self.use_shadow_tables() {
+            let (mut tables, mut store) = self.shadow_tables()?;
+            for a in (address..end).step_by(PAGE_SIZE) {
+                if self.owned_page(a).is_some_and(UserPage::visible) {
+                    tables
+                        .unmap(&mut store, VirtAddr(a))
+                        .map_err(UserError::Page)?;
+                }
             }
-        }
-        for page in &fresh {
-            if page.visible() {
-                tables
-                    .map(
-                        &mut store,
+            for page in &fresh {
+                if page.visible() {
+                    let phys = page.frame.address().ok_or(UserError::HeapInvariant)?;
+                    tables
+                        .map(
+                            &mut store,
+                            VirtAddr(page.address),
+                            phys,
+                            PAGE_SIZE,
+                            page.permissions,
+                        )
+                        .map_err(UserError::Page)?;
+                }
+            }
+            self.tables = tables;
+            let old_store = core::mem::replace(&mut self.store, store);
+            self.commit_fresh_pages(address, end, fresh);
+            drop(old_store);
+        } else {
+            let mut replaced_visible = Vec::new();
+            if replace && old_count > 0 {
+                replaced_visible
+                    .try_reserve_exact(old_count)
+                    .map_err(|_| UserError::OutOfMemory)?;
+                for a in (address..end).step_by(PAGE_SIZE) {
+                    if let Some(page) = self.owned_page(a) {
+                        if page.visible() {
+                            let phys = page.frame.address().ok_or(UserError::HeapInvariant)?;
+                            replaced_visible.push((a, phys, page.permissions));
+                        }
+                    }
+                }
+                for &(addr, _, _) in &replaced_visible {
+                    self.tables
+                        .unmap(&mut self.store, VirtAddr(addr))
+                        .map_err(UserError::Page)?;
+                }
+            }
+            for (idx, page) in fresh.iter().enumerate() {
+                if page.visible() {
+                    let phys = page.frame.address().ok_or(UserError::HeapInvariant)?;
+                    if let Err(err) = self.tables.map(
+                        &mut self.store,
                         VirtAddr(page.address),
-                        page.frame.address(),
+                        phys,
                         PAGE_SIZE,
                         page.permissions,
-                    )
-                    .map_err(UserError::Page)?;
+                    ) {
+                        for prev in &fresh[..idx] {
+                            if prev.visible() {
+                                let _ = self.tables.unmap(&mut self.store, VirtAddr(prev.address));
+                            }
+                        }
+                        for &(addr, phys, perm) in &replaced_visible {
+                            self.tables
+                                .map(&mut self.store, VirtAddr(addr), phys, PAGE_SIZE, perm)
+                                .expect("restore replaced mapping");
+                        }
+                        return Err(UserError::Page(err));
+                    }
+                }
             }
+            self.commit_fresh_pages(address, end, fresh);
         }
-        self.tables = tables;
-        let old_store = core::mem::replace(&mut self.store, store);
-        self.pages
-            .retain(|p| p.address < address || p.address >= end);
-        if let Some(h) = self.heap.as_mut() {
-            h.pages.retain(|p| p.address < address || p.address >= end);
+        if !replace
+            && address >= MMAP_BASE
+            && end <= MMAP_END
+            && (end - address < 64 * 1024 * 1024
+                || address == self.mmap_cursor.clamp(MMAP_BASE, MMAP_END))
+        {
+            self.mmap_cursor = if end == MMAP_END { MMAP_BASE } else { end };
         }
-        for page in fresh {
-            if self.heap.as_ref().is_some_and(|h| {
-                page.address >= h.start && page.address < page_ceil(h.break_address)
-            }) {
-                self.heap.as_mut().expect("heap range").pages.push(page);
-            } else {
-                self.pages.push(page);
-            }
-        }
-        if let Some(h) = self.heap.as_mut() {
-            h.pages.sort_unstable_by_key(|p| p.address);
-        }
-        drop(old_store);
         self.record_resident_peak();
         Ok(())
     }
@@ -383,43 +649,60 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
     pub unsafe fn unmap_region(&mut self, address: usize, length: usize) -> Result<(), UserError> {
         let end = Self::vm_range(address, length)?;
         self.check_restorer_overlap(address, end)?;
-        for p in self
-            .pages
-            .iter()
-            .chain(self.heap.iter().flat_map(|h| h.pages.iter()))
-            .filter(|p| p.address >= address && p.address < end)
-        {
-            self.verify_owned_page(p)?;
-        }
-        if !self
-            .pages
-            .iter()
-            .chain(self.heap.iter().flat_map(|h| h.pages.iter()))
-            .any(|p| p.address >= address && p.address < end)
-        {
+        let lo = self.pages.partition_point(|p| p.address < address);
+        let hi = self.pages.partition_point(|p| p.address < end);
+        let (hlo, hhi) = self.heap.as_ref().map_or((0, 0), |h| {
+            (
+                h.pages.partition_point(|p| p.address < address),
+                h.pages.partition_point(|p| p.address < end),
+            )
+        });
+        if lo == hi && hlo == hhi {
             return Ok(());
         }
-        let (mut tables, mut store) = self.shadow_tables()?;
-        for p in self
-            .pages
-            .iter()
-            .chain(self.heap.iter().flat_map(|h| h.pages.iter()))
-            .filter(|p| p.address >= address && p.address < end)
-        {
-            if p.visible() {
-                tables
-                    .unmap(&mut store, VirtAddr(p.address))
-                    .map_err(UserError::Page)?;
+        for p in &self.pages[lo..hi] {
+            self.verify_owned_page(p)?;
+        }
+        if let Some(h) = &self.heap {
+            for p in &h.pages[hlo..hhi] {
+                self.verify_owned_page(p)?;
             }
         }
-        self.tables = tables;
-        let old_store = core::mem::replace(&mut self.store, store);
-        self.pages
-            .retain(|p| p.address < address || p.address >= end);
-        if let Some(h) = self.heap.as_mut() {
-            h.pages.retain(|p| p.address < address || p.address >= end);
+        if self.use_shadow_tables() {
+            let (mut tables, mut store) = self.shadow_tables()?;
+            for p in self.pages[lo..hi]
+                .iter()
+                .chain(self.heap.iter().flat_map(|h| h.pages[hlo..hhi].iter()))
+            {
+                if p.visible() {
+                    tables
+                        .unmap(&mut store, VirtAddr(p.address))
+                        .map_err(UserError::Page)?;
+                }
+            }
+            self.tables = tables;
+            let old_store = core::mem::replace(&mut self.store, store);
+            self.pages.drain(lo..hi);
+            if let Some(h) = self.heap.as_mut() {
+                h.pages.drain(hlo..hhi);
+            }
+            drop(old_store);
+        } else {
+            for p in self.pages[lo..hi]
+                .iter()
+                .chain(self.heap.iter().flat_map(|h| h.pages[hlo..hhi].iter()))
+            {
+                if p.visible() {
+                    self.tables
+                        .unmap(&mut self.store, VirtAddr(p.address))
+                        .map_err(UserError::Page)?;
+                }
+            }
+            self.pages.drain(lo..hi);
+            if let Some(h) = self.heap.as_mut() {
+                h.pages.drain(hlo..hhi);
+            }
         }
-        drop(old_store);
         Ok(())
     }
 
@@ -451,44 +734,142 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
         if permissions.write {
             permissions.read = true;
         }
+        let new_visible = permissions.read || permissions.write || permissions.execute;
+        let mut reserved_to_promote = 0usize;
         for a in (address..end).step_by(PAGE_SIZE) {
             let page = self.owned_page(a).ok_or(UserError::NotMapped)?;
             self.verify_owned_page(page)?;
             if permissions.write && !page.frame.may_write() {
                 return Err(UserError::AccessDenied);
             }
-        }
-        let (mut tables, mut store) = self.shadow_tables()?;
-        for a in (address..end).step_by(PAGE_SIZE) {
-            let page = self.owned_page(a).expect("validated protection page");
-            if page.visible() {
-                tables
-                    .unmap(&mut store, VirtAddr(a))
-                    .map_err(UserError::Page)?;
-            }
-            if !page.beyond_eof && (permissions.read || permissions.write || permissions.execute) {
-                tables
-                    .map(
-                        &mut store,
-                        VirtAddr(a),
-                        page.frame.address(),
-                        PAGE_SIZE,
-                        permissions,
-                    )
-                    .map_err(UserError::Page)?;
+            if new_visible && !page.beyond_eof && matches!(page.frame, UserFrame::Reserved) {
+                reserved_to_promote += 1;
             }
         }
-        self.tables = tables;
-        let old_store = core::mem::replace(&mut self.store, store);
-        for p in self
-            .pages
-            .iter_mut()
-            .chain(self.heap.iter_mut().flat_map(|h| h.pages.iter_mut()))
-            .filter(|p| p.address >= address && p.address < end)
-        {
+        let mut promoted = Vec::new();
+        if reserved_to_promote > 0 {
+            promoted
+                .try_reserve_exact(reserved_to_promote)
+                .map_err(|_| UserError::OutOfMemory)?;
+            for a in (address..end).step_by(PAGE_SIZE) {
+                let page = self.owned_page(a).expect("validated protection page");
+                if !page.beyond_eof && matches!(page.frame, UserFrame::Reserved) {
+                    promoted.push((a, self.allocate_user_frame()?));
+                }
+            }
+        }
+        if self.use_shadow_tables() {
+            let (mut tables, mut store) = self.shadow_tables()?;
+            for a in (address..end).step_by(PAGE_SIZE) {
+                let page = self.owned_page(a).expect("validated protection page");
+                if page.visible() {
+                    tables
+                        .unmap(&mut store, VirtAddr(a))
+                        .map_err(UserError::Page)?;
+                }
+                if !page.beyond_eof && new_visible {
+                    let phys = page.frame.address().unwrap_or_else(|| {
+                        let p_idx = promoted
+                            .binary_search_by_key(&a, |&(va, _)| va)
+                            .expect("promoted reserved page");
+                        promoted[p_idx].1.address()
+                    });
+                    tables
+                        .map(&mut store, VirtAddr(a), phys, PAGE_SIZE, permissions)
+                        .map_err(UserError::Page)?;
+                }
+            }
+            self.tables = tables;
+            let old_store = core::mem::replace(&mut self.store, store);
+            drop(old_store);
+        } else {
+            let count = (end - address) / PAGE_SIZE;
+            for idx in 0..count {
+                let a = address + idx * PAGE_SIZE;
+                let (was_visible, old_perm, phys, beyond_eof) = {
+                    let page = self.owned_page(a).expect("validated protection page");
+                    let phys = if !page.beyond_eof && new_visible {
+                        Some(page.frame.address().unwrap_or_else(|| {
+                            let p_idx = promoted
+                                .binary_search_by_key(&a, |&(va, _)| va)
+                                .expect("promoted reserved page");
+                            promoted[p_idx].1.address()
+                        }))
+                    } else {
+                        page.frame.address()
+                    };
+                    (page.visible(), page.permissions, phys, page.beyond_eof)
+                };
+                let new_vis_page = !beyond_eof && new_visible;
+                if was_visible == new_vis_page && (!was_visible || old_perm == permissions) {
+                    continue;
+                }
+                if was_visible {
+                    self.tables
+                        .unmap(&mut self.store, VirtAddr(a))
+                        .map_err(UserError::Page)?;
+                }
+                if new_vis_page {
+                    let phys = phys.ok_or(UserError::HeapInvariant)?;
+                    if let Err(err) =
+                        self.tables
+                            .map(&mut self.store, VirtAddr(a), phys, PAGE_SIZE, permissions)
+                    {
+                        for j in 0..=idx {
+                            let ra = address + j * PAGE_SIZE;
+                            let (orig_vis, orig_phys, orig_perm) = {
+                                let p = self.owned_page(ra).expect("rollback page");
+                                (p.visible(), p.frame.address(), p.permissions)
+                            };
+                            let _ = self.tables.unmap(&mut self.store, VirtAddr(ra));
+                            if orig_vis {
+                                self.tables
+                                    .map(
+                                        &mut self.store,
+                                        VirtAddr(ra),
+                                        orig_phys.expect("visible page has frame"),
+                                        PAGE_SIZE,
+                                        orig_perm,
+                                    )
+                                    .expect("restore protected mapping");
+                            }
+                        }
+                        return Err(UserError::Page(err));
+                    }
+                }
+            }
+        }
+        if !promoted.is_empty() {
+            for (va, owned) in promoted {
+                let page = if let Ok(idx) = self.pages.binary_search_by_key(&va, |p| p.address) {
+                    &mut self.pages[idx]
+                } else if let Some(heap) = self.heap.as_mut() {
+                    let idx = heap
+                        .pages
+                        .binary_search_by_key(&va, |p| p.address)
+                        .expect("validated heap protection page");
+                    &mut heap.pages[idx]
+                } else {
+                    unreachable!("validated protection page");
+                };
+                page.frame = UserFrame::Private(owned);
+            }
+        }
+        let lo = self.pages.partition_point(|p| p.address < address);
+        let hi = self.pages.partition_point(|p| p.address < end);
+        for p in &mut self.pages[lo..hi] {
             p.permissions = permissions;
         }
-        drop(old_store);
+        if let Some(h) = self.heap.as_mut() {
+            let hlo = h.pages.partition_point(|p| p.address < address);
+            let hhi = h.pages.partition_point(|p| p.address < end);
+            for p in &mut h.pages[hlo..hhi] {
+                p.permissions = permissions;
+            }
+        }
+        if reserved_to_promote > 0 {
+            self.record_resident_peak();
+        }
         Ok(())
     }
 
@@ -669,6 +1050,331 @@ mod tests {
                 );
                 assert_eq!(pool.free_frames(), frames_before);
                 assert_eq!(parent.mapping_at(MMAP_BASE + PAGE_SIZE), None);
+            }
+            assert_eq!(pool.free_frames(), baseline);
+        });
+    }
+
+    #[test]
+    fn sorted_pages_cursor_and_gap_find_mapping() {
+        let mut bitmap = [0u64; 32];
+        with_test_arena(1100, &mut bitmap, |pool, ram, ktables, kstore| {
+            let baseline = pool.free_frames();
+            {
+                let mut space = UserAddressSpace::new(Format::Sv39, pool, ram).unwrap();
+                space.share_kernel_half(ktables, kstore).unwrap();
+                for i in 0..1024usize {
+                    let addr = space.find_mapping(0, PAGE_SIZE).unwrap();
+                    assert_eq!(addr, MMAP_BASE + i * PAGE_SIZE);
+                    // SAFETY: host test operates offline.
+                    unsafe {
+                        space
+                            .map_region(addr, PAGE_SIZE, Permissions::RW, false, |_, _| {
+                                Ok(MemoryBacking::Anonymous)
+                            })
+                            .unwrap();
+                    }
+                }
+                assert!(space.pages.windows(2).all(|w| w[0].address < w[1].address));
+                // Unmap a 2-page hole near MMAP_BASE and confirm wrap-around finds it.
+                // SAFETY: host test operates offline.
+                unsafe {
+                    space
+                        .unmap_region(MMAP_BASE + 10 * PAGE_SIZE, 2 * PAGE_SIZE)
+                        .unwrap();
+                }
+                space.mmap_cursor = MMAP_END - PAGE_SIZE;
+                let hole = space.find_mapping(0, 2 * PAGE_SIZE).unwrap();
+                assert_eq!(hole, MMAP_BASE + 10 * PAGE_SIZE);
+                let (virt, rss, dirty) = space.memory_stats_kib();
+                assert_eq!((virt, rss, dirty), (1022 * 4, 1022 * 4, 1022 * 4));
+            }
+            assert_eq!(pool.free_frames(), baseline);
+        });
+    }
+
+    #[test]
+    fn grow_stack_page_honors_bounds_and_prot_none() {
+        let mut bitmap = [0u64; 1];
+        with_test_arena(32, &mut bitmap, |pool, ram, ktables, kstore| {
+            let baseline = pool.free_frames();
+            {
+                let mut space = UserAddressSpace::new(Format::Sv39, pool, ram).unwrap();
+                space.share_kernel_half(ktables, kstore).unwrap();
+                let target = STACK_GROW_LOW + PAGE_SIZE;
+                space.grow_stack_page(target + 128).unwrap();
+                assert_eq!(space.grow_stack_page(target), Err(UserError::AlreadyMapped));
+                assert_eq!(
+                    space.grow_stack_page(STACK_GROW_LOW - PAGE_SIZE),
+                    Err(UserError::OutOfRange)
+                );
+                let no_access = Permissions {
+                    read: false,
+                    write: false,
+                    execute: false,
+                    user: true,
+                    device: false,
+                };
+                // SAFETY: host test operates offline.
+                unsafe {
+                    space
+                        .map_region(STACK_GROW_LOW, PAGE_SIZE, no_access, false, |_, _| {
+                            Ok(MemoryBacking::Anonymous)
+                        })
+                        .unwrap();
+                }
+                assert_eq!(
+                    space.grow_stack_page(STACK_GROW_LOW),
+                    Err(UserError::AlreadyMapped)
+                );
+            }
+            assert_eq!(pool.free_frames(), baseline);
+        });
+    }
+
+    #[test]
+    fn inplace_map_protect_unmap_rollback_preserves_frames() {
+        let mut bitmap = [0u64; 1];
+        with_test_arena(32, &mut bitmap, |pool, ram, ktables, kstore| {
+            let baseline = pool.free_frames();
+            {
+                let mut space = UserAddressSpace::new(Format::Sv39, pool, ram).unwrap();
+                space.share_kernel_half(ktables, kstore).unwrap();
+                // SAFETY: host test operates offline.
+                unsafe {
+                    space
+                        .map_region(MMAP_BASE, 2 * PAGE_SIZE, Permissions::RW, false, |_, _| {
+                            Ok(MemoryBacking::Anonymous)
+                        })
+                        .unwrap();
+                    space
+                        .protect_region(MMAP_BASE, 2 * PAGE_SIZE, Permissions::READ)
+                        .unwrap();
+                }
+                assert_eq!(
+                    space.copy_to_user(MMAP_BASE, b"x"),
+                    Err(UserError::NotWritable)
+                );
+                // Force frame exhaustion inside replace=true map_region after consuming frames.
+                let free = pool.free_frames();
+                assert_eq!(
+                    // SAFETY: host test operates offline.
+                    unsafe {
+                        space.map_region(
+                            MMAP_BASE,
+                            (free + 2) * PAGE_SIZE,
+                            Permissions::RW,
+                            true,
+                            |_, _| Ok(MemoryBacking::Anonymous),
+                        )
+                    },
+                    Err(UserError::NoFrames)
+                );
+                assert!(space.mapping_at(MMAP_BASE).is_some());
+                // SAFETY: host test operates offline.
+                unsafe {
+                    space.unmap_region(MMAP_BASE, 2 * PAGE_SIZE).unwrap();
+                }
+                assert_eq!(space.mapping_at(MMAP_BASE), None);
+            }
+            assert_eq!(pool.free_frames(), baseline);
+        });
+    }
+
+    #[test]
+    fn madvise_dontneed_zeroes_private_anon_and_rejects_unmapped() {
+        let mut bitmap = [0u64; 1];
+        with_test_arena(32, &mut bitmap, |pool, ram, ktables, kstore| {
+            let baseline = pool.free_frames();
+            {
+                let mut space = UserAddressSpace::new(Format::Sv39, pool, ram).unwrap();
+                space.share_kernel_half(ktables, kstore).unwrap();
+                // SAFETY: host test operates offline.
+                unsafe {
+                    space
+                        .map_region(MMAP_BASE, 2 * PAGE_SIZE, Permissions::RW, false, |_, _| {
+                            Ok(MemoryBacking::Anonymous)
+                        })
+                        .unwrap();
+                    space
+                        .map_region(
+                            MMAP_BASE + 3 * PAGE_SIZE,
+                            PAGE_SIZE,
+                            Permissions::RW,
+                            false,
+                            |_, _| Ok(MemoryBacking::SharedAnonymous),
+                        )
+                        .unwrap();
+                }
+                space.map_user_page(USER_VA_START, Permissions::RW).unwrap();
+                space.copy_to_user(MMAP_BASE, &[0xaa; 16]).unwrap();
+                space
+                    .copy_to_user(MMAP_BASE + PAGE_SIZE, &[0xbb; 16])
+                    .unwrap();
+                space
+                    .copy_to_user(MMAP_BASE + 3 * PAGE_SIZE, &[0xcc; 16])
+                    .unwrap();
+                space.copy_to_user(USER_VA_START, &[0xdd; 16]).unwrap();
+
+                assert_eq!(
+                    space.madvise_range(MMAP_BASE + 1, PAGE_SIZE, true),
+                    Err(UserError::OutOfRange)
+                );
+                // Gap at MMAP_BASE + 2*PAGE_SIZE fails before zeroing mapped prefix.
+                assert_eq!(
+                    space.madvise_range(MMAP_BASE, 3 * PAGE_SIZE, true),
+                    Err(UserError::NotMapped)
+                );
+                let mut sample = [0u8; 16];
+                space.copy_from_user(MMAP_BASE, &mut sample).unwrap();
+                assert_eq!(sample, [0xaa; 16]);
+
+                // Non-dontneed preserves private anonymous bytes.
+                space.madvise_range(MMAP_BASE, PAGE_SIZE, false).unwrap();
+                space.copy_from_user(MMAP_BASE, &mut sample).unwrap();
+                assert_eq!(sample, [0xaa; 16]);
+
+                // MADV_DONTNEED zeroes only target private anonymous page 0.
+                space.madvise_range(MMAP_BASE, PAGE_SIZE, true).unwrap();
+                space.copy_from_user(MMAP_BASE, &mut sample).unwrap();
+                assert_eq!(sample, [0u8; 16]);
+                space
+                    .copy_from_user(MMAP_BASE + PAGE_SIZE, &mut sample)
+                    .unwrap();
+                assert_eq!(sample, [0xbb; 16]);
+
+                // SharedAnonymous and non-anonymous map_user_page stay intact.
+                space
+                    .madvise_range(MMAP_BASE + 3 * PAGE_SIZE, PAGE_SIZE, true)
+                    .unwrap();
+                space
+                    .copy_from_user(MMAP_BASE + 3 * PAGE_SIZE, &mut sample)
+                    .unwrap();
+                assert_eq!(sample, [0xcc; 16]);
+                space.madvise_range(USER_VA_START, PAGE_SIZE, true).unwrap();
+                space.copy_from_user(USER_VA_START, &mut sample).unwrap();
+                assert_eq!(sample, [0xdd; 16]);
+            }
+            assert_eq!(pool.free_frames(), baseline);
+        });
+    }
+
+    #[test]
+    fn lazy_prot_none_reserves_zero_frames_and_promotes_on_mprotect() {
+        let mut bitmap = [0u64; 1];
+        with_test_arena(24, &mut bitmap, |pool, ram, ktables, kstore| {
+            let baseline = pool.free_frames();
+            {
+                let mut space = UserAddressSpace::new(Format::Sv39, pool, ram).unwrap();
+                space.share_kernel_half(ktables, kstore).unwrap();
+                let frames_after_pt = pool.free_frames();
+                let no_access = Permissions {
+                    read: false,
+                    write: false,
+                    execute: false,
+                    user: true,
+                    device: false,
+                };
+                // 32 pages of PROT_NONE exceeds remaining pool frames (which is < 24)
+                // and must succeed while allocating zero physical frames.
+                // SAFETY: host test operates offline with no active hardware tables.
+                unsafe {
+                    space
+                        .map_region(MMAP_BASE, 32 * PAGE_SIZE, no_access, false, |_, _| {
+                            Ok(MemoryBacking::Anonymous)
+                        })
+                        .unwrap();
+                }
+                assert_eq!(pool.free_frames(), frames_after_pt);
+                assert_eq!(space.memory_stats_kib(), (32 * 4, 0, 0));
+                assert_eq!(space.peak_resident_pages(), 0);
+                assert_eq!(
+                    space.check_readable(MMAP_BASE, 4),
+                    Err(UserError::NotMapped)
+                );
+
+                // fork preserves Reserved pages with zero data frames copied.
+                let frames_before_fork = pool.free_frames();
+                {
+                    let child = space.fork_copy(ktables, kstore).unwrap();
+                    assert_eq!(child.memory_stats_kib(), (32 * 4, 0, 0));
+                    assert!(pool.free_frames() < frames_before_fork);
+                }
+                assert_eq!(pool.free_frames(), frames_before_fork);
+
+                // Promote a 2-page subrange to RW: consumes 2 data frames (+ new leaf PT frames) and zeroes them.
+                let pt_before_promote = space.table_pages();
+                // SAFETY: host test operates offline.
+                unsafe {
+                    space
+                        .protect_region(MMAP_BASE + PAGE_SIZE, 2 * PAGE_SIZE, Permissions::RW)
+                        .unwrap();
+                }
+                let pt_delta = space.table_pages() - pt_before_promote;
+                assert_eq!(pool.free_frames(), frames_before_fork - 2 - pt_delta);
+                assert_eq!(space.memory_stats_kib(), (32 * 4, 8, 8));
+                assert_eq!(space.peak_resident_pages(), 2);
+                let mut buf = [0xaa; 8];
+                space
+                    .copy_from_user(MMAP_BASE + PAGE_SIZE, &mut buf)
+                    .unwrap();
+                assert_eq!(buf, [0u8; 8]);
+                space
+                    .copy_to_user(MMAP_BASE + PAGE_SIZE, b"lazyok!")
+                    .unwrap();
+
+                // MADV_DONTNEED across mixed Reserved + Private pages zeroes promoted page.
+                space.madvise_range(MMAP_BASE, 3 * PAGE_SIZE, true).unwrap();
+                space
+                    .copy_from_user(MMAP_BASE + PAGE_SIZE, &mut buf)
+                    .unwrap();
+                assert_eq!(buf, [0u8; 8]);
+
+                // Demoting an OOM promotion range must roll back before allocating any partial PTE.
+                let remaining = pool.free_frames();
+                assert_eq!(
+                    // SAFETY: host test operates offline.
+                    unsafe {
+                        space.protect_region(
+                            MMAP_BASE + 3 * PAGE_SIZE,
+                            (remaining + 2) * PAGE_SIZE,
+                            Permissions::RW,
+                        )
+                    },
+                    Err(UserError::NoFrames)
+                );
+                assert_eq!(pool.free_frames(), remaining);
+                assert_eq!(space.mapping_at(MMAP_BASE + 3 * PAGE_SIZE), None);
+                assert_eq!(space.memory_stats_kib(), (32 * 4, 8, 8));
+            }
+            assert_eq!(pool.free_frames(), baseline);
+        });
+    }
+
+    #[test]
+    fn find_mapping_aligns_64m_and_128m_requests() {
+        let mut bitmap = [0u64; 1];
+        with_test_arena(32, &mut bitmap, |pool, ram, ktables, kstore| {
+            let baseline = pool.free_frames();
+            {
+                let mut space = UserAddressSpace::new(Format::Sv39, pool, ram).unwrap();
+                space.share_kernel_half(ktables, kstore).unwrap();
+                // Occupy the first page at MMAP_BASE so cursor moves past 0x3000_0000.
+                // SAFETY: host test operates offline.
+                unsafe {
+                    space
+                        .map_region(MMAP_BASE, PAGE_SIZE, Permissions::RW, false, |_, _| {
+                            Ok(MemoryBacking::Anonymous)
+                        })
+                        .unwrap();
+                }
+                let align64 = 64 * 1024 * 1024;
+                let a128 = space.find_mapping(0, 128 * 1024 * 1024).unwrap();
+                assert_eq!(a128, 0x3400_0000);
+                assert_eq!(a128 % align64, 0);
+                let a64 = space.find_mapping(0, 64 * 1024 * 1024).unwrap();
+                assert_eq!(a64, 0x3400_0000);
+                assert_eq!(a64 % align64, 0);
             }
             assert_eq!(pool.free_frames(), baseline);
         });

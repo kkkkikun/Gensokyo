@@ -199,6 +199,23 @@ impl<'a> Files<'a> {
             space.sync_mapped_range(a[0], a[1]).map_err(error)?;
             return Ok(0);
         }
+        if request.number == crate::syscall::SYS_MADVISE {
+            let advice = a[2] as u32 as i32;
+            match advice {
+                // Linux <asm-generic/mman-common.h>: advisory no-ops on fully
+                // resident private RAM frames still validate alignment & range.
+                0 | 1 | 2 | 3 | 8 | 14 | 15 | 16 | 17 => {
+                    space.madvise_range(a[0], a[1], false).map_err(error)?;
+                    return Ok(0);
+                }
+                4 => {
+                    // MADV_DONTNEED
+                    space.madvise_range(a[0], a[1], true).map_err(error)?;
+                    return Ok(0);
+                }
+                _ => return Err(-22),
+            }
+        }
         if request.number == 215 {
             // SAFETY: family invokes this service only at an inactive-root
             // boundary, with SIE=0 and all prior user TLB entries invalidated.
@@ -531,6 +548,51 @@ impl<'a> Files<'a> {
     ) -> Result<Vec<u8>, i64> {
         let raw = self.read_user_path(space, address)?;
         self.resolve_path(fs, raw, dirfd)
+    }
+
+    /// Minimal Linux `readlinkat(2)`: resolves `/proc/self`, `/proc/self/exe`,
+    /// and `/proc/<pid>/exe`; rejects regular files (`-EINVAL`), invalid buffer
+    /// lengths (`-EINVAL`), missing entries (`-ENOENT`), and bad buffers (`-EFAULT`).
+    pub fn readlinkat(
+        &self,
+        fs: &mut Option<&mut dyn FileSystem>,
+        space: &UserAddressSpace<'_, '_>,
+        request: crate::syscall::FileRequest,
+        current_pid: u32,
+        exec_path: &[u8],
+    ) -> Result<i64, i64> {
+        let a = request.args;
+        if (a[3] as isize) <= 0 {
+            return Err(-22);
+        }
+        let path = self.path(fs, space, a[1], a[0] as u32 as i32)?;
+        let canonical = Self::canonical(&path)?;
+        let mut pid_buf = [0u8; 16];
+        let target: &[u8] = if current_pid != 0 && canonical == b"/proc/self" {
+            let len = format_decimal_u32(current_pid, &mut pid_buf);
+            &pid_buf[..len]
+        } else if current_pid != 0
+            && !exec_path.is_empty()
+            && (canonical == b"/proc/self/exe"
+                || canonical
+                    .strip_prefix(b"/proc/")
+                    .and_then(|rest| rest.strip_suffix(b"/exe"))
+                    .is_some_and(|digits| parse_u32_ascii(digits) == Some(current_pid)))
+        {
+            exec_path
+        } else {
+            fs.as_deref_mut()
+                .ok_or(-19)?
+                .lookup(&canonical)
+                .map_err(fs_error)?;
+            return Err(-22);
+        };
+        let count = target.len().min(a[3]);
+        space.check_writable(a[2], count).map_err(|_| -14)?;
+        space
+            .copy_to_user(a[2], &target[..count])
+            .map_err(|_| -14)?;
+        Ok(count as i64)
     }
 
     fn stat_target(
@@ -2013,10 +2075,42 @@ impl<'a> Files<'a> {
                     }
                 }
             }
+            crate::syscall::SYS_READLINKAT => self.readlinkat(fs, space, request, 0, b""),
             _ => {
                 crate::syscall::record_unsupported(request.number);
                 Err(-38)
             }
         }
     }
+}
+
+fn format_decimal_u32(mut value: u32, out: &mut [u8; 16]) -> usize {
+    let mut tmp = [0u8; 16];
+    let mut len = 0usize;
+    loop {
+        tmp[len] = b'0' + (value % 10) as u8;
+        len += 1;
+        value /= 10;
+        if value == 0 {
+            break;
+        }
+    }
+    for i in 0..len {
+        out[i] = tmp[len - 1 - i];
+    }
+    len
+}
+
+fn parse_u32_ascii(bytes: &[u8]) -> Option<u32> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut value = 0u32;
+    for &b in bytes {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        value = value.checked_mul(10)?.checked_add(u32::from(b - b'0'))?;
+    }
+    Some(value)
 }

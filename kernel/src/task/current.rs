@@ -23,6 +23,7 @@ use super::{ProcessId, ProcessIdentity};
 
 /// The identifier of the running process, or zero if no process runs.
 static CURRENT_PID: AtomicU32 = AtomicU32::new(0);
+static CURRENT_TID: AtomicU32 = AtomicU32::new(0);
 
 /// The identifier of the parent of the running process, or zero if it has none.
 static CURRENT_PARENT: AtomicU32 = AtomicU32::new(0);
@@ -39,6 +40,7 @@ pub fn publish(identity: ProcessIdentity) {
     );
     CURRENT_GROUP.store(identity.group().get(), Ordering::Relaxed);
     CURRENT_SESSION.store(identity.session().get(), Ordering::Relaxed);
+    CURRENT_TID.store(identity.tid().get(), Ordering::Relaxed);
     CURRENT_PID.store(identity.pid().get(), Ordering::Release);
 }
 
@@ -48,6 +50,7 @@ pub fn publish(identity: ProcessIdentity) {
 /// for the parent of a running process.
 pub fn clear() {
     CURRENT_PID.store(0, Ordering::Release);
+    CURRENT_TID.store(0, Ordering::Relaxed);
     CURRENT_PARENT.store(0, Ordering::Relaxed);
     CURRENT_GROUP.store(0, Ordering::Relaxed);
     CURRENT_SESSION.store(0, Ordering::Relaxed);
@@ -60,11 +63,13 @@ pub fn identity() -> Option<ProcessIdentity> {
         return None;
     }
     let pid = ProcessId::try_from(pid).ok()?;
+    let tid = ProcessId::try_from(CURRENT_TID.load(Ordering::Relaxed)).unwrap_or(pid);
     let parent = ProcessId::try_from(CURRENT_PARENT.load(Ordering::Relaxed)).ok();
     let group = ProcessId::try_from(CURRENT_GROUP.load(Ordering::Relaxed)).ok()?;
     let session = ProcessId::try_from(CURRENT_SESSION.load(Ordering::Relaxed)).ok()?;
     Some(ProcessIdentity {
         pid,
+        tid,
         parent,
         group,
         session,

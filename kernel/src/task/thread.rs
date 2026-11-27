@@ -77,16 +77,29 @@ impl ThreadState {
     /// A shared-mm caller must implement the reported wake requests before it
     /// can claim shared futex/thread support. This helper owns no wait queues.
     pub fn cleanup(&mut self, memory: &mut impl UserMemory, tid: u32, shared_mm: bool) -> Cleanup {
+        self.cleanup_with_wake(memory, tid, shared_mm, |_| {})
+    }
+
+    /// Walk robust futexes and clear `child_tid` (when `shared_mm == true`),
+    /// emitting each user address whose waiters must be woken.
+    pub fn cleanup_with_wake(
+        &mut self,
+        memory: &mut impl UserMemory,
+        tid: u32,
+        shared_mm: bool,
+        mut wake: impl FnMut(usize),
+    ) -> Cleanup {
         let head = core::mem::take(&mut self.robust_head);
         let clear = core::mem::take(&mut self.clear_tid);
         let mut report = Cleanup::default();
         if head != 0 {
-            walk(memory, head, tid, &mut report);
+            walk(memory, head, tid, &mut report, &mut wake);
         }
         if shared_mm && clear != 0 {
             report.clear_tid_written = memory.write_u32(clear, 0);
             if report.clear_tid_written {
                 report.wake_requests += 1;
+                wake(clear);
             } else {
                 report.faults += 1;
             }
@@ -95,50 +108,63 @@ impl ThreadState {
     }
 }
 
-fn death(
-    memory: &mut impl UserMemory,
-    entry: usize,
+struct Walk<'a, M, W> {
+    memory: &'a mut M,
     offset: i64,
     tid: u32,
-    pi: bool,
-    pending: bool,
-    report: &mut Cleanup,
-) -> bool {
-    if pi {
-        report.pi_entries += 1;
-    }
-    let Some(address) = entry.checked_add_signed(offset as isize) else {
-        report.faults += 1;
-        return false;
-    };
-    if address & 3 != 0 {
-        report.faults += 1;
-        return false;
-    }
-    let Some(value) = memory.read_u32(address) else {
-        report.faults += 1;
-        return false;
-    };
-    let owner = value & TID_MASK;
-    if pending && !pi && owner == 0 {
-        report.wake_requests += 1;
-        return true;
-    }
-    if owner != tid {
-        return true;
-    }
-    if !memory.write_u32(address, (value & WAITERS) | OWNER_DIED) {
-        report.faults += 1;
-        return false;
-    }
-    report.owner_died += 1;
-    if !pi && value & WAITERS != 0 {
-        report.wake_requests += 1;
-    }
-    true
+    report: &'a mut Cleanup,
+    wake: &'a mut W,
 }
 
-fn walk(memory: &mut impl UserMemory, head: usize, tid: u32, report: &mut Cleanup) {
+impl<M: UserMemory, W: FnMut(usize)> Walk<'_, M, W> {
+    fn death(&mut self, entry: usize, pi: bool, pending: bool) -> bool {
+        if pi {
+            self.report.pi_entries += 1;
+        }
+        let Some(address) = entry.checked_add_signed(self.offset as isize) else {
+            self.report.faults += 1;
+            return false;
+        };
+        if address & 3 != 0 {
+            self.report.faults += 1;
+            return false;
+        }
+        let Some(value) = self.memory.read_u32(address) else {
+            self.report.faults += 1;
+            return false;
+        };
+        let owner = value & TID_MASK;
+        if pending && !pi && owner == 0 {
+            self.report.wake_requests += 1;
+            (self.wake)(address);
+            return true;
+        }
+        if owner != self.tid {
+            return true;
+        }
+        if !self
+            .memory
+            .write_u32(address, (value & WAITERS) | OWNER_DIED)
+        {
+            self.report.faults += 1;
+            return false;
+        }
+        self.report.owner_died += 1;
+        if !pi && value & WAITERS != 0 {
+            self.report.wake_requests += 1;
+            (self.wake)(address);
+        }
+        true
+    }
+}
+
+fn walk(
+    memory: &mut impl UserMemory,
+    head: usize,
+    tid: u32,
+    report: &mut Cleanup,
+    wake: &mut impl FnMut(usize),
+) {
     let Some(next) = memory.read_u64(head) else {
         report.faults += 1;
         return;
@@ -155,35 +181,33 @@ fn walk(memory: &mut impl UserMemory, head: usize, tid: u32, report: &mut Cleanu
     let mut pi = next & 1 != 0;
     let pending_address = pending as usize & !1;
     let mut remaining = ROBUST_LIMIT;
+    let mut ctx = Walk {
+        memory,
+        offset: offset as i64,
+        tid,
+        report,
+        wake,
+    };
     while entry != head {
-        let following = memory.read_u64(entry);
-        report.visited += 1;
-        if entry != pending_address && !death(memory, entry, offset as i64, tid, pi, false, report)
-        {
+        let following = ctx.memory.read_u64(entry);
+        ctx.report.visited += 1;
+        if entry != pending_address && !ctx.death(entry, pi, false) {
             return;
         }
         let Some(following) = following else {
-            report.faults += 1;
+            ctx.report.faults += 1;
             return;
         };
         entry = following as usize & !1;
         pi = following & 1 != 0;
         remaining -= 1;
         if remaining == 0 {
-            report.limit_hit = true;
+            ctx.report.limit_hit = true;
             break;
         }
     }
     if pending_address != 0 {
-        death(
-            memory,
-            pending_address,
-            offset as i64,
-            tid,
-            pending & 1 != 0,
-            true,
-            report,
-        );
+        ctx.death(pending_address, pending & 1 != 0, true);
     }
 }
 
@@ -314,5 +338,27 @@ mod tests {
         assert!(r.clear_tid_written);
         assert_eq!(r.wake_requests, 1);
         assert_eq!(m.read_u32(128), Some(0));
+    }
+
+    #[test]
+    fn shared_cleanup_reports_robust_and_clear_tid_wake_addresses() {
+        let mut m = Memory::new();
+        let mut s = ThreadState::new();
+        m.word(32, 128);
+        m.word(40, 8);
+        m.word(128, 32);
+        m.int(136, 7 | WAITERS);
+        m.int(200, 7);
+        assert!(s.set_robust_list(32, 24));
+        s.set_tid_address(200);
+        let mut wakes = [0usize; 4];
+        let mut count = 0usize;
+        let r = s.cleanup_with_wake(&mut m, 7, true, |addr| {
+            wakes[count] = addr;
+            count += 1;
+        });
+        assert_eq!((r.owner_died, r.wake_requests, count), (1, 2, 2));
+        assert_eq!(&wakes[..2], &[136, 200]);
+        assert_eq!(m.read_u32(200), Some(0));
     }
 }

@@ -89,6 +89,108 @@ fn alloc_table() -> Result<Box<[SigAction; MAX_SIGNALS]>, i64> {
     boxed.try_into().map_err(|_| -12i64)
 }
 
+/// Per-thread signal mask and thread-directed pending set.
+///
+/// Shares signal actions (`SignalState`) across all threads of one process.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ThreadSignals {
+    mask: u64,
+    pending: u64,
+    int_sender: u32,
+    pipe_sender: u32,
+}
+
+impl ThreadSignals {
+    pub const fn new() -> Self {
+        Self {
+            mask: 0,
+            pending: 0,
+            int_sender: 0,
+            pipe_sender: 0,
+        }
+    }
+
+    pub const fn forked(mask: u64) -> Self {
+        Self {
+            mask,
+            pending: 0,
+            int_sender: 0,
+            pipe_sender: 0,
+        }
+    }
+
+    pub fn mask(&self) -> u64 {
+        self.mask
+    }
+
+    pub fn restore_mask(&mut self, mask: u64) {
+        self.mask = mask & !UNMASKABLE_MASK;
+    }
+
+    pub fn is_blocked(&self, signum: u8) -> bool {
+        (1..=MAX_SIGNALS as u8).contains(&signum) && (self.mask & (1u64 << (signum - 1))) != 0
+    }
+
+    pub fn clear(&mut self) {
+        self.mask = 0;
+        self.pending = 0;
+        self.int_sender = 0;
+        self.pipe_sender = 0;
+    }
+
+    pub fn discard_pending(&mut self, signum: u8) {
+        if (1..=MAX_SIGNALS as u8).contains(&signum) {
+            self.pending &= !(1u64 << (signum - 1));
+            if signum == SIGINT {
+                self.int_sender = 0;
+            } else if signum == SIGPIPE {
+                self.pipe_sender = 0;
+            }
+        }
+    }
+
+    pub fn rt_sigprocmask(
+        &mut self,
+        memory: &mut impl SignalMemory,
+        how: i32,
+        set: usize,
+        oldset: usize,
+        sigsetsize: usize,
+    ) -> i64 {
+        if sigsetsize != SIGSET_BYTES {
+            return -22;
+        }
+        if set != 0 && !matches!(how, SIG_BLOCK | SIG_UNBLOCK | SIG_SETMASK) {
+            return -22;
+        }
+        if oldset != 0 && !memory.check_writable(oldset, SIGSET_BYTES) {
+            return -14;
+        }
+        let next_mask = if set != 0 {
+            let mut bytes = [0u8; SIGSET_BYTES];
+            if !memory.read_slice(set, &mut bytes) {
+                return -14;
+            }
+            let incoming = u64::from_le_bytes(bytes) & !UNMASKABLE_MASK;
+            Some(match how {
+                SIG_BLOCK => self.mask | incoming,
+                SIG_UNBLOCK => self.mask & !incoming,
+                SIG_SETMASK => incoming,
+                _ => unreachable!(),
+            })
+        } else {
+            None
+        };
+        if oldset != 0 && !memory.write_slice(oldset, &self.mask.to_le_bytes()) {
+            return -14;
+        }
+        if let Some(updated) = next_mask {
+            self.mask = updated;
+        }
+        0
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct SignalState {
     mask: u64,
@@ -182,6 +284,15 @@ impl SignalState {
     /// blocked signal pending even when its action is currently SIG_IGN,
     /// because the action may change before unmasking (v6.12 kernel/signal.c).
     pub fn queue_termination(&mut self, signal: u8, sender: u32) -> Result<(), i64> {
+        self.queue_termination_with_blocked(signal, sender, self.is_blocked(signal))
+    }
+
+    pub fn queue_termination_with_blocked(
+        &mut self,
+        signal: u8,
+        sender: u32,
+        blocked: bool,
+    ) -> Result<(), i64> {
         if !matches!(signal, SIGINT | SIGTERM | SIGPIPE) {
             return Err(-95);
         }
@@ -189,7 +300,7 @@ impl SignalState {
         if !matches!(signal, SIGINT | SIGPIPE) && action != SIG_DFL && action != SIG_IGN {
             return Err(-95); // Delivering a caught signal needs a user frame.
         }
-        if action != SIG_IGN || self.is_blocked(signal) {
+        if action != SIG_IGN || blocked {
             let bit = 1u64 << (signal - 1);
             if self.pending & bit == 0 {
                 if signal == SIGINT {
@@ -394,9 +505,216 @@ impl SignalState {
             }
             if action.handler == SIG_IGN {
                 self.pending &= !(1u64 << (sig - 1));
+                if sig == SIGINT {
+                    self.int_sender = 0;
+                } else if sig == SIGPIPE {
+                    self.pipe_sender = 0;
+                }
             }
         }
         0
+    }
+
+    pub fn fork_copy_with_mask(&self, mask: u64) -> Result<Self, i64> {
+        let actions = match &self.actions {
+            Some(table) => {
+                let mut cloned = alloc_table()?;
+                *cloned = **table;
+                Some(cloned)
+            }
+            None => None,
+        };
+        Ok(Self {
+            mask,
+            pending: 0,
+            int_sender: 0,
+            pipe_sender: 0,
+            actions,
+        })
+    }
+
+    pub fn raise_pipe_for(&self, thread: &mut ThreadSignals) -> bool {
+        if self.is_ignored(SIGPIPE) {
+            return false;
+        }
+        let bit = 1u64 << (SIGPIPE - 1);
+        if thread.pending & bit == 0 {
+            thread.pipe_sender = 0;
+        }
+        thread.pending |= bit;
+        !thread.is_blocked(SIGPIPE) && self.action(SIGPIPE).handler != SIG_DFL
+    }
+
+    pub fn take_default_pipe_for(&mut self, thread: &mut ThreadSignals) -> Option<u8> {
+        self.take_default_for(thread, SIGPIPE)
+    }
+
+    pub fn queue_thread_signal(
+        &self,
+        thread: &mut ThreadSignals,
+        signal: u8,
+        sender: u32,
+    ) -> Result<(), i64> {
+        if !matches!(signal, SIGINT | SIGTERM | SIGPIPE) {
+            return Err(-95);
+        }
+        let action = self.action(signal).handler;
+        if !matches!(signal, SIGINT | SIGPIPE) && action != SIG_DFL && action != SIG_IGN {
+            return Err(-95);
+        }
+        if action != SIG_IGN || thread.is_blocked(signal) {
+            let bit = 1u64 << (signal - 1);
+            if thread.pending & bit == 0 {
+                if signal == SIGINT {
+                    thread.int_sender = sender;
+                } else if signal == SIGPIPE {
+                    thread.pipe_sender = sender;
+                }
+            }
+            thread.pending |= bit;
+        }
+        Ok(())
+    }
+
+    pub fn caught_for(&self, thread: &ThreadSignals) -> Option<(u8, SigAction, u32)> {
+        CAUGHT_SIGNALS.into_iter().find_map(|signal| {
+            if thread.is_blocked(signal) {
+                return None;
+            }
+            let bit = 1u64 << (signal - 1);
+            let thread_has = thread.pending & bit != 0;
+            let proc_has = self.pending & bit != 0;
+            if !thread_has && !proc_has {
+                return None;
+            }
+            let action = self.action(signal);
+            if matches!(action.handler, SIG_DFL | SIG_IGN) {
+                return None;
+            }
+            let sender = if thread_has {
+                match signal {
+                    SIGINT => thread.int_sender,
+                    SIGPIPE => thread.pipe_sender,
+                    _ => 0,
+                }
+            } else {
+                match signal {
+                    SIGINT => self.int_sender,
+                    SIGPIPE => self.pipe_sender,
+                    _ => 0,
+                }
+            };
+            Some((signal, action, sender))
+        })
+    }
+
+    pub fn enter_handler_for(&mut self, thread: &mut ThreadSignals, signal: u8, action: SigAction) {
+        let bit = 1u64 << (signal - 1);
+        if thread.pending & bit != 0 {
+            thread.pending &= !bit;
+            if signal == SIGINT {
+                thread.int_sender = 0;
+            } else if signal == SIGPIPE {
+                thread.pipe_sender = 0;
+            }
+        } else {
+            self.pending &= !bit;
+            if signal == SIGINT {
+                self.int_sender = 0;
+            } else if signal == SIGPIPE {
+                self.pipe_sender = 0;
+            }
+        }
+        thread.mask |= action.mask & !UNMASKABLE_MASK;
+        if action.flags & SA_NODEFER == 0 {
+            thread.mask |= bit;
+        }
+        if action.flags & SA_RESETHAND != 0 {
+            if let Some(table) = self.actions.as_mut() {
+                table[usize::from(signal - 1)] = SigAction::default();
+            }
+        }
+    }
+
+    pub fn take_default_fatal_for(&mut self, thread: &mut ThreadSignals) -> Option<u8> {
+        DEFAULT_FATAL
+            .into_iter()
+            .find_map(|signal| self.take_default_for(thread, signal))
+    }
+
+    pub fn alarm_terminates_for(&self, thread: &ThreadSignals) -> bool {
+        !thread.is_blocked(SIGALRM) && self.action(SIGALRM).handler == SIG_DFL
+    }
+
+    pub fn rt_sigprocmask_for(
+        &self,
+        thread: &mut ThreadSignals,
+        memory: &mut impl SignalMemory,
+        how: i32,
+        set: usize,
+        oldset: usize,
+        sigsetsize: usize,
+    ) -> i64 {
+        if sigsetsize != SIGSET_BYTES {
+            return -22;
+        }
+        if set != 0 && !matches!(how, SIG_BLOCK | SIG_UNBLOCK | SIG_SETMASK) {
+            return -22;
+        }
+        if oldset != 0 && !memory.check_writable(oldset, SIGSET_BYTES) {
+            return -14;
+        }
+        let next_mask = if set != 0 {
+            let mut bytes = [0u8; SIGSET_BYTES];
+            if !memory.read_slice(set, &mut bytes) {
+                return -14;
+            }
+            let incoming = u64::from_le_bytes(bytes) & !UNMASKABLE_MASK;
+            Some(match how {
+                SIG_BLOCK => thread.mask | incoming,
+                SIG_UNBLOCK => thread.mask & !incoming,
+                SIG_SETMASK => incoming,
+                _ => unreachable!(),
+            })
+        } else {
+            None
+        };
+        if let Some(mask) = next_mask {
+            for signal in [SIGALRM, SIGTERM] {
+                let bit = 1u64 << (signal - 1);
+                let handler = self.action(signal).handler;
+                if (self.pending & bit != 0 || thread.pending & bit != 0)
+                    && mask & bit == 0
+                    && handler != SIG_DFL
+                    && handler != SIG_IGN
+                {
+                    return -95;
+                }
+            }
+        }
+        if oldset != 0 && !memory.write_slice(oldset, &thread.mask.to_le_bytes()) {
+            return -14;
+        }
+        if let Some(updated) = next_mask {
+            thread.mask = updated;
+        }
+        0
+    }
+
+    fn take_default_for(&mut self, thread: &mut ThreadSignals, signal: u8) -> Option<u8> {
+        let bit = 1u64 << (signal - 1);
+        if thread.is_blocked(signal) || ((thread.pending & bit == 0) && (self.pending & bit == 0)) {
+            return None;
+        }
+        let action = self.action(signal).handler;
+        if matches!(action, SIG_DFL | SIG_IGN) {
+            if thread.pending & bit != 0 {
+                thread.pending &= !bit;
+            } else {
+                self.pending &= !bit;
+            }
+        }
+        (action == SIG_DFL).then_some(signal)
     }
 }
 
@@ -669,5 +987,96 @@ mod tests {
         assert_eq!(state.mask(), pipe_bit | (1 << (SIGINT - 1)));
         assert_eq!(state.action(SIGPIPE), SigAction::default());
         assert_eq!(state.take_default_pipe(), None);
+    }
+
+    #[test]
+    fn threads_share_actions_with_independent_masks_and_pending() {
+        let mut mem = VecMemory::new(256);
+        let pipe_bit = 1u64 << (SIGPIPE - 1);
+        mem.data[16..24].copy_from_slice(&pipe_bit.to_le_bytes());
+        mem.data[32..56].copy_from_slice(
+            &SigAction {
+                handler: 0x4000,
+                ..SigAction::default()
+            }
+            .to_bytes(),
+        );
+        let mut proc_sig = SignalState::new();
+        let mut t1 = ThreadSignals::new();
+        let mut t2 = ThreadSignals::new();
+        assert_eq!(
+            proc_sig.rt_sigaction(&mut mem, i32::from(SIGPIPE), 32, 0, 8),
+            0
+        );
+        assert_eq!(
+            proc_sig.rt_sigprocmask_for(&mut t1, &mut mem, SIG_BLOCK, 16, 0, 8),
+            0
+        );
+        assert!(!proc_sig.raise_pipe_for(&mut t1));
+        assert!(proc_sig.raise_pipe_for(&mut t2));
+        assert_eq!(proc_sig.caught_for(&t1), None);
+        let (sig, action, _) = proc_sig.caught_for(&t2).expect("t2 caught");
+        assert_eq!((sig, action.handler), (SIGPIPE, 0x4000));
+        proc_sig.enter_handler_for(&mut t2, sig, action);
+        assert_eq!(proc_sig.caught_for(&t2), None);
+        assert_eq!(
+            proc_sig.rt_sigprocmask_for(&mut t1, &mut mem, SIG_UNBLOCK, 16, 0, 8),
+            0
+        );
+        assert!(proc_sig.caught_for(&t1).is_some());
+    }
+
+    #[test]
+    fn discard_pending_and_blocked_ignore_preserve_linux_semantics() {
+        let mut mem = VecMemory::new(256);
+        let pipe_bit = 1u64 << (SIGPIPE - 1);
+        mem.data[16..24].copy_from_slice(&pipe_bit.to_le_bytes());
+        mem.data[32..56].copy_from_slice(
+            &SigAction {
+                handler: SIG_IGN,
+                ..SigAction::default()
+            }
+            .to_bytes(),
+        );
+        let mut proc_sig = SignalState::new();
+        let mut thread = ThreadSignals::new();
+        assert_eq!(
+            proc_sig.rt_sigprocmask_for(&mut thread, &mut mem, SIG_BLOCK, 16, 0, 8),
+            0
+        );
+        assert!(!proc_sig.raise_pipe_for(&mut thread));
+        assert_eq!(
+            proc_sig.rt_sigaction(&mut mem, i32::from(SIGPIPE), 32, 0, 8),
+            0
+        );
+        thread.discard_pending(SIGPIPE);
+        assert_eq!(
+            proc_sig.rt_sigaction(&mut mem, i32::from(SIGPIPE), 64, 0, 8),
+            0
+        );
+        assert_eq!(
+            proc_sig.rt_sigprocmask_for(&mut thread, &mut mem, SIG_UNBLOCK, 16, 0, 8),
+            0
+        );
+        assert_eq!(proc_sig.take_default_pipe_for(&mut thread), None);
+
+        assert_eq!(
+            proc_sig.rt_sigaction(&mut mem, i32::from(SIGPIPE), 32, 0, 8),
+            0
+        );
+        assert_eq!(
+            proc_sig.queue_termination_with_blocked(SIGPIPE, 42, false),
+            Ok(())
+        );
+        assert_eq!(proc_sig.take_default_pipe_for(&mut thread), None);
+        assert_eq!(
+            proc_sig.queue_termination_with_blocked(SIGPIPE, 42, true),
+            Ok(())
+        );
+        assert_eq!(
+            proc_sig.rt_sigaction(&mut mem, i32::from(SIGPIPE), 64, 0, 8),
+            0
+        );
+        assert_eq!(proc_sig.take_default_pipe_for(&mut thread), Some(SIGPIPE));
     }
 }

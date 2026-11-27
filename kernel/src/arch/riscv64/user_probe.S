@@ -396,7 +396,7 @@ riscv64_user_probe_entry:
     bne a0, s1, .Lfail_brk
     # A request beyond the limit of the heap is refused.
     li a7, 214
-    li t1, 0x200000
+    li t1, 0x5000000
     add t1, s0, t1
     mv a0, t1
     ecall

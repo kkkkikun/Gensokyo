@@ -16,7 +16,11 @@ use gensokyo::mm::{
     FRAME_SIZE,
 };
 
-const HEAP_BYTES: usize = 2 * 1024 * 1024;
+const HEAP_BYTES: usize = if cfg!(feature = "disk-suite") {
+    16 * 1024 * 1024
+} else {
+    2 * 1024 * 1024
+};
 
 struct LockedHeap {
     locked: AtomicBool,

@@ -1,9 +1,11 @@
-//! Bounded cooperative process family, run by the bootstrap on one hart.
+//! Bounded cooperative process and thread family, run by the bootstrap on one hart.
 //!
-//! All queue, address-space copying and wait writes happen after a slice has
-//! restored kernel roots and cleared the active-space borrow. Each task owns
-//! its full user register context and distinct user memory. Zombie PIDs remain
-//! reserved until reaped; user pages are dropped at exit, never while active.
+//! All queue, address-space copying, wait writes, and thread creation happen
+//! after a slice has restored kernel roots and cleared the active-space
+//! borrow. Processes own user address spaces, open descriptors, and signal
+//! actions; threads of one process share those process resources while owning
+//! distinct register contexts, kernel stacks/TLS pointers, signal masks, and
+//! thread-local robust futex state.
 
 use alloc::vec::Vec;
 
@@ -11,12 +13,14 @@ use gensokyo::fs::procfs::{ProcComm, ProcKey, ProcState, ProcTask, ReadOnlyProc}
 use gensokyo::mm::user::UserAddressSpace;
 use gensokyo::task::{
     signal::{SIGINT, SIGPIPE, SIGSEGV},
-    ProcessId, TaskTable, MAX_LIVE_PROCESSES,
+    ProcessId, TaskTable, MAX_LIVE_PROCESSES, MAX_LIVE_THREADS,
 };
 
 use crate::arch::user::UserContext;
 use crate::paging::KernelPaging;
 use crate::user::{self, UserEnd, UserEvent};
+
+const MAX_FAMILY_THREADS: usize = MAX_LIVE_PROCESSES + MAX_LIVE_THREADS;
 
 #[derive(Clone, Copy)]
 enum WaitTarget {
@@ -24,6 +28,7 @@ enum WaitTarget {
     Pid(u32),
     Group(u32),
 }
+
 #[derive(Clone, Copy)]
 struct Wait {
     target: WaitTarget,
@@ -49,33 +54,46 @@ enum State {
         timeout: Option<crate::syscall::ClockSleep>,
         saved_mask: Option<u64>,
     },
-    Zombie(i32),
 }
 
-struct Task<'pool, 'storage, 'files> {
-    pid: ProcessId,
+struct Process<'pool, 'storage, 'files> {
+    tgid: ProcessId,
     incarnation: usize,
     comm: ProcComm,
+    exec_path: Vec<u8>,
     space: Option<UserAddressSpace<'pool, 'storage>>,
-    context: Option<UserContext>,
-    started: bool,
-    state: State,
     files: Option<crate::file::Files<'files>>,
-    thread: gensokyo::task::thread::ThreadState,
     signals: gensokyo::task::signal::SignalState,
-    /// Bounds nested delivery and ties sigreturn to this task's live frames.
-    /// Zero is a vacant slot, never a valid user frame address.
-    signal_frames: [usize; 4],
     #[cfg(feature = "disk-suite")]
     real_timer: crate::itimer::RealTimer,
     nofile: gensokyo::task::resource::NoFile,
     usage: gensokyo::task::accounting::Usage,
+    live_threads: usize,
+    zombie: Option<i32>,
 }
 
-impl Task<'_, '_, '_> {
-    fn start_poll(&mut self, request: crate::syscall::FileRequest) -> Result<(), i64> {
+struct Thread {
+    tid: ProcessId,
+    proc_idx: usize,
+    context: Option<UserContext>,
+    started: bool,
+    state: State,
+    thread: gensokyo::task::thread::ThreadState,
+    signals: gensokyo::task::signal::ThreadSignals,
+    /// Bounds nested delivery and ties sigreturn to this thread's live frames.
+    /// Zero is a vacant slot, never a valid user frame address.
+    signal_frames: [usize; 4],
+    own_cpu: gensokyo::task::accounting::Cpu,
+}
+
+impl Thread {
+    fn start_poll(
+        &mut self,
+        process: &mut Process<'_, '_, '_>,
+        request: crate::syscall::FileRequest,
+    ) -> Result<(), i64> {
         let args = request.args;
-        let space = self.space.as_mut().expect("poll caller space");
+        let space = process.space.as_mut().expect("poll caller space");
         let select = request.number == crate::syscall::SYS_PSELECT6;
         let (timeout_address, mask_address, mask_size) = if select {
             let (pointer, size) = crate::poll::SelectFds::mask_argument(space, args[5])?;
@@ -95,14 +113,15 @@ impl Task<'_, '_, '_> {
                 space,
                 args[0],
                 args[1] as u32 as usize,
-                self.nofile.soft(),
+                process.nofile.soft(),
             )?)
         };
         let saved_mask = if mask_address == 0 {
             None
         } else {
             let old = self.signals.mask();
-            let result = self.signals.rt_sigprocmask(
+            let result = process.signals.rt_sigprocmask_for(
+                &mut self.signals,
                 space,
                 gensokyo::task::signal::SIG_SETMASK,
                 mask_address,
@@ -122,18 +141,27 @@ impl Task<'_, '_, '_> {
         Ok(())
     }
 
-    fn check_poll_ready(&mut self, now: u64) {
+    fn check_poll_ready(
+        &mut self,
+        files: &crate::file::Files<'_>,
+        space: &UserAddressSpace<'_, '_>,
+        now: u64,
+    ) {
         let State::Polling { fds, .. } = &mut self.state else {
             return;
         };
-        let files = self.files.as_ref().expect("polling files");
         let result = fds.scan(files);
         if result != Ok(0) {
-            self.finish_poll(result, now);
+            self.finish_poll(space, result, now);
         }
     }
 
-    fn finish_poll(&mut self, result: Result<usize, i64>, now: u64) {
+    fn finish_poll(
+        &mut self,
+        space: &UserAddressSpace<'_, '_>,
+        result: Result<usize, i64>,
+        now: u64,
+    ) {
         let State::Polling {
             fds,
             timeout,
@@ -142,7 +170,6 @@ impl Task<'_, '_, '_> {
         else {
             unreachable!("finishing a nonpoll state");
         };
-        let space = self.space.as_ref().expect("pending poll space");
         let value = result
             .and_then(|count| fds.write_result(space).map(|()| count as i64))
             .unwrap_or_else(|error| error);
@@ -160,14 +187,28 @@ impl Task<'_, '_, '_> {
             .set_return(value as usize);
     }
 
-    fn deliver_pending(&mut self, now: u64) -> Option<u8> {
-        self.signals
-            .take_default_fatal()
-            .or_else(|| self.deliver_caught(now).err().map(|()| SIGSEGV))
+    fn deliver_pending(
+        &mut self,
+        proc_sig: &mut gensokyo::task::signal::SignalState,
+        space: &mut UserAddressSpace<'_, '_>,
+        now: u64,
+    ) -> Option<u8> {
+        proc_sig
+            .take_default_fatal_for(&mut self.signals)
+            .or_else(|| {
+                self.deliver_caught(proc_sig, space, now)
+                    .err()
+                    .map(|()| SIGSEGV)
+            })
     }
 
-    fn deliver_caught(&mut self, now: u64) -> Result<(), ()> {
-        let Some((signal, action, sender)) = self.signals.caught() else {
+    fn deliver_caught(
+        &mut self,
+        proc_sig: &mut gensokyo::task::signal::SignalState,
+        space: &mut UserAddressSpace<'_, '_>,
+        now: u64,
+    ) -> Result<(), ()> {
+        let Some((signal, action, sender)) = proc_sig.caught_for(&self.signals) else {
             return Ok(());
         };
         let slot = self
@@ -176,7 +217,6 @@ impl Task<'_, '_, '_> {
             .find(|base| **base == 0)
             .ok_or(())?;
         let mut context = self.context.ok_or(())?;
-        let space = self.space.as_mut().ok_or(())?;
         let mut frame_mask = self.signals.mask();
         // Past deadlines already completed at the scheduler boundary.
         // Discard an interrupted continuation before exposing the handler.
@@ -203,7 +243,6 @@ impl Task<'_, '_, '_> {
             | State::FileWaiting(_)
             | State::RandomWaiting(_)
             | State::FutexWaiting { .. } => Some(-4),
-            State::Zombie(_) => unreachable!("caught signal on zombie"),
         };
         if let Some(value) = result {
             context.set_return(value as usize);
@@ -220,11 +259,11 @@ impl Task<'_, '_, '_> {
         *slot = base;
         self.context = Some(handler);
         self.state = State::Ready;
-        self.signals.enter_handler(signal, action);
+        proc_sig.enter_handler_for(&mut self.signals, signal, action);
         Ok(())
     }
 
-    fn sigreturn(&mut self, sp: usize) -> Result<(), ()> {
+    fn sigreturn(&mut self, space: &UserAddressSpace<'_, '_>, sp: usize) -> Result<(), ()> {
         let top = self
             .signal_frames
             .iter_mut()
@@ -233,21 +272,11 @@ impl Task<'_, '_, '_> {
         if *top != sp {
             return Err(());
         }
-        let (context, mask) =
-            crate::signal_frame::restore(self.space.as_ref().ok_or(())?, sp).ok_or(())?;
+        let (context, mask) = crate::signal_frame::restore(space, sp).ok_or(())?;
         *top = 0;
         self.signals.restore_mask(mask);
         self.context = Some(context);
         Ok(())
-    }
-
-    fn finish_thread(&mut self) {
-        if let Some(space) = self.space.as_mut() {
-            // CLONE_VM is rejected. MAP_SHARED pages do not share an mm, so mm_users is
-            // exactly one and no futex waiter can exist in this private mm.
-            // Linux's exclusive-mm path revokes clear_tid without a store.
-            let _ = self.thread.cleanup(space, self.pid.get(), false);
-        }
     }
 }
 
@@ -297,7 +326,8 @@ pub struct FamilyResult {
 struct Family<'pool, 'storage, 'table, 'files> {
     table: &'table mut TaskTable,
     pool: &'pool gensokyo::mm::owned::FramePool<'storage>,
-    slots: Vec<Option<Task<'pool, 'storage, 'files>>>,
+    processes: Vec<Option<Process<'pool, 'storage, 'files>>>,
+    threads: Vec<Option<Thread>>,
     root: ProcessId,
     root_end: Option<UserEnd>,
     resumptions: usize,
@@ -313,13 +343,30 @@ struct Family<'pool, 'storage, 'table, 'files> {
 impl Drop for Family<'_, '_, '_, '_> {
     fn drop(&mut self) {
         user_identity_clear();
-        for mut task in self.slots.iter_mut().filter_map(Option::take) {
+        for mut thread in self.threads.iter_mut().filter_map(Option::take) {
+            let proc_idx = thread.proc_idx;
+            if let Some(process) = self.processes[proc_idx].as_mut() {
+                let shared_mm = process.live_threads > 1;
+                if let Some(space) = process.space.as_mut() {
+                    let _ = thread.thread.cleanup(space, thread.tid.get(), shared_mm);
+                }
+                process.live_threads = process.live_threads.saturating_sub(1);
+                if thread.tid != process.tgid && self.table.thread_group(thread.tid).is_some() {
+                    self.table
+                        .exit_thread(thread.tid)
+                        .expect("owned thread identity");
+                }
+            }
+        }
+        for process in self.processes.iter_mut().filter_map(Option::take) {
             // Every caller reaches this scope with the kernel root restored.
             // Dropping space first cannot invalidate active user translations.
-            task.finish_thread();
-            drop(task.space);
-            if self.table.is_live(task.pid) {
-                self.table.exit(task.pid).expect("owned process identity");
+            drop(process.space);
+            drop(process.files);
+            if self.table.is_live(process.tgid) {
+                self.table
+                    .exit(process.tgid)
+                    .expect("owned process identity");
             }
         }
         // Covers failure to allocate the initial vector before root insertion.
@@ -346,32 +393,50 @@ enum ForkFailKind {
 }
 
 impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
-    fn refresh_proc(&self, filesystem: &mut Option<&mut ReadOnlyProc<'_>>) {
+    fn refresh_proc(
+        &self,
+        filesystem: &mut Option<&mut ReadOnlyProc<'_>>,
+        current_pid: Option<u32>,
+    ) {
         if let Some(proc) = filesystem.as_deref_mut() {
+            proc.set_current_pid(current_pid);
             proc.refresh_memory(gensokyo::fs::procfs::MemInfo::from_pool(self.pool));
-            proc.refresh_tasks(self.slots.iter().flatten().map(|task| {
-                let identity = self.table.lookup(task.pid).expect("proc task identity");
-                ProcTask {
-                    key: ProcKey {
-                        pid: task.pid.get(),
-                        incarnation: task.incarnation,
-                    },
-                    comm: task.comm,
-                    state: match task.state {
-                        State::Ready => ProcState::Runnable,
-                        State::Waiting(_)
-                        | State::FileWaiting(_)
-                        | State::RandomWaiting(_)
-                        | State::ClockSleeping(_)
-                        | State::FutexWaiting { .. }
-                        | State::Polling { .. } => ProcState::Sleeping,
-                        State::Zombie(_) => ProcState::Zombie,
-                    },
-                    parent: identity.parent().map_or(0, ProcessId::get),
-                    group: identity.group().get(),
-                    session: identity.session().get(),
-                }
-            }));
+            proc.refresh_tasks(self.processes.iter().enumerate().filter_map(
+                |(proc_idx, entry)| {
+                    let process = entry.as_ref()?;
+                    let identity = self.table.lookup(process.tgid).expect("proc task identity");
+                    let state = if process.zombie.is_some() {
+                        ProcState::Zombie
+                    } else if self
+                        .threads
+                        .iter()
+                        .flatten()
+                        .any(|t| t.proc_idx == proc_idx && matches!(t.state, State::Ready))
+                    {
+                        ProcState::Runnable
+                    } else {
+                        ProcState::Sleeping
+                    };
+                    let (vm_kib, rss_kib, private_dirty_kib) = process
+                        .space
+                        .as_ref()
+                        .map_or((0, 0, 0), |s| s.memory_stats_kib());
+                    Some(ProcTask {
+                        key: ProcKey {
+                            pid: process.tgid.get(),
+                            incarnation: process.incarnation,
+                        },
+                        comm: process.comm,
+                        state,
+                        parent: identity.parent().map_or(0, ProcessId::get),
+                        group: identity.group().get(),
+                        session: identity.session().get(),
+                        vm_kib,
+                        rss_kib,
+                        private_dirty_kib,
+                    })
+                },
+            ));
         }
     }
 
@@ -391,15 +456,16 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
         self.fork_failures.last_fail_largest = stats.largest_free;
         self.fork_failures.last_fail_frames = free_frames;
     }
+
     fn result(&self, end: UserEnd) -> FamilyResult {
         // Remaining tasks are synchronously reclaimed by Drop before this
         // result reaches the loader, including budget-aborted descendants.
-        let pending = self.slots.iter().flatten().count();
+        let pending = self.processes.iter().flatten().count();
         let refused = self
-            .slots
+            .processes
             .iter()
             .flatten()
-            .filter_map(|task| task.space.as_ref())
+            .filter_map(|process| process.space.as_ref())
             .fold(self.refused_breaks, |total, space| {
                 total.saturating_add(space.refused_breaks())
             });
@@ -414,76 +480,291 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
             fork_frames: self.fork_frames,
         }
     }
-    fn reap(&mut self, index: usize) {
-        let task = self.slots[index].take().expect("zombie slot");
-        assert!(matches!(task.state, State::Zombie(_)) && task.space.is_none());
-        self.table.exit(task.pid).expect("reserved zombie identity");
+
+    fn reap(&mut self, proc_idx: usize) {
+        let process = self.processes[proc_idx]
+            .take()
+            .expect("zombie process slot");
+        assert!(process.zombie.is_some() && process.space.is_none() && process.live_threads == 0);
+        self.table
+            .exit(process.tgid)
+            .expect("reserved zombie identity");
         self.reaped += 1;
+    }
+
+    #[cfg(all(feature = "disk-suite", feature = "syscall-audit-detail"))]
+    fn report_timeout_threads(&self) {
+        for thread in self.threads.iter().flatten() {
+            let tgid = self.processes[thread.proc_idx]
+                .as_ref()
+                .map_or(0, |process| process.tgid.get());
+            let state = match thread.state {
+                State::Ready => "ready",
+                State::Waiting(_) => "waiting",
+                State::FileWaiting(_) => "file",
+                State::RandomWaiting(_) => "random",
+                State::ClockSleeping(_) => "sleep",
+                State::FutexWaiting { .. } => "futex",
+                State::Polling { .. } => "poll",
+            };
+            let (pc, sp) = thread
+                .context
+                .map_or((0, 0), |context| (context.pc, context.stack_pointer()));
+            crate::println!(
+                "Gensokyo: user elf: timeout thread tid={} tgid={} state={} pc={:#x} sp={:#x}",
+                thread.tid.get(),
+                tgid,
+                state,
+                pc,
+                sp
+            );
+        }
+    }
+
+    fn wake_futex_address(&mut self, proc_idx: usize, address: usize) {
+        if !address.is_multiple_of(4) {
+            return;
+        }
+        let Some(process) = self.processes[proc_idx].as_ref() else {
+            return;
+        };
+        let priv_key = gensokyo::futex::Key::Private {
+            pid: process.tgid,
+            incarnation: process.incarnation,
+            address,
+        };
+        let shared_key = process
+            .space
+            .as_ref()
+            .and_then(|space| space.mapping_at(address))
+            .filter(|m| m.permissions.user && !m.permissions.device && m.permissions.read)
+            .map(|m| gensokyo::futex::Key::Shared(m.physical));
+        let next_slot = self
+            .threads
+            .iter()
+            .enumerate()
+            .filter_map(|(slot_idx, slot)| match slot.as_ref()?.state {
+                State::FutexWaiting { key, sequence, .. }
+                    if key == priv_key || shared_key.is_some_and(|s| key == s) =>
+                {
+                    Some((sequence, slot_idx))
+                }
+                _ => None,
+            })
+            .min_by_key(|&(sequence, _)| sequence)
+            .map(|(_, slot_idx)| slot_idx);
+        if let Some(wake_idx) = next_slot {
+            let woken = self.threads[wake_idx].as_mut().expect("woken futex waiter");
+            woken
+                .context
+                .as_mut()
+                .expect("woken futex continuation")
+                .set_return(0);
+            woken.state = State::Ready;
+        }
+    }
+
+    fn finish_thread_and_wake(&mut self, thread_idx: usize, shared_mm: bool) {
+        let Some(thread) = self.threads[thread_idx].as_mut() else {
+            return;
+        };
+        let proc_idx = thread.proc_idx;
+        let tid = thread.tid.get();
+        let mut wakes = [0usize; 32];
+        let mut wake_count = 0usize;
+        if let Some(space) = self.processes[proc_idx]
+            .as_mut()
+            .and_then(|process| process.space.as_mut())
+        {
+            let _ = thread
+                .thread
+                .cleanup_with_wake(space, tid, shared_mm, |addr| {
+                    if wake_count < wakes.len() {
+                        wakes[wake_count] = addr;
+                        wake_count += 1;
+                    }
+                });
+        }
+        for &addr in &wakes[..wake_count] {
+            self.wake_futex_address(proc_idx, addr);
+        }
+    }
+
+    fn finish_process(&mut self, proc_idx: usize, end: UserEnd) {
+        let Some(process) = self.processes[proc_idx].as_mut() else {
+            return;
+        };
+        if process.zombie.is_some() {
+            return;
+        }
+        if process.tgid == self.root {
+            self.root_end = Some(end);
+        }
+        let status = match end {
+            UserEnd::Faulted(f)
+                if process
+                    .space
+                    .as_ref()
+                    .is_some_and(|s| s.file_eof_fault(f.fault_address)) =>
+            {
+                7
+            }
+            _ => wait_status(end),
+        };
+        if let Some(space) = process.space.take() {
+            process
+                .usage
+                .observe_resident_peak(space.peak_resident_pages());
+            self.refused_breaks = self.refused_breaks.saturating_add(space.refused_breaks());
+            drop(space);
+        }
+        process.signals.clear();
+        drop(process.files.take());
+        process.live_threads = 0;
+        process.zombie = Some(status);
+        // Parent exit and PID reaping are distinct transitions.
+        self.table.orphan_children(process.tgid);
+    }
+
+    fn exit_thread(&mut self, thread_idx: usize, code: i32) {
+        let proc_idx = self.threads[thread_idx]
+            .as_ref()
+            .expect("exiting thread")
+            .proc_idx;
+        let shared_mm = self.processes[proc_idx]
+            .as_ref()
+            .is_some_and(|p| p.live_threads > 1);
+        self.finish_thread_and_wake(thread_idx, shared_mm);
+        let thread = self.threads[thread_idx].take().expect("exiting thread");
+        let process = self.processes[proc_idx]
+            .as_mut()
+            .expect("thread owning process");
+        if thread.tid != process.tgid && self.table.thread_group(thread.tid).is_some() {
+            self.table
+                .exit_thread(thread.tid)
+                .expect("owned secondary thread identity");
+        }
+        process.live_threads -= 1;
+        if process.live_threads == 0 {
+            self.finish_process(proc_idx, UserEnd::Exited(code));
+        }
+    }
+
+    fn stop_process(&mut self, proc_idx: usize, caller_thread_idx: Option<usize>, end: UserEnd) {
+        if let Some(caller_idx) = caller_thread_idx {
+            // Do not wake internal siblings inside a dying process, but still
+            // mark shared-memory robust futexes OWNER_DIED for other processes.
+            self.finish_thread_and_wake(caller_idx, false);
+        }
+        let tgid = self.processes[proc_idx]
+            .as_ref()
+            .expect("stopping process")
+            .tgid;
+        for slot in &mut self.threads {
+            let matches_proc = slot.as_ref().is_some_and(|t| t.proc_idx == proc_idx);
+            if matches_proc {
+                let dead = slot.take().expect("matching thread");
+                if dead.tid != tgid && self.table.thread_group(dead.tid).is_some() {
+                    self.table
+                        .exit_thread(dead.tid)
+                        .expect("owned thread identity");
+                }
+            }
+        }
+        self.finish_process(proc_idx, end);
     }
 
     fn service_file(
         &mut self,
-        index: usize,
+        thread_idx: usize,
         pool: &'files gensokyo::fd::OpenFiles<crate::file::Target>,
         filesystem: &mut Option<&mut ReadOnlyProc<'_>>,
         request: crate::syscall::FileRequest,
         context: Option<UserContext>,
     ) {
-        self.refresh_proc(filesystem);
+        let proc_idx = self.threads[thread_idx]
+            .as_ref()
+            .expect("live file caller")
+            .proc_idx;
+        let caller_pid = self.processes[proc_idx]
+            .as_ref()
+            .expect("live file process")
+            .tgid
+            .get();
+        self.refresh_proc(filesystem, Some(caller_pid));
         let mut view = filesystem_view(filesystem);
         let outcome = {
-            let task = self.slots[index].as_mut().expect("live file caller");
+            let thread = self.threads[thread_idx].as_mut().expect("live file thread");
             if let Some(context) = context {
-                task.context = Some(context);
+                thread.context = Some(context);
             }
-            task.files.as_mut().expect("live file state").dispatch(
-                pool,
-                &mut view,
-                task.space.as_mut().expect("live space"),
-                request,
-                task.nofile.soft(),
-            )
+            let process = self.processes[proc_idx]
+                .as_mut()
+                .expect("live file process");
+            let files = process.files.as_mut().expect("live file state");
+            let space = process.space.as_mut().expect("live space");
+            if request.number == crate::syscall::SYS_READLINKAT {
+                crate::file::FileOutcome::Return(
+                    files
+                        .readlinkat(
+                            &mut view,
+                            space,
+                            request,
+                            process.tgid.get(),
+                            &process.exec_path,
+                        )
+                        .unwrap_or_else(|e| e),
+                )
+            } else {
+                files.dispatch(pool, &mut view, space, request, process.nofile.soft())
+            }
         };
         match outcome {
             crate::file::FileOutcome::Return(value) => {
-                let task = self.slots[index].as_mut().unwrap();
-                task.context
+                let thread = self.threads[thread_idx].as_mut().unwrap();
+                thread
+                    .context
                     .as_mut()
                     .expect("saved file continuation")
                     .set_return(value as usize);
-                task.state = State::Ready;
+                thread.state = State::Ready;
             }
             crate::file::FileOutcome::Wait => {
-                let task = self.slots[index].as_mut().unwrap();
-                if !matches!(task.state, State::FileWaiting(_)) {
+                let thread = self.threads[thread_idx].as_mut().unwrap();
+                if !matches!(thread.state, State::FileWaiting(_)) {
                     self.file_blocks = self.file_blocks.saturating_add(1);
                 }
-                task.state = State::FileWaiting(request);
+                thread.state = State::FileWaiting(request);
             }
             crate::file::FileOutcome::Signal(signal) => {
-                let task = self.slots[index].as_mut().unwrap();
                 if signal == SIGPIPE {
-                    let _ = task.signals.raise_pipe();
-                    if let Some(fatal) = task.signals.take_default_pipe() {
-                        self.stop(index, UserEnd::Signaled(fatal));
+                    let fatal = {
+                        let thread = self.threads[thread_idx].as_mut().unwrap();
+                        let process = self.processes[proc_idx].as_mut().unwrap();
+                        let _ = process.signals.raise_pipe_for(&mut thread.signals);
+                        process.signals.take_default_pipe_for(&mut thread.signals)
+                    };
+                    if let Some(fatal) = fatal {
+                        self.stop_process(proc_idx, Some(thread_idx), UserEnd::Signaled(fatal));
                     } else {
-                        task.context
+                        let thread = self.threads[thread_idx].as_mut().unwrap();
+                        thread
+                            .context
                             .as_mut()
                             .expect("saved signal continuation")
                             .set_return((-32i64) as usize);
-                        task.state = State::Ready;
+                        thread.state = State::Ready;
                     }
                 } else {
-                    self.stop(index, UserEnd::Signaled(signal));
+                    self.stop_process(proc_idx, Some(thread_idx), UserEnd::Signaled(signal));
                 }
             }
         }
     }
 
     /// Resolve user targets before changing the family. SIGKILL tears down
-    /// immediately; accepted SIGINT/SIGTERM use per-task pending dispositions
-    /// and are inspected before the next user entry. Group calls succeed when
-    /// at least one selected user accepts the signal.
+    /// immediately; accepted SIGINT/SIGTERM use pending dispositions and are
+    /// inspected before the next user entry.
     fn kill(&mut self, caller: ProcessId, selector: i32, signal: i32) -> i64 {
         use gensokyo::task::signal::{SIGKILL, SIGTERM};
         if !(0..=64).contains(&signal) {
@@ -498,10 +779,10 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
             n => i64::from(id.pid().get()) == i64::from(n),
         };
         let mut targets = [false; MAX_LIVE_PROCESSES];
-        for (index, task) in self.slots.iter().enumerate() {
-            targets[index] = task
+        for (index, process) in self.processes.iter().enumerate() {
+            targets[index] = process
                 .as_ref()
-                .and_then(|t| self.table.lookup(t.pid))
+                .and_then(|p| self.table.lookup(p.tgid))
                 .is_some_and(selects);
         }
         let user_found = targets.iter().any(|&yes| yes);
@@ -527,18 +808,29 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
             if !selected {
                 continue;
             }
-            let target = self.slots[index].as_mut().expect("selected user target");
-            // A zombie retains its PID for existence and successful signal
-            // sends, but no continuation or signal state can survive there.
-            if matches!(target.state, State::Zombie(_)) {
+            let is_zombie = self.processes[index]
+                .as_ref()
+                .expect("selected user target")
+                .zombie
+                .is_some();
+            if is_zombie {
                 accepted = true;
             } else if signal == SIGKILL {
-                self.stop(index, UserEnd::Signaled(signal));
+                self.stop_process(index, None, UserEnd::Signaled(signal));
                 accepted = true;
             } else {
+                let blocked = self
+                    .threads
+                    .iter()
+                    .flatten()
+                    .filter(|t| t.proc_idx == index)
+                    .all(|t| t.signals.is_blocked(signal));
+                let target = self.processes[index]
+                    .as_mut()
+                    .expect("selected user target");
                 accepted |= target
                     .signals
-                    .queue_termination(signal, caller.get())
+                    .queue_termination_with_blocked(signal, caller.get(), blocked)
                     .is_ok();
             }
         }
@@ -549,10 +841,63 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
         }
     }
 
+    fn tkill(
+        &mut self,
+        caller_tgid: ProcessId,
+        tgid_filter: Option<i32>,
+        tid: i32,
+        signal: i32,
+    ) -> i64 {
+        use gensokyo::task::signal::{SIGKILL, SIGTERM};
+        if tid <= 0 || tgid_filter.is_some_and(|t| t <= 0) || !(0..=64).contains(&signal) {
+            return -22;
+        }
+        let Some(target_idx) = self.threads.iter().position(|slot| {
+            let Some(thread) = slot.as_ref() else {
+                return false;
+            };
+            if i64::from(thread.tid.get()) != i64::from(tid) {
+                return false;
+            }
+            tgid_filter.is_none_or(|tgid| {
+                self.processes[thread.proc_idx]
+                    .as_ref()
+                    .is_some_and(|p| i64::from(p.tgid.get()) == i64::from(tgid))
+            })
+        }) else {
+            return -3;
+        };
+        if signal == 0 {
+            return 0;
+        }
+        let signal = signal as u8;
+        if !matches!(signal, SIGKILL | SIGINT | SIGTERM | SIGPIPE) {
+            return -95;
+        }
+        let proc_idx = self.threads[target_idx]
+            .as_ref()
+            .expect("tkill target")
+            .proc_idx;
+        if signal == SIGKILL {
+            self.stop_process(proc_idx, None, UserEnd::Signaled(SIGKILL));
+            return 0;
+        }
+        let thread = self.threads[target_idx].as_mut().expect("tkill target");
+        let process = self.processes[proc_idx].as_ref().expect("tkill process");
+        process
+            .signals
+            .queue_thread_signal(&mut thread.signals, signal, caller_tgid.get())
+            .map_or_else(|e| e, |()| 0)
+    }
+
     /// Linux applies a valid new limit before copying the old value out.
     /// EFAULT on old_ptr therefore retains the new setting; validation/copyin
     /// errors leave it unchanged. Copy-only snapshots survive target mutation.
-    fn rlimit(&mut self, caller: usize, request: crate::syscall::ThreadRequest) -> Result<(), i64> {
+    fn rlimit(
+        &mut self,
+        caller_proc_idx: usize,
+        request: crate::syscall::ThreadRequest,
+    ) -> Result<(), i64> {
         use gensokyo::task::resource::Limit;
         let a = request.args;
         let (pid, resource, new_ptr, old_ptr, read_new, write_old) = match request.number {
@@ -568,9 +913,8 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
             ),
             _ => unreachable!("rlimit ABI"),
         };
-        // Copy input first, including when old/new overlap or pid is missing.
         let next = if read_new {
-            let space = self.slots[caller]
+            let space = self.processes[caller_proc_idx]
                 .as_ref()
                 .expect("rlimit caller")
                 .space
@@ -585,13 +929,13 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
             None
         };
         let target = if pid == 0 {
-            caller
+            caller_proc_idx
         } else {
-            self.slots
+            self.processes
                 .iter()
-                .position(|t| {
-                    t.as_ref()
-                        .is_some_and(|t| i64::from(t.pid.get()) == i64::from(pid))
+                .position(|p| {
+                    p.as_ref()
+                        .is_some_and(|p| i64::from(p.tgid.get()) == i64::from(pid))
                 })
                 .ok_or_else(|| {
                     if self
@@ -605,10 +949,8 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
                     }
                 })?
         };
-        // All user tasks currently have the same immutable root credentials.
-        // Zombie metadata remains present after its Files/VM have been dropped.
         let old = match resource {
-            7 => self.slots[target]
+            7 => self.processes[target]
                 .as_ref()
                 .expect("rlimit target")
                 .nofile
@@ -640,7 +982,7 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
         if let Some(next) = next {
             next.validate()?;
             if resource == 7 {
-                self.slots[target]
+                self.processes[target]
                     .as_mut()
                     .expect("rlimit target")
                     .nofile
@@ -650,7 +992,7 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
             }
         }
         if write_old {
-            let space = self.slots[caller]
+            let space = self.processes[caller_proc_idx]
                 .as_ref()
                 .expect("rlimit caller")
                 .space
@@ -665,44 +1007,50 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
 
     fn service_random(
         &mut self,
-        index: usize,
+        thread_idx: usize,
         request: crate::syscall::ThreadRequest,
         context: Option<UserContext>,
     ) {
-        let task = self.slots[index].as_mut().expect("random caller");
+        let proc_idx = self.threads[thread_idx]
+            .as_ref()
+            .expect("random caller")
+            .proc_idx;
+        let thread = self.threads[thread_idx].as_mut().expect("random thread");
         if let Some(context) = context {
-            task.context = Some(context);
+            thread.context = Some(context);
         }
+        let process = self.processes[proc_idx].as_mut().expect("random process");
         let a = request.args;
         match gensokyo::random_io::getrandom(
-            task.space.as_mut().expect("random space"),
+            process.space.as_mut().expect("random space"),
             &mut crate::entropy::Stream,
             a[0],
             a[1],
             a[2] as u32,
         ) {
             gensokyo::random_io::Read::Complete(value) => {
-                task.context
+                thread
+                    .context
                     .as_mut()
                     .expect("random continuation")
                     .set_return(value as usize);
-                task.state = State::Ready;
+                thread.state = State::Ready;
             }
-            gensokyo::random_io::Read::Wait => task.state = State::RandomWaiting(request),
+            gensokyo::random_io::Read::Wait => thread.state = State::RandomWaiting(request),
         }
     }
 
     fn futex_key(
         &self,
-        index: usize,
+        proc_idx: usize,
         uaddr: usize,
         private: bool,
     ) -> Result<gensokyo::futex::Key, i64> {
         if !uaddr.is_multiple_of(4) {
             return Err(-22);
         }
-        let task = self.slots[index].as_ref().expect("futex caller");
-        let space = task.space.as_ref().expect("live futex space");
+        let process = self.processes[proc_idx].as_ref().expect("futex caller");
+        let space = process.space.as_ref().expect("live futex space");
         space.check_readable(uaddr, 4).map_err(|_| -14)?;
         let mapping = space.mapping_at(uaddr).ok_or(-14)?;
         if !mapping.permissions.user || mapping.permissions.device || !mapping.permissions.read {
@@ -710,8 +1058,8 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
         }
         Ok(if private {
             gensokyo::futex::Key::Private {
-                pid: task.pid,
-                incarnation: task.incarnation,
+                pid: process.tgid,
+                incarnation: process.incarnation,
                 address: uaddr,
             }
         } else {
@@ -721,11 +1069,15 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
 
     fn service_futex(
         &mut self,
-        index: usize,
+        thread_idx: usize,
         request: crate::syscall::ThreadRequest,
         mut context: UserContext,
     ) {
         use gensokyo::futex::Command;
+        let proc_idx = self.threads[thread_idx]
+            .as_ref()
+            .expect("futex caller")
+            .proc_idx;
         let a = request.args;
         let result = (|| -> Result<Option<i64>, i64> {
             let command =
@@ -737,7 +1089,7 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
                     absolute_timeout,
                 } => {
                     let deadline = {
-                        let space = self.slots[index]
+                        let space = self.processes[proc_idx]
                             .as_ref()
                             .expect("futex wait caller")
                             .space
@@ -745,9 +1097,9 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
                             .expect("live futex wait space");
                         crate::syscall::futex_deadline(a[3], absolute_timeout, space)?
                     };
-                    let key = self.futex_key(index, a[0], private)?;
+                    let key = self.futex_key(proc_idx, a[0], private)?;
                     let mut raw = [0u8; 4];
-                    self.slots[index]
+                    self.processes[proc_idx]
                         .as_ref()
                         .expect("futex read caller")
                         .space
@@ -763,8 +1115,10 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
                     }
                     let sequence = self.futex_seq;
                     self.futex_seq = self.futex_seq.wrapping_add(1);
-                    let task = self.slots[index].as_mut().expect("futex park caller");
-                    task.state = State::FutexWaiting {
+                    let thread = self.threads[thread_idx]
+                        .as_mut()
+                        .expect("futex park caller");
+                    thread.state = State::FutexWaiting {
                         key,
                         bitset,
                         deadline,
@@ -777,11 +1131,11 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
                     count,
                     bitset,
                 } => {
-                    let key = self.futex_key(index, a[0], private)?;
+                    let key = self.futex_key(proc_idx, a[0], private)?;
                     let mut woken = 0usize;
                     while woken < count {
                         let next_slot = self
-                            .slots
+                            .threads
                             .iter()
                             .enumerate()
                             .filter_map(|(slot_idx, slot)| match slot.as_ref()?.state {
@@ -800,13 +1154,15 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
                         let Some(wake_index) = next_slot else {
                             break;
                         };
-                        let woken_task = self.slots[wake_index].as_mut().expect("woken futex task");
-                        woken_task
+                        let woken_thread = self.threads[wake_index]
+                            .as_mut()
+                            .expect("woken futex thread");
+                        woken_thread
                             .context
                             .as_mut()
                             .expect("woken futex continuation")
                             .set_return(0);
-                        woken_task.state = State::Ready;
+                        woken_thread.state = State::Ready;
                         woken += 1;
                     }
                     Ok(Some(woken as i64))
@@ -818,64 +1174,76 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
             Ok(None) => {}
             Err(error) => context.set_return(error as usize),
         }
-        self.slots[index].as_mut().expect("futex task").context = Some(context);
+        self.threads[thread_idx]
+            .as_mut()
+            .expect("futex thread")
+            .context = Some(context);
     }
 
     fn reap_orphans(&mut self) {
-        for index in 0..self.slots.len() {
-            let orphan = self.slots[index].as_ref().is_some_and(|task| {
-                matches!(task.state, State::Zombie(_))
-                    && self.table.lookup(task.pid).is_some_and(|id| {
+        for proc_idx in 0..self.processes.len() {
+            let orphan = self.processes[proc_idx].as_ref().is_some_and(|process| {
+                process.zombie.is_some()
+                    && self.table.lookup(process.tgid).is_some_and(|id| {
                         id.parent().is_none() || id.parent() == self.table.supervisor()
                     })
             });
             if orphan {
-                self.reap(index);
+                self.reap(proc_idx);
             }
         }
     }
 
-    fn complete_wait(&mut self, parent_index: usize, request: Wait) {
+    fn complete_wait(&mut self, waiter_thread_idx: usize, request: Wait) {
         let started = crate::arch::time::ticks();
-        let parent_pid = self.slots[parent_index]
+        let waiter_proc_idx = self.threads[waiter_thread_idx]
+            .as_ref()
+            .expect("waiting thread")
+            .proc_idx;
+        let parent_pid = self.processes[waiter_proc_idx]
             .as_ref()
             .expect("waiting parent")
-            .pid;
+            .tgid;
         let mut has_child = false;
         let mut zombie = None;
-        for (index, task) in self.slots.iter().enumerate() {
-            let Some(task) = task else {
+        for (proc_idx, process) in self.processes.iter().enumerate() {
+            let Some(process) = process else {
                 continue;
             };
-            if !self.table.is_child_of(task.pid, parent_pid)
+            if !self.table.is_child_of(process.tgid, parent_pid)
                 || !match request.target {
                     WaitTarget::Any => true,
-                    WaitTarget::Pid(pid) => task.pid.get() == pid,
+                    WaitTarget::Pid(pid) => process.tgid.get() == pid,
                     WaitTarget::Group(group) => self
                         .table
-                        .lookup(task.pid)
+                        .lookup(process.tgid)
                         .is_some_and(|id| id.group().get() == group),
                 }
             {
                 continue;
             }
             has_child = true;
-            if let State::Zombie(status) = task.state {
-                zombie = Some((index, task.pid, status));
+            if let Some(status) = process.zombie {
+                zombie = Some((proc_idx, process.tgid, status));
                 break;
             }
         }
-        let result = if let Some((index, pid, status)) = zombie {
+        let result = if let Some((child_proc_idx, pid, status)) = zombie {
             // Linux wait4 consumes the zombie in do_wait before put_user can
             // fail. An EFAULT on status does not make the child waitable again.
-            let child_usage = self.slots[index].as_ref().expect("waited zombie").usage;
-            self.reap(index);
-            self.slots[parent_index]
+            let child_usage = self.processes[child_proc_idx]
+                .as_ref()
+                .expect("waited zombie")
+                .usage;
+            self.reap(child_proc_idx);
+            self.processes[waiter_proc_idx]
                 .as_mut()
                 .expect("waiting parent")
                 .usage
                 .waited(child_usage);
-            let parent = self.slots[parent_index].as_ref().expect("waiting parent");
+            let parent = self.processes[waiter_proc_idx]
+                .as_ref()
+                .expect("waiting parent");
             let space = parent.space.as_ref().expect("live parent space");
             let result = (|| {
                 // Linux copies status before rusage, after consuming the
@@ -905,25 +1273,34 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
             None
         };
         if let Some(result) = result {
-            let parent = self.slots[parent_index].as_mut().expect("waiting parent");
-            parent
+            let waiter = self.threads[waiter_thread_idx]
+                .as_mut()
+                .expect("waiting thread");
+            waiter
                 .context
                 .as_mut()
                 .expect("saved wait continuation")
                 .set_return(result as usize);
-            parent.state = State::Ready;
-            parent.usage.own.add(gensokyo::task::accounting::Cpu {
+            waiter.state = State::Ready;
+            let delta = gensokyo::task::accounting::Cpu {
                 user: 0,
                 system: crate::arch::time::ticks().saturating_sub(started),
-            });
+            };
+            waiter.own_cpu.add(delta);
+            self.processes[waiter_proc_idx]
+                .as_mut()
+                .expect("waiting parent")
+                .usage
+                .own
+                .add(delta);
         }
     }
 
     fn wake_waiters(&mut self) {
-        for index in 0..self.slots.len() {
-            let request = self.slots[index]
+        for index in 0..self.threads.len() {
+            let request = self.threads[index]
                 .as_ref()
-                .and_then(|task| match task.state {
+                .and_then(|thread| match thread.state {
                     State::Waiting(request) => Some(request),
                     _ => None,
                 });
@@ -933,173 +1310,270 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
         }
     }
 
+    fn spawn_thread(
+        &mut self,
+        caller_thread_idx: usize,
+        stack: usize,
+        flags: usize,
+        parent_tid: usize,
+        child_tid: usize,
+        tls: usize,
+    ) {
+        let caller = self.threads[caller_thread_idx]
+            .as_ref()
+            .expect("cloning caller thread");
+        let proc_idx = caller.proc_idx;
+        let caller_ctx = caller.context.expect("saved clone continuation");
+        let caller_mask = caller.signals.mask();
+        let free_thread = self.threads.iter().position(Option::is_none);
+        let result = if let Some(thread_slot) = free_thread {
+            let process = self.processes[proc_idx]
+                .as_ref()
+                .expect("cloning caller process");
+            let space = process.space.as_ref().expect("live caller space");
+            let ptrs_ok = (flags & crate::syscall::CLONE_PARENT_SETTID == 0
+                || space.check_writable(parent_tid, 4).is_ok())
+                && (flags & crate::syscall::CLONE_CHILD_SETTID == 0
+                    || space.check_writable(child_tid, 4).is_ok());
+            if !ptrs_ok {
+                -14
+            } else {
+                match self.table.spawn_thread(process.tgid) {
+                    Ok(tid) => {
+                        let tid_bytes = tid.get().to_le_bytes();
+                        let writes_ok = (flags & crate::syscall::CLONE_CHILD_SETTID == 0
+                            || space.copy_to_user(child_tid, &tid_bytes).is_ok())
+                            && (flags & crate::syscall::CLONE_PARENT_SETTID == 0
+                                || space.copy_to_user(parent_tid, &tid_bytes).is_ok());
+                        if !writes_ok {
+                            self.table
+                                .exit_thread(tid)
+                                .expect("roll back failed thread tid");
+                            -14
+                        } else {
+                            let mut context = caller_ctx;
+                            context.set_return(0);
+                            context.set_stack_pointer(stack);
+                            if flags & crate::syscall::CLONE_SETTLS != 0 {
+                                context.set_tls(tls);
+                            }
+                            let mut thread = gensokyo::task::thread::ThreadState::new();
+                            if flags & crate::syscall::CLONE_CHILD_CLEARTID != 0 {
+                                thread.set_tid_address(child_tid);
+                            }
+                            self.threads[thread_slot] = Some(Thread {
+                                tid,
+                                proc_idx,
+                                context: Some(context),
+                                started: true,
+                                state: State::Ready,
+                                thread,
+                                signals: gensokyo::task::signal::ThreadSignals::forked(caller_mask),
+                                signal_frames: [0; 4],
+                                own_cpu: Default::default(),
+                            });
+                            self.processes[proc_idx]
+                                .as_mut()
+                                .expect("live process")
+                                .live_threads += 1;
+                            tid.get() as i64
+                        }
+                    }
+                    Err(
+                        gensokyo::task::SpawnError::TableFull
+                        | gensokyo::task::SpawnError::NoFreeProcessId,
+                    ) => -11,
+                    Err(error) => panic!("clone thread lost live process: {:?}", error),
+                }
+            }
+        } else {
+            -11
+        };
+        let caller = self.threads[caller_thread_idx]
+            .as_mut()
+            .expect("cloning caller thread");
+        caller
+            .context
+            .as_mut()
+            .expect("saved clone continuation")
+            .set_return(result as usize);
+        caller.state = State::Ready;
+    }
+
     fn fork(
         &mut self,
-        parent_index: usize,
+        caller_thread_idx: usize,
         stack: usize,
         flags: usize,
         parent_tid: usize,
         child_tid: usize,
         kernel: &KernelPaging<'_, '_>,
     ) {
-        let free = self.slots.iter().position(Option::is_none);
-        let parent_frames = self.slots[parent_index]
+        let caller = self.threads[caller_thread_idx]
             .as_ref()
-            .and_then(|t| t.space.as_ref())
+            .expect("forking caller thread");
+        let parent_proc_idx = caller.proc_idx;
+        let caller_ctx = caller.context.expect("saved fork continuation");
+        let caller_mask = caller.signals.mask();
+        let caller_frames = caller.signal_frames;
+        let free_proc = self.processes.iter().position(Option::is_none);
+        let free_thread = self.threads.iter().position(Option::is_none);
+        let parent_frames = self.processes[parent_proc_idx]
+            .as_ref()
+            .and_then(|p| p.space.as_ref())
             .map_or(0, UserAddressSpace::pool_free_frames);
-        let (result, fail) = if let Some(index) = free {
-            let parent = self.slots[parent_index].as_ref().expect("forking parent");
-            if flags & crate::syscall::CLONE_PARENT_SETTID != 0
-                && parent
-                    .space
+        let (result, fail) = match (free_proc, free_thread) {
+            (Some(proc_slot), Some(thread_slot)) => {
+                let parent = self.processes[parent_proc_idx]
                     .as_ref()
-                    .expect("live parent space")
-                    .check_writable(parent_tid, 4)
-                    .is_err()
-            {
-                (-14, Some(ForkFailKind::TidFault))
-            } else {
-                let (tables, store) = kernel.kernel_half();
-                match parent.signals.fork_copy() {
-                    Err(error) => (error, Some(ForkFailKind::Signal)),
-                    Ok(signals) => match parent.files.as_ref().expect("live files").fork_copy() {
-                        Err(error) => (error, Some(ForkFailKind::Files)),
-                        Ok(files) => match parent
-                            .space
-                            .as_ref()
-                            .expect("live parent space")
-                            .fork_copy(tables, store)
+                    .expect("forking parent process");
+                if flags & crate::syscall::CLONE_PARENT_SETTID != 0
+                    && parent
+                        .space
+                        .as_ref()
+                        .expect("live parent space")
+                        .check_writable(parent_tid, 4)
+                        .is_err()
+                {
+                    (-14, Some(ForkFailKind::TidFault))
+                } else {
+                    let (tables, store) = kernel.kernel_half();
+                    match parent.signals.fork_copy_with_mask(caller_mask) {
+                        Err(error) => (error, Some(ForkFailKind::Signal)),
+                        Ok(signals) => match parent.files.as_ref().expect("live files").fork_copy()
                         {
-                            Ok(space) => match self.table.spawn(Some(parent.pid)) {
-                                Ok(identity) => {
-                                    let pid_bytes = identity.pid().get().to_le_bytes();
-                                    let child_tid_ok = flags & crate::syscall::CLONE_CHILD_SETTID
-                                        == 0
-                                        || (space.check_writable(child_tid, 4).is_ok()
-                                            && space.copy_to_user(child_tid, &pid_bytes).is_ok());
-                                    let parent_tid_ok = child_tid_ok
-                                        && (flags & crate::syscall::CLONE_PARENT_SETTID == 0
-                                            || parent
-                                                .space
-                                                .as_ref()
-                                                .expect("live parent space")
-                                                .copy_to_user(parent_tid, &pid_bytes)
-                                                .is_ok());
-                                    if !parent_tid_ok {
-                                        self.table
-                                            .exit(identity.pid())
-                                            .expect("roll back failed tid spawn");
-                                        drop(space);
-                                        drop(files);
-                                        drop(signals);
-                                        (-14, Some(ForkFailKind::TidFault))
-                                    } else {
-                                        let mut context =
-                                            parent.context.expect("saved fork continuation");
-                                        context.set_return(0);
-                                        if stack != 0 {
-                                            context.set_stack_pointer(stack);
+                            Err(error) => (error, Some(ForkFailKind::Files)),
+                            Ok(files) => match parent
+                                .space
+                                .as_ref()
+                                .expect("live parent space")
+                                .fork_copy(tables, store)
+                            {
+                                Ok(space) => match self.table.spawn(Some(parent.tgid)) {
+                                    Ok(identity) => {
+                                        let pid_bytes = identity.pid().get().to_le_bytes();
+                                        let child_tid_ok =
+                                            flags & crate::syscall::CLONE_CHILD_SETTID == 0
+                                                || (space.check_writable(child_tid, 4).is_ok()
+                                                    && space
+                                                        .copy_to_user(child_tid, &pid_bytes)
+                                                        .is_ok());
+                                        let parent_tid_ok = child_tid_ok
+                                            && (flags & crate::syscall::CLONE_PARENT_SETTID == 0
+                                                || parent
+                                                    .space
+                                                    .as_ref()
+                                                    .expect("live parent space")
+                                                    .copy_to_user(parent_tid, &pid_bytes)
+                                                    .is_ok());
+                                        if !parent_tid_ok {
+                                            self.table
+                                                .exit(identity.pid())
+                                                .expect("roll back failed tid spawn");
+                                            drop(space);
+                                            drop(files);
+                                            drop(signals);
+                                            (-14, Some(ForkFailKind::TidFault))
+                                        } else {
+                                            let mut context = caller_ctx;
+                                            context.set_return(0);
+                                            if stack != 0 {
+                                                context.set_stack_pointer(stack);
+                                            }
+                                            let mut thread =
+                                                gensokyo::task::thread::ThreadState::new();
+                                            if flags & crate::syscall::CLONE_CHILD_CLEARTID != 0 {
+                                                thread.set_tid_address(child_tid);
+                                            }
+                                            crate::arch::paging::flush_instructions();
+                                            let free_after = space.pool_free_frames();
+                                            let incarnation = self.children + 1;
+                                            let parent_comm = parent.comm;
+                                            let parent_nofile = parent.nofile;
+                                            let mut child_exec_path = Vec::new();
+                                            if child_exec_path
+                                                .try_reserve_exact(parent.exec_path.len())
+                                                .is_ok()
+                                            {
+                                                child_exec_path
+                                                    .extend_from_slice(&parent.exec_path);
+                                            }
+                                            self.processes[proc_slot] = Some(Process {
+                                                tgid: identity.pid(),
+                                                incarnation,
+                                                comm: parent_comm,
+                                                exec_path: child_exec_path,
+                                                space: Some(space),
+                                                files: Some(files),
+                                                signals,
+                                                // Interval timers are not inherited by fork.
+                                                #[cfg(feature = "disk-suite")]
+                                                real_timer: Default::default(),
+                                                nofile: parent_nofile,
+                                                usage: Default::default(),
+                                                live_threads: 1,
+                                                zombie: None,
+                                            });
+                                            self.threads[thread_slot] = Some(Thread {
+                                                tid: identity.pid(),
+                                                proc_idx: proc_slot,
+                                                context: Some(context),
+                                                started: true,
+                                                state: State::Ready,
+                                                thread,
+                                                signals:
+                                                    gensokyo::task::signal::ThreadSignals::forked(
+                                                        caller_mask,
+                                                    ),
+                                                signal_frames: caller_frames,
+                                                own_cpu: Default::default(),
+                                            });
+                                            self.children += 1;
+                                            self.fork_frames.record(parent_frames, free_after);
+                                            (identity.pid().get() as i64, None)
                                         }
-                                        let mut thread = gensokyo::task::thread::ThreadState::new();
-                                        if flags & crate::syscall::CLONE_CHILD_CLEARTID != 0 {
-                                            thread.set_tid_address(child_tid);
-                                        }
-                                        crate::arch::paging::flush_instructions();
-                                        let free_after = space.pool_free_frames();
-                                        self.slots[index] = Some(Task {
-                                            pid: identity.pid(),
-                                            incarnation: self.children + 1,
-                                            comm: parent.comm,
-                                            space: Some(space),
-                                            context: Some(context),
-                                            started: true,
-                                            state: State::Ready,
-                                            files: Some(files),
-                                            thread,
-                                            signals,
-                                            signal_frames: parent.signal_frames,
-                                            // Interval timers are not inherited by fork.
-                                            #[cfg(feature = "disk-suite")]
-                                            real_timer: Default::default(),
-                                            nofile: parent.nofile,
-                                            usage: Default::default(),
-                                        });
-                                        self.children += 1;
-                                        self.fork_frames.record(parent_frames, free_after);
-                                        (identity.pid().get() as i64, None)
                                     }
+                                    Err(
+                                        gensokyo::task::SpawnError::TableFull
+                                        | gensokyo::task::SpawnError::NoFreeProcessId,
+                                    ) => (-11, Some(ForkFailKind::Capacity)),
+                                    Err(error) => panic!("fork lost its live parent: {:?}", error),
+                                },
+                                Err(gensokyo::mm::user::UserError::NoFrames) => {
+                                    (-12, Some(ForkFailKind::DataFrames))
                                 }
-                                Err(
-                                    gensokyo::task::SpawnError::TableFull
-                                    | gensokyo::task::SpawnError::NoFreeProcessId,
-                                ) => (-11, Some(ForkFailKind::Capacity)),
-                                Err(error) => panic!("fork lost its live parent: {:?}", error),
+                                Err(gensokyo::mm::user::UserError::OutOfMemory) => {
+                                    (-12, Some(ForkFailKind::VmMetadata))
+                                }
+                                Err(gensokyo::mm::user::UserError::Page(
+                                    gensokyo::mm::paging::PageError::NoFrames,
+                                )) => (-12, Some(ForkFailKind::TableFrames)),
+                                Err(gensokyo::mm::user::UserError::Page(
+                                    gensokyo::mm::paging::PageError::OutOfMemory,
+                                )) => (-12, Some(ForkFailKind::TableMetadata)),
+                                Err(error) => panic!(
+                                    "fork encountered an address-space invariant failure: {:?}",
+                                    error
+                                ),
                             },
-                            Err(gensokyo::mm::user::UserError::NoFrames) => {
-                                (-12, Some(ForkFailKind::DataFrames))
-                            }
-                            Err(gensokyo::mm::user::UserError::OutOfMemory) => {
-                                (-12, Some(ForkFailKind::VmMetadata))
-                            }
-                            Err(gensokyo::mm::user::UserError::Page(
-                                gensokyo::mm::paging::PageError::NoFrames,
-                            )) => (-12, Some(ForkFailKind::TableFrames)),
-                            Err(gensokyo::mm::user::UserError::Page(
-                                gensokyo::mm::paging::PageError::OutOfMemory,
-                            )) => (-12, Some(ForkFailKind::TableMetadata)),
-                            Err(error) => panic!(
-                                "fork encountered an address-space invariant failure: {:?}",
-                                error
-                            ),
                         },
-                    },
+                    }
                 }
             }
-        } else {
-            (-11, Some(ForkFailKind::Capacity))
+            _ => (-11, Some(ForkFailKind::Capacity)),
         };
         if let Some(kind) = fail {
             self.record_fork_failure(kind, parent_frames);
         }
-        let parent = self.slots[parent_index].as_mut().expect("forking parent");
-        parent
+        let caller = self.threads[caller_thread_idx]
+            .as_mut()
+            .expect("forking parent thread");
+        caller
             .context
             .as_mut()
             .expect("saved fork continuation")
             .set_return(result as usize);
-        parent.state = State::Ready;
-    }
-
-    fn stop(&mut self, index: usize, end: UserEnd) {
-        let task = self.slots[index].as_mut().expect("stopping task");
-        if task.pid == self.root {
-            self.root_end = Some(end);
-        }
-        let status = match end {
-            UserEnd::Faulted(f)
-                if task
-                    .space
-                    .as_ref()
-                    .is_some_and(|s| s.file_eof_fault(f.fault_address)) =>
-            {
-                7
-            }
-            _ => wait_status(end),
-        };
-        task.finish_thread();
-        if let Some(space) = task.space.take() {
-            task.usage
-                .observe_resident_peak(space.peak_resident_pages());
-            self.refused_breaks = self.refused_breaks.saturating_add(space.refused_breaks());
-            drop(space);
-        }
-        task.context = None;
-        task.signal_frames = [0; 4];
-        task.signals.clear();
-        drop(task.files.take());
-        task.state = State::Zombie(status);
-        // Parent exit and PID reaping are distinct transitions.
-        self.table.orphan_children(task.pid);
+        caller.state = State::Ready;
     }
 }
 
@@ -1178,7 +1652,8 @@ pub fn run<'pool, 'storage>(
     let mut family = Family {
         table,
         pool,
-        slots: Vec::new(),
+        processes: Vec::new(),
+        threads: Vec::new(),
         root,
         root_end: None,
         resumptions: 0,
@@ -1191,26 +1666,45 @@ pub fn run<'pool, 'storage>(
         fork_frames: ForkFrames::default(),
     };
     family
-        .slots
+        .processes
         .try_reserve_exact(MAX_LIVE_PROCESSES)
         .map_err(|_| "no process slots memory")?;
-    family.slots.resize_with(MAX_LIVE_PROCESSES, || None);
-    family.slots[0] = Some(Task {
-        pid: root,
+    family.processes.resize_with(MAX_LIVE_PROCESSES, || None);
+    family
+        .threads
+        .try_reserve_exact(MAX_FAMILY_THREADS)
+        .map_err(|_| "no thread slots memory")?;
+    family.threads.resize_with(MAX_FAMILY_THREADS, || None);
+    let mut root_exec_path = Vec::new();
+    root_exec_path
+        .try_reserve_exact(entry.name.len())
+        .map_err(|_| "no exec path memory")?;
+    root_exec_path.extend_from_slice(entry.name);
+    family.processes[0] = Some(Process {
+        tgid: root,
         incarnation: 0,
         comm: ProcComm::from_path(entry.name),
+        exec_path: root_exec_path,
         space: Some(space),
-        context: None,
-        started: false,
-        state: State::Ready,
         files: Some(files),
-        thread: gensokyo::task::thread::ThreadState::new(),
         signals: gensokyo::task::signal::SignalState::new(),
-        signal_frames: [0; 4],
         #[cfg(feature = "disk-suite")]
         real_timer: Default::default(),
         nofile: Default::default(),
         usage: Default::default(),
+        live_threads: 1,
+        zombie: None,
+    });
+    family.threads[0] = Some(Thread {
+        tid: root,
+        proc_idx: 0,
+        context: None,
+        started: false,
+        state: State::Ready,
+        thread: gensokyo::task::thread::ThreadState::new(),
+        signals: gensokyo::task::signal::ThreadSignals::new(),
+        signal_frames: [0; 4],
+        own_cpu: Default::default(),
     });
     let mut cursor = 0usize;
     // A syscall event is an ownership boundary, not necessarily a voluntary
@@ -1221,6 +1715,8 @@ pub fn run<'pool, 'storage>(
     loop {
         #[cfg(feature = "disk-suite")]
         if let Some(end) = crate::arch::watchdog::expired() {
+            #[cfg(feature = "syscall-audit-detail")]
+            family.report_timeout_threads();
             // The external case budget bounds the whole family, including
             // orphan work. Drop all owned spaces/IDs only on the kernel root.
             return Ok(family.result(end));
@@ -1230,149 +1726,221 @@ pub fn run<'pool, 'storage>(
         // Complete timed sleeps and deliver default signals before the next
         // U entry. A fatal signal wins over reentry even when a sleep is due.
         let now = crate::arch::time::ticks();
-        for index in 0..family.slots.len() {
-            let signal = family.slots[index].as_mut().and_then(|task| {
-                if matches!(task.state, State::Zombie(_)) {
-                    None
-                } else {
-                    #[cfg(feature = "disk-suite")]
-                    if task.real_timer.take_due(now) {
-                        task.signals.raise_alarm();
-                    }
-                    if matches!(task.state, State::ClockSleeping(sleep) if now >= sleep.deadline) {
-                        task.state = State::Ready;
-                    }
-                    if matches!(
-                        task.state,
-                        State::FutexWaiting {
-                            deadline: Some(deadline),
-                            ..
-                        } if now >= deadline
-                    ) {
-                        task.context
-                            .as_mut()
-                            .expect("futex timeout continuation")
-                            .set_return((-110i64) as usize);
-                        task.state = State::Ready;
-                    }
-                    // Linux poll gives a ready descriptor priority over an
-                    // interrupted result. A signal still runs before U entry.
-                    task.check_poll_ready(now);
-                    let signal = task.deliver_pending(now);
-                    if signal.is_none()
-                        && matches!(task.state, State::Polling { timeout: Some(t), .. } if now >= t.deadline)
-                    {
-                        task.finish_poll(Ok(0), now);
-                        // Restoring the old mask can make an earlier signal
-                        // deliverable. Its handler must see the timeout's 0.
-                        return task.deliver_pending(now);
-                    }
-                    signal
-                }
-            });
-            if let Some(signal) = signal {
-                family.stop(index, UserEnd::Signaled(signal));
+        #[cfg(feature = "disk-suite")]
+        for process in family.processes.iter_mut().flatten() {
+            if process.zombie.is_none() && process.real_timer.take_due(now) {
+                process.signals.raise_alarm();
             }
         }
-        // No user references or FD-pool borrows survive a failed attempt.
-        // Retry owned requests on the kernel root; never reexecute ecall or
-        // advance its already-saved sepc a second time. Private mm means each
-        // blocked caller's iovec table stays frozen while other tasks run.
-        for index in 0..family.slots.len() {
-            let request = family.slots[index]
+        for index in 0..family.threads.len() {
+            let signal = {
+                let Some(thread) = family.threads[index].as_mut() else {
+                    continue;
+                };
+                let process = family.processes[thread.proc_idx]
+                    .as_mut()
+                    .expect("live thread process");
+                if matches!(thread.state, State::ClockSleeping(sleep) if now >= sleep.deadline) {
+                    thread.state = State::Ready;
+                }
+                if matches!(
+                    thread.state,
+                    State::FutexWaiting {
+                        deadline: Some(deadline),
+                        ..
+                    } if now >= deadline
+                ) {
+                    thread
+                        .context
+                        .as_mut()
+                        .expect("futex timeout continuation")
+                        .set_return((-110i64) as usize);
+                    thread.state = State::Ready;
+                }
+                // Linux poll gives a ready descriptor priority over an
+                // interrupted result. A signal still runs before U entry.
+                let files = process.files.as_ref().expect("polling files");
+                let space = process.space.as_mut().expect("live poll/signal space");
+                thread.check_poll_ready(files, space, now);
+                let sig = thread.deliver_pending(&mut process.signals, space, now);
+                if sig.is_none()
+                    && matches!(thread.state, State::Polling { timeout: Some(t), .. } if now >= t.deadline)
+                {
+                    thread.finish_poll(space, Ok(0), now);
+                    // Restoring the old mask can make an earlier signal
+                    // deliverable. Its handler must see the timeout's 0.
+                    thread.deliver_pending(&mut process.signals, space, now)
+                } else {
+                    sig
+                }
+            };
+            if let Some(signal) = signal {
+                let proc_idx = family.threads[index]
+                    .as_ref()
+                    .expect("signaled thread")
+                    .proc_idx;
+                family.stop_process(proc_idx, Some(index), UserEnd::Signaled(signal));
+            }
+        }
+        // Retry owned blocking file requests on the kernel root.
+        for index in 0..family.threads.len() {
+            let request = family.threads[index]
                 .as_ref()
-                .and_then(|task| match task.state {
-                    State::FileWaiting(request) => Some(request),
+                .and_then(|thread| match thread.state {
+                    State::FileWaiting(request) => Some((thread.proc_idx, request)),
                     _ => None,
                 });
-            if let Some(request) = request {
+            if let Some((proc_idx, request)) = request {
                 let started = crate::arch::time::ticks();
                 family.service_file(index, &open_files, &mut filesystem, request, None);
-                if family.slots[index].as_ref().is_some_and(|t| {
+                let delta = gensokyo::task::accounting::Cpu {
+                    user: 0,
+                    system: crate::arch::time::ticks().saturating_sub(started),
+                };
+                if family.threads[index].as_ref().is_some_and(|t| {
                     !matches!(t.state, State::FileWaiting(_) | State::RandomWaiting(_))
                 }) {
-                    family.slots[index]
+                    family.threads[index]
                         .as_mut()
-                        .expect("file retry task")
+                        .expect("file retry thread")
+                        .own_cpu
+                        .add(delta);
+                    family.processes[proc_idx]
+                        .as_mut()
+                        .expect("file retry process")
                         .usage
                         .own
-                        .add(gensokyo::task::accounting::Cpu {
-                            user: 0,
-                            system: crate::arch::time::ticks().saturating_sub(started),
-                        });
+                        .add(delta);
                 }
             }
         }
-        // An unseeded ordinary read waits with only an owned continuation,
-        // never a source/user borrow. Existing family budget/SIGKILL can stop it.
-        for index in 0..family.slots.len() {
-            let request = family.slots[index].as_ref().and_then(|t| match t.state {
-                State::RandomWaiting(r) => Some(r),
-                _ => None,
-            });
-            if let Some(request) = request {
+        for index in 0..family.threads.len() {
+            let request = family.threads[index]
+                .as_ref()
+                .and_then(|thread| match thread.state {
+                    State::RandomWaiting(r) => Some((thread.proc_idx, r)),
+                    _ => None,
+                });
+            if let Some((proc_idx, request)) = request {
                 let started = crate::arch::time::ticks();
                 family.service_random(index, request, None);
-                if family.slots[index].as_ref().is_some_and(|t| {
+                let delta = gensokyo::task::accounting::Cpu {
+                    user: 0,
+                    system: crate::arch::time::ticks().saturating_sub(started),
+                };
+                if family.threads[index].as_ref().is_some_and(|t| {
                     !matches!(t.state, State::FileWaiting(_) | State::RandomWaiting(_))
                 }) {
-                    family.slots[index]
+                    family.threads[index]
                         .as_mut()
-                        .expect("random retry task")
+                        .expect("random retry thread")
+                        .own_cpu
+                        .add(delta);
+                    family.processes[proc_idx]
+                        .as_mut()
+                        .expect("random retry process")
                         .usage
                         .own
-                        .add(gensokyo::task::accounting::Cpu {
-                            user: 0,
-                            system: crate::arch::time::ticks().saturating_sub(started),
-                        });
+                        .add(delta);
                 }
             }
         }
-        if family.slots.iter().all(Option::is_none) {
+        if family.processes.iter().all(Option::is_none) {
             break;
         }
-        let index = (0..family.slots.len())
-            .map(|offset| (cursor + offset) % family.slots.len())
+        let index = (0..family.threads.len())
+            .map(|offset| (cursor + offset) % family.threads.len())
             .find(|&index| {
-                family.slots[index]
+                family.threads[index]
                     .as_ref()
-                    .is_some_and(|task| matches!(task.state, State::Ready))
+                    .is_some_and(|thread| matches!(thread.state, State::Ready))
             });
         let Some(index) = index else {
-            // Every task can be blocked. Kernel IRQs stay disabled, so poll
+            // Every thread can be blocked. Kernel IRQs stay disabled, so poll
             // wait conditions, sleep deadlines and the budget at the loop head.
             core::hint::spin_loop();
             continue;
         };
-        cursor = (index + 1) % family.slots.len();
+        cursor = (index + 1) % family.threads.len();
         #[cfg(feature = "disk-suite")]
         {
-            let earliest = family
-                .slots
+            let timer_earliest = family
+                .processes
                 .iter()
                 .flatten()
-                .filter(|task| !matches!(task.state, State::Zombie(_)))
-                .filter_map(|task| task.real_timer.deadline())
+                .filter(|process| process.zombie.is_none())
+                .filter_map(|process| process.real_timer.deadline())
                 .min();
-            let current = family.slots[index].as_ref().expect("ready task");
-            let current_fatal = current
-                .real_timer
-                .deadline()
-                .filter(|_| current.signals.alarm_terminates());
+            let waiter_earliest = family
+                .threads
+                .iter()
+                .flatten()
+                .filter_map(|thread| match thread.state {
+                    State::ClockSleeping(sleep) => Some(sleep.deadline),
+                    State::FutexWaiting {
+                        deadline: Some(deadline),
+                        ..
+                    } => Some(deadline),
+                    State::Polling {
+                        timeout: Some(timeout),
+                        ..
+                    } => Some(timeout.deadline),
+                    _ => None,
+                })
+                .min();
+            let ready_count = family
+                .threads
+                .iter()
+                .flatten()
+                .filter(|thread| matches!(thread.state, State::Ready))
+                .count();
+            let slice_deadline = if ready_count > 1 {
+                crate::arch::time::CLOCK
+                    .accounting_time()
+                    .ok()
+                    .map(|(freq, _)| {
+                        let quantum = (freq / 100).max(1);
+                        crate::arch::time::ticks().saturating_add(quantum)
+                    })
+            } else {
+                None
+            };
+            let earliest = [timer_earliest, waiter_earliest, slice_deadline]
+                .into_iter()
+                .flatten()
+                .min();
+            let current_thread = family.threads[index].as_ref().expect("ready thread");
+            let current_proc = family.processes[current_thread.proc_idx]
+                .as_ref()
+                .expect("ready thread process");
+            let current_fatal = current_proc.real_timer.deadline().filter(|_| {
+                current_proc
+                    .signals
+                    .alarm_terminates_for(&current_thread.signals)
+            });
             crate::arch::watchdog::publish_alarm(earliest, current_fatal);
         }
-        let (space_pointer, context, pid) = {
-            let task = family.slots[index].as_mut().expect("ready task");
-            let context = task.context.take();
-            assert!(context.is_some() || (!task.started && task.pid == root));
-            task.started = true;
+        let (space_pointer, context, proc_idx, tgid, tid) = {
+            let thread = family.threads[index].as_mut().expect("ready thread");
+            let context = thread.context.take();
+            let process = family.processes[thread.proc_idx]
+                .as_mut()
+                .expect("ready process");
+            assert!(context.is_some() || (!thread.started && process.tgid == root));
+            thread.started = true;
             (
-                task.space.as_mut().expect("ready space") as *mut UserAddressSpace<'_, '_>,
+                process.space.as_mut().expect("ready space") as *mut UserAddressSpace<'_, '_>,
                 context,
-                task.pid,
+                thread.proc_idx,
+                process.tgid,
+                thread.tid,
             )
         };
-        let identity = *family.table.lookup(pid).expect("reserved running identity");
+        let identity = family
+            .table
+            .lookup(tgid)
+            .expect("reserved running identity")
+            .with_tid(tid);
         gensokyo::task::current::publish(identity);
         // SAFETY: slots do not mutate while U runs, space/context stay live,
         // the single hart is in non-interruptible S mode, and the slice APIs
@@ -1393,24 +1961,31 @@ pub fn run<'pool, 'storage>(
             }
         };
         user_identity_clear();
+        let keep_slice_cursor = matches!(
+            event,
+            UserEvent::File { .. }
+                | UserEvent::Process { .. }
+                | UserEvent::Thread { .. }
+                | UserEvent::Signal { .. }
+                | UserEvent::Memory { .. }
+                | UserEvent::PageFault { .. }
+        );
         match event {
             UserEvent::Process {
                 mut context,
                 request,
             } => {
-                let pid = family.slots[index].as_ref().expect("process caller").pid;
-                let [target, group] = request.args;
+                let [a0, a1, a2] = request.args;
                 let value = match request.number {
-                    129 => family.kill(pid, target, group),
-                    154 => family
-                        .table
-                        .setpgid(pid, target, group)
-                        .map_or_else(|e| e, |_| 0),
+                    129 => family.kill(tgid, a0, a1),
+                    crate::syscall::SYS_TKILL => family.tkill(tgid, None, a0, a1),
+                    crate::syscall::SYS_TGKILL => family.tkill(tgid, Some(a0), a1, a2),
+                    154 => family.table.setpgid(tgid, a0, a1).map_or_else(|e| e, |_| 0),
                     155 | 156 => {
-                        let target = if target == 0 {
-                            Some(pid)
+                        let target = if a0 == 0 {
+                            Some(tgid)
                         } else {
-                            ProcessId::try_from(target as u32).ok()
+                            ProcessId::try_from(a0 as u32).ok()
                         };
                         target
                             .and_then(|p| family.table.lookup(p))
@@ -1427,13 +2002,12 @@ pub fn run<'pool, 'storage>(
                     }
                     157 => family
                         .table
-                        .setsid(pid)
+                        .setsid(tgid)
                         .map_or_else(|e| e, |p| i64::from(p.get())),
                     _ => unreachable!("decoded process request"),
                 };
                 context.set_return(value as usize);
-                let caller = family.slots[index].as_mut().expect("process caller");
-                if !matches!(caller.state, State::Zombie(_)) {
+                if let Some(caller) = family.threads[index].as_mut() {
                     caller.context = Some(context);
                 }
             }
@@ -1445,78 +2019,119 @@ pub fn run<'pool, 'storage>(
                 crate::syscall::SYS_NANOSLEEP | crate::syscall::SYS_CLOCK_NANOSLEEP
             ) =>
             {
-                let task = family.slots[index].as_mut().expect("clock sleep caller");
-                let space = task.space.as_ref().expect("live space");
+                let space = family.processes[proc_idx]
+                    .as_ref()
+                    .expect("sleep process")
+                    .space
+                    .as_ref()
+                    .expect("live space");
                 let value = match crate::syscall::sleep_request(request, space) {
                     Ok(sleep) => {
                         if sleep.deadline > crate::arch::time::ticks() {
-                            task.state = State::ClockSleeping(sleep);
+                            family.threads[index].as_mut().expect("sleep caller").state =
+                                State::ClockSleeping(sleep);
                         }
                         0
                     }
                     Err(error) => error,
                 };
-                // The saved PC is already past the syscall. A future sleep
-                // retains an owned deadline and optional user address only.
                 context.set_return(value as usize);
-                task.context = Some(context);
+                family.threads[index]
+                    .as_mut()
+                    .expect("sleep caller")
+                    .context = Some(context);
             }
             UserEvent::Thread {
                 mut context,
                 request,
             } if request.number == 221 => {
-                family.refresh_proc(&mut filesystem);
+                family.refresh_proc(&mut filesystem, Some(tgid.get()));
                 let mut view = filesystem_view(&mut filesystem);
-                let task = family.slots[index].as_mut().expect("exec caller");
-                let replacement = (|| {
-                    let mut input = gensokyo::exec::Input::capture(
-                        task.space.as_ref().expect("old mm"),
-                        request.args[0],
-                        request.args[1],
-                        request.args[2],
-                    )?;
-                    let files = task.files.as_ref().expect("exec files");
-                    let path = files.resolve_path(
-                        &mut view,
-                        gensokyo::exec::copy_bytes(&input.path)?,
-                        -100,
-                    )?;
-                    let (node, file_len) = resolve_exec_image(&mut view, files, &path, &mut input)?;
-                    let options = crate::user_elf::RunOptions::named(&input.path);
-                    crate::user_elf::prepare_image(
-                        pool,
-                        ram,
-                        kernel,
-                        crate::user_elf::ImageSource::File { node, file_len },
-                        &options,
-                        &mut view,
-                        Some(&input),
-                    )
-                    .map_err(exec_load_error)
-                    .map(|image| (image, ProcComm::from_path(&path)))
-                })();
+                let replacement = {
+                    let process = family.processes[proc_idx].as_ref().expect("exec process");
+                    (|| {
+                        let mut input = gensokyo::exec::Input::capture(
+                            process.space.as_ref().expect("old mm"),
+                            request.args[0],
+                            request.args[1],
+                            request.args[2],
+                        )?;
+                        let files = process.files.as_ref().expect("exec files");
+                        let path = files.resolve_path(
+                            &mut view,
+                            gensokyo::exec::copy_bytes(&input.path)?,
+                            -100,
+                        )?;
+                        let (node, file_len, exec_path) =
+                            resolve_exec_image(&mut view, files, &path, &mut input)?;
+                        let options = crate::user_elf::RunOptions::named(&input.path);
+                        crate::user_elf::prepare_image(
+                            pool,
+                            ram,
+                            kernel,
+                            crate::user_elf::ImageSource::File { node, file_len },
+                            &options,
+                            &mut view,
+                            Some(&input),
+                        )
+                        .map_err(exec_load_error)
+                        .map(|image| (image, ProcComm::from_path(&path), exec_path))
+                    })()
+                };
                 match replacement {
                     Err(error) => {
                         context.set_return(error as usize);
-                        task.context = Some(context);
+                        family.threads[index].as_mut().expect("exec thread").context =
+                            Some(context);
                     }
-                    Ok((image, comm)) => {
-                        // No fallible operations beyond this boundary. Old mm remains
-                        // owned until the complete candidate exists; roots/active borrow
-                        // were restored before this event. Never return to old PC.
-                        task.finish_thread();
-                        task.thread = gensokyo::task::thread::ThreadState::new();
-                        task.files.as_mut().expect("exec files").close_exec();
-                        task.signals.exec_reset();
-                        task.signal_frames = [0; 4];
-                        let old = task.space.replace(image.space).expect("old exec mm");
-                        task.usage.observe_resident_peak(old.peak_resident_pages());
+                    Ok((image, comm, exec_path)) => {
+                        // Terminate sibling threads first so only the caller's
+                        // main identity continues in the new address space.
+                        for other_idx in 0..family.threads.len() {
+                            if other_idx == index {
+                                continue;
+                            }
+                            if family.threads[other_idx]
+                                .as_ref()
+                                .is_some_and(|t| t.proc_idx == proc_idx)
+                            {
+                                let dead = family.threads[other_idx].take().expect("sibling");
+                                if dead.tid != tgid && family.table.thread_group(dead.tid).is_some()
+                                {
+                                    family
+                                        .table
+                                        .exit_thread(dead.tid)
+                                        .expect("owned sibling tid");
+                                }
+                            }
+                        }
+                        family.finish_thread_and_wake(index, false);
+                        let caller = family.threads[index].as_mut().expect("exec thread");
+                        if caller.tid != tgid && family.table.thread_group(caller.tid).is_some() {
+                            family
+                                .table
+                                .exit_thread(caller.tid)
+                                .expect("owned caller tid");
+                            caller.tid = tgid;
+                        }
+                        caller.thread = gensokyo::task::thread::ThreadState::new();
+                        // Preserve caller signal mask and pending signals across execve(2).
+                        caller.signal_frames = [0; 4];
+                        caller.context = Some(UserContext::fresh(image.entry, image.stack));
+                        let process = family.processes[proc_idx].as_mut().expect("exec process");
+                        process.live_threads = 1;
+                        process.files.as_mut().expect("exec files").close_exec();
+                        process.signals.exec_reset();
+                        let old = process.space.replace(image.space).expect("old exec mm");
+                        process
+                            .usage
+                            .observe_resident_peak(old.peak_resident_pages());
                         family.refused_breaks =
                             family.refused_breaks.saturating_add(old.refused_breaks());
                         drop(old);
-                        task.context = Some(UserContext::fresh(image.entry, image.stack));
-                        task.comm = comm;
-                        family.table.mark_exec(task.pid);
+                        process.comm = comm;
+                        process.exec_path = exec_path;
+                        family.table.mark_exec(tgid);
                     }
                 }
             }
@@ -1535,15 +2150,15 @@ pub fn run<'pool, 'storage>(
                 let a = request.args;
                 let value = match request.number {
                     153 => {
-                        let task = family.slots[index].as_ref().expect("times caller");
+                        let process = family.processes[proc_idx].as_ref().expect("times caller");
                         let result = (|| {
                             let (frequency, elapsed) = crate::arch::time::CLOCK
                                 .accounting_time()
                                 .map_err(|_| -5i64)?;
                             let value = gensokyo::task::accounting::abi_ticks(elapsed, frequency)?;
                             if a[0] != 0 {
-                                let raw = task.usage.tms(crate::cpu::snapshot(), frequency)?;
-                                let space = task.space.as_ref().expect("times space");
+                                let raw = process.usage.tms(crate::cpu::snapshot(), frequency)?;
+                                let space = process.space.as_ref().expect("times space");
                                 space.check_writable(a[0], raw.len()).map_err(|_| -14i64)?;
                                 space.copy_to_user(a[0], &raw).map_err(|_| -14i64)?;
                             }
@@ -1564,9 +2179,9 @@ pub fn run<'pool, 'storage>(
                                 family.table.live_count(),
                             )
                             .ok_or(-75)?;
-                            let space = family.slots[index]
+                            let space = family.processes[proc_idx]
                                 .as_ref()
-                                .expect("sysinfo caller")
+                                .expect("sysinfo process")
                                 .space
                                 .as_ref()
                                 .expect("sysinfo space");
@@ -1577,20 +2192,33 @@ pub fn run<'pool, 'storage>(
                         result.unwrap_or_else(|error| error)
                     }
                     crate::syscall::SYS_GETRUSAGE => {
-                        let task = family.slots[index].as_ref().expect("getrusage caller");
-                        let space = task.space.as_ref().expect("getrusage space");
+                        let who = a[0] as u32 as i32;
+                        let thread = family.threads[index].as_ref().expect("getrusage thread");
+                        let process = family.processes[proc_idx]
+                            .as_ref()
+                            .expect("getrusage process");
+                        let space = process.space.as_ref().expect("getrusage space");
                         let result = (|| {
                             let (frequency, _) = crate::arch::time::CLOCK
                                 .accounting_time()
                                 .map_err(|_| -5i64)?;
-                            // Snapshotting the active interval does not commit it.
-                            // finish() still folds it into the caller exactly once.
-                            let bytes = task.usage.getrusage(
-                                a[0] as u32 as i32,
-                                crate::cpu::snapshot(),
-                                space.peak_resident_pages(),
-                                frequency,
-                            )?;
+                            let bytes = if who == 1 {
+                                let mut thread_usage = gensokyo::task::accounting::Usage::default();
+                                thread_usage.own = thread.own_cpu;
+                                thread_usage.getrusage(
+                                    who,
+                                    crate::cpu::snapshot(),
+                                    space.peak_resident_pages(),
+                                    frequency,
+                                )?
+                            } else {
+                                process.usage.getrusage(
+                                    who,
+                                    crate::cpu::snapshot(),
+                                    space.peak_resident_pages(),
+                                    frequency,
+                                )?
+                            };
                             space
                                 .copy_to_user(a[1], &bytes)
                                 .map_err(|_| crate::syscall::ERRNO_EFAULT)?;
@@ -1599,12 +2227,12 @@ pub fn run<'pool, 'storage>(
                         result.unwrap_or_else(|e| e)
                     }
                     96 => {
-                        let task = family.slots[index].as_mut().expect("thread caller");
-                        task.thread.set_tid_address(a[0]);
-                        task.pid.get() as i64
+                        let thread = family.threads[index].as_mut().expect("thread caller");
+                        thread.thread.set_tid_address(a[0]);
+                        thread.tid.get() as i64
                     }
                     99 => {
-                        if family.slots[index]
+                        if family.threads[index]
                             .as_mut()
                             .expect("thread caller")
                             .thread
@@ -1616,30 +2244,25 @@ pub fn run<'pool, 'storage>(
                         }
                     }
                     100 => {
-                        let pid = a[0] as u32 as i32;
-                        let own = family.slots[index]
-                            .as_ref()
-                            .expect("thread caller")
-                            .pid
-                            .get();
-                        let target = if pid == 0 {
-                            Some(own)
-                        } else if pid > 0 {
-                            Some(pid as u32)
+                        let req_tid = a[0] as u32 as i32;
+                        let target = if req_tid == 0 {
+                            Some(tid.get())
+                        } else if req_tid > 0 {
+                            Some(req_tid as u32)
                         } else {
                             None
                         };
                         let head = target
-                            .and_then(|pid| {
-                                family.slots.iter().flatten().find(|t| t.pid.get() == pid)
+                            .and_then(|id| {
+                                family.threads.iter().flatten().find(|t| t.tid.get() == id)
                             })
                             .map(|t| t.thread.robust_head());
                         match head {
                             None => -3,
                             Some(head) => {
-                                let space = family.slots[index]
+                                let space = family.processes[proc_idx]
                                     .as_ref()
-                                    .expect("thread caller")
+                                    .expect("thread process")
                                     .space
                                     .as_ref()
                                     .expect("live space");
@@ -1664,27 +2287,31 @@ pub fn run<'pool, 'storage>(
                         }
                     }
                     123 => {
-                        let pid = a[0] as u32 as i32;
-                        let caller_pid = family.slots[index]
-                            .as_ref()
-                            .expect("affinity caller")
-                            .pid
-                            .get();
-                        let valid_pid = if pid == 0 || pid as u32 == caller_pid {
-                            true
-                        } else if pid > 0 {
-                            family.slots.iter().flatten().any(|t| {
-                                t.pid.get() == pid as u32 && !matches!(t.state, State::Zombie(_))
-                            })
-                        } else {
-                            false
-                        };
+                        let req_id = a[0] as u32 as i32;
+                        let valid_pid =
+                            if req_id == 0
+                                || req_id as u32 == tid.get()
+                                || req_id as u32 == tgid.get()
+                            {
+                                true
+                            } else if req_id > 0 {
+                                family
+                                    .threads
+                                    .iter()
+                                    .flatten()
+                                    .any(|t| t.tid.get() == req_id as u32)
+                                    || family.processes.iter().flatten().any(|p| {
+                                        p.tgid.get() == req_id as u32 && p.zombie.is_none()
+                                    })
+                            } else {
+                                false
+                            };
                         if !valid_pid {
                             -3
                         } else if a[1] < 8 || !a[1].is_multiple_of(8) {
                             -22
                         } else {
-                            let space = family.slots[index]
+                            let space = family.processes[proc_idx]
                                 .as_ref()
                                 .expect("affinity caller")
                                 .space
@@ -1702,17 +2329,18 @@ pub fn run<'pool, 'storage>(
                     }
                     #[cfg(feature = "disk-suite")]
                     102 | 103 => {
-                        let task = family.slots[index].as_mut().expect("timer caller");
-                        let space = task.space.as_ref().expect("live space");
-                        task.real_timer
+                        let process = family.processes[proc_idx].as_mut().expect("timer caller");
+                        let space = process.space.as_ref().expect("live space");
+                        process
+                            .real_timer
                             .dispatch(request, space)
                             .map_or_else(|e| e, |_| 0)
                     }
-                    163 | 164 | 261 => family.rlimit(index, request).map_or_else(|e| e, |_| 0),
+                    163 | 164 | 261 => family.rlimit(proc_idx, request).map_or_else(|e| e, |_| 0),
                     _ => unreachable!("decoded thread request"),
                 };
                 context.set_return(value as usize);
-                family.slots[index]
+                family.threads[index]
                     .as_mut()
                     .expect("thread continuation")
                     .context = Some(context);
@@ -1720,44 +2348,87 @@ pub fn run<'pool, 'storage>(
             UserEvent::Signal { context, request }
                 if request.number == crate::syscall::SYS_RT_SIGRETURN =>
             {
-                let task = family.slots[index].as_mut().expect("sigreturn caller");
-                if task.sigreturn(context.stack_pointer()).is_err() {
-                    family.stop(index, UserEnd::Signaled(SIGSEGV));
+                let sigreturn_ok = {
+                    let thread = family.threads[index].as_mut().expect("sigreturn thread");
+                    let space = family.processes[proc_idx]
+                        .as_ref()
+                        .expect("sigreturn process")
+                        .space
+                        .as_ref()
+                        .expect("live space");
+                    thread.sigreturn(space, context.stack_pointer()).is_ok()
+                };
+                if !sigreturn_ok {
+                    family.stop_process(proc_idx, Some(index), UserEnd::Signaled(SIGSEGV));
                 }
             }
             UserEvent::Signal {
                 mut context,
                 request,
             } => {
-                let task = family.slots[index].as_mut().expect("signal caller");
-                let space = task.space.as_mut().expect("live space");
                 let a = request.args;
                 let value = match request.number {
-                    134 => task
-                        .signals
-                        .rt_sigaction(space, a[0] as u32 as i32, a[1], a[2], a[3]),
-                    135 => task
-                        .signals
-                        .rt_sigprocmask(space, a[0] as u32 as i32, a[1], a[2], a[3]),
+                    134 => {
+                        let signum = a[0] as u32 as i32;
+                        let (rc, ignored) = {
+                            let proc_slot =
+                                family.processes[proc_idx].as_mut().expect("signal process");
+                            let space = proc_slot.space.as_mut().expect("live space");
+                            let sig = &mut proc_slot.signals;
+                            let rc = sig.rt_sigaction(space, signum, a[1], a[2], a[3]);
+                            let ignored = rc == 0
+                                && a[1] != 0
+                                && (1..=64).contains(&signum)
+                                && sig.is_ignored(signum as u8);
+                            (rc, ignored)
+                        };
+                        if ignored {
+                            for other in family.threads.iter_mut().flatten() {
+                                if other.proc_idx == proc_idx {
+                                    other.signals.discard_pending(signum as u8);
+                                }
+                            }
+                        }
+                        rc
+                    }
+                    135 => {
+                        let thread = family.threads[index].as_mut().expect("signal thread");
+                        let process = family.processes[proc_idx].as_mut().expect("signal process");
+                        let space = process.space.as_mut().expect("live space");
+                        process.signals.rt_sigprocmask_for(
+                            &mut thread.signals,
+                            space,
+                            a[0] as u32 as i32,
+                            a[1],
+                            a[2],
+                            a[3],
+                        )
+                    }
                     _ => unreachable!("decoded signal request"),
                 };
                 context.set_return(value as usize);
-                task.context = Some(context);
+                family.threads[index]
+                    .as_mut()
+                    .expect("signal thread")
+                    .context = Some(context);
             }
             UserEvent::Memory {
                 mut context,
                 request,
             } => {
-                family.refresh_proc(&mut filesystem);
+                family.refresh_proc(&mut filesystem, Some(tgid.get()));
                 let mut view = filesystem_view(&mut filesystem);
-                let task = family.slots[index].as_mut().expect("memory caller");
-                let value = task.files.as_mut().expect("live file state").memory(
+                let process = family.processes[proc_idx].as_mut().expect("memory caller");
+                let value = process.files.as_mut().expect("live file state").memory(
                     &mut view,
-                    task.space.as_mut().expect("live space"),
+                    process.space.as_mut().expect("live space"),
                     request,
                 );
                 context.set_return(value as usize);
-                task.context = Some(context);
+                family.threads[index]
+                    .as_mut()
+                    .expect("memory thread")
+                    .context = Some(context);
             }
             UserEvent::File {
                 mut context,
@@ -1767,29 +2438,61 @@ pub fn run<'pool, 'storage>(
                 crate::syscall::SYS_PSELECT6 | crate::syscall::SYS_PPOLL
             ) =>
             {
-                let task = family.slots[index].as_mut().expect("poll caller");
-                let result = task.start_poll(request).map_or_else(|e| e, |()| 0);
+                let result = {
+                    let thread = family.threads[index].as_mut().expect("poll thread");
+                    let process = family.processes[proc_idx].as_mut().expect("poll process");
+                    thread
+                        .start_poll(process, request)
+                        .map_or_else(|e| e, |()| 0)
+                };
                 context.set_return(result as usize);
-                task.context = Some(context);
+                family.threads[index].as_mut().expect("poll thread").context = Some(context);
             }
             UserEvent::File { context, request } => {
                 family.service_file(index, &open_files, &mut filesystem, request, Some(context));
             }
+            UserEvent::ExitThread(code) => {
+                family.exit_thread(index, code);
+            }
             UserEvent::Stopped(end) => {
                 #[cfg(feature = "disk-suite")]
                 if matches!(end, UserEnd::TimedOut { .. }) {
-                    family.slots[index]
-                        .as_mut()
-                        .expect("timed caller")
-                        .usage
-                        .own
-                        .add(crate::cpu::finish());
+                    #[cfg(feature = "syscall-audit-detail")]
+                    family.report_timeout_threads();
+                    let delta = crate::cpu::finish();
+                    if let Some(thread) = family.threads[index].as_mut() {
+                        thread.own_cpu.add(delta);
+                    }
+                    if let Some(process) = family.processes[proc_idx].as_mut() {
+                        process.usage.own.add(delta);
+                    }
                     return Ok(family.result(end));
                 }
-                family.stop(index, end);
+                family.stop_process(proc_idx, Some(index), end);
             }
             UserEvent::Yielded(context) => {
-                family.slots[index].as_mut().expect("yielding task").context = Some(context);
+                family.threads[index]
+                    .as_mut()
+                    .expect("yielding thread")
+                    .context = Some(context);
+            }
+            UserEvent::PageFault { context, fault } => {
+                let grew = family.processes[proc_idx]
+                    .as_mut()
+                    .expect("fault process")
+                    .space
+                    .as_mut()
+                    .expect("live space")
+                    .grow_stack_page(fault.fault_address)
+                    .is_ok();
+                if grew {
+                    family.threads[index]
+                        .as_mut()
+                        .expect("fault thread")
+                        .context = Some(context);
+                } else {
+                    family.stop_process(proc_idx, Some(index), UserEnd::Faulted(fault));
+                }
             }
             UserEvent::Fork {
                 context,
@@ -1797,9 +2500,17 @@ pub fn run<'pool, 'storage>(
                 flags,
                 parent_tid,
                 child_tid,
+                tls,
             } => {
-                family.slots[index].as_mut().expect("forking task").context = Some(context);
-                family.fork(index, stack, flags, parent_tid, child_tid, kernel);
+                family.threads[index]
+                    .as_mut()
+                    .expect("forking thread")
+                    .context = Some(context);
+                if flags & crate::syscall::CLONE_THREAD != 0 {
+                    family.spawn_thread(index, stack, flags, parent_tid, child_tid, tls);
+                } else {
+                    family.fork(index, stack, flags, parent_tid, child_tid, kernel);
+                }
             }
             UserEvent::Wait {
                 context,
@@ -1808,8 +2519,8 @@ pub fn run<'pool, 'storage>(
                 rusage,
                 nohang,
             } => {
-                let task = family.slots[index].as_mut().expect("waiting task");
-                task.context = Some(context);
+                let thread = family.threads[index].as_mut().expect("waiting thread");
+                thread.context = Some(context);
                 let target = if pid == -1 {
                     WaitTarget::Any
                 } else if pid == 0 {
@@ -1818,7 +2529,7 @@ pub fn run<'pool, 'storage>(
                     WaitTarget::Group(
                         family
                             .table
-                            .lookup(task.pid)
+                            .lookup(tgid)
                             .expect("wait identity")
                             .group()
                             .get(),
@@ -1828,7 +2539,7 @@ pub fn run<'pool, 'storage>(
                 } else {
                     WaitTarget::Pid(pid as u32)
                 };
-                task.state = State::Waiting(Wait {
+                thread.state = State::Waiting(Wait {
                     target,
                     status,
                     rusage,
@@ -1836,22 +2547,17 @@ pub fn run<'pool, 'storage>(
                 });
             }
         }
-        family.slots[index]
-            .as_mut()
-            .expect("accounted caller")
-            .usage
-            .own
-            .add(crate::cpu::finish());
-        if matches!(
-            event,
-            UserEvent::File { .. }
-                | UserEvent::Process { .. }
-                | UserEvent::Thread { .. }
-                | UserEvent::Signal { .. }
-                | UserEvent::Memory { .. }
-        ) && family.slots[index]
-            .as_ref()
-            .is_some_and(|task| matches!(task.state, State::Ready))
+        let delta = crate::cpu::finish();
+        if let Some(thread) = family.threads[index].as_mut() {
+            thread.own_cpu.add(delta);
+        }
+        if let Some(process) = family.processes[proc_idx].as_mut() {
+            process.usage.own.add(delta);
+        }
+        if keep_slice_cursor
+            && family.threads[index]
+                .as_ref()
+                .is_some_and(|thread| matches!(thread.state, State::Ready))
         {
             completed_calls += 1;
             if completed_calls < CALL_QUANTUM {
@@ -1865,11 +2571,11 @@ pub fn run<'pool, 'storage>(
     }
     let result = family.result(family.root_end.expect("family root ended"));
     drop(family);
-    assert_eq!(
-        open_files.live_descriptions(),
-        0,
+    assert!(
+        open_files.live_descriptions() == 0,
         "family leaked open files"
     );
+    assert_eq!(table.live_count(), 0, "family leaked task IDs");
     Ok(result)
 }
 
@@ -1880,8 +2586,13 @@ fn resolve_exec_image(
     files: &crate::file::Files<'_>,
     original_path: &[u8],
     input: &mut gensokyo::exec::Input,
-) -> Result<(crate::file::Node, u64), i64> {
+) -> Result<(crate::file::Node, u64, Vec<u8>), i64> {
     use gensokyo::exec::{script_header, MAX_SCRIPT_DEPTH, SCRIPT_HEADER_BYTES};
+    let mut resolved = Vec::new();
+    resolved
+        .try_reserve_exact(original_path.len())
+        .map_err(|_| -12)?;
+    resolved.extend_from_slice(original_path);
     let (mut node, mut size) = open_exec_image(view, original_path)?;
     let mut header = [0; SCRIPT_HEADER_BYTES];
     for depth in 0..=MAX_SCRIPT_DEPTH {
@@ -1895,7 +2606,7 @@ fn resolve_exec_image(
             return Err(-5);
         }
         let Some(script) = script_header(&header[..len], size == len as u64)? else {
-            return Ok((node, size));
+            return Ok((node, size, resolved));
         };
         if depth == MAX_SCRIPT_DEPTH {
             return Err(-40);
@@ -1904,6 +2615,7 @@ fn resolve_exec_image(
             files.resolve_path(view, gensokyo::exec::copy_bytes(script.interpreter)?, -100)?;
         (node, size) = open_exec_image(view, &path)?;
         input.redirect_script(&script, depth != 0)?;
+        resolved = path;
     }
     unreachable!("script depth handled in loop")
 }
@@ -1931,6 +2643,7 @@ fn open_exec_image(
     }
     Ok((node, metadata.size))
 }
+
 fn exec_load_error(reason: &str) -> i64 {
     match reason {
         "interpreter path lookup failed" => -2,

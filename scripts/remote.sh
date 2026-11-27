@@ -76,6 +76,21 @@ case "${1:-smoke}" in
         }
         task='bash scripts/default-entry-check.sh'
         ;;
+    pthread-check) task='make check && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target riscv64imac-unknown-none-elf --features contest -- -D warnings && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target loongarch64-unknown-none-softfloat --features contest -- -D warnings && bash scripts/pthread-probe.sh && bash scripts/thread-probe.sh && bash scripts/proc-stat-probe.sh && bash scripts/wait-rusage-probe.sh && bash scripts/exec-probe.sh && bash scripts/abi-probe.sh && bash scripts/msync-probe.sh && make all' ;;
+    libcbench-baseline)
+        dual_asset_run=${2:-}
+        [[ "$dual_asset_run" =~ ^run\.[a-zA-Z0-9]{8}$ ]] || {
+            echo 'Expected a previous run.XXXXXXXX with both official compressed disks' >&2; exit 2;
+        }
+        task='bash scripts/libcbench-probe.sh dual'
+        ;;
+    libctest-baseline)
+        dual_asset_run=${2:-}
+        [[ "$dual_asset_run" =~ ^run\.[a-zA-Z0-9]{8}$ ]] || {
+            echo 'Expected a previous run.XXXXXXXX with both official compressed disks' >&2; exit 2;
+        }
+        task='bash scripts/libctest-probe.sh dual'
+        ;;
     thread-core) task='make check && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target riscv64imac-unknown-none-elf --features contest -- -D warnings && bash scripts/probe-user.sh && make all' ;;
     thread-probe) task='bash scripts/thread-probe.sh && make all' ;;
     thread-check) task='bash scripts/thread-probe.sh && bash scripts/process-probe.sh && bash scripts/resume-probe.sh && bash scripts/vm-probe.sh && bash scripts/basic-baseline.sh' ;;
@@ -181,7 +196,7 @@ case "${1:-smoke}" in
     # Build the official basic programs and run them from the initrd with the
     # upstream checkers, without the other gates.
     official-exec) task='make all && bash scripts/official-basic.sh && bash scripts/official-run.sh' ;;
-    # The same, with the three programs of this stage, followed by the use
+    # The same, with the three programs of this stage, followed by the user
     # mode probes.
     official-three) task='make all && bash scripts/official-basic.sh write getpid uname && bash scripts/official-run.sh write getpid uname && bash scripts/probe-user.sh' ;;
     # The four programs of the earlier stage, with the user mode probes.

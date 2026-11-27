@@ -51,6 +51,12 @@ pub enum UserEvent {
         request: crate::syscall::FileRequest,
     },
     Stopped(UserEnd),
+    #[allow(dead_code)]
+    ExitThread(i32),
+    PageFault {
+        context: crate::arch::user::UserContext,
+        fault: UserFault,
+    },
     Yielded(crate::arch::user::UserContext),
     Fork {
         context: crate::arch::user::UserContext,
@@ -58,6 +64,7 @@ pub enum UserEvent {
         flags: usize,
         parent_tid: usize,
         child_tid: usize,
+        tls: usize,
     },
     Wait {
         context: crate::arch::user::UserContext,
@@ -153,6 +160,11 @@ pub fn record_outcome(outcome: UserEnd) {
     record_event(UserEvent::Stopped(outcome));
 }
 
+/// Record that the current user thread exited via `exit(2)` (`SYS_EXIT`).
+pub fn record_exit_thread(code: i32) {
+    record_event(UserEvent::ExitThread(code));
+}
+
 pub fn record_yield(context: crate::arch::user::UserContext) {
     record_event(UserEvent::Yielded(context));
 }
@@ -230,6 +242,8 @@ pub unsafe fn run_user(
                 event = unsafe { run_context(space, kernel_roots, Entry::Saved(&context), true) };
             }
             UserEvent::Stopped(end) => return end,
+            UserEvent::ExitThread(code) => return UserEnd::Exited(code),
+            UserEvent::PageFault { fault, .. } => return UserEnd::Faulted(fault),
             UserEvent::Yielded(context) => {
                 event = unsafe { run_context(space, kernel_roots, Entry::Saved(&context), true) };
             }
@@ -346,9 +360,9 @@ unsafe fn run_context(
     );
     // A suspended slice is inside the user's output interval. Do not insert
     // transition diagnostics into an upstream program's START/END payload.
-    if diagnostics && matches!(outcome, UserEvent::Stopped(_)) {
+    if diagnostics && matches!(outcome, UserEvent::Stopped(_) | UserEvent::ExitThread(_)) {
         match outcome {
-            UserEvent::Stopped(UserEnd::Exited(code)) => {
+            UserEvent::Stopped(UserEnd::Exited(code)) | UserEvent::ExitThread(code) => {
                 crate::println!("Gensokyo: user program exited with code {}", code)
             }
             UserEvent::Stopped(UserEnd::Faulted(fault)) => crate::println!(

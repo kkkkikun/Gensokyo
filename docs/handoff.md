@@ -1,3 +1,53 @@
+# 接续开发换手（2026-11-26，Phase 2c 时间片抢占、`SYS_MADVISE (233)` 与 `libctest` 首轮基线完成）
+
+工作树仍为 `w:/home/kikun/Competition/core/Gensokyo` / WSL `/home/kikun/Competition/core/Gensokyo`，基线 `HEAD = 67a6aff41c8e77cb961b40c731bbc1d44df5802f`，暂存区为空，预存 `72`、`73`、`vendor/`（`Restored vendor inputs: 0`）与只读原盘资产保留，无在途后台任务。未经用户逐范围授权，不执行暂存、提交、推送或官网操作。
+
+- **本轮完成（Phase 2c：双架构时间片抢占调度、`SYS_MADVISE (233)`、超时诊断与 `libctest` 探针）**：
+  - 在 [process.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/process.rs) 实现 `disk-suite` `10 ms` 多就绪线程抢占调度与 `ClockSleeping`/`FutexWaiting`/`Polling` 截止点提前唤醒（保持 `current_fatal` 仅限 `ITIMER_REAL` 与单核非抢占内核不变），并添加 `#[cfg(all(feature = "disk-suite", feature = "syscall-audit-detail"))]` 超时线程状态打印 `report_timeout_threads`。
+  - 在 [syscall.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/syscall.rs)、[mm/user.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/mm/user.rs)、[mm/user_vm.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/mm/user_vm.rs) 与 [file.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/file.rs) 实现 `SYS_MADVISE (233)`（含 `UserPage::anonymous` 与 `MADV_DONTNEED` 私密匿名页清零），扩展 [tests/user/pthread_clone.c](file:///w:/home/kikun/Competition/core/Gensokyo/tests/user/pthread_clone.c) 覆盖 `madvise` 与纯用户态无 `sched_yield` 抢占切换，并新增 [scripts/libctest-probe.sh](file:///w:/home/kikun/Competition/core/Gensokyo/scripts/libctest-probe.sh) 接入 `scripts/remote.sh`。
+  - 同一冻结归档 `5ae3a9f71df7204aa2c18c77da26c188623790111498658bc87fa1dc75f974f1` 零失败五连通过：**`run.pfYoNPbA`**（`pthread-check`、`327` 宿主单测 + 全核心探针）、**`run.1Fv8anN3`**（`contest-check`）、**`run.SSfxBlAY`**（`default-entry-check run.OUXVQt2c` 8 组零回归、86/86 ELF 帧与 `8 MiB` 根堆平衡）、**`run.ETWWRKsn`**（`libcbench-baseline run.OUXVQt2c`：双架构 `/musl/libc-bench` **27 项全过 `Exited(0)` 且 `unsupported syscalls count=0`**；`/glibc/libc-bench` 输出前 6 项且 `unsupported=0`，新诊断捕获 `tid=10/11` 停在 `mmap` 返回点 RV64 `pc=0x38bfe` / LA64 `pc=0x120039fb8`）与 **`run.UmP6KdaS`**（`libctest-baseline run.OUXVQt2c`：因 `/musl/run-static.sh` 与 `/musl/run-dynamic.sh` 缺少 `#!` 且临时计划未绑定 `/bin/sh -> /musl/busybox` 而报 `not found` / `Exec format error`，帧与根堆平衡）。五轮默认 `kernel-rv`（`4ba43dd5...`）与 `kernel-la`（`eb995053...`）逐字节一致；本地 `tests/regression` 29 项通过，远端大镜像残留 0。详见 [preemption-madvise.md](design/preemption-madvise.md)、[2026-11-26-preemption-libctest.md](stages/2026-11-26-preemption-libctest.md) 与 `logs/handoff-2026-11-26-preemption-libctest.json`。
+- **下一步（Phase 2d 或提交审阅）**：
+  - Phase 2d 优先：(1) 在 [scripts/libctest-probe.sh](file:///w:/home/kikun/Competition/core/Gensokyo/scripts/libctest-probe.sh) 补全 `/bin/sh -> /musl/busybox` 绑定实测 `libctest` 静态+动态全集 `Pass!`/`FAIL`；(2) 基于 `tid=10/11 pc=0x38bfe` 定位 glibc `arena.c` (`new_heap`/`aligned_heap_area`) `64 MiB`/`128 MiB` 虚拟内存保留问题以打通 `/glibc/libc-bench`；或经用户审阅后按功能边界拆分授权提交。
+
+---
+
+# 接续开发换手（2026-11-26，Phase 2b 可扩展虚存/按需栈/`smaps`/`readlinkat` 与双架构 `musl libc-bench` 通关）
+
+工作树仍为 `w:/home/kikun/Competition/core/Gensokyo` / WSL `/home/kikun/Competition/core/Gensokyo`，基线 `HEAD = 67a6aff41c8e77cb961b40c731bbc1d44df5802f`，暂存区为空，预存 `72`、`73`、`vendor/`（`Restored vendor inputs: 0`）与只读原盘资产保留，无在途后台任务。未经用户逐范围授权，不执行暂存、提交、推送或官网操作。
+
+- **本轮完成（Phase 2b：可扩展用户虚存、按需用户栈、`/proc/self/smaps` 与 `SYS_READLINKAT (78)`）**：
+  - 将 `disk-suite` 内核堆扩至 `8 MiB`（`heap-probe`/宿主单测维持 `2 MiB`），用户 `brk`/`mmap` 上限扩至 `64 MiB`（`MAX_VM_PAGES = 49152`），将 `UserHeap`/`UserVm` 改为惰性预约、`O(log P)` 有序分页、`mmap_cursor` 间隙查找与就地页表更新/回滚（仅 `user-probe` `vm_table_budget` 保留影子检查）；接通双架构 `[STACK_GROW_LOW, USER_VA_END)`（`8 MiB`）`UserEvent::PageFault` 按需栈增长，实现 `SYS_READLINKAT (78)`（`/proc/self`、`/proc/self/exe`、`/proc/<pid>/exe`）与 `/proc/self/smaps` 映射统计，并在 [tests/user/pthread_clone.c](file:///w:/home/kikun/Competition/core/Gensokyo/tests/user/pthread_clone.c) 及双架构 `user_probe.S` 完成对齐与新单测。
+  - 保留 4 轮中间失败后，完成 **`run.ItP85ggA`**（`pthread-check`、`326` 宿主单测 + 全核心探针，仅改 `user_probe.S` 前）与 **`run.LY5hYhwh`**（`vm-probe`），并在最终归档 `c84237cbb8b7c7c891058900bea4fcbbe975ace9871d66f44115f01db490bbac` 串行全过 **`run.8QPx2jRU`**（`la-user-check`）、**`run.Rsckwm0R`**（`contest-check`）、**`run.UOrNMtOO`**（`default-entry-check run.OUXVQt2c`：8 组零回归、86/86 ELF 帧与 `8 MiB` 根堆平衡、`busybox-glibc` 消除 `78`）及 **`run.Dp9AHSkB`**（`libcbench-baseline run.OUXVQt2c`：双架构 `/musl/libc-bench` **27 项全过 `exited=0`**，双架构 `/glibc/libc-bench` **`unsupported=0`** 并跑通前 6 项 `b_malloc_*` 后于 `180 s` 超时）。六轮默认 `kernel-rv`（`7337d467...`）与 `kernel-la`（`e8889172...`）逐字节一致；本地 `tests/regression` 29 项通过，远端大镜像残留 0。详见 [vm-scaling.md](design/vm-scaling.md)、[2026-11-26-vm-libcbench.md](stages/2026-11-26-vm-libcbench.md) 与 `logs/handoff-2026-11-26-vm-libcbench.json`。
+- **下一步（Phase 2c / 3 或提交审阅）**：
+  - 用户审阅后可按功能边界拆分提交 `67a6aff` 之上的 Phase 1b / RAMFS / BusyBox 兼容 / 默认入口 / Phase 2a / Phase 2b 增量；或继续进入 Phase 2c/3：接入周期时间片抢占调度 / `futex` 竞争协同打破 `glibc/libc-bench` 在多线程压力处的 `180 s` 超时、补齐可选 `madvise(233)` 常用提示，并实盘摸底动态 `libctest`（`runtest.exe` + `entry-dynamic.exe`）与扩展 `Summary: passed` LTP。
+
+---
+
+# 接续开发换手（2026-11-26，Phase 2a 线程拆分与 `libc-bench` 基线完成）
+
+工作树仍为 `w:/home/kikun/Competition/core/Gensokyo` / WSL `/home/kikun/Competition/core/Gensokyo`，基线 `HEAD = 67a6aff41c8e77cb961b40c731bbc1d44df5802f`，暂存区为空，预存 `72`、`73`、`vendor/`（`Restored vendor inputs: 0`）与只读原盘资产保留，无在途后台任务。未经用户逐范围授权，不执行暂存、提交、推送或官网操作。
+
+- **本轮完成（Phase 2a：显式 `Process` / `Thread` 拆分与 `CLONE_THREAD` 基础）**：
+  - 将 `Family` 拆分为 `processes`（64 槽，持有地址空间、FD 表、`SignalState` 动作及共享未决、`rusage`）与 `threads`（128 槽，持有 `tid`、`UserContext`、`ThreadSignals`、`ThreadState` 与 `own_cpu`），完成双架构 `UserContext::set_tls`（RV64 `x4` / LA64 `$r2`）、`clone`/`clone3` `CLONE_THREAD | CLONE_SETTLS`、`SYS_GETTID=178`、`SYS_TKILL=130`/`SYS_TGKILL=131`、次级线程 `SYS_EXIT` 唤醒 `robust_list`/`clear_tid`、`SYS_EXIT_GROUP` 全组回收及 `execve` 兄弟清理与信号掩码保留；修正多线 `rt_sigaction(SIG_IGN)` 清除各线程未决信号与 `kill` 全线程阻塞判断。
+  - 新增双架构探针 [pthread_clone.c](file:///w:/home/kikun/Competition/core/Gensokyo/tests/user/pthread_clone.c)、[pthread-probe.sh](file:///w:/home/kikun/Competition/core/Gensokyo/scripts/pthread-probe.sh) 与 [libcbench-probe.sh](file:///w:/home/kikun/Competition/core/Gensokyo/scripts/libcbench-probe.sh)（接入 `scripts/remote.sh` `pthread-check` / `libcbench-baseline`）。
+  - 保留 11 轮中间失败后，同一冻结归档 `8cbcd100c87cfc156d7f8827cf61fc61a314fd5a474906da84ca5c2ee0947488` 串行全过 **`run.I74QQ0dk`**（`pthread-check`：`322` 宿主单测、双架构 Clippy、`pthread-probe` RV64/LA64 及 `thread`/`proc-stat`/`wait-rusage`/`exec`/`abi`/`msync` 全探针）、**`run.ZoWtBDOW`**（`contest-check`）、**`run.lt5BzIIf`**（`default-entry-check run.OUXVQt2c`：双架构 8 组全过、Basic 各 `30/32`、LTP 各 `8/8` `113 passed`、BusyBox 四组 `53/53`、Lua 四组 `9/9`、86/86 帧与根堆 `balanced=true`）及 **`run.ziTEJ5Wn`**（`libcbench-baseline run.OUXVQt2c`：双架构 `musl` 均通过 5 项 `b_malloc_*` 后于 `180 s` 超时，`glibc` 均记录 `unsupported=[78]` `readlinkat` 及高额 `refused heap requests` 后超时，全过程帧与堆回收平衡）。默认 `kernel-rv`（`e7ae8f09...`）与 `kernel-la`（`58e253d1...`）跨四轮一致；本地 `tests/regression` 29 项通过，远端大镜像残留 0。详见 [threads.md](design/threads.md)、[2026-11-26-threads.md](stages/2026-11-26-threads.md) 与 `logs/handoff-2026-11-26-threads.json`。
+- **下一步（Phase 2b / 提交审阅）**：
+  - 用户审阅后可按功能边界拆分提交 `67a6aff` 之上的 Phase 1b / RAMFS / BusyBox 兼容 / 默认入口 / Phase 2a 增量；或继续进入 Phase 2b：排查并缓解 `2 MiB` 固定堆元数据上限（`refused heap requests: 548..950`）、补齐 `readlinkat(78)`、推进多线程协作/时间片调度使 `libc-bench` 与动态 `libctest` (`runtest.exe` + `entry-dynamic.exe`) 持续推进。
+
+---
+
+# 接续开发换手（2026-11-26，默认 BusyBox/Lua 入口已验证收口）
+
+工作树仍为 `w:/home/kikun/Competition/core/Gensokyo` / WSL `/home/kikun/Competition/core/Gensokyo`，基线 `HEAD = 67a6aff41c8e77cb961b40c731bbc1d44df5802f`，暂存区为空，预存 `72`、`73`、`vendor/`（`Restored vendor inputs: 0`）与只读原盘资产保留，无在途后台任务。未经用户逐范围授权，不执行暂存、提交、推送或官网操作。
+
+- **本轮完成（Antigravity 接手 Codex 中断工作树）**：
+  - 修复 [boot_plan.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/boot_plan.rs) 截断语法与 `rustfmt` 格式，完成 `SYS_SYSINFO (179)`（[sysinfo.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/sysinfo.rs) + [process.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/process.rs)）、`Family::refresh_proc` `/proc/meminfo` 实时刷新、[console.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/console.rs) `kernel: ` / `console::protocol` 日志隔离与双架构默认 8 组 [boot-plan.conf](file:///w:/home/kikun/Competition/core/Gensokyo/config/boot-plan.conf) / [boot-plan-la.conf](file:///w:/home/kikun/Competition/core/Gensokyo/config/boot-plan-la.conf)。
+  - 新增 [check-default-entry.py](file:///w:/home/kikun/Competition/core/Gensokyo/scripts/check-default-entry.py) 与 [default-entry-check.sh](file:///w:/home/kikun/Competition/core/Gensokyo/scripts/default-entry-check.sh)（接入 `scripts/remote.sh default-entry-check`），留存 `run.79Y2uWtj`/`run.Jjd9V3W6` 中间失败后，串行通过 `run.RFIgoKBe`（`msync-check`、`882d0e74...`：`fmt`、318 宿主、双架构 Clippy、`SYSINFO ABI AND FRAME ACCOUNTING OK`、`shared-probe`）、`run.2LvJUUjp`（`contest-check`、`882d0e74...`：`contest-boot.sh` 最小/空/无盘兼容）与 `run.IupYd0hi`（`default-entry-check run.OUXVQt2c`、`d26073f1...`：仅更新校验脚本）。
+  - `run.IupYd0hi` 双架构默认产物 `kernel-rv`（`75665417...`）与 `kernel-la`（`00d7f771...`）跨四轮逐字节一致；只读官方原盘单次引导完成 8 组：`basic` 各 30/32（仅单盘缺 `/dev/vda2` 的 `mount`/`umount`），`ltp` 各 8/8 `113 passed` `unsupported = [0, 0, 0]`，`busybox` 四组 53/53（真实 `free`、`df`、`hwclock`、`which ls`、`dmesg` 均对账），`lua` 四组 9/9（`lua-musl` `unsupported = [0, 0, 0]`），86/86 ELF 帧守恒，根命名空间帧与堆全回收。详见 [默认 BusyBox/Lua 阶段记录](stages/2026-11-26-default-busybox-lua.md) 与 `logs/handoff-2026-11-26-default-busybox-lua.json`。
+- **下一步建议**：向用户报告本阶段验证与完整未提交范围（含 `67a6aff` 之上的 Phase 1b、RAMFS 帧后端、BusyBox 兼容与本次默认入口 + `free` 修复），由用户决定按功能边界拆分提交 / 推送或进入 Phase 2（线程模型 / `libcbench` / `libctest` / 扩展 `LTP`）。
+
+---
+
 # 接续开发换手（2026-11-26，默认 BusyBox/Lua 入口）
 
 工作树仍为 `w:/home/kikun/Competition/core/Gensokyo` / WSL `/home/kikun/Competition/core/Gensokyo`，基线 HEAD `67a6aff41c8e77cb961b40c731bbc1d44df5802f`。开始本轮时已核对上一轮交接 JSON 中的工作树状态和文件 SHA-256。暂存区为空，预存 `72`、`73`、`vendor/` 和只读原盘保持。未经用户逐范围授权，不执行暂存、提交、推送或官网操作。

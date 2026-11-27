@@ -48,6 +48,8 @@ pub const MAX_PROCESS_ID: u32 = 0x8000;
 /// One user slice runs at a time. Process execution state lives outside this
 /// identity allocator; an exited child keeps its reservation until reaped.
 pub const MAX_LIVE_PROCESSES: usize = 64;
+/// Maximum reserved secondary thread identifiers (in addition to thread-group leaders).
+pub const MAX_LIVE_THREADS: usize = 64;
 
 /// A process identifier.
 ///
@@ -97,6 +99,7 @@ impl TryFrom<u32> for ProcessId {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct ProcessIdentity {
     pid: ProcessId,
+    tid: ProcessId,
     parent: Option<ProcessId>,
     group: ProcessId,
     session: ProcessId,
@@ -111,6 +114,7 @@ impl ProcessIdentity {
     pub const fn new(pid: ProcessId, parent: Option<ProcessId>) -> Self {
         Self {
             pid,
+            tid: pid,
             parent,
             group: pid,
             session: pid,
@@ -125,9 +129,20 @@ impl ProcessIdentity {
         self.session
     }
 
-    /// The identifier of the process.
+    /// The thread-group identifier (`getpid(2)`).
     pub const fn pid(&self) -> ProcessId {
         self.pid
+    }
+
+    /// The kernel thread identifier (`gettid(2)`). Equals `pid` for the group leader.
+    pub const fn tid(&self) -> ProcessId {
+        self.tid
+    }
+
+    /// Return a copy of this process identity tagged with the running thread ID.
+    pub const fn with_tid(mut self, tid: ProcessId) -> Self {
+        self.tid = tid;
+        self
     }
 
     /// The identifier of the parent, if the process has one.
@@ -197,6 +212,10 @@ pub struct TaskTable {
     live: [Option<ProcessIdentity>; MAX_LIVE_PROCESSES],
     /// How many slots are in use.
     live_count: usize,
+    /// Secondary (non-leader) threads: `(tid, tgid)`.
+    threads: [Option<(ProcessId, ProcessId)>; MAX_LIVE_THREADS],
+    /// Count of reserved secondary threads.
+    thread_count: usize,
     /// Kernel continuation owns the initial session and adopts/reaps user
     /// orphans. No user VM/FD/context, and not one of the 64 user slots.
     supervisor: Option<ProcessIdentity>,
@@ -209,6 +228,8 @@ impl TaskTable {
             next_candidate: 1,
             live: [None; MAX_LIVE_PROCESSES],
             live_count: 0,
+            threads: [None; MAX_LIVE_THREADS],
+            thread_count: 0,
             supervisor: None,
         }
     }
@@ -379,9 +400,51 @@ impl TaskTable {
         self.lookup(pid).is_some()
     }
 
-    /// Reserved user identities, including zombies; excludes the kernel supervisor.
+    /// Reserve a secondary thread ID belonging to `tgid`.
+    pub fn spawn_thread(&mut self, tgid: ProcessId) -> Result<ProcessId, SpawnError> {
+        if self.thread_count >= MAX_LIVE_THREADS {
+            return Err(SpawnError::TableFull);
+        }
+        if !self.is_live(tgid) {
+            return Err(SpawnError::UnknownParent(tgid));
+        }
+        let tid = self.next_free_id().ok_or(SpawnError::NoFreeProcessId)?;
+        let slot = self
+            .threads
+            .iter_mut()
+            .find(|entry| entry.is_none())
+            .ok_or(SpawnError::TableFull)?;
+        *slot = Some((tid, tgid));
+        self.thread_count += 1;
+        Ok(tid)
+    }
+
+    /// Release a secondary thread ID reserved for a thread group.
+    pub fn exit_thread(&mut self, tid: ProcessId) -> Result<(), ExitError> {
+        let index = self
+            .threads
+            .iter()
+            .position(|entry| entry.is_some_and(|(id, _)| id == tid))
+            .ok_or(ExitError::UnknownProcess(tid))?;
+        self.threads[index] = None;
+        self.thread_count -= 1;
+        Ok(())
+    }
+
+    /// Resolve a `pid`/`tid` to its live thread-group leader ID (`tgid`).
+    pub fn thread_group(&self, id: ProcessId) -> Option<ProcessId> {
+        if self.lookup(id).is_some() {
+            return Some(id);
+        }
+        self.threads
+            .iter()
+            .flatten()
+            .find_map(|&(tid, tgid)| (tid == id).then_some(tgid))
+    }
+
+    /// Reserved user identities, including zombies and secondary threads; excludes the kernel supervisor.
     pub fn live_count(&self) -> usize {
-        self.live_count
+        self.live_count + self.thread_count
     }
 
     /// Find an identifier that no live process owns.
@@ -398,10 +461,15 @@ impl TaskTable {
                 candidate + 1
             };
             let candidate = ProcessId(candidate);
-            if !self
+            let in_processes = self
                 .identities()
-                .any(|p| p.pid == candidate || p.group == candidate || p.session == candidate)
-            {
+                .any(|p| p.pid == candidate || p.group == candidate || p.session == candidate);
+            let in_threads = self
+                .threads
+                .iter()
+                .flatten()
+                .any(|&(tid, _)| tid == candidate);
+            if !in_processes && !in_threads {
                 return Some(candidate);
             }
         }
@@ -750,11 +818,46 @@ mod tests {
         current::publish(identity);
         let observed = current::identity().expect("the identity is published");
         assert_eq!(observed.pid(), identity.pid());
+        assert_eq!(observed.tid(), identity.pid());
         assert_eq!(observed.parent(), identity.parent());
         assert_eq!(observed.group(), identity.group());
         assert_eq!(observed.session(), identity.session());
         assert_ne!(observed.pid(), observed.group());
+        let tid = table.spawn_thread(identity.pid()).unwrap();
+        current::publish(identity.with_tid(tid));
+        let threaded = current::identity().expect("thread identity");
+        assert_eq!(threaded.pid(), identity.pid());
+        assert_eq!(threaded.tid(), tid);
         current::clear();
         assert_eq!(current::identity(), None);
+    }
+
+    #[test]
+    fn secondary_threads_share_id_namespace_and_release_cleanly() {
+        let mut table = TaskTable::new();
+        let tgid = table.spawn_supervised().unwrap().pid();
+        let mut tids = Vec::new();
+        for _ in 0..MAX_LIVE_THREADS {
+            let tid = table.spawn_thread(tgid).unwrap();
+            assert_ne!(tid, tgid);
+            assert_eq!(table.thread_group(tid), Some(tgid));
+            assert_eq!(table.lookup(tid), None);
+            tids.push(tid);
+        }
+        assert_eq!(table.live_count(), 1 + MAX_LIVE_THREADS);
+        assert_eq!(table.spawn_thread(tgid), Err(SpawnError::TableFull));
+        let child = table.spawn(Some(tgid)).unwrap().pid();
+        assert!(!tids.contains(&child));
+        for tid in tids {
+            table.exit_thread(tid).unwrap();
+        }
+        assert_eq!(table.live_count(), 2);
+        table.exit(child).unwrap();
+        table.exit(tgid).unwrap();
+        assert_eq!(table.live_count(), 0);
+        assert_eq!(
+            table.spawn_thread(tgid),
+            Err(SpawnError::UnknownParent(tgid))
+        );
     }
 }

@@ -81,7 +81,9 @@ pub const SYS_PREADV2: usize = 286;
 pub const SYS_PWRITEV2: usize = 287;
 pub const SYS_STATX: usize = 291;
 pub const SYS_RENAMEAT2: usize = 276;
+pub const SYS_READLINKAT: usize = 78;
 pub const SYS_MSYNC: usize = 227;
+pub const SYS_MADVISE: usize = 233;
 /// `getpid(2)`.
 pub const SYS_GETPID: usize = 172;
 pub const SYS_GETRUSAGE: usize = 165;
@@ -106,8 +108,10 @@ const SYS_SYSLOG: usize = 116;
 pub const SYS_RT_SIGRETURN: usize = 139;
 /// `exit(2)`; the official basic user library terminates with this number.
 pub const SYS_EXIT: usize = 93;
-/// A process has one thread in the current CLONE_VM-free model.
+/// Terminate all threads in the calling process's thread group.
 pub const SYS_EXIT_GROUP: usize = 94;
+pub const SYS_TKILL: usize = 130;
+pub const SYS_TGKILL: usize = 131;
 /// Voluntarily hand the integer context back to the kernel dispatcher.
 pub const SYS_SCHED_YIELD: usize = 124;
 pub const SYS_CLONE: usize = 220;
@@ -157,11 +161,26 @@ pub struct MemoryRequest {
 
 /// Non-shared TID clone flags accepted alongside SIGCHLD for separate-mm fork.
 pub const CLONE_SIGCHLD: usize = 17;
+pub const CLONE_VM: usize = 0x0000_0100;
+const CLONE_FS: usize = 0x0000_0200;
+const CLONE_FILES: usize = 0x0000_0400;
+const CLONE_SIGHAND: usize = 0x0000_0800;
+const CLONE_PIDFD: usize = 0x0000_1000;
+const CLONE_PARENT: usize = 0x0000_8000;
+pub const CLONE_THREAD: usize = 0x0001_0000;
+const CLONE_NEWNS: usize = 0x0002_0000;
+const CLONE_SYSVSEM: usize = 0x0004_0000;
+pub const CLONE_SETTLS: usize = 0x0008_0000;
 pub const CLONE_PARENT_SETTID: usize = 0x0010_0000;
 pub const CLONE_CHILD_CLEARTID: usize = 0x0020_0000;
+const CLONE_DETACHED: usize = 0x0040_0000;
 pub const CLONE_CHILD_SETTID: usize = 0x0100_0000;
+const CLONE_NEWUSER: usize = 0x1000_0000;
 const ALLOWED_FORK_TID_FLAGS: usize =
     CLONE_PARENT_SETTID | CLONE_CHILD_CLEARTID | CLONE_CHILD_SETTID;
+const REQUIRED_THREAD_FLAGS: usize =
+    CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD;
+const OPTIONAL_THREAD_FLAGS: usize = CLONE_SYSVSEM | CLONE_SETTLS | ALLOWED_FORK_TID_FLAGS;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ThreadRequest {
@@ -179,7 +198,7 @@ pub struct SignalRequest {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ProcessRequest {
     pub number: usize,
-    pub args: [i32; 2],
+    pub args: [i32; 3],
 }
 
 /// What the kernel does with a system call.
@@ -191,8 +210,11 @@ pub enum SyscallOutcome {
     File(FileRequest),
     /// Resume the user program with this return value.
     Return(i64),
-    /// Terminate the user program with this exit code.
-    Exit(i32),
+    /// Terminate the calling thread (`group == false`) or entire thread group.
+    Exit {
+        code: i32,
+        group: bool,
+    },
     /// Suspend after releasing the dispatch borrow. The resume result is 0.
     Yield,
     Fork {
@@ -200,6 +222,7 @@ pub enum SyscallOutcome {
         flags: usize,
         parent_tid: usize,
         child_tid: usize,
+        tls: usize,
     },
     Wait {
         pid: isize,
@@ -275,15 +298,6 @@ fn clone3_request(
 
     // These are ABI validity checks even if a valid request for the
     // corresponding feature must fall back to an older libc path.
-    const CLONE_VM: usize = 0x100;
-    const CLONE_FS: usize = 0x200;
-    const CLONE_SIGHAND: usize = 0x800;
-    const CLONE_PIDFD: usize = 0x1000;
-    const CLONE_PARENT: usize = 0x8000;
-    const CLONE_THREAD: usize = 0x10000;
-    const CLONE_NEWNS: usize = 0x20000;
-    const CLONE_DETACHED: usize = 0x400000;
-    const CLONE_NEWUSER: usize = 0x10000000;
     const CLONE_CLEAR_SIGHAND: usize = 1 << 32;
     const CLONE_INTO_CGROUP: usize = 1 << 33;
     const KNOWN_FLAGS: usize = u32::MAX as usize | CLONE_CLEAR_SIGHAND | CLONE_INTO_CGROUP;
@@ -306,22 +320,36 @@ fn clone3_request(
     if flags & CLONE_PIDFD != 0 {
         user.check_writable(field(1), 4).map_err(|_| ERRNO_EFAULT)?;
     }
-    if flags & !ALLOWED_FORK_TID_FLAGS != 0
-        || exit_signal != CLONE_SIGCHLD
-        || stack != 0
-        || set_tid_count != 0
+    if (flags & !ALLOWED_FORK_TID_FLAGS) == 0
+        && exit_signal == CLONE_SIGCHLD
+        && stack == 0
+        && set_tid_count == 0
     {
-        // glibc's clone-internal fallbacks are keyed to ENOSYS. Keep it
-        // for valid requests needing shared VM, alternate stack or other
-        // behavior this kernel cannot honor.
-        return Err(ERRNO_ENOSYS);
+        return Ok(SyscallOutcome::Fork {
+            stack: 0,
+            flags: flags | CLONE_SIGCHLD,
+            parent_tid: field(3),
+            child_tid: field(2),
+            tls: 0,
+        });
     }
-    Ok(SyscallOutcome::Fork {
-        stack: 0,
-        flags: flags | CLONE_SIGCHLD,
-        parent_tid: field(3),
-        child_tid: field(2),
-    })
+    if (flags & REQUIRED_THREAD_FLAGS) == REQUIRED_THREAD_FLAGS
+        && (flags & !(REQUIRED_THREAD_FLAGS | OPTIONAL_THREAD_FLAGS)) == 0
+        && exit_signal == 0
+        && stack != 0
+        && set_tid_count == 0
+    {
+        return Ok(SyscallOutcome::Fork {
+            stack: stack + stack_size,
+            flags,
+            parent_tid: field(3),
+            child_tid: field(2),
+            tls: field(7),
+        });
+    }
+    // glibc's clone-internal fallbacks are keyed to ENOSYS. Keep it
+    // for valid requests needing other behavior this kernel cannot honor.
+    Err(ERRNO_ENOSYS)
 }
 
 /// Dispatch one system call against the running user address space.
@@ -330,9 +358,13 @@ fn clone3_request(
 /// successful result for a call it does not implement.
 pub fn dispatch(request: &SyscallRequest, user: &mut UserAddressSpace<'_, '_>) -> SyscallOutcome {
     match request.number {
-        129 | 154..=157 => SyscallOutcome::Process(ProcessRequest {
+        129 | SYS_TKILL | SYS_TGKILL | 154..=157 => SyscallOutcome::Process(ProcessRequest {
             number: request.number,
-            args: [request.args[0] as u32 as i32, request.args[1] as u32 as i32],
+            args: [
+                request.args[0] as u32 as i32,
+                request.args[1] as u32 as i32,
+                request.args[2] as u32 as i32,
+            ],
         }),
         96 | SYS_FUTEX | 99 | 100 | SYS_CLOCK_NANOSLEEP | 123 | 153 | 163 | 164 | SYS_GETRUSAGE
         | SYS_SYSINFO | 221 | 261 | 278 => SyscallOutcome::Thread(ThreadRequest {
@@ -353,8 +385,8 @@ pub fn dispatch(request: &SyscallRequest, user: &mut UserAddressSpace<'_, '_>) -
                 request.args[3],
             ],
         }),
-        178 => SyscallOutcome::Return(getpid()), // one thread per supported process.
-        215 | 222 | 226 | SYS_MSYNC => SyscallOutcome::Memory(MemoryRequest {
+        178 => SyscallOutcome::Return(gettid()),
+        215 | 222 | 226 | SYS_MSYNC | SYS_MADVISE => SyscallOutcome::Memory(MemoryRequest {
             number: request.number,
             args: request.args,
         }),
@@ -362,7 +394,7 @@ pub fn dispatch(request: &SyscallRequest, user: &mut UserAddressSpace<'_, '_>) -
         | SYS_TRUNCATE | 46 | SYS_FALLOCATE | 48 | 49 | 52 | 53 | 54 | 55 | 56 | 57 | 59 | 61
         | 62 | 63 | 67 | 68 | SYS_PREADV | SYS_PWRITEV | 79 | 80 | SYS_FSYNC | SYS_FDATASYNC
         | SYS_UTIMENSAT | 166 | SYS_STATX | SYS_WRITE | SYS_READV | SYS_WRITEV | SYS_PSELECT6
-        | SYS_PPOLL | SYS_PREADV2 | SYS_PWRITEV2 | SYS_RENAMEAT2 => {
+        | SYS_PPOLL | SYS_PREADV2 | SYS_PWRITEV2 | SYS_RENAMEAT2 | SYS_READLINKAT => {
             SyscallOutcome::File(FileRequest {
                 number: request.number,
                 args: request.args,
@@ -402,7 +434,14 @@ pub fn dispatch(request: &SyscallRequest, user: &mut UserAddressSpace<'_, '_>) -
             )
             .map_or_else(|error| error, |count| count as i64),
         ),
-        SYS_EXIT | SYS_EXIT_GROUP => SyscallOutcome::Exit(request.args[0] as i32),
+        SYS_EXIT => SyscallOutcome::Exit {
+            code: request.args[0] as i32,
+            group: false,
+        },
+        SYS_EXIT_GROUP => SyscallOutcome::Exit {
+            code: request.args[0] as i32,
+            group: true,
+        },
         SYS_SCHED_YIELD => SyscallOutcome::Yield,
         SYS_CLONE3 => {
             clone3_request(user, request.args[0], request.args[1]).unwrap_or_else(|error| {
@@ -413,23 +452,34 @@ pub fn dispatch(request: &SyscallRequest, user: &mut UserAddressSpace<'_, '_>) -
             })
         }
         SYS_CLONE => {
-            // Only separate-address-space SIGCHLD children, optionally with
-            // non-shared TID write/clear flags used by glibc/musl fork().
-            let flags = request.args[0];
-            if (flags & !ALLOWED_FORK_TID_FLAGS) != CLONE_SIGCHLD {
-                return SyscallOutcome::Return(ERRNO_EINVAL);
-            }
             // Linux v6.12 kernel/fork.c: LoongArch uses (ptid, ctid, tls).
             // RISC-V selects CLONE_BACKWARDS and uses (ptid, tls, ctid).
+            let flags = request.args[0];
             #[cfg(target_arch = "loongarch64")]
-            let child_tid = request.args[3];
+            let (child_tid, tls) = (request.args[3], request.args[4]);
             #[cfg(not(target_arch = "loongarch64"))]
-            let child_tid = request.args[4];
-            SyscallOutcome::Fork {
-                stack: request.args[1],
-                flags,
-                parent_tid: request.args[2],
-                child_tid,
+            let (tls, child_tid) = (request.args[3], request.args[4]);
+            if (flags & !ALLOWED_FORK_TID_FLAGS) == CLONE_SIGCHLD {
+                SyscallOutcome::Fork {
+                    stack: request.args[1],
+                    flags,
+                    parent_tid: request.args[2],
+                    child_tid,
+                    tls: 0,
+                }
+            } else if (flags & REQUIRED_THREAD_FLAGS) == REQUIRED_THREAD_FLAGS
+                && (flags & !(REQUIRED_THREAD_FLAGS | OPTIONAL_THREAD_FLAGS | CLONE_DETACHED)) == 0
+                && request.args[1] != 0
+            {
+                SyscallOutcome::Fork {
+                    stack: request.args[1],
+                    flags,
+                    parent_tid: request.args[2],
+                    child_tid,
+                    tls,
+                }
+            } else {
+                SyscallOutcome::Return(ERRNO_EINVAL)
             }
         }
         SYS_WAIT4 => {
@@ -511,6 +561,16 @@ fn getpid() -> i64 {
         Some(identity) => identity.pid().get() as i64,
         None => {
             crate::println!("Gensokyo: getpid was raised without a running process");
+            ERRNO_ESRCH
+        }
+    }
+}
+
+fn gettid() -> i64 {
+    match gensokyo::task::current::identity() {
+        Some(identity) => identity.tid().get() as i64,
+        None => {
+            crate::println!("Gensokyo: gettid was raised without a running process");
             ERRNO_ESRCH
         }
     }

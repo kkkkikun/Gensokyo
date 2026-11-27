@@ -22,6 +22,7 @@ const PROC_ROOT_INODE: u64 = 1;
 const MEMINFO_BUF_LEN: usize = 256;
 const CPUINFO_BUF_LEN: usize = 96;
 const PROC_STAT_BUF_LEN: usize = 96;
+const PROC_SMAPS_BUF_LEN: usize = 256;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ProcKey {
@@ -74,6 +75,9 @@ pub struct ProcTask {
     pub parent: u32,
     pub group: u32,
     pub session: u32,
+    pub vm_kib: u64,
+    pub rss_kib: u64,
+    pub private_dirty_kib: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -87,6 +91,7 @@ pub enum ProcKind {
     Mounts,
     Pid(ProcKey),
     Stat(ProcKey),
+    Smaps(ProcKey),
 }
 
 impl ProcKind {
@@ -102,8 +107,9 @@ impl ProcKind {
             Self::PidMax => 5,
             Self::Cpuinfo => 6,
             Self::Mounts => 7,
-            Self::Pid(key) => 16 + key.incarnation as u64 * 2,
-            Self::Stat(key) => 17 + key.incarnation as u64 * 2,
+            Self::Pid(key) => 16 + key.incarnation as u64 * 3,
+            Self::Stat(key) => 17 + key.incarnation as u64 * 3,
+            Self::Smaps(key) => 18 + key.incarnation as u64 * 3,
         }
     }
     fn parent(self) -> Option<Self> {
@@ -114,7 +120,7 @@ impl ProcKind {
             }
             Self::Kernel => Some(Self::Sys),
             Self::PidMax => Some(Self::Kernel),
-            Self::Stat(key) => Some(Self::Pid(key)),
+            Self::Stat(key) | Self::Smaps(key) => Some(Self::Pid(key)),
         }
     }
     fn children(self) -> &'static [(&'static [u8], Self)] {
@@ -247,6 +253,7 @@ pub struct ReadOnlyProc<'a> {
     cpuinfo_len: usize,
     pid_max: [u8; 16],
     pid_max_len: usize,
+    current_pid: Option<u32>,
     tasks: Vec<ProcTask>,
 }
 
@@ -302,8 +309,13 @@ impl<'a> ReadOnlyProc<'a> {
             cpuinfo_len,
             pid_max,
             pid_max_len,
+            current_pid: None,
             tasks,
         })
+    }
+
+    pub fn set_current_pid(&mut self, pid: Option<u32>) {
+        self.current_pid = pid;
     }
 
     pub fn refresh_memory(&mut self, info: MemInfo) {
@@ -331,6 +343,15 @@ impl<'a> ReadOnlyProc<'a> {
     }
 
     fn child(&self, kind: ProcKind, name: &[u8]) -> Result<ProcKind, FsError> {
+        if let (ProcKind::Root, b"self") = (kind, name) {
+            let pid = self.current_pid.ok_or(FsError::NotFound)?;
+            return self
+                .tasks
+                .iter()
+                .find(|task| task.key.pid == pid)
+                .map(|task| ProcKind::Pid(task.key))
+                .ok_or(FsError::NotFound);
+        }
         if let (ProcKind::Root, Some(pid)) = (kind, parse_pid(name)) {
             return self
                 .tasks
@@ -344,12 +365,35 @@ impl<'a> ReadOnlyProc<'a> {
                 self.task(key)?;
                 return Ok(ProcKind::Stat(key));
             }
+            if name == b"smaps" {
+                self.task(key)?;
+                return Ok(ProcKind::Smaps(key));
+            }
         }
         kind.children()
             .iter()
             .find(|(child, _)| *child == name)
             .map(|(_, kind)| *kind)
             .ok_or(FsError::NotFound)
+    }
+
+    fn smaps_content(
+        &self,
+        key: ProcKey,
+        buffer: &mut [u8; PROC_SMAPS_BUF_LEN],
+    ) -> Result<usize, FsError> {
+        let task = self.task(key)?;
+        let mut writer = FixedWriter {
+            buf: buffer,
+            len: 0,
+        };
+        writeln!(
+            writer,
+            "00010000-00011000 rw-p 00000000 00:00 0 [heap]\nSize: {} kB\nRss: {} kB\nPrivate_Dirty: {} kB",
+            task.vm_kib, task.rss_kib, task.private_dirty_kib
+        )
+        .map_err(|_| FsError::Overflow)?;
+        Ok(writer.len)
     }
 
     fn stat_content(
@@ -674,11 +718,16 @@ impl FileSystem for ReadOnlyProc<'_> {
         match node {
             Node::Proc(ProcKind::Mounts) => Ok(self.mount_table(offset, out).1),
             Node::Proc(kind) => {
-                let mut snapshot = [0; PROC_STAT_BUF_LEN];
+                let mut stat_snapshot = [0; PROC_STAT_BUF_LEN];
+                let mut smaps_snapshot = [0; PROC_SMAPS_BUF_LEN];
                 let content = match *kind {
                     ProcKind::Stat(key) => {
-                        let len = self.stat_content(key, &mut snapshot)?;
-                        &snapshot[..len]
+                        let len = self.stat_content(key, &mut stat_snapshot)?;
+                        &stat_snapshot[..len]
+                    }
+                    ProcKind::Smaps(key) => {
+                        let len = self.smaps_content(key, &mut smaps_snapshot)?;
+                        &smaps_snapshot[..len]
                     }
                     ProcKind::Pid(key) => {
                         self.task(key)?;
@@ -708,6 +757,9 @@ impl FileSystem for ReadOnlyProc<'_> {
                     // asking the backend. Use the live rendering length.
                     ProcKind::Mounts => self.mount_table(0, &mut []).0 as usize,
                     ProcKind::Stat(key) => self.stat_content(key, &mut [0; PROC_STAT_BUF_LEN])?,
+                    ProcKind::Smaps(key) => {
+                        self.smaps_content(key, &mut [0; PROC_SMAPS_BUF_LEN])?
+                    }
                     ProcKind::Pid(key) => {
                         self.task(key)?;
                         0
@@ -765,7 +817,7 @@ impl FileSystem for ReadOnlyProc<'_> {
                     ProcKind::Root => self.tasks.len(),
                     ProcKind::Pid(key) => {
                         self.task(key)?;
-                        1
+                        2
                     }
                     _ => 0,
                 };
@@ -809,7 +861,10 @@ impl FileSystem for ReadOnlyProc<'_> {
                             push(ProcKind::Pid(task.key).inode(), 2, &bytes[..len])?;
                         }
                     }
-                    ProcKind::Pid(key) => push(ProcKind::Stat(key).inode(), 1, b"stat")?,
+                    ProcKind::Pid(key) => {
+                        push(ProcKind::Stat(key).inode(), 1, b"stat")?;
+                        push(ProcKind::Smaps(key).inode(), 1, b"smaps")?;
+                    }
                     _ => {}
                 }
                 Ok(entries)
@@ -991,6 +1046,9 @@ mod tests {
             parent: 3,
             group: 2,
             session: 1,
+            vm_kib: 0,
+            rss_kib: 0,
+            private_dirty_kib: 0,
         };
         fs.refresh_tasks([task]);
         let dir = fs.lookup(b"/proc/7").unwrap();
@@ -1140,5 +1198,64 @@ mod tests {
         );
         assert!(proc_fs.create(b"/proc/../real", Kind::File, 0o644).is_ok());
         assert!(proc_fs.metadata(&sub).is_ok());
+    }
+
+    #[test]
+    fn proc_self_smaps_tracks_current_pid_and_memory_stats() {
+        let mut lower = MemoryVolume::new(Limits::default(), Timestamp::default()).unwrap();
+        let mut proc_fs = ReadOnlyProc::new(
+            &mut lower,
+            MemInfo {
+                total_kib: 1024,
+                available_kib: 512,
+            },
+            CPU,
+        )
+        .unwrap();
+        assert_eq!(proc_fs.lookup(b"/proc/self").err(), Some(FsError::NotFound));
+        let t1 = ProcTask {
+            key: ProcKey {
+                pid: 4,
+                incarnation: 1,
+            },
+            comm: ProcComm::from_path(b"/musl/bench"),
+            state: ProcState::Runnable,
+            parent: 1,
+            group: 4,
+            session: 1,
+            vm_kib: 8192,
+            rss_kib: 4096,
+            private_dirty_kib: 2048,
+        };
+        let t2 = ProcTask {
+            key: ProcKey {
+                pid: 9,
+                incarnation: 2,
+            },
+            vm_kib: 128,
+            rss_kib: 64,
+            private_dirty_kib: 32,
+            ..t1
+        };
+        proc_fs.refresh_tasks([t1, t2]);
+        proc_fs.set_current_pid(Some(4));
+        let smaps = proc_fs.lookup(b"/proc/self/smaps").unwrap();
+        let meta = proc_fs.metadata(&smaps).unwrap().1;
+        let mut buf = alloc::vec![0u8; meta.size as usize];
+        assert_eq!(proc_fs.read_at(&smaps, 0, &mut buf), Ok(buf.len()));
+        let text = String::from_utf8(buf).unwrap();
+        assert!(text.contains("00:00 0 [heap]\n"));
+        assert!(text.contains("Size: 8192 kB\n"));
+        assert!(text.contains("Rss: 4096 kB\n"));
+        assert!(text.contains("Private_Dirty: 2048 kB\n"));
+
+        proc_fs.set_current_pid(Some(9));
+        let smaps2 = proc_fs.lookup(b"/proc/self/smaps").unwrap();
+        assert_ne!(
+            proc_fs.metadata(&smaps).unwrap().1.inode,
+            proc_fs.metadata(&smaps2).unwrap().1.inode
+        );
+        proc_fs.refresh_tasks([t2]);
+        assert_eq!(proc_fs.metadata(&smaps).err(), Some(FsError::NotFound));
     }
 }

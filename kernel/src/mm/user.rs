@@ -67,7 +67,9 @@ fn user_window_end(address: usize) -> Option<usize> {
 /// most this many bytes. The bound keeps a user program from asking for more
 /// memory than the kernel is willing to map, and it keeps the heap away from
 /// the user stack.
-pub const MAX_HEAP_BYTES: usize = 1024 * 1024;
+pub const MAX_STACK_BYTES: usize = 8 * 1024 * 1024;
+pub const STACK_GROW_LOW: usize = USER_VA_END - MAX_STACK_BYTES;
+pub const MAX_HEAP_BYTES: usize = 64 * 1024 * 1024;
 
 /// The number of pages that the heap of a user program may hold.
 pub const MAX_HEAP_PAGES: usize = MAX_HEAP_BYTES / PAGE_SIZE;
@@ -272,25 +274,28 @@ pub enum HeapChange {
 
 /// Data ownership is explicit: private pool frames copy on fork; canonical
 /// file pages clone their lease and shared anonymous pages clone their `Rc`
-/// handle to the same pool frame. No lifetime erasure.
+/// handle to the same pool frame. `Reserved` backs private anonymous `PROT_NONE`
+/// regions with zero physical frames until `protect_region` enables access.
 enum UserFrame<'pool, 'storage> {
     Private(OwnedFrames<'pool, 'storage>),
+    Reserved,
     Shared(crate::fs::ramfs::SharedFilePage),
     SharedAnon(Rc<OwnedFrames<'pool, 'storage>>),
 }
 impl UserFrame<'_, '_> {
-    fn address(&self) -> PhysAddr {
+    fn address(&self) -> Option<PhysAddr> {
         match self {
-            Self::Private(f) => f.address(),
+            Self::Private(f) => Some(f.address()),
+            Self::Reserved => None,
             // SAFETY: only unsafe map_region creates this variant after its
             // identity-heap guarantee. Owner stays alive with this record.
-            Self::Shared(p) => unsafe { p.identity_address() },
-            Self::SharedAnon(f) => f.address(),
+            Self::Shared(p) => Some(unsafe { p.identity_address() }),
+            Self::SharedAnon(f) => Some(f.address()),
         }
     }
     fn may_write(&self) -> bool {
         match self {
-            Self::Private(_) | Self::SharedAnon(_) => true,
+            Self::Private(_) | Self::Reserved | Self::SharedAnon(_) => true,
             Self::Shared(p) => p.writable,
         }
     }
@@ -306,6 +311,8 @@ struct UserPage<'pool, 'storage> {
     permissions: Permissions,
     /// File pages wholly beyond EOF fault instead of becoming anonymous zeros.
     beyond_eof: bool,
+    /// Private anonymous zero-fill page eligible for `MADV_DONTNEED`.
+    anonymous: bool,
 }
 
 /// The heap of a user program.
@@ -369,14 +376,8 @@ impl<'pool, 'storage> UserHeap<'pool, 'storage> {
         if pages > MAX_HEAP_PAGES {
             return Err(UserError::OutOfRange);
         }
-        let mut pages = Vec::new();
-        pages
-            .try_reserve(MAX_HEAP_PAGES)
-            .map_err(|_| UserError::OutOfMemory)?;
-        let mut retired = Vec::new();
-        retired
-            .try_reserve(MAX_HEAP_PAGES)
-            .map_err(|_| UserError::OutOfMemory)?;
+        let pages = Vec::new();
+        let retired = Vec::new();
         Ok(Self {
             start,
             break_address: start,
@@ -407,6 +408,8 @@ pub struct UserAddressSpace<'pool, 'storage> {
     tables: PageTables,
     store: OwnedTableStore<'pool, 'storage>,
     pages: Vec<UserPage<'pool, 'storage>>,
+    /// Next hint cursor inside `[MMAP_BASE, STACK_GROW_LOW)` for non-fixed `mmap`.
+    mmap_cursor: usize,
     /// High-water mark of resident user pages at committed mapping boundaries.
     peak_resident_pages: usize,
     signal_restorer: Option<usize>,
@@ -448,6 +451,7 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
             tables,
             store,
             pages: Vec::new(),
+            mmap_cursor: MMAP_BASE,
             peak_resident_pages: 0,
             signal_restorer: None,
             heap: None,
@@ -485,7 +489,7 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
             .pages
             .iter()
             .chain(self.heap.iter().flat_map(|heap| heap.pages.iter()))
-            .filter(|page| !page.beyond_eof)
+            .filter(|page| !page.beyond_eof && !matches!(page.frame, UserFrame::Reserved))
             .count();
         self.peak_resident_pages = self.peak_resident_pages.max(resident);
     }
@@ -506,6 +510,18 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
         self.map_user_page_with_policy(address, permissions, UserPagePolicy::Strict)
     }
 
+    fn insert_page_sorted(
+        pages: &mut Vec<UserPage<'pool, 'storage>>,
+        page: UserPage<'pool, 'storage>,
+    ) {
+        let idx = pages.partition_point(|p| p.address < page.address);
+        if pages.get(idx).is_some_and(|p| p.address == page.address) {
+            pages[idx] = page;
+        } else {
+            pages.insert(idx, page);
+        }
+    }
+
     /// Map one fresh user page under an explicit policy.
     ///
     /// The explicit policy exists for Linux style user programs, which may ask
@@ -518,22 +534,60 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
         permissions: Permissions,
         policy: UserPagePolicy,
     ) -> Result<PhysAddr, UserError> {
+        self.map_private_zeroed_page(address, permissions, policy, false)
+    }
+
+    fn map_private_zeroed_page(
+        &mut self,
+        address: usize,
+        permissions: Permissions,
+        policy: UserPagePolicy,
+        anonymous: bool,
+    ) -> Result<PhysAddr, UserError> {
         self.pages
             .try_reserve(1)
             .map_err(|_| UserError::OutOfMemory)?;
         let owned = self.map_fresh_user_page(address, permissions, policy)?;
         let frame = owned.address();
-        self.pages.push(UserPage {
-            address,
-            frame: UserFrame::Private(owned),
-            permissions: Permissions {
-                user: true,
-                ..permissions
+        Self::insert_page_sorted(
+            &mut self.pages,
+            UserPage {
+                address,
+                frame: UserFrame::Private(owned),
+                permissions: Permissions {
+                    user: true,
+                    ..permissions
+                },
+                beyond_eof: false,
+                anonymous,
             },
-            beyond_eof: false,
-        });
+        );
         self.record_resident_peak();
         Ok(frame)
+    }
+
+    /// Map one zeroed RW page on demand inside `[STACK_GROW_LOW, USER_VA_END)`.
+    /// Refuses already-mapped/PROT_NONE reservations, heap overlap, and excess VM.
+    pub fn grow_stack_page(&mut self, fault_address: usize) -> Result<(), UserError> {
+        let page = fault_address & !(PAGE_SIZE - 1);
+        if !(STACK_GROW_LOW..USER_VA_END).contains(&page) {
+            return Err(UserError::OutOfRange);
+        }
+        if self
+            .heap
+            .as_ref()
+            .is_some_and(|h| page >= h.start && page < h.limit)
+        {
+            return Err(UserError::AlreadyMapped);
+        }
+        if self.owned_page(page).is_some() || self.mapping_at(page).is_some() {
+            return Err(UserError::AlreadyMapped);
+        }
+        if self.data_pages() >= vm::MAX_VM_PAGES {
+            return Err(UserError::OutOfMemory);
+        }
+        self.map_private_zeroed_page(page, Permissions::RW, UserPagePolicy::Strict, true)?;
+        Ok(())
     }
 
     /// Eagerly copy private memory and retain shared file-page leases in a new
@@ -592,14 +646,15 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
             let frame = match &page.frame {
                 UserFrame::Shared(shared) => UserFrame::Shared(shared.clone()),
                 UserFrame::SharedAnon(shared) => UserFrame::SharedAnon(shared.clone()),
-                UserFrame::Private(_) => {
+                UserFrame::Reserved => UserFrame::Reserved,
+                UserFrame::Private(src) => {
                     let owned = child.allocate_user_frame()?;
                     // SAFETY: frozen parent, distinct new initialized frame,
                     // both one full identity-mapped page, no user borrow.
                     unsafe {
                         phys::copy_identity(
                             self.store.ram,
-                            page.frame.address(),
+                            src.address(),
                             owned.address(),
                             PAGE_SIZE,
                         )
@@ -619,22 +674,31 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
                 frame,
                 permissions: page.permissions,
                 beyond_eof: page.beyond_eof,
+                anonymous: page.anonymous,
             });
         }
         if let Some(heap) = &self.heap {
             child.set_heap(heap.start, heap.limit)?;
+            child
+                .heap
+                .as_mut()
+                .expect("child heap")
+                .pages
+                .try_reserve_exact(heap.pages.len())
+                .map_err(|_| UserError::OutOfMemory)?;
             for page in &heap.pages {
                 self.verify_owned_page(page)?;
                 let frame = match &page.frame {
                     UserFrame::Shared(shared) => UserFrame::Shared(shared.clone()),
                     UserFrame::SharedAnon(shared) => UserFrame::SharedAnon(shared.clone()),
-                    UserFrame::Private(_) => {
+                    UserFrame::Reserved => UserFrame::Reserved,
+                    UserFrame::Private(src) => {
                         let owned = child.allocate_user_frame()?;
                         // SAFETY: frozen private source, distinct fresh page.
                         unsafe {
                             phys::copy_identity(
                                 self.store.ram,
-                                page.frame.address(),
+                                src.address(),
                                 owned.address(),
                                 PAGE_SIZE,
                             )
@@ -659,6 +723,7 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
                         frame,
                         permissions: page.permissions,
                         beyond_eof: page.beyond_eof,
+                        anonymous: page.anonymous,
                     });
             }
             child
@@ -708,7 +773,7 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
         user_permissions.user = true;
         let owned = self.allocate_user_frame()?;
         let frame = owned.address();
-        self.publish_owned_page(address, frame, user_permissions, false)?;
+        self.publish_owned_page(address, Some(frame), user_permissions, false)?;
         Ok(owned)
     }
 
@@ -788,6 +853,15 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
         if address > current {
             let first = page_ceil(current);
             let last = page_ceil(address);
+            let needed = (last - first) / PAGE_SIZE;
+            if let Some(heap) = self.heap.as_mut() {
+                if heap.pages.try_reserve(needed).is_err() {
+                    return Ok(HeapChange::RolledBack {
+                        break_address: current,
+                        error: UserError::OutOfMemory,
+                    });
+                }
+            }
             let mut cursor = first;
             while cursor < last {
                 if let Err(error) = self.map_heap_page(cursor) {
@@ -806,6 +880,13 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
         } else {
             let first = page_ceil(address);
             let last = page_ceil(current);
+            if let Some(heap) = self.heap.as_mut() {
+                let lo = heap.pages.partition_point(|p| p.address < first);
+                let hi = heap.pages.partition_point(|p| p.address < last);
+                heap.retired
+                    .try_reserve(hi - lo)
+                    .map_err(|_| UserError::OutOfMemory)?;
+            }
             self.unmap_heap_pages(first, last)?;
         }
         if let Some(heap) = self.heap.as_mut() {
@@ -920,15 +1001,19 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
         // user bit and the strict policy of the kernel both hold.
         let owned = self.map_fresh_user_page(address, Permissions::RW, UserPagePolicy::Strict)?;
         let heap = self.heap.as_mut().ok_or(UserError::OutOfRange)?;
-        heap.pages.push(UserPage {
-            address,
-            frame: UserFrame::Private(owned),
-            permissions: Permissions {
-                user: true,
-                ..Permissions::RW
+        Self::insert_page_sorted(
+            &mut heap.pages,
+            UserPage {
+                address,
+                frame: UserFrame::Private(owned),
+                permissions: Permissions {
+                    user: true,
+                    ..Permissions::RW
+                },
+                beyond_eof: false,
+                anonymous: true,
             },
-            beyond_eof: false,
-        });
+        );
         Ok(())
     }
 
@@ -939,19 +1024,18 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
     /// page tables stay with the space until it is destroyed; they are
     /// released then, and not earlier.
     fn unmap_heap_pages(&mut self, first: usize, last: usize) -> Result<(), UserError> {
-        loop {
-            // The pages are in address order, so the range is a contiguous
-            // part of the list.
-            let index = match self.heap.as_ref().and_then(|heap| {
-                heap.pages
-                    .iter()
-                    .position(|page| page.address >= first && page.address < last)
-            }) {
-                Some(index) => index,
-                None => return Ok(()),
-            };
+        let Some((lo, hi)) = self.heap.as_ref().map(|heap| {
+            (
+                heap.pages.partition_point(|p| p.address < first),
+                heap.pages.partition_point(|p| p.address < last),
+            )
+        }) else {
+            return Ok(());
+        };
+        for index in (lo..hi).rev() {
             self.remove_heap_page(index)?;
         }
+        Ok(())
     }
 
     /// Remove one page of the heap.

@@ -1,5 +1,11 @@
 # 默认构建与配置化启动组
 
+## 2026-11-26 双架构默认 8 组入口与组作用域绑定
+
+- 默认 [boot-plan.conf](file:///w:/home/kikun/Competition/core/Gensokyo/config/boot-plan.conf) 与 [boot-plan-la.conf](file:///w:/home/kikun/Competition/core/Gensokyo/config/boot-plan-la.conf) 扩展至 `MAX_GROUPS = 8` 满载配置：保留前四组 `basic-{musl,glibc}`、`ltp-{musl,glibc}`，追加 `busybox-musl`、`busybox-glibc`、`lua-musl` 与 `lua-glibc` 四条 `group-command`（每组 `90` 秒预算）。
+- `boot_plan.rs` 新增组作用域只读绑定指令 `bind-group LABEL /at /source` 与 `bind-group-file LABEL /at /source`：声明必须在目标 `group*` 之后，禁止覆盖全局绑定或同组重复挂载点，且单组 `全局绑定数 + 组内绑定数 <= MAX_BINDINGS (8)`（LA64 峰值 `3 + 3 = 6`）。当最小测试盘缺少对应 `command.executable` 时，[disk_suite.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/disk_suite.rs) 仍跳过该组而不报错，保持 `contest-boot.sh` 最小夹具盘 `groups-run=2` 兼容。
+- 为防止后序 BusyBox `dmesg` 重放污染串口测试协议判定，[console.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/console.rs) 为 `Log::append` 的内核输出行增加 `kernel: ` 前缀并截断跳过满环残余首行，同时将 `#### OS COMP TEST GROUP START/END`、`RUN LTP CASE` 与 `FAIL LTP CASE` 改走不写日志环的 `console::protocol`。详细验证见[默认 BusyBox/Lua 阶段记录](../stages/2026-11-26-default-busybox-lua.md)。
+
 ## 2026-11-26 带参数的启动命令
 
 `group-command LABEL ABSOLUTE_DIRECTORY BUDGET_SECONDS ABSOLUTE_ELF [ARGS...]` 明确选择一个 ELF。首个参数固定为配置的程序路径，后续 token 原样进入初始 `argv`。配置使用空白分词，参数无引号、转义或展开。cwd 使用配置目录，预算使用原单调时钟。整个计划仍限 4096 字节和八组，显式命令至多 128 个 argv 项。显式命令可共用 cwd，各组标签唯一。

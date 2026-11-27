@@ -1,5 +1,13 @@
 # 文档资产维护指南
 
+2026-11-26 [时间片抢占、`SYS_MADVISE (233)` 与超时诊断](design/preemption-madvise.md)与 [Phase 2c 时间片抢占与 `libctest` 首轮基线](stages/2026-11-26-preemption-libctest.md)记录双架构 `10 ms` 多就绪线程抢占、定时阻塞截止点唤醒、`MADV_DONTNEED` 私密匿名页清零、`syscall-audit-detail` 超时线程打印、`libctest-probe.sh` 与同冻结归档五连一次全通过实证（`run.pfYoNPbA`/`run.1Fv8anN3`/`run.SSfxBlAY`/`run.ETWWRKsn`/`run.UmP6KdaS`：双架构 `/musl/libc-bench` 全 27 项 `Exited(0)` 且 `unsupported=0`，并锁定 `/glibc/libc-bench` `mmap` 返回点超时现场及 `/musl/libctest` 缺 `/bin/sh` 阻塞）。
+
+2026-11-26 [可扩展虚存、按需栈增长与 `smaps`/`readlinkat`](design/vm-scaling.md)与 [Phase 2b 虚存扩展与 `libc-bench` 双架构 `musl` 通关](stages/2026-11-26-vm-libcbench.md)记录 `disk-suite` `8 MiB` 堆、`64 MiB` 用户虚存、`O(log P)` 有序分页/游标分配/就地页表更新、双架构 `8 MiB` 按需用户栈增长、`SYS_READLINKAT (78)`、`/proc/self/smaps`，4 轮中间失败排障与 `run.ItP85ggA`/`run.LY5hYhwh`/`run.8QPx2jRU`/`run.Rsckwm0R`/`run.UOrNMtOO`/`run.Dp9AHSkB` 串行全过实证（双架构 `/musl/libc-bench` 27 项全过 `exited=0`、`/glibc/libc-bench` `unsupported=0` 推进过 6 项后超时）。
+
+2026-11-26 [线程设计与实现](design/threads.md)与 [Phase 2a `CLONE_THREAD` 及 `libc-bench` 原盘基线](stages/2026-11-26-threads.md)记录 `Process` / `Thread` 显式拆分、双架构 `CLONE_THREAD`/`CLONE_SETTLS` 与多线信号/清理语义、11 轮中间失败排障与 `run.I74QQ0dk`/`run.ZoWtBDOW`/`run.lt5BzIIf`/`run.ziTEJ5Wn` 同冻结归档串行实证及 `libc-bench` 剩余缺口（堆上限/`readlinkat`/协作调度）。
+
+2026-11-26 [默认 BusyBox/Lua 集成与 `free` 修复](stages/2026-11-26-default-busybox-lua.md)记录 Linux LP64 `sysinfo(179)`、实时 `/proc/meminfo`、组作用域 `/bin` 绑定、`dmesg` `kernel: ` 协议隔离，以及双架构默认 8 组入口对只读官方原盘的完整单次启动验证（`run.RFIgoKBe`、`run.2LvJUUjp`、`run.IupYd0hi`）。
+
 2026-11-26 [RAMFS 帧后端](stages/2026-11-26-ramfs-frames.md)记录帧配额、mmap alias 和命名空间端到端回收。[BusyBox 原盘兼容](stages/2026-11-26-busybox-compat.md)记录四项实测缺口、双架构设备路径和原盘重跑。
 
 2026-11-26 [BusyBox/Lua 原盘阶段](stages/2026-11-26-busybox-lua.md)记录真实脚本启动命令、嵌套 shebang、双架构和双 libc 原盘矩阵、首轮超时与 `waitpid` 失败、定向修复和剩余兼容范围。
