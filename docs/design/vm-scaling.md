@@ -29,3 +29,9 @@ Phase 2b（对应 [roadmap.md](../roadmap.md) Phase 2 第二阶段）围绕 Phas
 
 - RV64 与 LA64 `/musl/libc-bench` 在 Phase 2b 均已**全量完成 27 项子测并 `exited=0`**，全部打印有效 `time`、`virt`、`res`、`dirty`，帧与根堆均守恒回收。
 - RV64 与 LA64 `/glibc/libc-bench` 已各自突破至第 6 项 `b_malloc_big2`（打印 6 组真实计时与 `/proc/self/smaps` 内存指标，`unsupported syscalls count=0`），随后因单核 `smp=1` 协作调度尚无周期时间片抢占而在多线程负载（`b_malloc_thread_stress` 方向）触发 `180 s` 超时（由 Phase 2c/3 的 `futex` 竞争协同让出 / 时间片抢占及动态 `libctest` 跟进）；RV64 `/musl/libc-bench` 还记录 `158` 次 `233`（`madvise`）。
+
+## Phase 2d 私有匿名预约与 glibc 线程 arena
+
+`map_region` 用 `UserFrame::Reserved` 表示首次建立的私有匿名 `PROT_NONE` 页。预约仍占地址和虚拟页额度，这些页没有数据帧和用户叶表项。fork 复制预约记录。首次 `mprotect` 提升权限时，`protect_region` 先收齐清零帧，随后安装叶表项，最后发布权限与帧所有权。准备帧不足时，临时帧随局部对象回收，原预约保留。已经拥有数据帧的页改成 `PROT_NONE` 后保留其数据。
+
+RV64 与 LA64 共用该机制。单次映射上限为 128 MiB，地址空间页记录上限为 65536，`disk-suite` 堆为 16 MiB。无可用地址提示时，64/128 MiB 的请求优先查找 64 MiB 对齐的空段，以减少 glibc arena 的对齐重试。普通可访问匿名映射继续提前分配数据帧，预约元数据以页为单位占用内核堆。结果与已执行门禁见 [Phase 2d 阶段记录](../stages/2026-11-26-phase2d-libctest.md)。

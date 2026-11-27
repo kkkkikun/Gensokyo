@@ -32,6 +32,7 @@ void start(unsigned long *sp){
  for(;aux[0];aux+=2){if(aux[0]==31)execfn=eq((char*)aux[1],"./exec_script");if(aux[0]==25)random=aux[1]!=0;}
  require(execfn&&random,"aux execfn and random");
  unsigned long f;asm volatile("fmv.x.d %0, f31":"=r"(f));require(f==0,"FP reset");state();
+ require(call(283,8,0,0,0)==-1,"exec resets membarrier registration");
  out("EXEC replacement argv/env/aux/identity/FD/signals OK\nEXEC USER PAYLOAD END\n");
  require(call(64,4,(long)"x",1,0)==1,"child notify");char b;require(call(63,5,(long)&b,1,0)==1,"child gate");end(23);
 }
@@ -39,6 +40,7 @@ void start(unsigned long *sp){
 static char ids[3][24],big[5001],over[16385];static unsigned long pointers[130];
 static void decimal(char*s,unsigned long n){char r[24];int i=0;do{r[i++]=n%10+'0';n/=10;}while(n);int j=0;while(i)s[j++]=r[--i];s[j]=0;}
 void start(unsigned long *sp){(void)sp;
+ require(call(283,16,0,0,0)==0,"register membarrier before exec");
  long fd=call(56,-100,(long)"/sample.bin",0,0);require(fd==3,"open sample");require(call(24,fd,100,0,0)==100&&call(24,fd,101,0x80000,0)==101,"retain/cloexec setup");call(57,fd,0,0,0);
  char b;require(call(63,100,(long)&b,1,0)==1&&b=='a',"offset setup");
  struct action a={0x1234,0,0};require(call(134,10,(long)&a,0,8)==0,"caught setup");a.handler=1;require(call(134,12,(long)&a,0,8)==0,"ignore setup");
@@ -57,10 +59,12 @@ void start(unsigned long *sp){(void)sp;
  for(int i=0;i<16385;i++)over[i]='x';char*longav[]={over,0};require(call(221,(long)"/exec_target",(long)longav,0,0)==-7,"byte budget E2BIG");
  for(int i=0;i<129;i++)pointers[i]=(unsigned long)"";pointers[129]=0;require(call(221,(long)"/exec_target",(long)pointers,0,0)==-7,"vector bound E2BIG");
  require(call(25,101,1,0,0)==1,"failure preserved CLOEXEC");struct action check;require(call(134,10,0,(long)&check,8)==0&&check.handler==0x1234,"failure preserved signal");
+ require(call(283,8,0,0,0)==0,"failed exec preserves membarrier registration");
  out("EXEC preparation errors preserve old image/FD/signals OK\n");
  int p[2],q[2];require(call(59,(long)p,0,0,0)==0&&p[0]==3&&p[1]==4,"notify pipe");require(call(59,(long)q,0,0,0)==0&&q[0]==5&&q[1]==6,"gate pipe");
  struct limit n={8,64};require(call(261,0,7,(long)&n,0)==0,"limit setup");
  long child=call(220,17,0,0,0);require(child>=0,"fork");if(!child){
+ require(call(283,8,0,0,0)==0,"fork preserves membarrier registration before exec");
  require(call(99,(long)robust,24,0,0)==0,"child robust setup before exec");
  require(call(96,(long)&robust[2],0,0,0)>0,"child clear_tid setup");
  decimal(ids[0],call(172,0,0,0,0));decimal(ids[1],call(155,0,0,0,0));decimal(ids[2],call(156,0,0,0,0));

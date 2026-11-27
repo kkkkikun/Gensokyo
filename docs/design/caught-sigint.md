@@ -1,5 +1,7 @@
 # 捕获 SIGINT 和用户信号帧
 
+2026-11-26，现有双架构用户帧已复用于定向实时信号 33，发送元数据与同步等待共用。后续设计见 [线程定向信号](thread-cancellation.md)。
+
 此前两套原 LA `clock_nanosleep01` 已通过 SIGTERM 清理，但捕获的 SIGINT 没有执行处理器，余量断言失败，第二个变体触及 15 s 预算。本轮在现有 Family 边界加入 SIGINT 的用户态交付、139 号 `rt_sigreturn`，以及 115 号休眠的中断返回。
 
 ## 两种 LP64 帧

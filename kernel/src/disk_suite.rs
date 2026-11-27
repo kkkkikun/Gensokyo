@@ -143,12 +143,19 @@ pub fn run_plan(
                 {
                     use gensokyo::fs::vfs::FileSystem as _;
                     let mut overlay = gensokyo::fs::overlay::RootOverlay::new(&mut ns, &mut state);
-                    if matches!(
-                        overlay.lookup(b"/tmp"),
-                        Err(gensokyo::fs::ext4_ro::FsError::NotFound)
-                    ) {
-                        let _ =
-                            overlay.create(b"/tmp", gensokyo::fs::ramfs::Kind::Directory, 0o1777);
+                    // Provision writable locations in the same boot-owned
+                    // overlay. In particular libc's shm_open expects a real
+                    // shared file directory beneath /dev.
+                    let directories: [(&[u8], u32); 3] =
+                        [(b"/tmp", 0o1777), (b"/dev", 0o755), (b"/dev/shm", 0o1777)];
+                    for (path, mode) in directories {
+                        if matches!(
+                            overlay.lookup(path),
+                            Err(gensokyo::fs::ext4_ro::FsError::NotFound)
+                        ) {
+                            let _ =
+                                overlay.create(path, gensokyo::fs::ramfs::Kind::Directory, mode);
+                        }
                     }
                 }
                 Some(state)

@@ -105,6 +105,7 @@ pub const SYS_CLOCK_GETRES: usize = 114;
 /// `clock_nanosleep(2)` on the shared 64-bit asm-generic ABI.
 pub const SYS_CLOCK_NANOSLEEP: usize = 115;
 const SYS_SYSLOG: usize = 116;
+pub const SYS_RT_SIGTIMEDWAIT: usize = 137;
 pub const SYS_RT_SIGRETURN: usize = 139;
 /// `exit(2)`; the official basic user library terminates with this number.
 pub const SYS_EXIT: usize = 93;
@@ -117,6 +118,7 @@ pub const SYS_SCHED_YIELD: usize = 124;
 pub const SYS_CLONE: usize = 220;
 pub const SYS_CLONE3: usize = 435;
 pub const SYS_WAIT4: usize = 260;
+pub const SYS_MEMBARRIER: usize = 283;
 
 /// Bad file descriptor.
 pub const ERRNO_EBADF: i64 = -9;
@@ -367,7 +369,7 @@ pub fn dispatch(request: &SyscallRequest, user: &mut UserAddressSpace<'_, '_>) -
             ],
         }),
         96 | SYS_FUTEX | 99 | 100 | SYS_CLOCK_NANOSLEEP | 123 | 153 | 163 | 164 | SYS_GETRUSAGE
-        | SYS_SYSINFO | 221 | 261 | 278 => SyscallOutcome::Thread(ThreadRequest {
+        | SYS_SYSINFO | 221 | 261 | 278 | SYS_MEMBARRIER => SyscallOutcome::Thread(ThreadRequest {
             number: request.number,
             args: request.args,
         }),
@@ -376,30 +378,75 @@ pub fn dispatch(request: &SyscallRequest, user: &mut UserAddressSpace<'_, '_>) -
             number: request.number,
             args: [request.args[0], request.args[1], request.args[2], 0, 0, 0],
         }),
-        134 | 135 | SYS_RT_SIGRETURN => SyscallOutcome::Signal(SignalRequest {
-            number: request.number,
-            args: [
-                request.args[0],
-                request.args[1],
-                request.args[2],
-                request.args[3],
-            ],
-        }),
+        134 | 135 | SYS_RT_SIGTIMEDWAIT | SYS_RT_SIGRETURN => {
+            SyscallOutcome::Signal(SignalRequest {
+                number: request.number,
+                args: [
+                    request.args[0],
+                    request.args[1],
+                    request.args[2],
+                    request.args[3],
+                ],
+            })
+        }
         178 => SyscallOutcome::Return(gettid()),
         215 | 222 | 226 | SYS_MSYNC | SYS_MADVISE => SyscallOutcome::Memory(MemoryRequest {
             number: request.number,
             args: request.args,
         }),
-        17 | 23 | 24 | 25 | 29 | 34 | 35 | 38 | 39 | 40 | SYS_STATFS | SYS_FSTATFS
-        | SYS_TRUNCATE | 46 | SYS_FALLOCATE | 48 | 49 | 52 | 53 | 54 | 55 | 56 | 57 | 59 | 61
-        | 62 | 63 | 67 | 68 | SYS_PREADV | SYS_PWRITEV | 79 | 80 | SYS_FSYNC | SYS_FDATASYNC
-        | SYS_UTIMENSAT | 166 | SYS_STATX | SYS_WRITE | SYS_READV | SYS_WRITEV | SYS_PSELECT6
-        | SYS_PPOLL | SYS_PREADV2 | SYS_PWRITEV2 | SYS_RENAMEAT2 | SYS_READLINKAT => {
-            SyscallOutcome::File(FileRequest {
-                number: request.number,
-                args: request.args,
-            })
-        }
+        17
+        | 23
+        | 24
+        | 25
+        | 29
+        | 34
+        | 35
+        | 38
+        | 39
+        | 40
+        | SYS_STATFS
+        | SYS_FSTATFS
+        | SYS_TRUNCATE
+        | 46
+        | SYS_FALLOCATE
+        | 48
+        | 49
+        | 52
+        | 53
+        | 54
+        | 55
+        | 56
+        | 57
+        | 59
+        | 61
+        | 62
+        | 63
+        | 67
+        | 68
+        | SYS_PREADV
+        | SYS_PWRITEV
+        | 79
+        | 80
+        | SYS_FSYNC
+        | SYS_FDATASYNC
+        | SYS_UTIMENSAT
+        | 166
+        | SYS_STATX
+        | SYS_WRITE
+        | SYS_READV
+        | SYS_WRITEV
+        | SYS_PSELECT6
+        | SYS_PPOLL
+        | SYS_PREADV2
+        | SYS_PWRITEV2
+        | SYS_RENAMEAT2
+        | SYS_READLINKAT
+        | 198
+        | 200..=208
+        | 242 => SyscallOutcome::File(FileRequest {
+            number: request.number,
+            args: request.args,
+        }),
         174 | 175 => SyscallOutcome::Return(
             gensokyo::task::current::identity()
                 .map_or(ERRNO_ESRCH, |_| i64::from(gensokyo::task::ROOT_UID)),
@@ -632,40 +679,15 @@ fn brk(request: &SyscallRequest, user: &mut UserAddressSpace<'_, '_>) -> i64 {
         }
     }
 }
-/// `gettimeofday(2)`: the time of the machine.
-///
-/// The kernel writes the seconds and the microseconds since the Unix epoch
-/// into the structure of the user program. The clock of the kernel starts at
-/// the epoch when it reads the counter for the first time, because this
-/// project has no driver for a real time clock and no external source of
-/// time, so the reported time is the time that passed since the boot. The
-/// epoch is a software choice of this kernel, not a statement about the
-/// hardware of the machine.
-///
-/// The seconds are written as a signed value, because that is what the
-/// structure of the raw call holds. A number of seconds that does not fit
-/// into it is refused instead of being written as a positive number that is
-/// far in the future.
-///
-/// The raw convention of Linux accepts a null pointer for either structure:
-/// nothing is written then and the call still succeeds. A structure that is
-/// not writable is refused before a single byte is written.
+/// Read CLOCK_REALTIME in the Linux LP64 timeval and optional timezone layouts.
 fn gettimeofday(request: &SyscallRequest, user: &mut UserAddressSpace<'_, '_>) -> i64 {
     let tv = request.args[0];
     let tz = request.args[1];
-    let (seconds, microseconds) = match crate::arch::time::CLOCK.now_signed() {
+    let (seconds, nanoseconds) = match crate::wall_clock::now() {
         Ok(time) => time,
-        // The clock has no frequency, so the call reports that the time is
-        // not available instead of guessing one.
-        Err(gensokyo::time::ClockError::NoTimebase) => return ERRNO_ENOSYS,
-        // The time does not fit into the signed value that the structure
-        // holds, so the call refuses it instead of writing a number that is
-        // far in the future.
-        Err(gensokyo::time::ClockError::Overflow) => return ERRNO_EOVERFLOW,
-        // The counter is behind the origin of the clock: the state of the
-        // machine is not the one that the call expects.
-        Err(gensokyo::time::ClockError::CounterWentBackwards) => return ERRNO_EIO,
+        Err(error) => return clock_error(error),
     };
+    let microseconds = nanoseconds / 1_000;
     if tv != 0 {
         // The structure holds two 64 bit values, so it has no padding that
         // could leak.
@@ -807,6 +829,26 @@ impl ClockSleep {
     }
 }
 
+/// Capture the optional relative signal wait timeout without writing it back.
+#[cfg(any(feature = "user-elf", feature = "disk-elf"))]
+pub fn signal_wait_deadline(
+    address: usize,
+    user: &UserAddressSpace<'_, '_>,
+) -> Result<Option<u64>, i64> {
+    if address == 0 {
+        return Ok(None);
+    }
+    let time = read_sleep_time(address, user)?;
+    if time.total_nanoseconds() == 0 {
+        return Ok(Some(crate::arch::time::ticks()));
+    }
+    match crate::arch::time::CLOCK.deadline(&time) {
+        Ok(deadline) => Ok(Some(deadline)),
+        Err(gensokyo::time::SleepError::Overflow) => Ok(Some(u64::MAX)),
+        Err(error) => Err(sleep_error(error)),
+    }
+}
+
 /// Native pselect6/ppoll read an optional relative timeout once. Their raw
 /// syscalls can update it in place, independently of the libc wrappers.
 #[cfg(any(feature = "user-elf", feature = "disk-elf"))]
@@ -828,7 +870,7 @@ pub fn readiness_timeout(
 
 /// Copy the request on the inactive kernel root and construct a sleep.
 /// Linux v6.12 hrtimer-backed clocks select absolute time with flag bit 0.
-/// Realtime, monotonic and boottime use the existing boot-origin timebase here.
+/// Absolute realtime requests use the RTC epoch when available.
 /// Successful sleeps leave rem untouched; absolute sleeps discard the pointer.
 #[cfg(any(feature = "user-elf", feature = "disk-elf"))]
 pub fn sleep_request(
@@ -851,7 +893,7 @@ pub fn sleep_request(
     if !absolute {
         return ClockSleep::relative(time, remaining);
     }
-    let deadline = absolute_deadline(time)?;
+    let deadline = absolute_deadline(&time, args[0] as i32 == 0)?;
     Ok(ClockSleep {
         deadline,
         remaining: 0,
@@ -860,33 +902,35 @@ pub fn sleep_request(
 }
 
 #[cfg(any(feature = "user-elf", feature = "disk-elf"))]
-pub fn absolute_deadline(time: gensokyo::time::Timespec) -> Result<u64, i64> {
+fn absolute_deadline(time: &gensokyo::time::Timespec, realtime: bool) -> Result<u64, i64> {
     let clock = crate::arch::time::CLOCK.timebase().map_err(clock_error)?;
-    let ticks =
-        gensokyo::time::ticks_for_duration(clock.frequency(), &time).map_err(sleep_error)?;
-    clock
-        .origin_ticks()
-        .checked_add(ticks)
-        .ok_or(ERRNO_EOVERFLOW)
+    let result = if realtime {
+        crate::wall_clock::absolute_deadline(clock, time)
+    } else {
+        clock.absolute_deadline(time)
+    };
+    result.map_err(sleep_error)
 }
 
-/// Optional LP64 futex wait timeout: relative for `FUTEX_WAIT`, absolute for
-/// `FUTEX_WAIT_BITSET`. Validates user pointer and range even when *uaddr != val.
+/// Optional LP64 futex timeout. Parse it even if the current word mismatches.
 #[cfg(any(feature = "user-elf", feature = "disk-elf"))]
 pub fn futex_deadline(
     address: usize,
-    absolute: bool,
+    mode: gensokyo::futex::WaitTimeout,
     user: &UserAddressSpace<'_, '_>,
 ) -> Result<Option<u64>, i64> {
+    use gensokyo::futex::WaitTimeout;
+
     if address == 0 {
         return Ok(None);
     }
     let time = read_sleep_time(address, user)?;
-    if absolute {
-        absolute_deadline(time).map(Some)
-    } else {
-        ClockSleep::relative(time, 0).map(|sleep| Some(sleep.deadline))
-    }
+    let deadline = match mode {
+        WaitTimeout::Relative => ClockSleep::relative(time, 0)?.deadline,
+        WaitTimeout::Monotonic => absolute_deadline(&time, false)?,
+        WaitTimeout::Realtime => absolute_deadline(&time, true)?,
+    };
+    Ok(Some(deadline))
 }
 
 /// `uname(2)`: fill the system information structure of the user program.
@@ -936,8 +980,8 @@ pub(crate) fn clock_error(error: gensokyo::time::ClockError) -> i64 {
     }
 }
 
-/// Read the boot-relative clock or its resolution. Both use the same
-/// hardware counter, including the current coarse clock aliases.
+/// Read the selected clock or its resolution. Realtime and monotonic,
+/// including their coarse aliases, advance on the same hardware counter.
 fn clock_query(request: &SyscallRequest, user: &mut UserAddressSpace<'_, '_>) -> i64 {
     let clock_id = request.args[0] as u32 as i32;
     if !matches!(clock_id, 0 | 1 | 4 | 5 | 6 | 7) {
@@ -948,6 +992,8 @@ fn clock_query(request: &SyscallRequest, user: &mut UserAddressSpace<'_, '_>) ->
         crate::arch::time::CLOCK
             .timebase()
             .map(|clock| clock.resolution_timespec())
+    } else if matches!(clock_id, 0 | 5) {
+        crate::wall_clock::now()
     } else {
         crate::arch::time::CLOCK.now_timespec_signed()
     };

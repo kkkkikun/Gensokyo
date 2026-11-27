@@ -1,3 +1,17 @@
+2026-11-27 Phase 2j 接通动态 TLS 所需的单核 private expedited `membarrier`。双架构原盘各 215/217，动态 `tls_get_new_dtv` 转为通过。下一轮跟踪静态、动态 `socket` 的实际前置条件。 [阶段记录](stages/2026-11-27-membarrier.md)
+
+2026-11-26 Phase 2i 接通 musl 原盘线程取消所需的定向信号 33 和 `/dev/shm`。双架构原盘各 214/217，五个取消相关项通过。下一轮定向跟踪动态 TLS 超时。 [阶段](stages/2026-11-26-thread-cancellation.md)
+
+2026-11-26 Phase 2h 接入 `/dev/null`、`/dev/zero` 实际字符设备 I/O。双架构原盘各 209/217，两个设备相关用例的静态和动态变体均通过。下一轮先定位线程取消信号及阻塞取消点。 [阶段记录](stages/2026-11-26-memory-devices.md)
+
+2026-11-26 Phase 2g 实装普通 `FUTEX_REQUEUE`，双架构原盘各 205/217。两个条件变量用例的静态与动态变体均通过。下一轮优先推进 `/dev/null` 与 `/dev/zero` 字符设备。[阶段记录](stages/2026-11-26-futex-requeue.md)
+
+2026-11-26 Phase 2f 已接通 RTC 实时时钟和 realtime 绝对等待。双架构原盘 `stat` 时间戳断言失败清零，仍受 `/dev/null` 缺失阻塞。原盘定向运行确认两个条件变量用例命中未实现的 `FUTEX_REQUEUE`，下一轮推进等待者转移。[阶段记录](stages/2026-11-26-realtime.md)
+
+2026-11-26 Phase 2e 接通同步信号等待与子进程退出通知。原盘 musl `libctest` 双架构各 201/217，runner 的信号等待错误清零。下一轮先验证 RTC 实时时钟与文件时间戳比较，并定位条件变量超时所用的 futex 截止点。[阶段记录](stages/2026-11-26-sigtimedwait.md)
+
+2026-11-26 Phase 2d 的虚存增量已通过验证。双架构、双 libc 的 `libc-bench` 均完成 27 项，退出 0，未支持系统调用为 0。Phase 2 下一步以 `libctest` 静态与动态原盘基线为输入处理实际兼容缺口。[Phase 2d 接手记录](stages/2026-11-26-phase2d-libctest.md)
+
 2026-11-26 Phase 2c（双架构时间片抢占、`SYS_MADVISE (233)` 与 `libctest` 首轮基线，未提交增量）已完成验证：在保持单核非抢占式内核不变的前提下实现 `10 ms` 多就绪线程抢占、定时阻塞截止点唤醒、超时线程诊断与 `SYS_MADVISE (233)`（`MADV_DONTNEED` 私密匿名页清零），并新增 `scripts/libctest-probe.sh`。同冻结归档五连一次全通过（`run.pfYoNPbA` `327` 宿主单测+纯 CPU 抢占探针、`run.1Fv8anN3` `contest-check`、`run.SSfxBlAY` 8 组零回归、`run.ETWWRKsn` 双架构 `/musl/libc-bench` 全 27 项 `Exited(0)` 且 `unsupported=0` 并精准打印 `/glibc/libc-bench` `tid=10/11 pc=0x38bfe` 超时现场、`run.UmP6KdaS` 暴露 `libctest` 子脚本缺 `#!` 与 `/bin/sh` 绑定）。下一步转向 Phase 2d：补齐 `/bin/sh` 绑定实跑 `libctest` 静态+动态全集，并针对 `arena.c` 大映射 `mmap` 攻克 `/glibc/libc-bench`。详见[时间片抢占与 `libctest` 基线阶段](stages/2026-11-26-preemption-libctest.md)。
 
 2026-11-26 Phase 2b（可扩展用户虚存、按需栈增长与 `/proc/self/smaps` + `readlinkat`，未提交增量）已完成验证：`disk-suite` 堆扩至 `8 MiB`、用户虚存扩至 `64 MiB`/`49152` 页并完成 `O(log P)` 有序分页/游标分配/就地页表更新与 `8 MiB` 双架构按需用户栈增长，补齐 `SYS_READLINKAT (78)` 与 `/proc/self/smaps`。验证矩阵（`run.ItP85ggA` `326` 宿主单测、`run.LY5hYhwh` `vm-probe`、`run.8QPx2jRU` `la-user-check`、`run.Rsckwm0R` `contest-check`、`run.UOrNMtOO` `default-entry-check` 8 组零回归）全过，并在 `run.Dp9AHSkB` 使双架构 `/musl/libc-bench` **27 项全过 `exited=0`**、双架构 `/glibc/libc-bench` **`unsupported=0`** 且跑过 6 项 `b_malloc_*`（后因单核无抢占在多线程竞争阶段超时）。下一步转向 Phase 2c/3 抢占时间片调度、动态 `libctest` 基线摸底及按需提交拆分。详见[虚存扩展与 `libc-bench` 通关阶段](stages/2026-11-26-vm-libcbench.md)。

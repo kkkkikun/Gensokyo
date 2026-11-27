@@ -1,4 +1,4 @@
-//! Read-only QEMU virt RTC device. Independent of the boot-relative time ABI.
+//! Read-only QEMU virt RTC device and boot wall-clock sample.
 use core::sync::atomic::{AtomicBool, Ordering};
 
 // High, canonical on Sv39 and LA64, outside the direct RAM and PCI windows.
@@ -49,6 +49,12 @@ pub fn initialize(
     }
     READY.store(true, Ordering::Relaxed);
     crate::println!("Gensokyo: RTC device ready");
+    let before = crate::arch::time::ticks();
+    if let Some(timestamp) = read_clock() {
+        let after = crate::arch::time::ticks();
+        crate::wall_clock::initialize(before + after.saturating_sub(before) / 2, timestamp);
+        crate::println!("Gensokyo: realtime clock anchored to RTC");
+    }
 }
 
 fn leap(year: u32) -> bool {
@@ -58,11 +64,13 @@ fn month_length(year: u32, month: u32) -> u32 {
     const DAYS: [u32; 12] = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
     DAYS[(month - 1) as usize] + u32::from(month == 2 && leap(year))
 }
-fn leap_years_before(year: u32) -> u32 {
-    let y = year - 1;
-    y / 4 - y / 100 + y / 400
-}
-fn calendar(year: u32, month: u32, day: u32, hour: u32, min: u32, sec: u32) -> Option<[u8; 36]> {
+#[cfg(target_arch = "loongarch64")]
+fn unix_second(year: u32, month: u32, day: u32, hour: u32, min: u32, sec: u32) -> Option<i64> {
+    fn leap_years_before(year: u32) -> u32 {
+        let y = year - 1;
+        y / 4 - y / 100 + y / 400
+    }
+
     if !(1970..=9999).contains(&year)
         || !(1..=12).contains(&month)
         || !(1..=month_length(year, month)).contains(&day)
@@ -74,25 +82,42 @@ fn calendar(year: u32, month: u32, day: u32, hour: u32, min: u32, sec: u32) -> O
     }
     let yday: u32 = (1..month).map(|m| month_length(year, m)).sum::<u32>() + day - 1;
     let days = (year - 1970) * 365 + leap_years_before(year) - leap_years_before(1970) + yday;
+    Some(i64::from(days) * 86_400 + i64::from(hour * 3600 + min * 60 + sec))
+}
+
+fn calendar(seconds: i64) -> [u8; 36] {
+    let total_days = (seconds / 86_400) as u32;
+    let mut days = total_days;
+    let mut year = 1970;
+    while days >= 365 + u32::from(leap(year)) {
+        days -= 365 + u32::from(leap(year));
+        year += 1;
+    }
+    let yday = days;
+    let mut month = 1;
+    while days >= month_length(year, month) {
+        days -= month_length(year, month);
+        month += 1;
+    }
     let mut out = [0; 36];
     for (dst, value) in out.chunks_exact_mut(4).zip([
-        sec,
-        min,
-        hour,
-        day,
+        (seconds % 60) as u32,
+        (seconds / 60 % 60) as u32,
+        (seconds / 3600 % 24) as u32,
+        days + 1,
         month - 1,
         year - 1900,
-        (days + 4) % 7,
+        (total_days + 4) % 7,
         yday,
         0,
     ]) {
         dst.copy_from_slice(&value.to_le_bytes());
     }
-    Some(out)
+    out
 }
 
 #[cfg(target_arch = "riscv64")]
-fn read_clock() -> Option<[u8; 36]> {
+fn read_clock() -> Option<gensokyo::time::Timespec> {
     // Goldfish TIME_LOW (0x00) latches TIME_HIGH (0x04) in QEMU.
     // SAFETY: ready implies the mapped RTC page, these are aligned u32
     // registers, and the fence preserves this device's latch/read sequence.
@@ -101,30 +126,11 @@ fn read_clock() -> Option<[u8; 36]> {
         core::arch::asm!("fence iorw, iorw", options(nostack));
         (u64::from(((RTC_VA + 4) as *const u32).read_volatile()) << 32) | u64::from(low)
     };
-    let seconds = ns / 1_000_000_000;
-    let mut days = (seconds / 86_400) as u32;
-    let mut year = 1970;
-    while days >= 365 + u32::from(leap(year)) {
-        days -= 365 + u32::from(leap(year));
-        year += 1;
-    }
-    let mut month = 1;
-    while days >= month_length(year, month) {
-        days -= month_length(year, month);
-        month += 1;
-    }
-    calendar(
-        year,
-        month,
-        days + 1,
-        (seconds / 3600 % 24) as u32,
-        (seconds / 60 % 60) as u32,
-        (seconds % 60) as u32,
-    )
+    gensokyo::time::Timespec::new((ns / 1_000_000_000) as i64, (ns % 1_000_000_000) as i64).ok()
 }
 
 #[cfg(target_arch = "loongarch64")]
-fn read_clock() -> Option<[u8; 36]> {
+fn read_clock() -> Option<gensokyo::time::Timespec> {
     // LS7A TOYREAD0 (0x2c) holds month/day/time; TOYREAD1 (0x30)
     // holds tm_year. Match both year samples across a possible rollover.
     for _ in 0..3 {
@@ -139,14 +145,15 @@ fn read_clock() -> Option<[u8; 36]> {
             )
         };
         if year == after {
-            return calendar(
+            let seconds = unix_second(
                 year.checked_add(1900)?,
                 time >> 26,
                 (time >> 21) & 31,
                 (time >> 16) & 31,
                 (time >> 10) & 63,
                 (time >> 4) & 63,
-            );
+            )?;
+            return gensokyo::time::Timespec::new(seconds, 0).ok();
         }
     }
     None
@@ -156,5 +163,7 @@ pub fn read() -> Result<[u8; 36], i64> {
     if !available() {
         return Err(-19);
     }
-    read_clock().ok_or(-5)
+    read_clock()
+        .map(|timestamp| calendar(timestamp.seconds()))
+        .ok_or(-5)
 }

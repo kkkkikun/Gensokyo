@@ -1,16 +1,6 @@
-//! The conversion of the ticks of a time counter into a wall clock.
-//!
-//! The conversion is free of any architecture: the architecture only reads
-//! the counter and hands the ticks over. The frequency of the counter comes
-//! from the device tree, so the kernel never guesses it.
-//!
-//! The clock of this kernel starts at the Unix epoch when it reads the
-//! counter for the first time, because this project has no driver for a real
-//! time clock and no external source of time. The time that the kernel
-//! reports is therefore the time that passed since the boot, counted from
-//! 1970-01-01. It is not the time of the host and there is no way to set it.
-//! The epoch is a software choice of this kernel, not a statement about the
-//! hardware of the machine.
+//! Architecture-independent time64 conversion for hardware counters.
+//! Monotonic time is elapsed since boot. A realtime clock may instead
+//! pair the same counter with a separately sampled Unix timestamp.
 
 /// The size of the `timeval` structure of the raw call.
 ///
@@ -127,11 +117,14 @@ pub fn ticks_for_duration(frequency: u64, duration: &Timespec) -> Result<u64, Sl
     if !duration.is_valid() {
         return Err(SleepError::Invalid);
     }
+    ticks_for_nanoseconds(frequency, duration.total_nanoseconds())
+}
+
+fn ticks_for_nanoseconds(frequency: u64, nanos: u128) -> Result<u64, SleepError> {
     if frequency == 0 {
         return Err(SleepError::NoTimebase);
     }
-    let scaled = duration
-        .total_nanoseconds()
+    let scaled = nanos
         .checked_mul(u128::from(frequency))
         .ok_or(SleepError::Overflow)?;
     // The addition rounds the division up, so the last tick of the duration
@@ -154,10 +147,7 @@ pub enum ClockError {
     Overflow,
 }
 
-/// The clock of the kernel.
-///
-/// The clock counts from the Unix epoch, and the origin is the value of the
-/// counter when the clock was started.
+/// A counter frequency and its monotonic origin.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Timebase {
     /// The frequency of the counter in ticks per second.
@@ -217,7 +207,7 @@ impl Timebase {
         Ok((seconds, subsecond))
     }
 
-    /// The seconds and the microseconds since the Unix epoch.
+    /// The seconds and microseconds elapsed since the counter origin.
     ///
     /// The whole computation uses a wide integer, so a counter that runs fast
     /// and a long time cannot overflow the multiplication.
@@ -225,7 +215,7 @@ impl Timebase {
         self.elapsed(ticks, MICROSECONDS_PER_SECOND)
     }
 
-    /// The seconds and the microseconds since the Unix epoch, in the signed
+    /// The seconds and microseconds since the counter origin, in the signed
     /// form that the raw call writes into the user structure.
     ///
     /// The raw call writes a signed time, so a number of seconds that does not
@@ -243,6 +233,53 @@ impl Timebase {
         let seconds = i64::try_from(seconds).map_err(|_| ClockError::Overflow)?;
         let nanoseconds = i64::try_from(nanoseconds).map_err(|_| ClockError::Overflow)?;
         Ok((seconds, nanoseconds))
+    }
+
+    /// Convert a monotonic absolute timestamp to its first eligible tick.
+    pub fn absolute_deadline(&self, time: &Timespec) -> Result<u64, SleepError> {
+        self.origin_ticks
+            .checked_add(ticks_for_duration(self.frequency, time)?)
+            .ok_or(SleepError::Overflow)
+    }
+}
+
+/// A fixed pairing of a Unix timestamp and a tick of the monotonic counter.
+/// One sample can drive realtime queries and translate realtime deadlines,
+/// without applying an epoch offset to monotonic accounting or timers.
+#[derive(Clone, Copy)]
+pub struct RealtimeAnchor {
+    tick: u64,
+    timestamp: Timespec,
+}
+
+impl RealtimeAnchor {
+    pub const fn new(tick: u64, timestamp: Timespec) -> Self {
+        Self { tick, timestamp }
+    }
+
+    pub fn now(&self, clock: Timebase, ticks: u64) -> Result<(i64, i64), ClockError> {
+        let anchored = Timebase {
+            origin_ticks: self.tick,
+            ..clock
+        };
+        let (seconds, nanos) = anchored.elapsed(ticks, NANOSECONDS_PER_SECOND)?;
+        let unix = self.timestamp.total_nanoseconds()
+            + u128::from(seconds) * NANOSECONDS_PER_SECOND
+            + u128::from(nanos);
+        let seconds =
+            i64::try_from(unix / NANOSECONDS_PER_SECOND).map_err(|_| ClockError::Overflow)?;
+        Ok((seconds, (unix % NANOSECONDS_PER_SECOND) as i64))
+    }
+
+    /// A deadline at or before the RTC sample has already expired. For a
+    /// later one, round the elapsed interval up to the first eligible tick.
+    pub fn absolute_deadline(&self, clock: Timebase, time: &Timespec) -> Result<u64, SleepError> {
+        let elapsed = time
+            .total_nanoseconds()
+            .saturating_sub(self.timestamp.total_nanoseconds());
+        self.tick
+            .checked_add(ticks_for_nanoseconds(clock.frequency, elapsed)?)
+            .ok_or(SleepError::Overflow)
     }
 }
 
@@ -276,6 +313,36 @@ pub fn loongarch_oneshot_tcfg(remaining_ticks: u64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn realtime_anchor_crosses_seconds_and_rounds_deadlines_on_the_same_counter() {
+        let clock = Timebase::new(10, 1000).unwrap();
+        let base = Timespec::new(1_700_000_000, 950_000_000).unwrap();
+        let anchor = RealtimeAnchor::new(1200, base);
+
+        assert_eq!(anchor.now(clock, 1201), Ok((1_700_000_001, 50_000_000)));
+        assert_eq!(clock.now_timespec_signed(1201), Ok((20, 100_000_000)));
+        assert_eq!(
+            anchor.now(clock, 1199),
+            Err(ClockError::CounterWentBackwards)
+        );
+        assert_eq!(
+            anchor.absolute_deadline(clock, &Timespec::new(1_700_000_000, 950_000_001).unwrap()),
+            Ok(1201)
+        );
+        assert_eq!(
+            anchor.absolute_deadline(clock, &Timespec::new(1_700_000_001, 50_000_001).unwrap()),
+            Ok(1202)
+        );
+        assert_eq!(
+            anchor.absolute_deadline(clock, &Timespec::new(0, 0).unwrap()),
+            Ok(1200)
+        );
+        assert_eq!(
+            clock.absolute_deadline(&Timespec::new(20, 1).unwrap()),
+            Ok(1201)
+        );
+    }
 
     #[test]
     fn counter_resolution_is_nonzero_and_normalized() {

@@ -65,11 +65,6 @@ impl Clock {
         Ok(())
     }
 
-    pub fn now_signed(&self) -> Result<(i64, u64), ClockError> {
-        let timebase = self.timebase()?;
-        timebase.now_signed(ticks())
-    }
-
     pub fn now_timespec_signed(&self) -> Result<(i64, i64), ClockError> {
         let timebase = self.timebase()?;
         timebase.now_timespec_signed(ticks())

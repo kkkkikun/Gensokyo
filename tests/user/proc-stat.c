@@ -185,6 +185,31 @@ static void test_clock_environment(void)
     out("CPUINFO AND CLOCK RESOLUTION OK\n");
 }
 
+static void test_realtime_clock(void)
+{
+    const long second = 1000000000L;
+    long start = clock_ns(0);
+    long ticks = clock_ns(1);
+    long coarse = clock_ns(5);
+    long timeval[2];
+    require(call(169, (long)timeval, 0, 0, 0) == 0, "RTC gettimeofday");
+    require(timeval[1] >= 0 && timeval[1] < 1000000L, "normalized realtime timeval");
+    long now = clock_ns(0);
+    long microseconds = timeval[0] * second + timeval[1] * 1000;
+    require(start / second >= 1609459200L && ticks / second < 86400,
+            "RTC Unix timestamp separate from monotonic time");
+    require(start <= coarse && coarse <= now && start <= microseconds + 999 && microseconds <= now,
+            "realtime aliases and gettimeofday agree");
+
+    const struct timespec zero = {0, 0};
+    require(clock_sleep(0, 1, &zero, (struct timespec *)1) == 0, "past absolute realtime sleep");
+    long target = now + 20 * 1000 * 1000L;
+    const struct timespec absolute = {target / second, target % second};
+    require(clock_sleep(0, 1, &absolute, (struct timespec *)1) == 0 && clock_ns(0) >= target,
+            "absolute realtime sleep uses Unix deadline");
+    out("RTC REALTIME TIMEVAL AND ABSOLUTE SLEEP OK\n");
+}
+
 static void test_clock_sleep(long me)
 {
     const struct timespec zero = {0, 0};
@@ -912,6 +937,67 @@ static void test_caught_sigpipe(long me)
     out("CAUGHT SIGPIPE WRITE BLOCK UNBLOCK IGN AND DFL OK\n");
 }
 
+static long requeue_waiter(long me, volatile unsigned int *word, int mask,
+                           const struct timespec *deadline)
+{
+    long pid = fork();
+    if (pid == 0) {
+        int op = 9 | (deadline != 0 ? 256 : 0);
+        long result = call6(98, (long)word, op, 0, (long)deadline, 0, mask);
+        require(result == (deadline != 0 ? -110 : 0), "requeue waiter result");
+        end(0);
+    }
+    close(await_state(pid, me, 'S'));
+    return pid;
+}
+
+static void test_futex_requeue(long me, volatile unsigned int *source,
+                               volatile unsigned int *target)
+{
+    long first = requeue_waiter(me, source, 1, 0);
+    long second = requeue_waiter(me, source, 2, 0);
+    long old_target = requeue_waiter(me, target, 2, 0);
+    long expires = clock_ns(0) + 400000000L;
+    struct timespec deadline = {expires / 1000000000L, expires % 1000000000L};
+    long timed = requeue_waiter(me, source, 4, &deadline);
+
+    require(call6(98, (long)source, 3, -1, 1, (long)target, 0) == -22,
+            "requeue negative wake count");
+    require(call6(98, (long)source, 3, 1, -1, (long)target, 0) == -22,
+            "requeue negative move count");
+    require(call6(98, (long)source, 3, 1, 1, (long)target + 1, 0) == -22,
+            "requeue misaligned destination");
+    require(call6(98, (long)source, 3, 1, 1, 0, 0) == -14,
+            "requeue unmapped destination");
+    require(call(260, first, 0, 1, 0) == 0, "requeue errors leave source parked");
+    require(call6(98, (long)source, 3, 0, 0x7fffffff, (long)source, 0) == 3,
+            "requeue same key counts each waiter once");
+
+    require(call6(98, (long)source, 3, 1, 0x7fffffff, (long)target, 0) == 3,
+            "requeue returns number woken and moved");
+    int status = -1;
+    require(call(260, first, (long)&status, 0, 0) == first && status == 0,
+            "requeue wakes the first source waiter");
+    require(call6(98, (long)source, 1, 0x7fffffff, 0, 0, 0) == 0,
+            "requeue removed remaining source waiters");
+    require(call6(98, (long)target, 10, 1, 0, 0, 1) == 0,
+            "requeue preserves destination wake mask");
+    require(call6(98, (long)target, 10, 1, 0, 0, 2) == 1,
+            "wake first matching destination waiter");
+    require(call(260, old_target, (long)&status, 0, 0) == old_target && status == 0,
+            "requeue appends after existing destination waiter");
+    require(call6(98, (long)target, 10, 1, 0, 0, 2) == 1,
+            "wake moved matching waiter");
+    require(call(260, second, (long)&status, 0, 0) == second && status == 0,
+            "moved waiter resumes at destination");
+    require(call(260, timed, (long)&status, 0, 0) == timed && status == 0
+                && clock_ns(0) >= expires,
+            "moved waiter retains realtime deadline");
+    require(call6(98, (long)target, 1, 0x7fffffff, 0, 0, 0) == 0,
+            "expired moved waiter leaves destination");
+    out("FUTEX REQUEUE COUNTS FIFO BITSET AND DEADLINE OK\n");
+}
+
 static void test_futex_shared_and_errors(long me)
 {
     volatile unsigned int priv_word __attribute__((aligned(4))) = 0;
@@ -948,11 +1034,17 @@ static void test_futex_shared_and_errors(long me)
             "FUTEX_WAIT zero timeout ETIMEDOUT");
     require(call6(98, (long)&priv_word, 9, 0, (long)&zero_ts, 0, 1) == -110,
             "FUTEX_WAIT_BITSET past deadline ETIMEDOUT");
-    long rt_target = clock_ns(1) + 20000000L;
-    const struct timespec rt_abs = {rt_target / 1000000000L, rt_target % 1000000000L};
-    require(call6(98, (long)&priv_word, 9 | 256, 0, (long)&rt_abs, 0, 1) == -110 &&
-            clock_ns(1) >= rt_target,
-            "FUTEX_WAIT_BITSET|CLOCK_REALTIME future deadline ETIMEDOUT");
+    require(call6(98, (long)&priv_word, 9 | 256, 0, (long)&zero_ts, 0, 1) == -110,
+            "FUTEX_WAIT_BITSET|CLOCK_REALTIME past deadline ETIMEDOUT");
+    const long second = 1000000000L;
+    for (int realtime = 0; realtime <= 1; ++realtime) {
+        long clock = realtime ? 0 : 1;
+        long target = clock_ns(clock) + 20000000L;
+        const struct timespec absolute = {target / second, target % second};
+        require(call6(98, (long)&priv_word, 9 | (realtime ? 256 : 0), 0,
+                      (long)&absolute, 0, 1) == -110 && clock_ns(clock) >= target,
+                realtime ? "realtime futex deadline" : "monotonic futex deadline");
+    }
     require(call6(98, (long)&priv_word, 1, -1, 0, 0, 0) == 0, "FUTEX_WAKE negative count");
 
     const char *path = "/tmp/futex_probe_file";
@@ -1052,6 +1144,7 @@ static void test_futex_shared_and_errors(long me)
     require(call(260, child_sig, (long)&status, 0, 0) == child_sig && status == 0,
             "signal-interrupted futex waiter reaped");
 
+    test_futex_requeue(me, &shared[2], &shared[3]);
     require(call(215, mapped, 4096, 0, 0) == 0, "munmap futex page");
     close(fd);
     require(call(35, -100, (long)path, 0, 0) == 0, "unlink futex probe backing file");
@@ -1136,6 +1229,159 @@ static void test_shared_anon_mmap_and_futex(long me)
     out("SHARED ANON MMAP FORK MPROTECT AND FUTEX OK\n");
 }
 
+static unsigned int abi_u32(const unsigned char *bytes)
+{
+    return (unsigned int)bytes[0] | (unsigned int)bytes[1] << 8
+        | (unsigned int)bytes[2] << 16 | (unsigned int)bytes[3] << 24;
+}
+
+static void test_memory_devices(void)
+{
+    const char *null_path = "/dev/./null";
+    const char *zero_path = "/dev/zero";
+    long null = call(56, -100, (long)null_path, 0x202, 0);
+    long zero = call(56, -100, (long)zero_path, 2, 0);
+    require(null >= 0 && zero >= 0, "open null with trunc and zero read-write");
+    unsigned char stat[128], statx[256];
+    require(call(79, -100, (long)null_path, (long)stat, 0) == 0
+                && abi_u32(stat + 16) == 0020666 && abi_u32(stat + 32) == 0x103,
+            "stat null char device major 1 minor 3");
+    require(call(80, zero, (long)stat, 0, 0) == 0
+                && abi_u32(stat + 16) == 0020666 && abi_u32(stat + 32) == 0x105
+                && abi_u32(stat + 48) == 0,
+            "fstat zero char device major 1 minor 5 and zero size");
+    require(call6(291, -100, (long)zero_path, 0, 0x7ff, (long)statx, 0) == 0
+                && abi_u32(statx + 0x80) == 1 && abi_u32(statx + 0x84) == 5,
+            "statx zero rdev fields");
+
+    long region = call6(222, 0, 8192, 3, 0x22, -1, 0);
+    require(region > 0, "map two device buffer pages");
+    unsigned char *buffer = (unsigned char *)region;
+    for (int i = 0; i < 32; ++i) buffer[i] = 0x5a;
+    require(call(226, region + 4096, 4096, 0, 0) == 0, "guard page for device I/O");
+    require(call(63, null, region, 8, 0) == 0 && buffer[0] == 0x5a,
+            "read null EOF leaves bytes intact");
+    require(call(63, null, region + 4096, 8, 0) == 0, "read null touches no page");
+    require(call(64, null, region + 4096, 8, 0) == 8, "write null discards inaccessible payload");
+    require(call(68, zero, region + 4096, 8, 42) == 8, "positioned write zero discards payload");
+
+    long iov[4] = {region + 2, 2, region + 6, 2};
+    require(call(65, zero, (long)iov, 2, 0) == 4
+                && buffer[2] == 0 && buffer[3] == 0 && buffer[6] == 0 && buffer[7] == 0
+                && buffer[1] == 0x5a && buffer[4] == 0x5a,
+            "readv zero scatters exact bytes");
+    buffer[8] = buffer[9] = 0x5a;
+    require(call(67, zero, region + 8, 2, 999) == 2 && buffer[8] == 0 && buffer[9] == 0,
+            "pread zero ignores offset and reports supplied bytes");
+    iov[0] = region + 4096;
+    require(call(66, zero, (long)iov, 2, 0) == 4, "writev zero discards every vector");
+    require(call(63, zero, region + 4096, 1, 0) == -14, "read zero fails on first bad byte");
+    buffer[4092] = buffer[4095] = 0x5a;
+    require(call(63, zero, region + 4092, 12, 0) == 4
+                && buffer[4092] == 0 && buffer[4095] == 0,
+            "read zero returns prefix before fault");
+    require(call(62, zero, -1, 4, 0) == 0 && call(62, null, 0, 1, 0) == 0
+                && call(62, zero, 0, 5, 0) == -22,
+            "memory device seek resets position");
+    require(call(46, zero, 0, 0, 0) == -22, "ftruncate rejects memory device");
+    require(call(35, -100, (long)null_path, 0, 0) == -30, "built-in node cannot be removed");
+    long readonly = call(56, -100, (long)zero_path, 0, 0);
+    require(readonly >= 0 && call(64, readonly, region, 1, 0) == -9,
+            "memory device still respects descriptor access mode");
+    close(readonly);
+    require(call(215, region, 8192, 0, 0) == 0, "unmap device buffers");
+    close(zero);
+    close(null);
+    out("NULL ZERO CHAR STAT AND DEVICE IO OK\n");
+}
+
+static void test_dev_shm(void)
+{
+    const char *path = "/dev/shm/posix-shm-probe";
+    /* O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK | O_RDWR | O_CREAT */
+    long fd = call(56, -100, (long)path, 0xa0842, 0600);
+    require(fd >= 0, "create named memory file under /dev/shm");
+    require(call(46, fd, 4096, 0, 0) == 0, "size named memory file");
+    long addr = call6(222, 0, 4096, 3, 1, fd, 0);
+    require(addr > 0, "MAP_SHARED named memory file");
+    volatile unsigned char *view = (volatile unsigned char *)addr;
+    *view = 0xa5;
+    unsigned char readback = 0;
+    require(call(67, fd, (long)&readback, 1, 0) == 1 && readback == 0xa5,
+            "named memory mapping shares descriptor backing");
+    require(call(35, -100, (long)path, 0, 0) == 0, "unlink open named memory");
+    require(call(56, -100, (long)path, 0, 0) == -2, "unlinked name no longer resolves");
+    close(fd);
+    require(*view == 0xa5, "unlinked named memory survives via mapping lease");
+    require(call(215, addr, 4096, 0, 0) == 0, "unmap unlinked named memory");
+    out("DEV SHM CREATE MAP UNLINK OK\n");
+}
+
+
+struct socket_address {
+    unsigned short family;
+    unsigned short port;
+    unsigned int addr;
+    unsigned char unused[8];
+};
+
+static void test_loopback_sockets(void)
+{
+    struct socket_address addr = {2, 0, 0, {0}}, peer = {0};
+    long s = call(198, 2, 2, 17, 0);
+    long c = call(198, 2, 2, 0, 0);
+    require(s >= 0 && c >= 0, "UDP endpoints");
+    require(call(200, s, (long)&addr, 16, 0) == 0, "UDP wildcard bind");
+    unsigned int len = sizeof(addr);
+    require(call(204, s, (long)&addr, (long)&len, 0) == 0 && addr.port != 0 && len == 16,
+            "UDP auto port and getsockname");
+    require(call(200, c, (long)&addr, 16, 0) == -98, "UDP duplicate bind rejected");
+    addr.addr = 0x0100007f;
+    char buf[8] = {0};
+    require(call6(207, s, (long)buf, 8, 0x40, 0, 0) == -11, "UDP nonblocking receive");
+    require(call6(206, c, (long)"abc", 3, 0, (long)&addr, 16) == 3, "UDP deliver datagram");
+    require(call6(207, s, 1, 2, 0, 0, 0) == -14, "UDP failed copyout keeps datagram");
+    len = sizeof(peer);
+    require(call6(207, s, (long)buf, 2, 0, (long)&peer, (long)&len) == 2
+                && buf[0] == 'a' && buf[1] == 'b' && peer.port != 0 && peer.addr == addr.addr,
+            "UDP truncation and sender address");
+    long timeout[2] = {0, 20000};
+    require(call6(208, s, 1, 20, (long)timeout, sizeof(timeout), 0) == 0, "UDP receive timeout");
+    long start = clock_ns(1);
+    require(call6(207, s, (long)buf, 8, 0, 0, 0) == -11 && clock_ns(1) - start >= 20000000,
+            "empty UDP receive times out with no packet remainder");
+    close(c);
+    close(s);
+
+    addr.port = 0;
+    addr.addr = 0;
+    s = call(198, 2, 1 | 0x80000, 6, 0);
+    c = call(198, 2, 1 | 0x800, 6, 0);
+    require(s >= 0 && c >= 0, "TCP endpoints");
+    require(call(25, s, 1, 0, 0) == 1 && (call(25, c, 3, 0, 0) & 0x800),
+            "socket CLOEXEC and O_NONBLOCK");
+    require(call(200, s, (long)&addr, 16, 0) == 0 && call(201, s, 1, 0, 0) == 0,
+            "TCP bind and listen");
+    len = sizeof(addr);
+    require(call(204, s, (long)&addr, (long)&len, 0) == 0, "TCP listen address");
+    addr.addr = 0x0100007f;
+    require(call(203, c, (long)&addr, 16, 0) == 0, "TCP loopback connect");
+    len = sizeof(peer);
+    long accepted = call(202, s, (long)&peer, (long)&len, 0);
+    require(accepted >= 0 && peer.addr == addr.addr && peer.port != 0 && len == 16,
+            "TCP accept peer address");
+    require(call(64, c, (long)"xy", 2, 0) == 2 && call(63, accepted, (long)buf, 1, 0) == 1
+                && buf[0] == 'x',
+            "TCP read stream prefix");
+    close(c);
+    require(call(63, accepted, (long)buf, 8, 0) == 1 && buf[0] == 'y'
+                && call(63, accepted, (long)buf, 8, 0) == 0,
+            "TCP drains queued data before EOF");
+    close(accepted);
+    close(s);
+    out("IPV4 LOOPBACK UDP TCP FLAGS AND TIMEOUT OK\n");
+}
+
 __attribute__((noreturn)) void _start(void)
 {
     long me = call(172, 0, 0, 0, 0);
@@ -1175,7 +1421,11 @@ __attribute__((noreturn)) void _start(void)
     close(fd);
     require(open_stat(child, 0) == -2, "reaped PID no longer exists");
     out("PROC STAT R S Z AND REAP OK\n");
+    test_memory_devices();
+    test_dev_shm();
+    test_loopback_sockets();
     test_clock_environment();
+    test_realtime_clock();
     test_clock_sleep(me);
     test_default_signals(me, parent);
     test_caught_sigint(me, parent);

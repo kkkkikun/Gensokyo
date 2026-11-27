@@ -1,5 +1,19 @@
 # 文档资产维护指南
 
+2026-11-27 [单核 membarrier 设计](design/membarrier.md)和 [Phase 2j 阶段记录](stages/2026-11-27-membarrier.md)记录动态 TLS 原盘死锁、信号 34 回退、地址空间注册与实际 fence、正反例和双架构门禁。
+
+2026-11-26 [线程定向信号与共享文件设计](design/thread-cancellation.md)及 [Phase 2i 阶段记录](stages/2026-11-26-thread-cancellation.md)记录 signal 33、挂起续体、`SI_TKILL`、共享文件所有权和双架构原盘验证。
+
+2026-11-26 [内存字符设备设计](design/memory-devices.md)与 [Phase 2h 阶段记录](stages/2026-11-26-memory-devices.md)收录字符节点元数据、目录覆盖、FD 语义、故障前缀、双架构定向与原盘测试证据。
+
+2026-11-26 [普通 futex 重排设计](design/futex-requeue.md)与 [Phase 2g 阶段记录](stages/2026-11-26-futex-requeue.md)记录重排计数、FIFO、等待属性保留、页租约和映像代数，以及原盘四项修复结果。
+
+2026-11-26 [RTC 实时时钟设计](design/realtime-clock.md)与 [Phase 2f 阶段记录](stages/2026-11-26-realtime.md)收录 Unix 锚点、绝对时间域选择、旧内核反例、双架构门禁、原盘 `stat` 与条件变量诊断。
+
+2026-11-26 [同步信号等待设计](design/sigtimedwait.md)与 [Phase 2e 阶段记录](stages/2026-11-26-sigtimedwait.md)涵盖 ABI、独立的通知与回收、单就绪线程调度反例、双架构回归与可判定的原盘 `libctest` 结果。
+
+2026-11-26 [Phase 2d 接手记录](stages/2026-11-26-phase2d-libctest.md)收录私有匿名 `PROT_NONE` 预约、双架构双 libc 的 `libc-bench` 完成证据和 `libctest` 启动计划、运行结果及后续失败定位。
+
 2026-11-26 [时间片抢占、`SYS_MADVISE (233)` 与超时诊断](design/preemption-madvise.md)与 [Phase 2c 时间片抢占与 `libctest` 首轮基线](stages/2026-11-26-preemption-libctest.md)记录双架构 `10 ms` 多就绪线程抢占、定时阻塞截止点唤醒、`MADV_DONTNEED` 私密匿名页清零、`syscall-audit-detail` 超时线程打印、`libctest-probe.sh` 与同冻结归档五连一次全通过实证（`run.pfYoNPbA`/`run.1Fv8anN3`/`run.SSfxBlAY`/`run.ETWWRKsn`/`run.UmP6KdaS`：双架构 `/musl/libc-bench` 全 27 项 `Exited(0)` 且 `unsupported=0`，并锁定 `/glibc/libc-bench` `mmap` 返回点超时现场及 `/musl/libctest` 缺 `/bin/sh` 阻塞）。
 
 2026-11-26 [可扩展虚存、按需栈增长与 `smaps`/`readlinkat`](design/vm-scaling.md)与 [Phase 2b 虚存扩展与 `libc-bench` 双架构 `musl` 通关](stages/2026-11-26-vm-libcbench.md)记录 `disk-suite` `8 MiB` 堆、`64 MiB` 用户虚存、`O(log P)` 有序分页/游标分配/就地页表更新、双架构 `8 MiB` 按需用户栈增长、`SYS_READLINKAT (78)`、`/proc/self/smaps`，4 轮中间失败排障与 `run.ItP85ggA`/`run.LY5hYhwh`/`run.8QPx2jRU`/`run.Rsckwm0R`/`run.UOrNMtOO`/`run.Dp9AHSkB` 串行全过实证（双架构 `/musl/libc-bench` 27 项全过 `exited=0`、`/glibc/libc-bench` `unsupported=0` 推进过 6 项后超时）。

@@ -48,6 +48,10 @@ text = Path(sys.argv[1]).read_text().replace("\r\n", "\n")
 arch = sys.argv[2]
 assert "PTHREAD FAIL" not in text and "Gensokyo: PANIC:" not in text and "Gensokyo: TRAP " not in text
 assert text.count("PTHREAD CLONE ABI AND CLEANUP OK\n") == 1
+assert text.count("SIGTIMEDWAIT ABI AND CHILD REAP OK\n") == 1
+assert text.count("PRIVATE FUTEX REQUEUE KEY ISOLATION OK\n") == 1
+assert text.count("DIRECTED RT33 SI_TKILL FIFO AND FUTEX EINTR OK\n") == 1
+assert text.count("MEMBARRIER PRIVATE EXPEDITED THREAD AND FORK OK\n") == 1
 assert "disk suite result: /musl/basic/pthread_probe: exited=0" in text
 assert "unsupported syscalls count=1 first=435 last=435" in text
 assert "unsupported sequence=[435] omitted=0" in text

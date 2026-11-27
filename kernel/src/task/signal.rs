@@ -1,15 +1,14 @@
-//! Per-task Linux signal mask, pending bits, and action registration.
-//!
-//! Each single-threaded process owns its `sigmask` and lazy-allocated
-//! `[SigAction; 64]` table, inherited across `fork()` and released on stop.
-//! SIGINT and SIGPIPE can enter user handlers; other caught actions are recorded,
-//! and default fatal SIGINT/SIGTERM, SIGPIPE and SIGALRM terminate as `Signaled`.
+//! Per-process dispositions and shared pending signals, plus per-thread masks
+//! and directed pending signals. Real-time signal 33 uses a bounded
+//! per-thread FIFO and shares the user handler ABI with SIGINT and SIGPIPE.
+//! Child exit notifications are consumed synchronously by rt_sigtimedwait.
 
 use alloc::{boxed::Box, vec::Vec};
 
 pub const MAX_SIGNALS: usize = 64;
 pub const SIGSET_BYTES: usize = 8;
 pub const SIGACTION_BYTES: usize = 24;
+pub const SIGINFO_BYTES: usize = 128;
 
 pub const SIG_DFL: u64 = 0;
 pub const SIG_IGN: u64 = 1;
@@ -19,18 +18,81 @@ pub const SIGSEGV: u8 = 11;
 pub const SIGPIPE: u8 = 13;
 pub const SIGALRM: u8 = 14;
 pub const SIGTERM: u8 = 15;
+pub const SIGCHLD: u8 = 17;
 pub const SIGSTOP: u8 = 19;
+/// Linux realtime signal used internally for cancellation by the disk musl.
+pub const SIGRT_33: u8 = 33;
+const RT33_QUEUE_CAPACITY: usize = 8;
 
 pub const SIG_BLOCK: i32 = 0;
 pub const SIG_UNBLOCK: i32 = 1;
 pub const SIG_SETMASK: i32 = 2;
 
 const UNMASKABLE_MASK: u64 = (1u64 << (SIGKILL - 1)) | (1u64 << (SIGSTOP - 1));
-const DEFAULT_FATAL: [u8; 4] = [SIGINT, SIGPIPE, SIGALRM, SIGTERM];
-const CAUGHT_SIGNALS: [u8; 2] = [SIGINT, SIGPIPE];
+pub const SIGCHLD_MASK: u64 = 1u64 << (SIGCHLD - 1);
+const DEFAULT_FATAL: [u8; 5] = [SIGINT, SIGPIPE, SIGALRM, SIGTERM, SIGRT_33];
+const CAUGHT_SIGNALS: [u8; 3] = [SIGINT, SIGPIPE, SIGRT_33];
 // Linux asm-generic signal flags, common to RV64 and LA64.
 const SA_NODEFER: u64 = 0x4000_0000;
 const SA_RESETHAND: u64 = 0x8000_0000;
+
+/// Snapshot of the exit notification, independent of the waitable zombie.
+/// CPU times use Linux USER_HZ units, and the status uses the wait4 encoding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChildExit {
+    pub pid: u32,
+    pub wait_status: i32,
+    pub user_time: i64,
+    pub system_time: i64,
+}
+
+/// Native LP64 siginfo, with a zero-initialized union and padding.
+pub struct SignalInfo {
+    pub number: u8,
+    code: i32,
+    sender: u32,
+    child: Option<ChildExit>,
+}
+
+impl SignalInfo {
+    fn from_sender(number: u8, sender: u32, directed: bool) -> Self {
+        let code = match (number, directed && sender != 0) {
+            (SIGALRM, _) => 0x80, // SI_KERNEL
+            (_, true) => -6,      // SI_TKILL
+            _ => 0,               // SI_USER
+        };
+        Self {
+            number,
+            code,
+            sender,
+            child: None,
+        }
+    }
+
+    pub fn to_bytes(&self) -> [u8; SIGINFO_BYTES] {
+        let mut bytes = [0; SIGINFO_BYTES];
+        bytes[..4].copy_from_slice(&i32::from(self.number).to_le_bytes());
+        bytes[8..12].copy_from_slice(&self.code.to_le_bytes());
+        if let Some(child) = self.child {
+            bytes[16..20].copy_from_slice(&child.pid.to_le_bytes());
+            bytes[20..24].copy_from_slice(&super::ROOT_UID.to_le_bytes());
+            let signal = child.wait_status & 0x7f;
+            let status = if signal != 0 {
+                signal
+            } else {
+                child.wait_status >> 8
+            };
+            bytes[24..28].copy_from_slice(&status.to_le_bytes());
+            bytes[32..40].copy_from_slice(&child.user_time.to_le_bytes());
+            bytes[40..48].copy_from_slice(&child.system_time.to_le_bytes());
+        } else if self.code != 0x80 {
+            // SI_KERNEL has no sender payload.
+            bytes[16..20].copy_from_slice(&self.sender.to_le_bytes());
+            bytes[20..24].copy_from_slice(&super::ROOT_UID.to_le_bytes());
+        }
+        bytes
+    }
+}
 
 pub trait SignalMemory {
     fn check_writable(&self, address: usize, length: usize) -> bool;
@@ -98,6 +160,9 @@ pub struct ThreadSignals {
     pending: u64,
     int_sender: u32,
     pipe_sender: u32,
+    term_sender: u32,
+    rt33_senders: [u32; RT33_QUEUE_CAPACITY],
+    rt33_len: usize,
 }
 
 impl ThreadSignals {
@@ -107,15 +172,16 @@ impl ThreadSignals {
             pending: 0,
             int_sender: 0,
             pipe_sender: 0,
+            term_sender: 0,
+            rt33_senders: [0; RT33_QUEUE_CAPACITY],
+            rt33_len: 0,
         }
     }
 
     pub const fn forked(mask: u64) -> Self {
         Self {
             mask,
-            pending: 0,
-            int_sender: 0,
-            pipe_sender: 0,
+            ..Self::new()
         }
     }
 
@@ -132,20 +198,40 @@ impl ThreadSignals {
     }
 
     pub fn clear(&mut self) {
-        self.mask = 0;
-        self.pending = 0;
-        self.int_sender = 0;
-        self.pipe_sender = 0;
+        *self = Self::new();
     }
 
     pub fn discard_pending(&mut self, signum: u8) {
         if (1..=MAX_SIGNALS as u8).contains(&signum) {
             self.pending &= !(1u64 << (signum - 1));
-            if signum == SIGINT {
-                self.int_sender = 0;
-            } else if signum == SIGPIPE {
-                self.pipe_sender = 0;
+            match signum {
+                SIGINT => self.int_sender = 0,
+                SIGPIPE => self.pipe_sender = 0,
+                SIGTERM => self.term_sender = 0,
+                SIGRT_33 => self.rt33_len = 0,
+                _ => {}
             }
+        }
+    }
+
+    fn pending_sender(&self, signal: u8) -> u32 {
+        match signal {
+            SIGINT => self.int_sender,
+            SIGPIPE => self.pipe_sender,
+            SIGTERM => self.term_sender,
+            SIGRT_33 => self.rt33_senders[0],
+            _ => 0,
+        }
+    }
+
+    // Consume one delivered instance. Disposition changes use discard_pending
+    // instead, since they flush the full queue for that signal.
+    fn consume_pending(&mut self, signal: u8) {
+        if signal == SIGRT_33 && self.rt33_len > 1 {
+            self.rt33_senders.copy_within(1..self.rt33_len, 0);
+            self.rt33_len -= 1;
+        } else {
+            self.discard_pending(signal);
         }
     }
 
@@ -197,6 +283,8 @@ pub struct SignalState {
     pending: u64,
     int_sender: u32,
     pipe_sender: u32,
+    term_sender: u32,
+    child_exit: Option<ChildExit>,
     actions: Option<Box<[SigAction; MAX_SIGNALS]>>,
 }
 
@@ -207,6 +295,8 @@ impl SignalState {
             pending: 0,
             int_sender: 0,
             pipe_sender: 0,
+            term_sender: 0,
+            child_exit: None,
             actions: None,
         }
     }
@@ -226,6 +316,8 @@ impl SignalState {
             pending: 0,
             int_sender: 0,
             pipe_sender: 0,
+            term_sender: 0,
+            child_exit: None,
             actions,
         })
     }
@@ -247,6 +339,8 @@ impl SignalState {
         self.pending = 0;
         self.int_sender = 0;
         self.pipe_sender = 0;
+        self.term_sender = 0;
+        self.child_exit = None;
         self.actions = None;
     }
 
@@ -307,6 +401,8 @@ impl SignalState {
                     self.int_sender = sender;
                 } else if signal == SIGPIPE {
                     self.pipe_sender = sender;
+                } else {
+                    self.term_sender = sender;
                 }
             }
             self.pending |= bit;
@@ -503,6 +599,9 @@ impl SignalState {
             if let Some(table) = self.actions.as_mut() {
                 table[usize::from(sig - 1)] = action;
             }
+            if sig == SIGCHLD && matches!(action.handler, SIG_DFL | SIG_IGN) {
+                self.discard_child_exit();
+            }
             if action.handler == SIG_IGN {
                 self.pending &= !(1u64 << (sig - 1));
                 if sig == SIGINT {
@@ -529,6 +628,8 @@ impl SignalState {
             pending: 0,
             int_sender: 0,
             pipe_sender: 0,
+            term_sender: 0,
+            child_exit: None,
             actions,
         })
     }
@@ -555,20 +656,25 @@ impl SignalState {
         signal: u8,
         sender: u32,
     ) -> Result<(), i64> {
-        if !matches!(signal, SIGINT | SIGTERM | SIGPIPE) {
+        if !matches!(signal, SIGINT | SIGTERM | SIGPIPE | SIGRT_33) {
             return Err(-95);
         }
         let action = self.action(signal).handler;
-        if !matches!(signal, SIGINT | SIGPIPE) && action != SIG_DFL && action != SIG_IGN {
+        if signal == SIGTERM && action != SIG_DFL && action != SIG_IGN {
             return Err(-95);
         }
         if action != SIG_IGN || thread.is_blocked(signal) {
             let bit = 1u64 << (signal - 1);
-            if thread.pending & bit == 0 {
-                if signal == SIGINT {
-                    thread.int_sender = sender;
-                } else if signal == SIGPIPE {
-                    thread.pipe_sender = sender;
+            if signal == SIGRT_33 {
+                let slot = thread.rt33_senders.get_mut(thread.rt33_len).ok_or(-11i64)?;
+                *slot = sender;
+                thread.rt33_len += 1;
+            } else if thread.pending & bit == 0 {
+                match signal {
+                    SIGINT => thread.int_sender = sender,
+                    SIGPIPE => thread.pipe_sender = sender,
+                    SIGTERM => thread.term_sender = sender,
+                    _ => unreachable!("checked directed signal"),
                 }
             }
             thread.pending |= bit;
@@ -576,47 +682,90 @@ impl SignalState {
         Ok(())
     }
 
-    pub fn caught_for(&self, thread: &ThreadSignals) -> Option<(u8, SigAction, u32)> {
+    /// A blocked parent can observe this standard signal even with its
+    /// default disposition. Preserve the first payload while it coalesces.
+    pub fn queue_child_exit(&mut self, child: ChildExit) {
+        if !self.is_ignored(SIGCHLD) && self.child_exit.is_none() {
+            self.child_exit = Some(child);
+        }
+    }
+
+    pub fn discard_child_exit(&mut self) {
+        self.child_exit = None;
+    }
+
+    /// Select thread-directed pending signals before shared ones, as in the
+    /// Linux dequeue path. SIGKILL and SIGSTOP cannot be accepted by the wait.
+    /// Consuming SIGCHLD never releases the child's identity or exit status.
+    pub fn take_waited(&mut self, thread: &mut ThreadSignals, set: u64) -> Option<SignalInfo> {
+        let set = set & !UNMASKABLE_MASK;
+        let direct = thread.pending & set;
+        let shared = self.pending
+            | if self.child_exit.is_some() {
+                SIGCHLD_MASK
+            } else {
+                0
+            };
+        let candidates = if direct != 0 { direct } else { shared & set };
+        if candidates == 0 {
+            return None;
+        }
+        let number = candidates.trailing_zeros() as u8 + 1;
+        if number == SIGCHLD {
+            let child = self.child_exit.take().expect("pending child exit payload");
+            let code = if child.wait_status & 0x7f == 0 { 1 } else { 2 }; // CLD_EXITED / CLD_KILLED.
+            return Some(SignalInfo {
+                number,
+                code,
+                sender: 0,
+                child: Some(child),
+            });
+        }
+        let info = self.sender_info(thread, number, direct != 0);
+        if direct != 0 {
+            thread.consume_pending(number);
+        } else {
+            self.pending &= !(1u64 << (number - 1));
+        }
+        Some(info)
+    }
+
+    fn sender_info(&self, thread: &ThreadSignals, signal: u8, directed: bool) -> SignalInfo {
+        let sender = if directed {
+            thread.pending_sender(signal)
+        } else {
+            match signal {
+                SIGINT => self.int_sender,
+                SIGPIPE => self.pipe_sender,
+                SIGTERM => self.term_sender,
+                _ => 0,
+            }
+        };
+        SignalInfo::from_sender(signal, sender, directed)
+    }
+
+    pub fn caught_for(&self, thread: &ThreadSignals) -> Option<(SigAction, SignalInfo)> {
         CAUGHT_SIGNALS.into_iter().find_map(|signal| {
             if thread.is_blocked(signal) {
                 return None;
             }
             let bit = 1u64 << (signal - 1);
-            let thread_has = thread.pending & bit != 0;
-            let proc_has = self.pending & bit != 0;
-            if !thread_has && !proc_has {
+            let directed = thread.pending & bit != 0;
+            if !directed && self.pending & bit == 0 {
                 return None;
             }
             let action = self.action(signal);
             if matches!(action.handler, SIG_DFL | SIG_IGN) {
                 return None;
             }
-            let sender = if thread_has {
-                match signal {
-                    SIGINT => thread.int_sender,
-                    SIGPIPE => thread.pipe_sender,
-                    _ => 0,
-                }
-            } else {
-                match signal {
-                    SIGINT => self.int_sender,
-                    SIGPIPE => self.pipe_sender,
-                    _ => 0,
-                }
-            };
-            Some((signal, action, sender))
+            Some((action, self.sender_info(thread, signal, directed)))
         })
     }
 
     pub fn enter_handler_for(&mut self, thread: &mut ThreadSignals, signal: u8, action: SigAction) {
         let bit = 1u64 << (signal - 1);
         if thread.pending & bit != 0 {
-            thread.pending &= !bit;
-            if signal == SIGINT {
-                thread.int_sender = 0;
-            } else if signal == SIGPIPE {
-                thread.pipe_sender = 0;
-            }
+            thread.consume_pending(signal);
         } else {
             self.pending &= !bit;
             if signal == SIGINT {
@@ -709,7 +858,7 @@ impl SignalState {
         let action = self.action(signal).handler;
         if matches!(action, SIG_DFL | SIG_IGN) {
             if thread.pending & bit != 0 {
-                thread.pending &= !bit;
+                thread.consume_pending(signal);
             } else {
                 self.pending &= !bit;
             }
@@ -722,6 +871,92 @@ impl SignalState {
 mod tests {
     use super::*;
     use alloc::vec;
+
+    #[test]
+    fn realtime_33_preserves_sender_fifo_mask_and_capacity() {
+        let mut proc_sig = SignalState::new();
+        let mut target = ThreadSignals::new();
+        let other = ThreadSignals::new();
+        let mut memory = VecMemory::new(128);
+        let action = SigAction {
+            handler: 0x1234,
+            flags: 4,
+            mask: 0,
+        };
+        memory.data[16..40].copy_from_slice(&action.to_bytes());
+        assert_eq!(
+            proc_sig.rt_sigaction(&mut memory, SIGRT_33.into(), 16, 0, 8),
+            0
+        );
+        let bit = 1u64 << (SIGRT_33 - 1);
+        target.restore_mask(bit);
+        for sender in 1..=RT33_QUEUE_CAPACITY as u32 {
+            assert_eq!(
+                proc_sig.queue_thread_signal(&mut target, SIGRT_33, sender),
+                Ok(())
+            );
+        }
+        assert_eq!(
+            proc_sig.queue_thread_signal(&mut target, SIGRT_33, 90),
+            Err(-11)
+        );
+        assert!(proc_sig.caught_for(&target).is_none());
+        assert!(proc_sig.caught_for(&other).is_none());
+        let first = proc_sig.take_waited(&mut target, bit).unwrap();
+        assert_eq!((first.number, first.sender, first.code), (SIGRT_33, 1, -6));
+
+        target.restore_mask(0);
+        let (caught, info) = proc_sig.caught_for(&target).unwrap();
+        assert_eq!((caught, info.sender), (action, 2));
+        proc_sig.enter_handler_for(&mut target, info.number, caught);
+        assert!(target.is_blocked(SIGRT_33));
+        for sender in 3..=RT33_QUEUE_CAPACITY as u32 {
+            assert_eq!(
+                proc_sig.take_waited(&mut target, bit).unwrap().sender,
+                sender
+            );
+        }
+        assert!(proc_sig.take_waited(&mut target, bit).is_none());
+        assert_eq!(
+            proc_sig.queue_thread_signal(&mut target, SIGRT_33, 91),
+            Ok(())
+        );
+        target.discard_pending(SIGRT_33);
+        assert!(proc_sig.take_waited(&mut target, bit).is_none());
+    }
+
+    #[test]
+    fn synchronous_wait_consumes_direct_then_coalesced_child_without_fork_inheritance() {
+        let mut process = SignalState::new();
+        let mut thread = ThreadSignals::new();
+        let child = ChildExit {
+            pid: 42,
+            wait_status: 23 << 8,
+            user_time: 123,
+            system_time: 4,
+        };
+        process.queue_child_exit(child);
+        process.queue_child_exit(ChildExit { pid: 43, ..child });
+        let mut forked = process.fork_copy().unwrap();
+        assert!(forked.take_waited(&mut thread, SIGCHLD_MASK).is_none());
+
+        process
+            .queue_thread_signal(&mut thread, SIGTERM, 5)
+            .unwrap();
+        let selection = SIGCHLD_MASK | (1 << (SIGTERM - 1));
+        let directed = process.take_waited(&mut thread, selection).unwrap();
+        assert_eq!(directed.number, SIGTERM);
+        assert_eq!(directed.code, -6);
+        assert_eq!(directed.sender, 5);
+
+        let waited = process.take_waited(&mut thread, selection).unwrap();
+        assert_eq!(waited.child, Some(child));
+        let bytes = waited.to_bytes();
+        assert_eq!(i32::from_le_bytes(bytes[24..28].try_into().unwrap()), 23);
+        assert_eq!(i64::from_le_bytes(bytes[32..40].try_into().unwrap()), 123);
+        assert!(bytes[48..].iter().all(|&byte| byte == 0));
+        assert!(process.take_waited(&mut thread, selection).is_none());
+    }
 
     #[test]
     fn blocked_ignored_term_becomes_fatal_if_defaulted_before_unmasking() {
@@ -1014,11 +1249,13 @@ mod tests {
         );
         assert!(!proc_sig.raise_pipe_for(&mut t1));
         assert!(proc_sig.raise_pipe_for(&mut t2));
-        assert_eq!(proc_sig.caught_for(&t1), None);
-        let (sig, action, _) = proc_sig.caught_for(&t2).expect("t2 caught");
+        assert!(proc_sig.caught_for(&t1).is_none());
+        let (action, info) = proc_sig.caught_for(&t2).expect("t2 caught");
+        let sig = info.number;
         assert_eq!((sig, action.handler), (SIGPIPE, 0x4000));
+        assert_eq!(info.to_bytes()[8..12], 0i32.to_le_bytes());
         proc_sig.enter_handler_for(&mut t2, sig, action);
-        assert_eq!(proc_sig.caught_for(&t2), None);
+        assert!(proc_sig.caught_for(&t2).is_none());
         assert_eq!(
             proc_sig.rt_sigprocmask_for(&mut t1, &mut mem, SIG_UNBLOCK, 16, 0, 8),
             0

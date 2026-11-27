@@ -1,5 +1,17 @@
 # 参考来源
 
+2026-11-27，核对 Linux v6.12 membarrier UAPI、私有注册检查和 exec 清除，以及 musl v1.2.5 发布 DTV 时的私有屏障与信号回退。内核实现沿用项目单核调度，实际原盘调用见本轮串口。[Linux UAPI](https://github.com/gregkh/linux/blob/v6.12/include/uapi/linux/membarrier.h) · [Linux 实现](https://github.com/gregkh/linux/blob/v6.12/kernel/sched/membarrier.c) · [musl dynlink](https://git.musl-libc.org/cgit/musl/tree/ldso/dynlink.c?h=v1.2.5) · [musl membarrier](https://git.musl-libc.org/cgit/musl/tree/src/linux/membarrier.c?h=v1.2.5)
+
+2026-11-26，核对 musl v1.2.5 用户态取消处理、阻塞调用的 `EINTR` 路径和 `shm_open` 的取消禁用。实际信号号与原盘调用由本地串口和只读提取验证。[pthread_cancel.c](https://git.musl-libc.org/cgit/musl/tree/src/thread/pthread_cancel.c?h=v1.2.5) · [shm_open.c](https://git.musl-libc.org/cgit/musl/tree/src/mman/shm_open.c?h=v1.2.5) · [libc-test pthread_cancel-points.c](https://repo.or.cz/libc-test.git/blob/HEAD:/src/functional/pthread_cancel-points.c)
+
+2026-11-26，核对 Linux v6.12 memory devices 的字符设备号、读写和 seek，以及 libc-test 的设备访问前置条件。实现、地址校验、文件命名空间和测试夹具沿用项目自己的 ABI 路径。[Linux drivers/char/mem.c](https://github.com/gregkh/linux/blob/v6.12/drivers/char/mem.c) · [libc-test syscall-sign-extend.c](https://repo.or.cz/libc-test.git/blob/HEAD:/src/regression/syscall-sign-extend.c)
+
+2026-11-26，核对 Linux v6.12 对普通 futex 重排的计数、同键与两把键的处理，以及私有映射和共享页的键域。项目使用自己的单核 FIFO、映像代数及共享页租约。[Linux requeue.c](https://github.com/gregkh/linux/blob/v6.12/kernel/futex/requeue.c) · [Linux core.c](https://github.com/gregkh/linux/blob/v6.12/kernel/futex/core.c)
+
+2026-11-26，核对 Linux v6.12 futex 的相对/绝对超时转换与 realtime flag，以及 musl v1.2.5 条件变量的重排路径。原盘对操作 131/3 的实际调用从本项目串口独立确认。[Linux futex/syscalls.c](https://github.com/gregkh/linux/blob/v6.12/kernel/futex/syscalls.c) · [musl pthread_cond_timedwait.c](https://git.musl-libc.org/cgit/musl/tree/src/thread/pthread_cond_timedwait.c?h=v1.2.5) · [libc-test pthread_cond.c](https://repo.or.cz/libc-test.git/blob/HEAD:/src/functional/pthread_cond.c)
+
+2026-11-26，核对 Linux v6.12 的同步信号等待、子退出通知、siginfo 写回次序和 LP64 ABI 字段。代码复用本项目的信号位集、调度与资源回收。[Linux signal.c](https://github.com/torvalds/linux/blob/v6.12/kernel/signal.c) · [asm-generic siginfo.h](https://github.com/torvalds/linux/blob/v6.12/include/uapi/asm-generic/siginfo.h)
+
 2026-11-26 RTC、日志和 applet 查找资料。只核对设备地址、寄存器位域、用户 ABI 和 BusyBox 路径策略，Gensokyo 访问和回收代码为独立实现。
 
 - QEMU `v10.0.2` 的 RV64 virt Goldfish RTC 地址、DTB 与低位读取锁存高位契约。[virt 地址表](https://github.com/qemu/qemu/blob/v10.0.2/hw/riscv/virt.c) [RTC 模型](https://github.com/qemu/qemu/blob/v10.0.2/hw/rtc/goldfish_rtc.c)

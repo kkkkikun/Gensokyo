@@ -929,6 +929,28 @@ mod tests {
     }
 
     #[test]
+    fn shared_futex_lease_retains_the_frame_after_the_address_space_is_dropped() {
+        let mut bitmap = [0u64; 1];
+        with_test_arena(32, &mut bitmap, |pool, ram, _, _| {
+            let baseline = pool.free_frames();
+            let mut space = UserAddressSpace::new(Format::Sv39, pool, ram).unwrap();
+            // SAFETY: host test operates offline with no active hardware tables.
+            unsafe {
+                space
+                    .map_region(MMAP_BASE, PAGE_SIZE, Permissions::RW, false, |_, _| {
+                        Ok(MemoryBacking::SharedAnonymous)
+                    })
+                    .unwrap();
+            }
+            let lease = space.shared_futex_page(MMAP_BASE + 4).unwrap();
+            drop(space);
+            assert_eq!(pool.free_frames(), baseline - 1);
+            drop(lease);
+            assert_eq!(pool.free_frames(), baseline);
+        });
+    }
+
+    #[test]
     fn shared_anonymous_shares_across_fork_and_reclaims_on_last_drop() {
         let mut bitmap = [0u64; 2];
         with_test_arena(96, &mut bitmap, |pool, ram, ktables, kstore| {

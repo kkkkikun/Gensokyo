@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Baseline observation of official /musl/libctest_testcode.sh
+# Observe the official libctest static and dynamic case scripts
 # against unmodified pre-20250615 release disks.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -15,10 +15,12 @@ asset=$(realpath "${2:?official disk required}")
 case "$arch" in
     riscv64)
         plan=config/boot-plan.conf; kernel=kernel-rv
+        interpreter=/lib/ld-musl-riscv64-sf.so.1
         digest=2b59aee4d26681b2d78a8faa615ac216f723a8ea157544e7867bbc8c77aac087
         ;;
     loongarch64)
         plan=config/boot-plan-la.conf; kernel=kernel-la
+        interpreter=/lib64/ld-musl-loongarch-lp64d.so.1
         digest=3cbeae1095d788cd8255e4929bcc6dace96dbe4999b6eaec003ae6fe2cdba42b
         ;;
     *) echo 'Expected riscv64 or loongarch64' >&2; exit 2 ;;
@@ -46,66 +48,78 @@ fi
 [[ $(stat -c %s "$image") == 4294967296 ]]
 sha256sum "$image" | cut -d ' ' -f 1 >"$evidence/disk-before.sha256"
 
+# The original wrapper execs two scripts without shebangs. Invoke each
+# through BusyBox sh and keep the original case lists and working directory.
 cat >"$plan" <<PLAN
-bind /lib /glibc/lib
-bind-optional /lib64 /glibc/lib
-bind-file-optional /lib/ld-musl-riscv64-sf.so.1 /musl/lib/libc.so
-bind-file-optional /lib/ld-musl-riscv64.so.1 /musl/lib/libc.so
-bind-file-optional /lib/libc.so /musl/lib/libc.so
-bind-file-optional /lib64/ld-musl-loongarch-lp64d.so.1 /musl/lib/libc.so
-bind-file-optional /lib64/libc.so /musl/lib/libc.so
-bind-group libctest-musl /bin /musl
-bind-group-file libctest-musl /bin/sh /musl/busybox
-bind-group-file libctest-musl /bin/ls /musl/busybox
-bind-group-file libctest-musl /busybox /musl/busybox
-group-command libctest-musl /musl 300 /musl/busybox sh /musl/libctest_testcode.sh
+bind /lib /musl/lib
+bind /lib64 /musl/lib
+bind-file-optional $interpreter /musl/lib/libc.so
+bind /bin /musl
+bind-file-optional /bin/sh /musl/busybox
+group-command libctest-musl-static /musl 300 /musl/busybox sh /musl/run-static.sh
+group-command libctest-musl-dynamic /musl 300 /musl/busybox sh /musl/run-dynamic.sh
 PLAN
 cp -- "$plan" "$evidence/musl.plan"
 make build ARCH="$arch" FEATURES=contest,syscall-audit-detail
 sha256sum "$kernel" >"$evidence/kernels.sha256"
 boot=0
 env DISK="$image" INITRD= QEMU_CONTEST_DEVICES=1 QEMU_DISK_READONLY=1 MEMORY=1G QEMU_SMP=1 \
-    timeout --foreground --kill-after=2s 360s bash scripts/run.sh "$arch" \
+    timeout --foreground --kill-after=2s 660s bash scripts/run.sh "$arch" \
     >"$evidence/musl.serial.log" 2>&1 || boot=$?
 printf '%s\n' "$boot" >"$evidence/musl.status"
 echo "libctest observation: $arch musl QEMU=$boot ($evidence)"
-python3 -B - "$evidence/musl.serial.log" "$arch" <<'PY'
+status=0
+python3 -B - "$evidence/musl.serial.log" "$arch" <<'PY' || status=1
+from collections import Counter
 from pathlib import Path
 import re
 import sys
 
-text = Path(sys.argv[1]).read_text(errors="replace").replace("\r\n", "\n")
+text = Path(sys.argv[1]).read_text(errors="replace")
 arch = sys.argv[2]
 lines = text.splitlines()
-static_starts = len(re.findall(r"^========== START entry-static\.exe ", text, re.M))
-dynamic_starts = len(re.findall(r"^========== START entry-dynamic\.exe ", text, re.M))
-passes = len(re.findall(r"^Pass!$", text, re.M))
-fails = len(re.findall(r"^FAIL ", text, re.M))
+marker = re.compile(r"========== (START|END) entry-(static|dynamic)\.exe (.+) ==========")
+failure = re.compile(r"FAIL .+ \[(?:internal|status -?\d+|timed out|signal .+|unknown)\]")
+completed = re.findall(
+    r"^Gensokyo: disk suite result: /musl/busybox: (?:exited=0|Exited\(-?\d+\))$",
+    text,
+    re.M,
+)
 panics = len(re.findall(r"Gensokyo: (PANIC:|TRAP )", text))
-static_pass = static_fail = dynamic_pass = dynamic_fail = 0
+starts = Counter()
+ends = Counter()
+passes = Counter()
+fails = Counter()
+wait_errors = Counter()
 mode = None
 fail_cases = []
 for line in lines:
-    if line.startswith("========== START entry-static.exe "):
-        mode = "static"
-    elif line.startswith("========== START entry-dynamic.exe "):
-        mode = "dynamic"
-    elif line == "Pass!":
-        if mode == "static":
-            static_pass += 1
-        elif mode == "dynamic":
-            dynamic_pass += 1
-    elif line.startswith("FAIL "):
-        if mode == "static":
-            static_fail += 1
-        elif mode == "dynamic":
-            dynamic_fail += 1
+    if match := marker.fullmatch(line):
+        event, entry, case = match.groups()
+        if event == "START":
+            starts[(entry, case)] += 1
+            mode = entry
+        else:
+            ends[(entry, case)] += 1
+            mode = None
+    elif mode and line == "Pass!":
+        passes[mode] += 1
+    elif mode and failure.fullmatch(line):
+        fails[mode] += 1
         if len(fail_cases) < 30:
-            fail_cases.append(f"{mode or '?'}: {line}")
+            fail_cases.append(f"{mode}: {line}")
+    elif mode and "sigtimedwait failed:" in line:
+        wait_errors[mode] += 1
+
+counts = Counter()
+for (entry, _), count in starts.items():
+    counts[entry] += count
 print(
-    f"{arch} libctest-musl summary: static_starts={static_starts} static_pass={static_pass} static_fail={static_fail} "
-    f"dynamic_starts={dynamic_starts} dynamic_pass={dynamic_pass} dynamic_fail={dynamic_fail} "
-    f"Pass!={passes} FAIL={fails} panics={panics}"
+    f"{arch} libctest-musl summary: "
+    f"static_starts={counts['static']} static_pass={passes['static']} static_fail={fails['static']} "
+    f"static_wait_errors={wait_errors['static']} "
+    f"dynamic_starts={counts['dynamic']} dynamic_pass={passes['dynamic']} dynamic_fail={fails['dynamic']} "
+    f"dynamic_wait_errors={wait_errors['dynamic']} panics={panics}"
 )
 for item in fail_cases:
     print(f"FAIL_SAMPLE {arch}: {item}")
@@ -124,9 +138,14 @@ for line in lines:
         "Gensokyo: shutdown",
     )):
         print(line)
+
+# The runner can close a case after a harness error without a pass/fail line.
+# Match every original case boundary and report outcomes separately.
+if counts != {"static": 107, "dynamic": 110} or ends != starts or panics or len(completed) != 2:
+    print(f"{arch} libctest-musl observation incomplete", file=sys.stderr)
+    sys.exit(1)
 PY
 
-status=0
 if [[ $boot != 0 ]] || ! grep -q '^Gensokyo: shutdown' "$evidence/musl.serial.log"; then
     status=1
 fi

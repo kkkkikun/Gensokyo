@@ -1,5 +1,19 @@
 # 验证与调试记录
 
+2026-11-27 Phase 2j。RV64 原盘动态 TLS 跟踪确认注册与屏障不支持后，musl 向十个线程发送信号 34，各次均为 `EOPNOTSUPP`，主线程与工作线程停在 futex。实装单核私有 expedited 注册与 fence 后，同原盘、同 DTB 夹具退出 0，回退消失。首次定向运行也保留自定义 DTB 的重复 `fw-cfg` 拒绝与修正证据。[阶段记录](stages/2026-11-27-membarrier.md)
+
+2026-11-26 Phase 2i。原盘跟踪确认 `rt_sigaction(33)` 成功而 `tkill(tid,33)` 返回 `EOPNOTSUPP`。支持信号 33 后，原盘取消与信号量用例通过，取消点套件只剩 `shm_open` 场景。跟踪捕获该场景的 `openat("/dev/shm/testshm")`，供给真实 RAMFS 目录后 RV64 同盘静态三例通过。保留动态本机直启的 startup entropy 失败和正式容器结果。[阶段记录](stages/2026-11-26-thread-cancellation.md)
+
+2026-11-26 Phase 2h。原盘 `stat` 因 `/dev/null` 缺失，`syscall_sign_extend` 因 `/dev/zero` 缺失。增加设备命名空间和 FD 分流后，RV64 同夹具的旧内核打开失败、新内核通过；原盘隔离直跑静态两例均退出 0。保留迭代器闭包生命周期构建失败与修复后复测。[阶段记录](stages/2026-11-26-memory-devices.md)
+
+2026-11-26 Phase 2g。原盘条件变量请求普通重排并收到 `ENOSYS`，实装后双架构四项均转为通过。跨进程移动到另一映像的私有键存在 `exec` 后误唤醒风险，同一 RV64 夹具先证实旧内核错误唤醒，再验证加入映像代数后时间到期与回收正常。[反例与全量复测](stages/2026-11-26-futex-requeue.md)
+
+2026-11-26 Phase 2f。旧 `stat` 三项 Unix 文件时间戳比较使用了开机经过时间，旧 realtime futex 探针也在单调时钟上构造截止点。新增 RTC 锚点与明确时钟选择后，旧内核同夹具反例、双架构定向正例及原盘时间戳错误清零均已留档。原盘条件变量在 RTC 修复后的诊断中对操作 131 与 3 得到 `ENOSYS`，对应 `FUTEX_REQUEUE`。另保留首次误编辑导致的编译失败和按冻结归档恢复的证据。[阶段记录](stages/2026-11-26-realtime.md)
+
+2026-11-26 Phase 2e。Phase 2d 的 runner 在每个用例都遇到 syscall 137 未实现。接入同步信号等待与 SIGCHLD 后，先导门禁通过。新 RV64 反例还证实父线程已被本轮信号扫描略过时，子进程终止后的通知可能无法在只剩一个自旋线程时及时唤醒父线程。退出发布立即完成等待后，同一只读夹具由组超时转为通过。原盘双架构各 201/217，信号等待错误均为 0。[反例、修复与复测](stages/2026-11-26-sigtimedwait.md)
+
+2026-11-26 Phase 2d。原盘 `libctest` 先因组声明顺序、绑定数上限、`/bin/sh` 父目录缺失先后失败。目录和文件绑定均有效后，外层脚本仍无法执行无 shebang 的子脚本。以 BusyBox `sh` 分别运行原用例脚本后，两架构均覆盖完整 107 项静态与 110 项动态清单，全部遇到 `sigtimedwait` 返回 `ENOSYS`。探针改用配对的 `START`/`END` 检查覆盖，并输出 runner 等待错误计数。虚存先导门禁的帧数断言也纳入新增页表帧后通过。[运行与失败记录](stages/2026-11-26-phase2d-libctest.md)
+
 2026-11-26，Phase 2c（双架构时间片抢占调度、`SYS_MADVISE (233)`、超时诊断与 `libctest` 官方盘首轮摸底）：
 - 实现 `disk-suite` 下 `10 ms` 多就绪线程抢占 + 定时阻塞截止点唤醒（`publish_alarm`）、`syscall-audit-detail` 超时线程状态打印与 `SYS_MADVISE (233)`，并扩展 [pthread_clone.c](file:///w:/home/kikun/Competition/core/Gensokyo/tests/user/pthread_clone.c) 与新增 [libctest-probe.sh](file:///w:/home/kikun/Competition/core/Gensokyo/scripts/libctest-probe.sh) / `libctest-baseline`。
 - 同一冻结归档 `5ae3a9f71df7204aa2c18c77da26c188623790111498658bc87fa1dc75f974f1` 零中间失败五连全通过：**`run.pfYoNPbA`**（`pthread-check`、`327` 宿主单测 + 双架构 `madvise` 与纯 CPU 自旋抢占探针）、**`run.1Fv8anN3`**（`contest-check`）、**`run.SSfxBlAY`**（`default-entry-check run.OUXVQt2c` 8 组零回归，86/86 ELF 帧与 `8 MiB` 根堆平衡）、**`run.ETWWRKsn`**（`libcbench-baseline run.OUXVQt2c`）与 **`run.UmP6KdaS`**（`libctest-baseline run.OUXVQt2c`）。五轮默认 `kernel-rv`（`4ba43dd5...`）与 `kernel-la`（`eb995053...`）逐字节一致，本地 29 项 regression 全过，远端零大镜像残留。

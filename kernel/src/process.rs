@@ -10,9 +10,10 @@
 use alloc::vec::Vec;
 
 use gensokyo::fs::procfs::{ProcComm, ProcKey, ProcState, ProcTask, ReadOnlyProc};
-use gensokyo::mm::user::UserAddressSpace;
+use gensokyo::futex::Key as FutexKey;
+use gensokyo::mm::user::{SharedFutexPage, UserAddressSpace};
 use gensokyo::task::{
-    signal::{SIGINT, SIGPIPE, SIGSEGV},
+    signal::{ChildExit, SIGCHLD, SIGCHLD_MASK, SIGINT, SIGPIPE, SIGSEGV},
     ProcessId, TaskTable, MAX_LIVE_PROCESSES, MAX_LIVE_THREADS,
 };
 
@@ -37,14 +38,43 @@ struct Wait {
     nohang: bool,
 }
 
-enum State {
+#[derive(Clone, Copy)]
+struct SignalWait {
+    set: u64,
+    info: usize,
+    deadline: Option<u64>,
+}
+
+impl SignalWait {
+    fn capture(args: [usize; 4], space: &UserAddressSpace<'_, '_>) -> Result<Self, i64> {
+        use gensokyo::task::signal::SIGSET_BYTES;
+
+        let [set, info, timeout, size] = args;
+        if size != SIGSET_BYTES {
+            return Err(crate::syscall::ERRNO_EINVAL);
+        }
+        let mut mask = [0; SIGSET_BYTES];
+        space
+            .copy_from_user(set, &mut mask)
+            .map_err(|_| crate::syscall::ERRNO_EFAULT)?;
+        Ok(Self {
+            set: u64::from_le_bytes(mask),
+            info,
+            deadline: crate::syscall::signal_wait_deadline(timeout, space)?,
+        })
+    }
+}
+
+enum State<'pool, 'storage> {
     Ready,
     Waiting(Wait),
-    FileWaiting(crate::syscall::FileRequest),
+    SignalWaiting(SignalWait),
+    FileWaiting(crate::syscall::FileRequest, Option<u64>),
     RandomWaiting(crate::syscall::ThreadRequest),
     ClockSleeping(crate::syscall::ClockSleep),
     FutexWaiting {
-        key: gensokyo::futex::Key,
+        key: FutexKey,
+        lease: Option<SharedFutexPage<'pool, 'storage>>,
         bitset: u32,
         deadline: Option<u64>,
         sequence: u64,
@@ -59,6 +89,8 @@ enum State {
 struct Process<'pool, 'storage, 'files> {
     tgid: ProcessId,
     incarnation: usize,
+    futex_image: usize,
+    membarrier: gensokyo::membarrier::Membarrier,
     comm: ProcComm,
     exec_path: Vec<u8>,
     space: Option<UserAddressSpace<'pool, 'storage>>,
@@ -72,12 +104,17 @@ struct Process<'pool, 'storage, 'files> {
     zombie: Option<i32>,
 }
 
-struct Thread {
+struct FutexTarget<'pool, 'storage> {
+    key: FutexKey,
+    lease: Option<SharedFutexPage<'pool, 'storage>>,
+}
+
+struct Thread<'pool, 'storage> {
     tid: ProcessId,
     proc_idx: usize,
     context: Option<UserContext>,
     started: bool,
-    state: State,
+    state: State<'pool, 'storage>,
     thread: gensokyo::task::thread::ThreadState,
     signals: gensokyo::task::signal::ThreadSignals,
     /// Bounds nested delivery and ties sigreturn to this thread's live frames.
@@ -86,7 +123,7 @@ struct Thread {
     own_cpu: gensokyo::task::accounting::Cpu,
 }
 
-impl Thread {
+impl Thread<'_, '_> {
     fn start_poll(
         &mut self,
         process: &mut Process<'_, '_, '_>,
@@ -187,6 +224,33 @@ impl Thread {
             .set_return(value as usize);
     }
 
+    // Run with the owning mm inactive, before ordinary signal delivery or
+    // a return to user mode. A matching notification wins over the deadline.
+    fn complete_signal_wait(&mut self, process: &mut Process<'_, '_, '_>, now: u64) {
+        let State::SignalWaiting(wait) = self.state else {
+            return;
+        };
+        let result = if let Some(signal) = process.signals.take_waited(&mut self.signals, wait.set)
+        {
+            let space = process.space.as_ref().expect("signal waiter space");
+            // Linux dequeues the signal before a possible EFAULT on copyout.
+            if wait.info != 0 && space.copy_to_user(wait.info, &signal.to_bytes()).is_err() {
+                crate::syscall::ERRNO_EFAULT
+            } else {
+                i64::from(signal.number)
+            }
+        } else if wait.deadline.is_some_and(|deadline| now >= deadline) {
+            -11 // EAGAIN
+        } else {
+            return;
+        };
+        self.context
+            .as_mut()
+            .expect("signal wait continuation")
+            .set_return(result as usize);
+        self.state = State::Ready;
+    }
+
     fn deliver_pending(
         &mut self,
         proc_sig: &mut gensokyo::task::signal::SignalState,
@@ -208,7 +272,7 @@ impl Thread {
         space: &mut UserAddressSpace<'_, '_>,
         now: u64,
     ) -> Result<(), ()> {
-        let Some((signal, action, sender)) = proc_sig.caught_for(&self.signals) else {
+        let Some((action, info)) = proc_sig.caught_for(&self.signals) else {
             return Ok(());
         };
         let slot = self
@@ -240,26 +304,21 @@ impl Thread {
                 )
             }
             State::Waiting(_)
-            | State::FileWaiting(_)
+            | State::SignalWaiting(_)
+            | State::FileWaiting(..)
             | State::RandomWaiting(_)
             | State::FutexWaiting { .. } => Some(-4),
         };
         if let Some(value) = result {
             context.set_return(value as usize);
         }
-        let (base, handler) = crate::signal_frame::enter(
-            space,
-            context,
-            action.handler as usize,
-            signal,
-            sender,
-            frame_mask,
-        )
-        .ok_or(())?;
+        let (base, handler) =
+            crate::signal_frame::enter(space, context, action.handler as usize, &info, frame_mask)
+                .ok_or(())?;
         *slot = base;
         self.context = Some(handler);
         self.state = State::Ready;
-        proc_sig.enter_handler_for(&mut self.signals, signal, action);
+        proc_sig.enter_handler_for(&mut self.signals, info.number, action);
         Ok(())
     }
 
@@ -327,7 +386,7 @@ struct Family<'pool, 'storage, 'table, 'files> {
     table: &'table mut TaskTable,
     pool: &'pool gensokyo::mm::owned::FramePool<'storage>,
     processes: Vec<Option<Process<'pool, 'storage, 'files>>>,
-    threads: Vec<Option<Thread>>,
+    threads: Vec<Option<Thread<'pool, 'storage>>>,
     root: ProcessId,
     root_end: Option<UserEnd>,
     resumptions: usize,
@@ -501,7 +560,8 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
             let state = match thread.state {
                 State::Ready => "ready",
                 State::Waiting(_) => "waiting",
-                State::FileWaiting(_) => "file",
+                State::SignalWaiting(_) => "sigwait",
+                State::FileWaiting(..) => "file",
                 State::RandomWaiting(_) => "random",
                 State::ClockSleeping(_) => "sleep",
                 State::FutexWaiting { .. } => "futex",
@@ -521,6 +581,40 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
         }
     }
 
+    fn first_futex_waiter(
+        &self,
+        key: FutexKey,
+        alternate: Option<FutexKey>,
+        mask: u32,
+    ) -> Option<usize> {
+        self.threads
+            .iter()
+            .enumerate()
+            .filter_map(|(index, slot)| match slot.as_ref()?.state {
+                State::FutexWaiting {
+                    key: waiting,
+                    bitset,
+                    sequence,
+                    ..
+                } if (waiting == key || alternate == Some(waiting)) && bitset & mask != 0 => {
+                    Some((sequence, index))
+                }
+                _ => None,
+            })
+            .min_by_key(|&(sequence, _)| sequence)
+            .map(|(_, index)| index)
+    }
+
+    fn resume_futex_waiter(&mut self, index: usize) {
+        let thread = self.threads[index].as_mut().expect("live futex waiter");
+        thread
+            .context
+            .as_mut()
+            .expect("futex continuation")
+            .set_return(0);
+        thread.state = State::Ready;
+    }
+
     fn wake_futex_address(&mut self, proc_idx: usize, address: usize) {
         if !address.is_multiple_of(4) {
             return;
@@ -528,39 +622,19 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
         let Some(process) = self.processes[proc_idx].as_ref() else {
             return;
         };
-        let priv_key = gensokyo::futex::Key::Private {
+        let private = FutexKey::Private {
             pid: process.tgid,
             incarnation: process.incarnation,
+            image: process.futex_image,
             address,
+            private_flag: true,
         };
-        let shared_key = process
-            .space
-            .as_ref()
-            .and_then(|space| space.mapping_at(address))
-            .filter(|m| m.permissions.user && !m.permissions.device && m.permissions.read)
-            .map(|m| gensokyo::futex::Key::Shared(m.physical));
-        let next_slot = self
-            .threads
-            .iter()
-            .enumerate()
-            .filter_map(|(slot_idx, slot)| match slot.as_ref()?.state {
-                State::FutexWaiting { key, sequence, .. }
-                    if key == priv_key || shared_key.is_some_and(|s| key == s) =>
-                {
-                    Some((sequence, slot_idx))
-                }
-                _ => None,
-            })
-            .min_by_key(|&(sequence, _)| sequence)
-            .map(|(_, slot_idx)| slot_idx);
-        if let Some(wake_idx) = next_slot {
-            let woken = self.threads[wake_idx].as_mut().expect("woken futex waiter");
-            woken
-                .context
-                .as_mut()
-                .expect("woken futex continuation")
-                .set_return(0);
-            woken.state = State::Ready;
+        let shared = self
+            .futex_target(proc_idx, address, false)
+            .ok()
+            .map(|target| target.key);
+        if let Some(index) = self.first_futex_waiter(private, shared, u32::MAX) {
+            self.resume_futex_waiter(index);
         }
     }
 
@@ -587,6 +661,61 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
         }
         for &addr in &wakes[..wake_count] {
             self.wake_futex_address(proc_idx, addr);
+        }
+    }
+
+    fn child_signal_interested(&self, parent_idx: usize) -> bool {
+        let mut threads = self
+            .threads
+            .iter()
+            .flatten()
+            .filter(|thread| thread.proc_idx == parent_idx);
+        // With the default ignore disposition, a pending child notification
+        // needs a synchronous receiver or a parent group that blocks SIGCHLD.
+        threads.clone().any(|thread| {
+            matches!(thread.state, State::SignalWaiting(wait) if wait.set & SIGCHLD_MASK != 0)
+        }) || threads.all(|thread| thread.signals.is_blocked(SIGCHLD))
+    }
+
+    fn notify_child_exit(
+        &mut self,
+        child: ProcessId,
+        status: i32,
+        cpu: gensokyo::task::accounting::Cpu,
+    ) {
+        let Some(parent) = self.table.lookup(child).and_then(|id| id.parent()) else {
+            return;
+        };
+        let Some(index) = self.processes.iter().position(|slot| {
+            slot.as_ref()
+                .is_some_and(|process| process.tgid == parent && process.zombie.is_none())
+        }) else {
+            return;
+        };
+        if !self.child_signal_interested(index) {
+            return;
+        }
+        let frequency = crate::arch::time::CLOCK
+            .timebase()
+            .map_or(0, |clock| clock.frequency());
+        let time =
+            |ticks| gensokyo::task::accounting::abi_ticks(ticks, frequency).unwrap_or_default();
+        let process = self.processes[index].as_mut().expect("live parent");
+        process.signals.queue_child_exit(ChildExit {
+            pid: child.get(),
+            wait_status: status,
+            user_time: time(cpu.user),
+            system_time: time(cpu.system),
+        });
+        // A child can terminate during signal delivery, after the parent's
+        // slot was already scanned. Ready its waiter before another U slice.
+        let now = crate::arch::time::ticks();
+        for thread in self.threads.iter_mut().flatten() {
+            if thread.proc_idx == index
+                && matches!(thread.state, State::SignalWaiting(wait) if wait.set & SIGCHLD_MASK != 0)
+            {
+                thread.complete_signal_wait(process, now);
+            }
         }
     }
 
@@ -622,8 +751,12 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
         drop(process.files.take());
         process.live_threads = 0;
         process.zombie = Some(status);
+        let child = process.tgid;
+        let cpu = process.usage.own;
+        // Notification carries a value snapshot and leaves reaping to wait4.
+        self.notify_child_exit(child, status, cpu);
         // Parent exit and PID reaping are distinct transitions.
-        self.table.orphan_children(process.tgid);
+        self.table.orphan_children(child);
     }
 
     fn exit_thread(&mut self, thread_idx: usize, code: i32) {
@@ -729,12 +862,25 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
                     .set_return(value as usize);
                 thread.state = State::Ready;
             }
-            crate::file::FileOutcome::Wait => {
+            crate::file::FileOutcome::Wait(new_deadline) => {
                 let thread = self.threads[thread_idx].as_mut().unwrap();
-                if !matches!(thread.state, State::FileWaiting(_)) {
-                    self.file_blocks = self.file_blocks.saturating_add(1);
+                let deadline = match thread.state {
+                    State::FileWaiting(_, deadline) => deadline,
+                    _ => {
+                        self.file_blocks = self.file_blocks.saturating_add(1);
+                        new_deadline
+                    }
+                };
+                if deadline.is_some_and(|at| crate::arch::time::ticks() >= at) {
+                    thread
+                        .context
+                        .as_mut()
+                        .expect("file wait continuation")
+                        .set_return((-11i64) as usize);
+                    thread.state = State::Ready;
+                } else {
+                    thread.state = State::FileWaiting(request, deadline);
                 }
-                thread.state = State::FileWaiting(request);
             }
             crate::file::FileOutcome::Signal(signal) => {
                 if signal == SIGPIPE {
@@ -848,7 +994,7 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
         tid: i32,
         signal: i32,
     ) -> i64 {
-        use gensokyo::task::signal::{SIGKILL, SIGTERM};
+        use gensokyo::task::signal::{SIGKILL, SIGRT_33, SIGTERM};
         if tid <= 0 || tgid_filter.is_some_and(|t| t <= 0) || !(0..=64).contains(&signal) {
             return -22;
         }
@@ -871,7 +1017,7 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
             return 0;
         }
         let signal = signal as u8;
-        if !matches!(signal, SIGKILL | SIGINT | SIGTERM | SIGPIPE) {
+        if !matches!(signal, SIGKILL | SIGINT | SIGTERM | SIGPIPE | SIGRT_33) {
             return -95;
         }
         let proc_idx = self.threads[target_idx]
@@ -1040,12 +1186,12 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
         }
     }
 
-    fn futex_key(
+    fn futex_target(
         &self,
         proc_idx: usize,
         uaddr: usize,
         private: bool,
-    ) -> Result<gensokyo::futex::Key, i64> {
+    ) -> Result<FutexTarget<'pool, 'storage>, i64> {
         if !uaddr.is_multiple_of(4) {
             return Err(-22);
         }
@@ -1056,15 +1202,79 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
         if !mapping.permissions.user || mapping.permissions.device || !mapping.permissions.read {
             return Err(-14);
         }
-        Ok(if private {
-            gensokyo::futex::Key::Private {
+        let lease = if private {
+            None
+        } else {
+            space.shared_futex_page(uaddr)
+        };
+        let key = if lease.is_some() {
+            FutexKey::Shared(mapping.physical)
+        } else {
+            FutexKey::Private {
                 pid: process.tgid,
                 incarnation: process.incarnation,
+                image: process.futex_image,
                 address: uaddr,
+                private_flag: private,
             }
-        } else {
-            gensokyo::futex::Key::Shared(mapping.physical)
-        })
+        };
+        Ok(FutexTarget { key, lease })
+    }
+
+    fn wake_futex(&mut self, key: FutexKey, count: usize, mask: u32) -> usize {
+        let mut woken = 0;
+        while woken < count {
+            let Some(index) = self.first_futex_waiter(key, None, mask) else {
+                break;
+            };
+            self.resume_futex_waiter(index);
+            woken += 1;
+        }
+        woken
+    }
+
+    // Both keys are resolved before entry. User mode is stopped on the only
+    // hart for the whole operation, so wake and move form one queue update.
+    fn requeue_futex(
+        &mut self,
+        source: FutexKey,
+        target: &FutexTarget<'pool, 'storage>,
+        wake_count: usize,
+        move_count: usize,
+    ) -> usize {
+        let woken = self.wake_futex(source, wake_count, u32::MAX);
+        if source == target.key {
+            // A same-key transfer counts the remaining matches once without
+            // changing their position.
+            let moved = self.threads.iter().flatten().filter(|thread| {
+                matches!(thread.state, State::FutexWaiting { key, .. } if key == source)
+            }).take(move_count).count();
+            return woken + moved;
+        }
+        let mut moved = 0;
+        while moved < move_count {
+            let Some(index) = self.first_futex_waiter(source, None, u32::MAX) else {
+                break;
+            };
+            let thread = self.threads[index].as_mut().expect("live futex waiter");
+            let State::FutexWaiting {
+                key,
+                lease,
+                sequence,
+                ..
+            } = &mut thread.state
+            else {
+                unreachable!("selected futex waiter");
+            };
+            // Append to the destination FIFO. The same suspended syscall,
+            // bitset and deadline now refer to the destination key.
+            *key = target.key;
+            *lease = target.lease.clone();
+            *sequence = self.futex_seq;
+            self.futex_seq = self.futex_seq.wrapping_add(1);
+            moved += 1;
+        }
+        woken + moved
     }
 
     fn service_futex(
@@ -1081,12 +1291,12 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
         let a = request.args;
         let result = (|| -> Result<Option<i64>, i64> {
             let command =
-                gensokyo::futex::decode(a[1] as u32 as i32, a[2] as u32 as i32, a[5] as u32)?;
+                gensokyo::futex::decode(a[1] as i32, a[2] as i32, a[3] as i32, a[5] as u32)?;
             match command {
                 Command::Wait {
                     private,
                     bitset,
-                    absolute_timeout,
+                    timeout,
                 } => {
                     let deadline = {
                         let space = self.processes[proc_idx]
@@ -1095,9 +1305,9 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
                             .space
                             .as_ref()
                             .expect("live futex wait space");
-                        crate::syscall::futex_deadline(a[3], absolute_timeout, space)?
+                        crate::syscall::futex_deadline(a[3], timeout, space)?
                     };
-                    let key = self.futex_key(proc_idx, a[0], private)?;
+                    let target = self.futex_target(proc_idx, a[0], private)?;
                     let mut raw = [0u8; 4];
                     self.processes[proc_idx]
                         .as_ref()
@@ -1119,7 +1329,8 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
                         .as_mut()
                         .expect("futex park caller");
                     thread.state = State::FutexWaiting {
-                        key,
+                        key: target.key,
+                        lease: target.lease,
                         bitset,
                         deadline,
                         sequence,
@@ -1131,41 +1342,19 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
                     count,
                     bitset,
                 } => {
-                    let key = self.futex_key(proc_idx, a[0], private)?;
-                    let mut woken = 0usize;
-                    while woken < count {
-                        let next_slot = self
-                            .threads
-                            .iter()
-                            .enumerate()
-                            .filter_map(|(slot_idx, slot)| match slot.as_ref()?.state {
-                                State::FutexWaiting {
-                                    key: wait_key,
-                                    bitset: wait_bitset,
-                                    sequence,
-                                    ..
-                                } if wait_key == key && (wait_bitset & bitset) != 0 => {
-                                    Some((sequence, slot_idx))
-                                }
-                                _ => None,
-                            })
-                            .min_by_key(|&(sequence, _)| sequence)
-                            .map(|(_, slot_idx)| slot_idx);
-                        let Some(wake_index) = next_slot else {
-                            break;
-                        };
-                        let woken_thread = self.threads[wake_index]
-                            .as_mut()
-                            .expect("woken futex thread");
-                        woken_thread
-                            .context
-                            .as_mut()
-                            .expect("woken futex continuation")
-                            .set_return(0);
-                        woken_thread.state = State::Ready;
-                        woken += 1;
-                    }
-                    Ok(Some(woken as i64))
+                    let target = self.futex_target(proc_idx, a[0], private)?;
+                    Ok(Some(self.wake_futex(target.key, count, bitset) as i64))
+                }
+                Command::Requeue {
+                    private,
+                    wake_count,
+                    move_count,
+                } => {
+                    let source = self.futex_target(proc_idx, a[0], private)?;
+                    let target = self.futex_target(proc_idx, a[4], private)?;
+                    Ok(Some(
+                        self.requeue_futex(source.key, &target, wake_count, move_count) as i64,
+                    ))
                 }
             }
         })();
@@ -1501,6 +1690,8 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
                                             self.processes[proc_slot] = Some(Process {
                                                 tgid: identity.pid(),
                                                 incarnation,
+                                                futex_image: 0,
+                                                membarrier: parent.membarrier,
                                                 comm: parent_comm,
                                                 exec_path: child_exec_path,
                                                 space: Some(space),
@@ -1683,6 +1874,8 @@ pub fn run<'pool, 'storage>(
     family.processes[0] = Some(Process {
         tgid: root,
         incarnation: 0,
+        futex_image: 0,
+        membarrier: Default::default(),
         comm: ProcComm::from_path(entry.name),
         exec_path: root_exec_path,
         space: Some(space),
@@ -1757,6 +1950,7 @@ pub fn run<'pool, 'storage>(
                         .set_return((-110i64) as usize);
                     thread.state = State::Ready;
                 }
+                thread.complete_signal_wait(process, now);
                 // Linux poll gives a ready descriptor priority over an
                 // interrupted result. A signal still runs before U entry.
                 let files = process.files.as_ref().expect("polling files");
@@ -1787,7 +1981,7 @@ pub fn run<'pool, 'storage>(
             let request = family.threads[index]
                 .as_ref()
                 .and_then(|thread| match thread.state {
-                    State::FileWaiting(request) => Some((thread.proc_idx, request)),
+                    State::FileWaiting(request, _) => Some((thread.proc_idx, request)),
                     _ => None,
                 });
             if let Some((proc_idx, request)) = request {
@@ -1798,7 +1992,7 @@ pub fn run<'pool, 'storage>(
                     system: crate::arch::time::ticks().saturating_sub(started),
                 };
                 if family.threads[index].as_ref().is_some_and(|t| {
-                    !matches!(t.state, State::FileWaiting(_) | State::RandomWaiting(_))
+                    !matches!(t.state, State::FileWaiting(..) | State::RandomWaiting(_))
                 }) {
                     family.threads[index]
                         .as_mut()
@@ -1829,7 +2023,7 @@ pub fn run<'pool, 'storage>(
                     system: crate::arch::time::ticks().saturating_sub(started),
                 };
                 if family.threads[index].as_ref().is_some_and(|t| {
-                    !matches!(t.state, State::FileWaiting(_) | State::RandomWaiting(_))
+                    !matches!(t.state, State::FileWaiting(..) | State::RandomWaiting(_))
                 }) {
                     family.threads[index]
                         .as_mut()
@@ -1877,6 +2071,8 @@ pub fn run<'pool, 'storage>(
                 .flatten()
                 .filter_map(|thread| match thread.state {
                     State::ClockSleeping(sleep) => Some(sleep.deadline),
+                    State::SignalWaiting(wait) => wait.deadline,
+                    State::FileWaiting(_, deadline) => deadline,
                     State::FutexWaiting {
                         deadline: Some(deadline),
                         ..
@@ -2131,6 +2327,10 @@ pub fn run<'pool, 'storage>(
                         drop(old);
                         process.comm = comm;
                         process.exec_path = exec_path;
+                        // Waiters requeued from another process can retain
+                        // an old address-space key after this mm is replaced.
+                        process.futex_image = process.futex_image.wrapping_add(1);
+                        process.membarrier = Default::default();
                         family.table.mark_exec(tgid);
                     }
                 }
@@ -2336,6 +2536,11 @@ pub fn run<'pool, 'storage>(
                             .dispatch(request, space)
                             .map_or_else(|e| e, |_| 0)
                     }
+                    crate::syscall::SYS_MEMBARRIER => family.processes[proc_idx]
+                        .as_mut()
+                        .expect("membarrier caller")
+                        .membarrier
+                        .dispatch(a[0] as i32, a[1] as u32),
                     163 | 164 | 261 => family.rlimit(proc_idx, request).map_or_else(|e| e, |_| 0),
                     _ => unreachable!("decoded thread request"),
                 };
@@ -2361,6 +2566,21 @@ pub fn run<'pool, 'storage>(
                 if !sigreturn_ok {
                     family.stop_process(proc_idx, Some(index), UserEnd::Signaled(SIGSEGV));
                 }
+            }
+            UserEvent::Signal {
+                mut context,
+                request,
+            } if request.number == crate::syscall::SYS_RT_SIGTIMEDWAIT => {
+                let process = family.processes[proc_idx]
+                    .as_ref()
+                    .expect("signal wait process");
+                let space = process.space.as_ref().expect("signal wait space");
+                let thread = family.threads[index].as_mut().expect("signal wait thread");
+                match SignalWait::capture(request.args, space) {
+                    Ok(wait) => thread.state = State::SignalWaiting(wait),
+                    Err(error) => context.set_return(error as usize),
+                }
+                thread.context = Some(context);
             }
             UserEvent::Signal {
                 mut context,
@@ -2395,14 +2615,22 @@ pub fn run<'pool, 'storage>(
                         let thread = family.threads[index].as_mut().expect("signal thread");
                         let process = family.processes[proc_idx].as_mut().expect("signal process");
                         let space = process.space.as_mut().expect("live space");
-                        process.signals.rt_sigprocmask_for(
+                        let value = process.signals.rt_sigprocmask_for(
                             &mut thread.signals,
                             space,
                             a[0] as u32 as i32,
                             a[1],
                             a[2],
                             a[3],
-                        )
+                        );
+                        if value == 0 && a[1] != 0 && !family.child_signal_interested(proc_idx) {
+                            family.processes[proc_idx]
+                                .as_mut()
+                                .expect("signal process")
+                                .signals
+                                .discard_child_exit();
+                        }
+                        value
                     }
                     _ => unreachable!("decoded signal request"),
                 };

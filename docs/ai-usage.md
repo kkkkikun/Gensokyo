@@ -1,5 +1,19 @@
 # AI 使用记录
 
+2026-11-27，Codex 从只读原盘定位动态 TLS 的 membarrier 回退死锁，复用 Family 地址空间生命周期与原有用户态边界实现实际屏障，编写宿主及用户探针，执行反例、正式双架构回归并维护文档。[Phase 2j 阶段记录](stages/2026-11-27-membarrier.md)
+
+2026-11-26，Codex 按只读原盘串口定位信号 33 和共享文件路径，复用队列、信号帧和 RAMFS 入口做实现及验证，保留中间归档、拒绝原因和最终双架构门禁。[阶段记录](stages/2026-11-26-thread-cancellation.md)
+
+2026-11-26，Codex 核对 Linux memory devices 与原盘测试行为，复用现有 VFS 和 FD 路径实现 `/dev/null`、`/dev/zero`，完成宿主与双架构探针、旧内核反例、原盘复测和阶段记录。[Phase 2h 阶段](stages/2026-11-26-memory-devices.md)
+
+2026-11-26，Codex 实现普通 `FUTEX_REQUEUE` 与共享帧租约和地址空间映像代数，补充双架构定向探针、宿主单测、RV64 `exec` 反例与正例，复跑同冻结快照的远端默认入口及原盘。`libctest` 每架构验证两个条件变量的静态与动态项均通过。[阶段记录](stages/2026-11-26-futex-requeue.md)
+
+2026-11-26，Codex 复用双架构 RTC 实现 realtime 锚点，修正 futex 时钟选择和旧探针的时钟域，维护原盘正反例与远端证据。对条件变量做隔离诊断，仅在忽略目录内启用临时内核日志，记录所需的重排操作。[Phase 2f 阶段记录](stages/2026-11-26-realtime.md)
+
+2026-11-26，Codex 在同一未提交工作树实现 `rt_sigtimedwait`、同步 SIGCHLD、等待者定时和写回，核对 Linux v6.12 行为，实现宿主与双架构 ABI 探针。因源码复审发现可运行性边界，保留旧内核同夹具超时与修后通过证据，执行服务器默认入口与原盘复测并记录剩余失败。[Phase 2e 阶段记录](stages/2026-11-26-sigtimedwait.md)
+
+2026-11-26，Antigravity 实现并验证 Phase 2d 私有匿名 `PROT_NONE` 预约、`mprotect` 提升与 glibc 大尺寸映射兼容。Codex 接手后从工作树、冻结归档及串口证据恢复交接断点，核对既有结果，读取两张原盘脚本与 ELF，修订 `libctest` 探针的绑定和观测门禁并复测。[Phase 2d 阶段记录](stages/2026-11-26-phase2d-libctest.md)
+
 2026-11-26（Phase 2c：双架构时间片抢占、`SYS_MADVISE (233)` 与 `libctest` 原盘首轮摸底，Antigravity）：基于 `run.Dp9AHSkB` 与官方只读原盘 `libc-bench`/`libctest` 二进制与脚本反汇编分析，自主在 [process.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/process.rs) 接入 `disk-suite` `10 ms` 多就绪线程时间片抢占、定时等待提前唤醒与 `syscall-audit-detail` `report_timeout_threads` 超时线程诊断，在 [syscall.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/syscall.rs)/[mm/user.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/mm/user.rs)/[mm/user_vm.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/mm/user_vm.rs)/[file.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/file.rs) 实现 `SYS_MADVISE (233)` 与 `UserPage::anonymous`（新增 1 项宿主单测，累计 `327` 项），扩展 [tests/user/pthread_clone.c](file:///w:/home/kikun/Competition/core/Gensokyo/tests/user/pthread_clone.c) 验证 `madvise` 与纯用户态无 `sched_yield` 抢占，并编写 [scripts/libctest-probe.sh](file:///w:/home/kikun/Competition/core/Gensokyo/scripts/libctest-probe.sh) 接入 [scripts/remote.sh](file:///w:/home/kikun/Competition/core/Gensokyo/scripts/remote.sh)。同冻结归档 `5ae3a9f7...` 五连一次通过 `run.pfYoNPbA`/`run.1Fv8anN3`/`run.SSfxBlAY`/`run.ETWWRKsn`/`run.UmP6KdaS` 与本地 29 项脚本回归，如实记录 `/glibc/libc-bench` 超时 `tid=10/11` `pc=0x38bfe` 与 `/musl/libctest_testcode.sh` 缺 `/bin/sh` 阻塞；未执行任何 Git 暂存、提交、推送或官网操作，详表见[时间片抢占与 `libctest` 基线阶段](stages/2026-11-26-preemption-libctest.md)。
 
 2026-11-26（Phase 2b：可扩展用户虚存、按需栈增长与 `/proc/self/smaps` + `readlinkat`，Antigravity）：基于 `run.ziTEJ5Wn` 基线诊断与只读反汇编，自主实现 `disk-suite` `8 MiB` 堆配置、[mm/user.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/mm/user.rs) 与 [mm/user_vm.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/mm/user_vm.rs) 的 `64 MiB`/`49152` 页上限、惰性 `UserHeap` 预约、二分 `owned_page`、`mmap_cursor` 间隙分配、就地页表更新与 `vm_table_budget` 影子路径隔离、双架构 `8 MiB` 按需用户栈 `UserEvent::PageFault`、[fs/procfs.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/fs/procfs.rs) `/proc/self/smaps` 与 [file.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/file.rs) `SYS_READLINKAT (78)`、`tests/user/pthread_clone.c` 扩展探针及 `user_probe.S` 越界探测常量适配（`0x200000` -> `0x5000000`），新增 4 项宿主单测（累计 `326` 项）。诚实留存 4 轮中间失败（`run.hcL8NSC3`/`run.iw7bpBTJ`/`run.hTTUAe9I`/`run.T7prl2Dp`），完成 `run.ItP85ggA`、`run.LY5hYhwh`、`run.8QPx2jRU`、`run.Rsckwm0R`、`run.UOrNMtOO` 与 `run.Dp9AHSkB` 串行验证及本地 29 项脚本回归，同步更新设计、阶段、调试、路线与交接文档；未执行任何 Git 暂存、提交、推送或官网操作，详表见[虚存扩展与 `libc-bench` 通关阶段](stages/2026-11-26-vm-libcbench.md)。

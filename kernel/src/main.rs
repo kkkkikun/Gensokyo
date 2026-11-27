@@ -1,6 +1,6 @@
 #![no_std]
 #![no_main]
-#![feature(alloc_error_handler)]
+#![feature(alloc_error_handler, allocator_api)]
 
 extern crate alloc;
 mod cpu;
@@ -22,6 +22,7 @@ mod trap;
 mod user;
 #[cfg(feature = "user-probe")]
 mod user_probe;
+mod wall_clock;
 // The loader of a user program. The entry that reads the program from the
 // initrd and the entry that reads it from a disk share it, so that there is
 // only one loader in the kernel.

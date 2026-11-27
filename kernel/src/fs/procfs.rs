@@ -239,13 +239,26 @@ fn split_parent(path: &[u8]) -> Result<(&[u8], &[u8]), FsError> {
     Ok((&path[..split.max(1)], name))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DeviceRoot {
+    Synthetic,
+    Lower,
+    Unavailable,
+}
+
+const DEVICES: [(&[u8], DeviceKind); 3] = [
+    (b"null", DeviceKind::Null),
+    (b"zero", DeviceKind::Zero),
+    (b"rtc0", DeviceKind::Rtc),
+];
+
 pub struct ReadOnlyProc<'a> {
     lower: &'a mut dyn FileSystem,
     device: u64,
     lower_root_dev: u64,
     lower_root_inode: u64,
     rtc: bool,
-    lower_dev: Option<(u64, u64)>,
+    dev_root: DeviceRoot,
     memory: MemInfo,
     meminfo: [u8; MEMINFO_BUF_LEN],
     meminfo_len: usize,
@@ -265,6 +278,11 @@ impl<'a> ReadOnlyProc<'a> {
     ) -> Result<Self, FsError> {
         let root = lower.lookup(b"/")?;
         let (lower_root_dev, root_meta) = lower.metadata(&root)?;
+        let dev_root = match lower.lookup(b"/dev") {
+            Ok(node) if node.is_directory() => DeviceRoot::Lower,
+            Err(FsError::NotFound) => DeviceRoot::Synthetic,
+            _ => DeviceRoot::Unavailable,
+        };
         let device = anonymous_device(PROC_DEVICE_MINOR).ok_or(FsError::Overflow)?;
         let (meminfo, meminfo_len) = format_meminfo(info);
         let mut cpuinfo = [0; CPUINFO_BUF_LEN];
@@ -301,7 +319,7 @@ impl<'a> ReadOnlyProc<'a> {
             lower_root_dev,
             lower_root_inode: root_meta.inode,
             rtc: false,
-            lower_dev: None,
+            dev_root,
             memory: info,
             meminfo,
             meminfo_len,
@@ -424,31 +442,40 @@ impl<'a> ReadOnlyProc<'a> {
         Ok(writer.len)
     }
 
-    /// Publish rtc0 only when the hardware service initialized. A real
-    /// lower /dev directory retains its identity and all other entries.
+    /// Publish rtc0 only when its hardware service initialized.
     pub fn with_rtc(mut self, available: bool) -> Self {
-        if available {
-            match self.lower.lookup(b"/dev") {
-                Ok(node) if node.is_directory() => {
-                    if let Ok((device, meta)) = self.lower.metadata(&node) {
-                        self.lower_dev = Some((device, meta.inode));
-                        self.rtc = true;
-                    }
-                }
-                Err(FsError::NotFound) => self.rtc = true,
-                _ => {}
-            }
-        }
+        self.rtc = available;
         self
     }
 
-    fn physical(&mut self, path: &[u8]) -> Result<Node, FsError> {
-        match path {
-            b"/proc" => Ok(Node::Proc(ProcKind::Root)),
-            b"/dev" if self.rtc && self.lower_dev.is_none() => Ok(Node::Device(DeviceKind::Root)),
-            b"/dev/rtc0" if self.rtc => Ok(Node::Device(DeviceKind::Rtc)),
-            _ => self.lower.lookup(path),
+    fn device_entries(&self) -> impl Iterator<Item = (&'static [u8], DeviceKind)> {
+        let available = self.dev_root != DeviceRoot::Unavailable;
+        let rtc = self.rtc;
+        DEVICES
+            .into_iter()
+            .filter(move |&(_, kind)| available && (kind != DeviceKind::Rtc || rtc))
+    }
+
+    fn add_device_entries(&self, entries: &mut Vec<Entry>) -> Result<(), FsError> {
+        for (name, kind) in self.device_entries() {
+            add_entry(entries, kind.inode(), 3, name)?;
         }
+        Ok(())
+    }
+
+    fn physical(&mut self, path: &[u8]) -> Result<Node, FsError> {
+        if path == b"/proc" {
+            return Ok(Node::Proc(ProcKind::Root));
+        }
+        if path == b"/dev" && self.dev_root == DeviceRoot::Synthetic {
+            return Ok(Node::Device(DeviceKind::Root));
+        }
+        if let Some(name) = path.strip_prefix(b"/dev/") {
+            if let Some((_, kind)) = self.device_entries().find(|&(entry, _)| entry == name) {
+                return Ok(Node::Device(kind));
+            }
+        }
+        self.lower.lookup(path)
     }
 
     fn resolve_target(&mut self, path: &[u8]) -> Result<(Node, Vec<u8>), FsError> {
@@ -527,8 +554,10 @@ impl<'a> ReadOnlyProc<'a> {
             return Err(FsError::NotDirectory);
         }
         if matches!(parent, Node::Proc(_) | Node::Device(_))
-            || (canonical_parent == b"/" && (name == b"proc" || self.rtc && name == b"dev"))
-            || (self.rtc && canonical_parent == b"/dev" && name == b"rtc0")
+            || (canonical_parent == b"/"
+                && (name == b"proc" || self.dev_root != DeviceRoot::Unavailable && name == b"dev"))
+            || (canonical_parent == b"/dev"
+                && self.device_entries().any(|(entry, _)| entry == name))
         {
             return Ok(None);
         }
@@ -634,7 +663,7 @@ impl FileSystem for ReadOnlyProc<'_> {
             kind: b"proc",
             read_only: true,
         });
-        if self.rtc && self.lower_dev.is_none() {
+        if self.dev_root == DeviceRoot::Synthetic {
             visit(Mount {
                 source: b"devtmpfs",
                 at: b"/dev",
@@ -745,6 +774,11 @@ impl FileSystem for ReadOnlyProc<'_> {
             }
             Node::Device(DeviceKind::Root) => Err(FsError::IsDirectory),
             Node::Device(DeviceKind::Rtc) => Err(FsError::Unsupported("RTC read without ioctl")),
+            Node::Device(DeviceKind::Null) => Ok(0),
+            Node::Device(DeviceKind::Zero) => {
+                out.fill(0);
+                Ok(out.len())
+            }
             _ => self.lower.read_at(node, offset, out),
         }
     }
@@ -792,12 +826,7 @@ impl FileSystem for ReadOnlyProc<'_> {
                 Metadata {
                     inode: kind.inode(),
                     mode: u32::from(node.mode()),
-                    // Linux misc RTC device number (major 10, RTC_MINOR 135).
-                    rdev: if *kind == DeviceKind::Rtc {
-                        (10 << 8) | 135
-                    } else {
-                        0
-                    },
+                    rdev: kind.rdev(),
                     links: if node.is_directory() { 2 } else { 1 },
                     block_size: 4096,
                     ..Metadata::default()
@@ -869,25 +898,25 @@ impl FileSystem for ReadOnlyProc<'_> {
                 }
                 Ok(entries)
             }
-            Node::Device(DeviceKind::Rtc) => Err(FsError::NotDirectory),
             Node::Device(DeviceKind::Root) => {
                 let mut entries = Vec::new();
                 add_entry(&mut entries, DeviceKind::Root.inode(), 2, b".")?;
                 add_entry(&mut entries, self.lower_root_inode, 2, b"..")?;
-                add_entry(&mut entries, DeviceKind::Rtc.inode(), 3, b"rtc0")?;
+                self.add_device_entries(&mut entries)?;
                 Ok(entries)
             }
+            Node::Device(_) => Err(FsError::NotDirectory),
             _ => {
                 let mut entries = self.lower.read_dir(node, path)?;
                 let (dev, meta) = self.lower.metadata(node)?;
                 let identity = (dev, meta.inode);
                 if identity == (self.lower_root_dev, self.lower_root_inode) {
                     add_entry(&mut entries, PROC_ROOT_INODE, 2, b"proc")?;
-                    if self.rtc && self.lower_dev.is_none() {
+                    if self.dev_root == DeviceRoot::Synthetic {
                         add_entry(&mut entries, DeviceKind::Root.inode(), 2, b"dev")?;
                     }
-                } else if self.lower_dev == Some(identity) {
-                    add_entry(&mut entries, DeviceKind::Rtc.inode(), 3, b"rtc0")?;
+                } else if self.dev_root == DeviceRoot::Lower && path == b"/dev" {
+                    self.add_device_entries(&mut entries)?;
                 }
                 Ok(entries)
             }
@@ -895,10 +924,14 @@ impl FileSystem for ReadOnlyProc<'_> {
     }
 
     fn writable(&self, node: &Node) -> bool {
-        !matches!(node, Node::Proc(_) | Node::Device(_)) && self.lower.writable(node)
+        node.memory_device().is_some()
+            || !matches!(node, Node::Proc(_) | Node::Device(_)) && self.lower.writable(node)
     }
 
     fn write_at(&mut self, node: &Node, offset: u64, input: &[u8]) -> Result<usize, FsError> {
+        if node.memory_device().is_some() {
+            return Ok(input.len());
+        }
         if matches!(node, Node::Proc(_) | Node::Device(_)) {
             return Err(FsError::ReadOnly);
         }
@@ -992,6 +1025,7 @@ mod tests {
         let dev = lower.create(b"/dev", Kind::Directory, 0o755).unwrap();
         let identity = lower.metadata(&dev).unwrap().1.inode;
         lower.create(b"/dev/existing", Kind::File, 0o600).unwrap();
+        lower.create(b"/dev/null", Kind::File, 0o600).unwrap();
         let mut fs = ReadOnlyProc::new(
             &mut lower,
             MemInfo {
@@ -1019,9 +1053,76 @@ mod tests {
         assert_eq!(fs.remove(b"/dev/rtc0", Kind::File), Err(FsError::ReadOnly));
         let names = fs.read_dir(&dev, b"/dev").unwrap();
         assert!(names.iter().any(|entry| entry.name() == b"existing"));
+        let null = fs.lookup(b"/dev/null").unwrap();
+        assert_eq!(fs.metadata(&null).unwrap().1.mode, 0o020666);
+        assert_eq!(
+            names.iter().filter(|entry| entry.name() == b"null").count(),
+            1
+        );
+        assert!(names
+            .iter()
+            .any(|entry| entry.name() == b"null" && entry.file_type() == 3));
         assert!(names
             .iter()
             .any(|entry| entry.name() == b"rtc0" && entry.file_type() == 3));
+    }
+
+    #[test]
+    fn memory_devices_are_present_without_rtc_or_lower_dev_directory() {
+        let mut lower = MemoryVolume::new(Limits::default(), Timestamp::default()).unwrap();
+        let mut fs = ReadOnlyProc::new(
+            &mut lower,
+            MemInfo {
+                total_kib: 4,
+                available_kib: 4,
+            },
+            CPU,
+        )
+        .unwrap();
+
+        let dir = fs.lookup(b"/dev").unwrap();
+        let entries = fs.read_dir(&dir, b"/dev").unwrap();
+        assert_eq!(entries.len(), 4);
+        assert!(matches!(fs.lookup(b"/dev/rtc0"), Err(FsError::NotFound)));
+        let null = fs.lookup(b"/dev/null").unwrap();
+        let zero = fs.lookup(b"/dev/./zero").unwrap();
+        let (device, null_meta) = fs.metadata(&null).unwrap();
+        let (zero_dev, zero_meta) = fs.metadata(&zero).unwrap();
+        assert_eq!(device, zero_dev);
+        assert_ne!(null_meta.inode, zero_meta.inode);
+        assert_eq!((null_meta.rdev, zero_meta.rdev), (0x103, 0x105));
+        assert_eq!((null_meta.size, zero_meta.size), (0, 0));
+        assert!(fs.writable(&null) && fs.writable(&zero));
+        let mut bytes = [0x5a; 5];
+        assert_eq!(fs.read_at(&null, 20, &mut bytes), Ok(0));
+        assert_eq!(bytes, [0x5a; 5]);
+        assert_eq!(fs.read_at(&zero, 20, &mut bytes), Ok(5));
+        assert_eq!(bytes, [0; 5]);
+        assert_eq!(fs.write_at(&null, 10, b"sink"), Ok(4));
+        assert_eq!(fs.write_at(&zero, 10, b"sink"), Ok(4));
+        assert_eq!(fs.remove(b"/dev/null", Kind::File), Err(FsError::ReadOnly));
+        assert_eq!(fs.truncate(&zero, 0), Err(FsError::ReadOnly));
+    }
+
+    #[test]
+    fn regular_lower_dev_is_preserved_and_blocks_child_traversal() {
+        let mut lower = MemoryVolume::new(Limits::default(), Timestamp::default()).unwrap();
+        lower.create(b"/dev", Kind::File, 0o600).unwrap();
+        let mut fs = ReadOnlyProc::new(
+            &mut lower,
+            MemInfo {
+                total_kib: 4,
+                available_kib: 4,
+            },
+            CPU,
+        )
+        .unwrap()
+        .with_rtc(true);
+        assert!(fs.lookup(b"/dev").unwrap().is_regular());
+        assert!(matches!(
+            fs.lookup(b"/dev/zero"),
+            Err(FsError::NotDirectory)
+        ));
     }
 
     #[test]

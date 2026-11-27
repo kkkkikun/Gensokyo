@@ -45,8 +45,13 @@ arch = sys.argv[2]
 assert "PROC STAT FAIL" not in text and "Gensokyo: PANIC:" not in text
 assert text.count("PROC STAT R S Z AND REAP OK\n") == 1
 assert text.count("PROC PARENT WAIT S OK\n") == 1
+assert text.count("Gensokyo: realtime clock anchored to RTC\n") == 1
+assert text.count("RTC REALTIME TIMEVAL AND ABSOLUTE SLEEP OK\n") == 1
 assert text.count("CLOCK SLEEP RELATIVE ABSOLUTE CONCURRENT AND KILL OK\n") == 1
 assert text.count("CPUINFO AND CLOCK RESOLUTION OK\n") == 1
+assert text.count("NULL ZERO CHAR STAT AND DEVICE IO OK\n") == 1
+assert text.count("DEV SHM CREATE MAP UNLINK OK\n") == 1
+assert text.count("IPV4 LOOPBACK UDP TCP FLAGS AND TIMEOUT OK\n") == 1
 assert text.count("MASKED TERM REACHED UNBLOCK\n") == 1
 assert text.count("DEFAULT TERM INT MASK IGNORE REAP OK\n") == 1
 assert text.count("SIGINT FRAME SIGRETURN EINTR REMAINDER AND BAD FRAME OK\n") == 1
@@ -56,9 +61,10 @@ assert text.count("PSELECT SETS EOF TIMEOUT AND SIGNAL MASK OK\n") == 1
 assert text.count("PIPE F_GETPIPE_SZ AND FIONREAD OK\n") == 1
 assert text.count("CAUGHT SIGPIPE WRITE BLOCK UNBLOCK IGN AND DFL OK\n") == 1
 assert text.count("FUTEX SHARED PRIVATE BITSET TIMEOUT EINTR AND ERRORS OK\n") == 1
+assert text.count("FUTEX REQUEUE COUNTS FIFO BITSET AND DEADLINE OK\n") == 1
 assert text.count("SHARED ANON MMAP FORK MPROTECT AND FUTEX OK\n") == 1
 assert "disk suite result: /musl/basic/proc_stat_probe: exited=0" in text
-assert "process family children=29 reaped=30" in text
+assert "process family children=33 reaped=34" in text
 assert "unsupported syscalls count=0 first=0 last=0" in text
 assert namespace_heap_verified(text)
 accounts = re.findall(r"frames=(\d+)->(\d+) live=(\d+) heap=(.+)->(.+)$", text, re.M)

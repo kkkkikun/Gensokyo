@@ -28,16 +28,38 @@ pub enum Node {
 pub enum DeviceKind {
     Root,
     Rtc,
+    Null,
+    Zero,
 }
 impl DeviceKind {
     pub(super) fn inode(self) -> u64 {
         match self {
             Self::Root => 1,
             Self::Rtc => 2,
+            Self::Null => 3,
+            Self::Zero => 4,
+        }
+    }
+    pub(super) fn rdev(self) -> u64 {
+        // Linux memory major 1 and misc RTC major 10, all low minors.
+        match self {
+            Self::Root => 0,
+            Self::Rtc => (10 << 8) | 135,
+            Self::Null => (1 << 8) | 3,
+            Self::Zero => (1 << 8) | 5,
         }
     }
 }
+
 impl Node {
+    /// The stateless memory character devices with ordinary byte I/O.
+    pub fn memory_device(&self) -> Option<DeviceKind> {
+        match self {
+            Self::Device(kind @ (DeviceKind::Null | DeviceKind::Zero)) => Some(*kind),
+            _ => None,
+        }
+    }
+
     pub fn is_directory(&self) -> bool {
         match self {
             Self::Disk(n) => n.is_directory(),
@@ -63,6 +85,7 @@ impl Node {
             Self::Fat(n) => n.mode(),
             Self::Device(DeviceKind::Root) => 0o040555,
             Self::Device(DeviceKind::Rtc) => 0o020444,
+            Self::Device(DeviceKind::Null | DeviceKind::Zero) => 0o020666,
             Self::Proc(kind) => {
                 if kind.is_directory() {
                     0o040555

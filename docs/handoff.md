@@ -1,3 +1,61 @@
+# 最新换手（2026-11-27，Phase 2j）
+
+同一工作树基线 `67a6aff41c8e77cb961b40c731bbc1d44df5802f`。Phase 2j 已实现单核 Linux `membarrier(283)` 的私有 expedited 注册、查询与实际屏障，注册状态由地址空间持有，fork 复制，成功 exec 清除。RV64 原盘定向串口确认原死锁来自 musl 信号 34 回退，修后定向用例退出 0。
+
+`run.gso0uNzA` 双架构定向门禁和 337 项宿主单测通过，`run.UfRDGdrL` 的双架构各 8 组默认入口通过。`run.fSrQEbJu` 双架构各 215/217，动态 TLS 项转为通过。剩余静态、动态 `socket`，下一轮先定位实际用到的网络行为。 [阶段记录](stages/2026-11-27-membarrier.md)
+
+---
+
+# 最新换手（2026-11-26，Phase 2i）
+
+工作树基线 `67a6aff41c8e77cb961b40c731bbc1d44df5802f`。Phase 2i 已支持线程定向信号 33、用户信号帧内的 `SI_TKILL`、屏蔽与待决 FIFO，并在可写根目录提供实际 RAMFS `/dev/shm`。停驻续体沿用 `EINTR`。
+
+`run.35sWneDq` 双架构各 8 组默认入口通过，`run.w9zzlFwi` 的 RT33 及共享文件定向探针并 336 项宿主单测通过。`run.prO9cFhk` 的双架构全量原盘均为 214/217，五个取消相关项均转为通过。下一轮定向跟踪 `tls_get_new_dtv` 的动态 TLS 与 `membarrier(283)`。 [阶段记录](stages/2026-11-26-thread-cancellation.md)
+
+---
+
+# 最新换手（2026-11-26，Phase 2h）
+
+同一工作树基线 `67a6aff41c8e77cb961b40c731bbc1d44df5802f`。Phase 2h 已在双架构发布 `/dev/null` 和 `/dev/zero`，支持字符设备 stat、EOF/零值、丢弃写、定位与向量 I/O。下层目录和 RTC 发布沿用原命名空间。
+
+`run.OseNaYSu` 的双架构设备探针和 335 项宿主单测通过，`run.aqqqIPc8` 的双架构各 8 组默认入口通过。`run.PB03aI70` 双架构各 209/217，新增通过项为 `stat` 和 `syscall_sign_extend` 的静态、动态变体。下一轮先定位 `pthread_cancel` 的线程定向信号与取消点。 [阶段记录](stages/2026-11-26-memory-devices.md)
+
+---
+
+# 最新换手（2026-11-26，Phase 2g）
+
+工作树基线 `67a6aff41c8e77cb961b40c731bbc1d44df5802f`。普通 `FUTEX_REQUEUE` 已接入双架构。转移保留等待位集和截止点，持有共享目标租约；地址空间映像代数隔离 `exec` 前后的私有键。
+
+原盘 `run.yUiN5qrn` 双架构各 205/217，新增四项为 `pthread_cond` 和 `pthread_cond_smasher` 的静态、动态用例。`run.AwrAXmzw` 的双架构默认入口各 8 组通过，`run.EYLyYquS` 的最终双架构定向门禁与 333 项宿主单测通过。 下一轮优先补 `/dev/null` 和 `/dev/zero` 的字符设备语义，验证 `stat` 和 `syscall_sign_extend`。[阶段记录](stages/2026-11-26-futex-requeue.md)
+
+---
+
+# 最新换手（2026-11-26，Phase 2f）
+
+同一工作树基线 `67a6aff41c8e77cb961b40c731bbc1d44df5802f`。Phase 2f 已将 RTC 样本接到 `CLOCK_REALTIME`、`gettimeofday`、`utimensat` 当前时间与 realtime 绝对等待。futex 探针分别核对单调及 realtime 截止点。
+
+`run.ERSKk698` 双架构定向门禁通过，`run.EhvSNRgD` 双架构各 8 组默认入口通过。原盘 `run.q8E0ENqb` 双架构各 201/217，`stat` 的时间戳断言失败清零，仍报 `/dev/null` 缺失。RV64 原盘诊断中，`pthread_cond` 与 `pthread_cond_smasher` 均请求 `FUTEX_REQUEUE` 并收到 `ENOSYS`。下一轮先实现真实等待者转移并复跑条件变量用例。`/dev/null` 和 `/dev/zero` 仍是独立的设备缺口。[阶段记录](stages/2026-11-26-realtime.md)
+
+---
+
+# 最新换手（2026-11-26，Phase 2e）
+
+同一工作树基线 `67a6aff41c8e77cb961b40c731bbc1d44df5802f`，Phase 2e 仍在工作树。已实现 `rt_sigtimedwait(137)` 与同步 SIGCHLD 退出通知，信号消费与 `wait4` 回收分别持有各自状态。待完成的等待在子进程退出时发布为就绪，避免信号扫描顺序留下可运行性缺口。
+
+`run.y31YNjt1` 的原盘 musl `libctest` 在 RV64 和 LA64 均为静态 99/107、动态 102/110 通过，逐项结果一致，runner 信号等待错误为 0。`run.MqVt5ieo` 双架构各 8 组默认入口通过。`run.yNTvgkXL` 双架构最终定向探针、330 项宿主单测与核心门禁通过。优先用现有 RTC 校正实时时钟的 Unix 时间基准，并复查 pthread 条件变量的 futex 截止点。失败清单、调度反例和复现命令见 [Phase 2e 阶段记录](stages/2026-11-26-sigtimedwait.md)。
+
+---
+
+# 最新换手（2026-11-26，Phase 2d）
+
+当前工作树以 `67a6aff41c8e77cb961b40c731bbc1d44df5802f` 为基线，`main` 比本地 `origin/main` 引用领先 4 笔，暂存区为空。Antigravity 留下的 Phase 2d 虚存增量已通过串行验证。私有匿名 `PROT_NONE` 可预约而无需数据帧，`mprotect` 首次授权时补零页，支持 glibc 的 64/128 MiB arena 映射。双架构、双 libc 的 `libc-bench` 在 `run.3h2cdW1y` 各完成 27 项，退出 0、未支持系统调用为 0。对应快照的 329 项宿主单测、pthread/VM/contest 门禁及双架构默认 8 组检查均通过。
+
+Codex 接手后修订 `scripts/libctest-probe.sh`，由 BusyBox `sh` 分别解释两份原盘用例脚本。两架构均记录了 107 个静态和 110 个动态用例的成对边界。每个用例都报告 `sigtimedwait` 未实现，尚无法据此判定实际通过数。两架构均正常关机，根帧与根堆回收平衡。[阶段记录和复现命令](stages/2026-11-26-phase2d-libctest.md)
+
+下一轮从 `kernel/src/process.rs` 的子进程退出路径与 `kernel/src/task/signal.rs` 的共享未决信号入手，接通 `SIGCHLD` 与 `rt_sigtimedwait(137)`，用双架构探针验证先退出、后退出、零超时及 `wait4` 回收，再重跑原盘以取得可判定的用例清单。原盘外层包装脚本的无 shebang 回退仍待验证。
+
+---
+
 # 接续开发换手（2026-11-26，Phase 2c 时间片抢占、`SYS_MADVISE (233)` 与 `libctest` 首轮基线完成）
 
 工作树仍为 `w:/home/kikun/Competition/core/Gensokyo` / WSL `/home/kikun/Competition/core/Gensokyo`，基线 `HEAD = 67a6aff41c8e77cb961b40c731bbc1d44df5802f`，暂存区为空，预存 `72`、`73`、`vendor/`（`Restored vendor inputs: 0`）与只读原盘资产保留，无在途后台任务。未经用户逐范围授权，不执行暂存、提交、推送或官网操作。

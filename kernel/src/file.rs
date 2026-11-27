@@ -6,13 +6,21 @@
 //! the default ext4 namespace remains read-only. No user reference survives
 //! this inactive-root, sole-hart event boundary.
 
-use alloc::vec::Vec;
+#[path = "socket_io.rs"]
+mod socket_io;
+
+use alloc::{rc::Rc, vec::Vec};
+use core::cell::RefCell;
 use gensokyo::fd;
 use gensokyo::fs::ext4_ro::FsError;
 use gensokyo::fs::metadata::{self, Metadata};
 use gensokyo::fs::ramfs::Kind;
+use gensokyo::fs::vfs::DeviceKind;
 pub use gensokyo::fs::vfs::{FileSystem, Node};
-use gensokyo::mm::user::UserAddressSpace;
+use gensokyo::mm::{
+    paging::PAGE_SIZE,
+    user::{validate_user_range, UserAddressSpace},
+};
 
 const AT_FDCWD: i32 = -100;
 const AT_SYMLINK_NOFOLLOW: u32 = 0x100;
@@ -24,17 +32,21 @@ const STATX_RESERVED: u32 = 0x8000_0000;
 const F_GETPIPE_SZ: i32 = 1032;
 // Linux uapi <asm-generic/ioctls.h>: FIONREAD / TIOCINQ.
 const FIONREAD: u32 = 0x541B;
+// Linux MAX_RW_COUNT bounds stateless discard writes without touching pages.
+const MAX_DEVICE_WRITE: usize = (i32::MAX as usize) & !(PAGE_SIZE - 1);
+static ZERO_PAGE: [u8; PAGE_SIZE] = [0; PAGE_SIZE];
 
 pub enum Target {
     Input,
     Output,
     Node { node: Node, path: Vec<u8> },
     Pipe(gensokyo::pipe::Endpoint),
+    Socket(Rc<RefCell<socket_io::Socket>>),
 }
 
 pub enum FileOutcome {
     Return(i64),
-    Wait,
+    Wait(Option<u64>),
     Signal(u8),
 }
 
@@ -43,6 +55,7 @@ pub struct Files<'a> {
     cwd: Vec<u8>,
     cwd_node: Option<Node>,
     umask: u32,
+    network: Rc<RefCell<socket_io::Network>>,
 }
 
 fn copy_bytes(bytes: &[u8]) -> Result<Vec<u8>, i64> {
@@ -140,8 +153,11 @@ impl<'a> Files<'a> {
                 }
                 Ok(events)
             }
+            Target::Socket(socket) => Ok(socket.borrow().events()),
             // Linux's default for ordinary files with no readiness callback.
-            Target::Node { node, .. } if node.is_regular() => Ok(IN | RDNORM | OUT | WRNORM),
+            Target::Node { node, .. } if node.is_regular() || node.memory_device().is_some() => {
+                Ok(IN | RDNORM | OUT | WRNORM)
+            }
             _ => Err(-95),
         }
     }
@@ -380,6 +396,7 @@ impl<'a> Files<'a> {
             cwd: copy_bytes(cwd)?,
             cwd_node,
             umask: 0o022,
+            network: Rc::try_new(RefCell::new(Default::default())).map_err(|_| -12i64)?,
         })
     }
 
@@ -396,6 +413,7 @@ impl<'a> Files<'a> {
             cwd,
             cwd_node: self.cwd_node.clone(),
             umask: self.umask,
+            network: self.network.clone(),
         })
     }
 
@@ -517,9 +535,8 @@ impl<'a> Files<'a> {
                 .lookup(&path)
                 .map_err(fs_error)?
         };
-        let (seconds, nanoseconds) = crate::arch::time::CLOCK
-            .now_timespec_signed()
-            .map_err(crate::syscall::clock_error)?;
+        let (seconds, nanoseconds) =
+            crate::wall_clock::now().map_err(crate::syscall::clock_error)?;
         let now = metadata::Timestamp {
             seconds,
             nanoseconds: nanoseconds as u32,
@@ -614,6 +631,15 @@ impl<'a> Files<'a> {
                 Metadata {
                     inode: 1,
                     mode: 0o020666,
+                    links: 1,
+                    block_size: 4096,
+                    ..Metadata::default()
+                },
+            )),
+            Target::Socket(_) => Ok((
+                0,
+                Metadata {
+                    mode: 0o140777,
                     links: 1,
                     block_size: 4096,
                     ..Metadata::default()
@@ -780,6 +806,9 @@ impl<'a> Files<'a> {
                 self.create_pipe(pool, space, request.args, nofile)
                     .unwrap_or_else(|e| e),
             );
+        }
+        if let Some(outcome) = self.socket_io(pool, space, request, nofile) {
+            return outcome;
         }
         if let Some(outcome) = self.pipe_io(space, request) {
             return outcome;
@@ -998,7 +1027,7 @@ impl<'a> Files<'a> {
         })();
         Some(match result {
             Ok(count) => FileOutcome::Return(count as i64),
-            Err(-11) if description.status_flags & 0x800 == 0 => FileOutcome::Wait,
+            Err(-11) if description.status_flags & 0x800 == 0 => FileOutcome::Wait(None),
             Err(-32) => FileOutcome::Signal(13),
             Err(error) => FileOutcome::Return(error),
         })
@@ -1050,6 +1079,9 @@ impl<'a> Files<'a> {
         }
         if write {
             return self.write_file(fs, space, request, Some(offset as u64));
+        }
+        if let Some(kind) = node.memory_device() {
+            return Self::read_memory_device(space, kind, &[(a[1], a[2])]).map(|n| n as i64);
         }
         let filesystem = fs.as_deref_mut().ok_or(-19)?;
         let size = filesystem.metadata(&node).map_err(fs_error)?.1.size;
@@ -1143,6 +1175,52 @@ impl<'a> Files<'a> {
         }
     }
 
+    /// Check the ABI address range without touching its backing pages. Null
+    /// reads and discard writes have no payload transfer even on unmapped RAM.
+    fn device_buffer(address: usize, length: usize) -> Result<(), i64> {
+        if length != 0 {
+            validate_user_range(address, length).map_err(|_| -14)?;
+        }
+        Ok(())
+    }
+
+    /// Read at most one page, as for other descriptor reads. A copy crossing
+    /// into a faulting page returns the already cleared prefix.
+    fn read_memory_device(
+        space: &UserAddressSpace<'_, '_>,
+        kind: DeviceKind,
+        vectors: &[(usize, usize)],
+    ) -> Result<usize, i64> {
+        for &(address, length) in vectors {
+            if length > isize::MAX as usize {
+                return Err(-22);
+            }
+            Self::device_buffer(address, length)?;
+        }
+        match kind {
+            DeviceKind::Null => return Ok(0),
+            DeviceKind::Zero => {}
+            _ => unreachable!("checked memory device"),
+        }
+        let mut copied = 0;
+        for &(address, length) in vectors {
+            let mut cursor = address;
+            let end = address + length.min(PAGE_SIZE - copied);
+            while cursor < end {
+                let chunk = (PAGE_SIZE - cursor % PAGE_SIZE).min(end - cursor);
+                if space.copy_to_user(cursor, &ZERO_PAGE[..chunk]).is_err() {
+                    return if copied == 0 { Err(-14) } else { Ok(copied) };
+                }
+                copied += chunk;
+                cursor += chunk;
+            }
+            if copied == PAGE_SIZE {
+                break;
+            }
+        }
+        Ok(copied)
+    }
+
     fn read_node_vectors(
         fs: &mut Option<&mut dyn FileSystem>,
         space: &UserAddressSpace<'_, '_>,
@@ -1150,6 +1228,9 @@ impl<'a> Files<'a> {
         start_offset: u64,
         vectors: &[(usize, usize)],
     ) -> Result<usize, i64> {
+        if let Some(kind) = node.memory_device() {
+            return Self::read_memory_device(space, kind, vectors);
+        }
         let filesystem = fs.as_deref_mut().ok_or(-19)?;
         let size = filesystem.metadata(node).map_err(fs_error)?.1.size;
         let mut position = start_offset;
@@ -1214,6 +1295,7 @@ impl<'a> Files<'a> {
                 Target::Pipe(_) => unreachable!("pipe IO is intercepted before file dispatch"),
                 Target::Input => return Err(-95),
                 Target::Output => return Err(-9),
+                Target::Socket(_) => return Err(-95),
                 Target::Node { node, .. } => (node.clone(), description.offset),
             }
         };
@@ -1225,7 +1307,7 @@ impl<'a> Files<'a> {
             return Ok(0);
         }
         let copied = Self::read_node_vectors(fs, space, &node, start_offset, vectors.as_slice())?;
-        if copied != 0 {
+        if copied != 0 && node.memory_device().is_none() {
             self.table
                 .description(descriptor)
                 .expect("live readv descriptor")
@@ -1320,9 +1402,7 @@ impl<'a> Files<'a> {
         if count == 0 {
             return Ok(0);
         }
-        if vector {
-            Self::validate_iovecs(space, a[1], a[2])?;
-        } else if a[2] > isize::MAX as usize {
+        if !vector && a[2] > isize::MAX as usize {
             return Err(-22);
         }
         let mut description = self
@@ -1333,6 +1413,20 @@ impl<'a> Files<'a> {
             return Err(-9);
         };
         let node = node.clone();
+        if node.memory_device().is_some() {
+            let total = if vector {
+                Self::for_each_iov(space, a[1], a[2], Self::device_buffer)?
+            } else {
+                Self::device_buffer(a[1], a[2])?;
+                a[2]
+            };
+            // Null and zero accept writes without reading the payload or
+            // advancing a position, including with append and positioned I/O.
+            return Ok(total.min(MAX_DEVICE_WRITE) as i64);
+        }
+        if vector {
+            Self::validate_iovecs(space, a[1], a[2])?;
+        }
         if !node.is_regular() {
             return Err(-21);
         }
@@ -1667,6 +1761,9 @@ impl<'a> Files<'a> {
                 let Target::Node { node, .. } = &description.object else {
                     return Err(-22);
                 };
+                if node.memory_device().is_some() {
+                    return Err(-22);
+                }
                 fs.as_deref_mut()
                     .ok_or(-19)?
                     .truncate(node, a[1] as u64)
@@ -1959,7 +2056,7 @@ impl<'a> Files<'a> {
                 if flags & 3 != 0 && !filesystem.writable(&node) {
                     return Err(-30);
                 }
-                if flags & 0x200 != 0 {
+                if flags & 0x200 != 0 && node.memory_device().is_none() {
                     filesystem.truncate(&node, 0).map_err(fs_error)?;
                 }
                 self.table
@@ -1985,6 +2082,15 @@ impl<'a> Files<'a> {
                 let Target::Node { node, .. } = &description.object else {
                     return Err(-29);
                 };
+                if node.memory_device().is_some() {
+                    // Linux VFS accepts SEEK_SET through SEEK_HOLE, and
+                    // null_lseek resets the position regardless of offset.
+                    if a[2] as u32 > 4 {
+                        return Err(-22);
+                    }
+                    description.offset = 0;
+                    return Ok(0);
+                }
                 let directory = node.is_directory();
                 let base = match a[2] as u32 {
                     0 => 0,
@@ -2025,6 +2131,10 @@ impl<'a> Files<'a> {
                 if node.is_directory() {
                     return Err(-21);
                 }
+                if let Some(kind) = node.memory_device() {
+                    return Self::read_memory_device(space, kind, &[(a[1], a[2])])
+                        .map(|n| n as i64);
+                }
                 // Bound the single syscall, not the file. A legal short read
                 // limits kernel latency/memory and leaves the shared offset.
                 let file_size = fs
@@ -2056,6 +2166,7 @@ impl<'a> Files<'a> {
                 match &description.object {
                     Target::Pipe(_) => unreachable!("pipe IO is intercepted before file dispatch"),
                     Target::Input => Err(-9),
+                    Target::Socket(_) => Err(-95),
                     Target::Node { .. } => {
                         if description.status_flags & 3 == 0 {
                             return Err(-9);

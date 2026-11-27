@@ -6,7 +6,7 @@
 use crate::arch::user::UserContext;
 use gensokyo::mm::user::{validate_user_range, UserAddressSpace};
 
-const INFO_SIZE: usize = 128;
+use gensokyo::task::signal::{SignalInfo, SIGINFO_BYTES as INFO_SIZE};
 const STACK_FLAGS: usize = INFO_SIZE + 24;
 const SIGMASK: usize = INFO_SIZE + 40;
 const MCONTEXT: usize = 304;
@@ -149,8 +149,7 @@ pub fn enter(
     space: &mut UserAddressSpace<'_, '_>,
     mut context: UserContext,
     handler: usize,
-    signal: u8,
-    sender: u32,
+    info: &SignalInfo,
     saved_mask: u64,
 ) -> Option<(usize, UserContext)> {
     if !executable(space, handler) {
@@ -159,9 +158,7 @@ pub fn enter(
     let base = context.stack_pointer().checked_sub(FRAME_SIZE)? & !15;
     space.check_writable(base, FRAME_SIZE).ok()?;
     let mut bytes = [0; FRAME_SIZE];
-    put32(&mut bytes, 0, u32::from(signal));
-    put32(&mut bytes, 16, sender); // SI_USER (si_code == 0).
-    put32(&mut bytes, 20, gensokyo::task::ROOT_UID);
+    bytes[..INFO_SIZE].copy_from_slice(&info.to_bytes());
     put32(&mut bytes, STACK_FLAGS, SS_DISABLE);
     put64(&mut bytes, SIGMASK, saved_mask);
     encode_context(&mut bytes, &context);
@@ -174,7 +171,7 @@ pub fn enter(
     context.pc = handler;
     context.set_stack_pointer(base);
     context.registers[1] = restorer;
-    context.registers[ARG0] = usize::from(signal);
+    context.registers[ARG0] = usize::from(info.number);
     context.registers[ARG0 + 1] = base; // siginfo
     context.registers[ARG0 + 2] = base + INFO_SIZE; // ucontext
     Some((base, context))

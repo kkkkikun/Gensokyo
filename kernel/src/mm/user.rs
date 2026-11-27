@@ -301,6 +301,14 @@ impl UserFrame<'_, '_> {
     }
 }
 
+/// Owns the backing of a shared futex word while it is queued. Holding a
+/// lease does not add or change a user mapping.
+#[derive(Clone)]
+pub enum SharedFutexPage<'pool, 'storage> {
+    File(crate::fs::ramfs::SharedFilePage),
+    Anonymous(Rc<OwnedFrames<'pool, 'storage>>),
+}
+
 /// One mapped page of the user heap.
 struct UserPage<'pool, 'storage> {
     /// The virtual address of the page.
@@ -982,6 +990,19 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
     /// reach the tables of the space.
     pub fn mapping_at(&self, address: usize) -> Option<Mapping> {
         self.tables.translate(&self.store, VirtAddr(address)).ok()
+    }
+
+    /// Retain the backing of a previously validated shared futex address.
+    /// Private mappings have an address-space key and need no backing lease.
+    pub fn shared_futex_page(&self, address: usize) -> Option<SharedFutexPage<'pool, 'storage>> {
+        let page = self.owned_page(address & !(PAGE_SIZE - 1))?;
+        match &page.frame {
+            UserFrame::Shared(page) if !page.beyond_eof() => {
+                Some(SharedFutexPage::File(page.clone()))
+            }
+            UserFrame::SharedAnon(frame) => Some(SharedFutexPage::Anonymous(frame.clone())),
+            _ => None,
+        }
     }
 
     /// How many heap requests were refused.

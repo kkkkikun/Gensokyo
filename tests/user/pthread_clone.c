@@ -429,11 +429,263 @@ static long exit_group_worker(long unused)
     return 1;
 }
 
+static unsigned int private_futex_source, private_futex_target;
+
+static long private_requeue_waiter(long unused)
+{
+    (void)unused;
+    require(call(98, (long)&private_futex_source, FUTEX_WAIT_PRIVATE, 0, 0, 0, 0) == 0,
+            "private requeue resumes waiter");
+    return 0;
+}
+
+static void check_private_futex_requeue(void)
+{
+    int child_tid = 1;
+    long worker = spawn_clone(private_requeue_waiter, 0, THREAD_FLAGS,
+                              (unsigned long)stacks[0], sizeof(stacks[0]),
+                              &child_tid, 0, &child_tid);
+    require(worker > 0, "spawn private requeue waiter");
+    long moved = 0;
+    for (int i = 0; i < 16 && moved == 0; ++i) {
+        call(124, 0, 0, 0, 0, 0, 0);
+        moved = call(98, (long)&private_futex_source, 3 | 128, 0, 1,
+                     (long)&private_futex_target, 0);
+    }
+    require(moved == 1, "private requeue moves one waiter");
+    require(call(98, (long)&private_futex_source, FUTEX_WAKE_PRIVATE, 1, 0, 0, 0) == 0,
+            "private requeue clears source");
+    require(call(98, (long)&private_futex_target, 1, 1, 0, 0, 0) == 0,
+            "unflagged wake skips explicit private key");
+    require(call(98, (long)&private_futex_target, FUTEX_WAKE_PRIVATE, 1, 0, 0, 0) == 1,
+            "private requeue wakes on target");
+    while (__atomic_load_n(&child_tid, __ATOMIC_ACQUIRE) != 0)
+        call(98, (long)&child_tid, FUTEX_WAIT_PRIVATE, worker, 0, 0, 0);
+    out("PRIVATE FUTEX REQUEUE KEY ISOLATION OK\n");
+}
+
+static int sigwait_spin_stop;
+
+static long signal_exit_worker(long child)
+{
+    long delay[2] = {0, 20 * 1000 * 1000};
+    require(call(101, (long)delay, 0, 0, 0, 0, 0) == 0, "delay before SIGTERM");
+    require(call(129, child, 15, 0, 0, 0, 0) == 0, "signal child");
+    while (!__atomic_load_n(&sigwait_spin_stop, __ATOMIC_ACQUIRE)) {}
+    return 0;
+}
+
+/* asm-generic LP64 SIGCHLD siginfo_t fields, including the padding. */
+struct child_siginfo {
+    int signo, error, code, padding;
+    int pid, uid, status, child_padding;
+    long utime, stime;
+    unsigned char tail[80];
+};
+_Static_assert(sizeof(struct child_siginfo) == 128, "siginfo size");
+
+static void check_signal_wait(void)
+{
+    unsigned long sigchld = 1UL << 16;
+    long zero[2] = {0, 0};
+    long delay[2] = {0, 20 * 1000 * 1000};
+    long bad[2] = {0, 1000 * 1000 * 1000};
+    struct child_siginfo info = {0};
+    int status = -1;
+
+    require(call(135, 0, (long)&sigchld, 0, 8, 0, 0) == 0, "block SIGCHLD");
+    require(call(137, (long)&sigchld, 1, (long)zero, 8, 0, 0) == -11,
+            "zero timeout ignores unused info");
+    require(call(137, (long)&sigchld, 0, (long)zero, 16, 0, 0) == -22,
+            "signal set size");
+    require(call(137, 0, 0, (long)zero, 8, 0, 0) == -14, "signal set fault");
+    require(call(137, (long)&sigchld, 0, 1, 8, 0, 0) == -14, "signal timeout fault");
+    require(call(137, (long)&sigchld, 0, (long)bad, 8, 0, 0) == -22, "invalid timespec");
+    long before[2], after[2];
+    require(call(113, 1, (long)before, 0, 0, 0, 0) == 0, "clock before signal wait");
+    require(call(137, (long)&sigchld, 0, (long)delay, 8, 0, 0) == -11
+                && delay[0] == 0 && delay[1] == 20 * 1000 * 1000,
+            "relative wait expires without overwriting timeout");
+    require(call(113, 1, (long)after, 0, 0, 0, 0) == 0, "clock after signal wait");
+    require((after[0] - before[0]) * 1000 * 1000 * 1000 + after[1] - before[1] >= delay[1],
+            "signal wait honored timeout");
+
+    /* EOF happens after the child drops its inherited write end during exit. */
+    int fds[2];
+    require(call(59, (long)fds, 0, 0, 0, 0, 0) == 0, "exit barrier pipe");
+    long pid = call(220, 17, 0, 0, 0, 0, 0);
+    require(pid >= 0, "fork before wait");
+    if (pid == 0)
+        end_group(23);
+    require(call(57, fds[1], 0, 0, 0, 0, 0) == 0, "close barrier writer");
+    char byte;
+    require(call(63, fds[0], (long)&byte, 1, 0, 0, 0) == 0, "observe child exit");
+    require(call(57, fds[0], 0, 0, 0, 0, 0) == 0, "close barrier reader");
+    require(call(137, (long)&sigchld, (long)&info, (long)zero, 8, 0, 0) == 17
+                && info.signo == 17 && info.error == 0 && info.code == 1
+                && info.pid == pid && info.uid == 0 && info.status == 23
+                && info.padding == 0 && info.child_padding == 0,
+            "queued SIGCHLD with LP64 siginfo");
+    require(call(137, (long)&sigchld, 0, (long)zero, 8, 0, 0) == -11,
+            "standard signal consumed once");
+    require(call(260, pid, (long)&status, 0, 0, 0, 0) == pid && status == (23 << 8),
+            "wait4 reaps after consuming SIGCHLD");
+
+    pid = call(220, 17, 0, 0, 0, 0, 0);
+    require(pid >= 0, "fork for parked waiter");
+    if (pid == 0) {
+        require(call(101, (long)delay, 0, 0, 0, 0, 0) == 0, "child delay");
+        end_group(24);
+    }
+    require(call(137, (long)&sigchld, 1, 0, 8, 0, 0) == -14, "siginfo copyout fault");
+    require(call(137, (long)&sigchld, 0, (long)zero, 8, 0, 0) == -11,
+            "copyout fault consumes signal");
+    require(call(260, pid, (long)&status, 0, 0, 0, 0) == pid && status == (24 << 8),
+            "wait4 reaps after faulting siginfo copyout");
+    /* SIGTERM ends the child during the scheduler's signal scan. The
+       waiting parent must become runnable even if the sender only spins. */
+    pid = call(220, 17, 0, 0, 0, 0, 0);
+    require(pid >= 0, "fork for signal-driven exit");
+    if (pid == 0) {
+        long hold[2] = {5, 0};
+        call(101, (long)hold, 0, 0, 0, 0, 0);
+        end_group(25);
+    }
+    int ctid = 1;
+    long worker = spawn_clone(signal_exit_worker, pid, THREAD_FLAGS,
+                              (unsigned long)stacks[0], sizeof(stacks[0]), &ctid, 0, &ctid);
+    require(worker > 0, "spawn signal sender");
+    require(call(137, (long)&sigchld, (long)&info, 0, 8, 0, 0) == 17
+                && info.pid == pid && info.code == 2 && info.status == 15,
+            "SIGCHLD wakes waiter during fatal signal delivery");
+    __atomic_store_n(&sigwait_spin_stop, 1, __ATOMIC_RELEASE);
+    while (__atomic_load_n(&ctid, __ATOMIC_ACQUIRE) != 0)
+        call(98, (long)&ctid, FUTEX_WAIT_PRIVATE, worker, 0, 0, 0);
+    require(call(260, pid, (long)&status, 0, 0, 0, 0) == pid && status == 15,
+            "wait4 reaps signal-dead child");
+    require(call(135, 1, (long)&sigchld, 0, 8, 0, 0) == 0, "unblock SIGCHLD");
+    out("SIGTIMEDWAIT ABI AND CHILD REAP OK\n");
+}
+
+static int rt33_ready, rt33_hits, rt33_tid, rt33_gate;
+
+static void rt33_handler(int signal, const int *info, const void *context)
+{
+    require(signal == 33 && info[0] == 33 && info[1] == 0 && info[2] == -6
+                && info[4] == main_pid && info[5] == 0 && context != 0,
+            "RT33 frame carries SI_TKILL and sender");
+    require(call(178, 0, 0, 0, 0, 0, 0) == __atomic_load_n(&rt33_tid, __ATOMIC_ACQUIRE),
+            "RT33 handler runs in the target");
+    __atomic_fetch_add(&rt33_hits, 1, __ATOMIC_RELEASE);
+}
+
+static long rt33_worker(long masked)
+{
+    unsigned long mask = 1UL << (33 - 1);
+    if (masked)
+        require(call(135, 0, (long)&mask, 0, 8, 0, 0) == 0, "mask RT33");
+    int tid = (int)call(178, 0, 0, 0, 0, 0, 0);
+    __atomic_store_n(&rt33_tid, tid, __ATOMIC_RELEASE);
+    __atomic_store_n(&rt33_ready, 1, __ATOMIC_RELEASE);
+    call(98, (long)&rt33_ready, FUTEX_WAKE_PRIVATE, 1, 0, 0, 0);
+    long result = call(98, (long)&rt33_gate, FUTEX_WAIT_PRIVATE, 0, 0, 0, 0);
+    if (masked) {
+        require(result == 0 && __atomic_load_n(&rt33_hits, __ATOMIC_ACQUIRE) == 0,
+                "masked target keeps both directed signals pending");
+        require(call(135, 1, (long)&mask, 0, 8, 0, 0) == 0, "unmask RT33");
+        require(__atomic_load_n(&rt33_hits, __ATOMIC_ACQUIRE) == 2, "both RT33 handlers returned");
+    } else {
+        require(result == -4 && __atomic_load_n(&rt33_hits, __ATOMIC_ACQUIRE) == 1,
+                "RT33 interrupts the parked futex continuation with EINTR");
+    }
+    return 0;
+}
+
+static void check_directed_rt33(void)
+{
+    struct sig_act act = {(unsigned long)rt33_handler, 0x18000004, 0};
+    require(call(134, 33, (long)&act, 0, 8, 0, 0) == 0, "install RT33 handler");
+    for (int masked = 0; masked <= 1; ++masked) {
+        int clear_tid = 1;
+        __atomic_store_n(&rt33_ready, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&rt33_hits, 0, __ATOMIC_RELEASE);
+        long tid = spawn_clone(rt33_worker, masked, THREAD_FLAGS,
+                               (unsigned long)stacks[0], sizeof(stacks[0]),
+                               &clear_tid, 0, &clear_tid);
+        require(tid > 0, "spawn RT33 receiver");
+        while (!__atomic_load_n(&rt33_ready, __ATOMIC_ACQUIRE))
+            call(98, (long)&rt33_ready, FUTEX_WAIT_PRIVATE, 0, 0, 0, 0);
+        call(124, 0, 0, 0, 0, 0, 0); /* Let the receiver finish parking. */
+        require(call(130, tid, 33, 0, 0, 0, 0) == 0, "tkill RT33");
+        if (masked) {
+            require(call(131, main_pid, tid, 33, 0, 0, 0) == 0, "tgkill RT33");
+            require(__atomic_load_n(&rt33_hits, __ATOMIC_ACQUIRE) == 0, "mask defers delivery");
+            require(call(98, (long)&rt33_gate, FUTEX_WAKE_PRIVATE, 1, 0, 0, 0) == 1,
+                    "masked waiter remains queued");
+        }
+        while (__atomic_load_n(&clear_tid, __ATOMIC_ACQUIRE) != 0)
+            call(98, (long)&clear_tid, FUTEX_WAIT_PRIVATE, tid, 0, 0, 0);
+    }
+    out("DIRECTED RT33 SI_TKILL FIFO AND FUTEX EINTR OK\n");
+}
+
+/* Linux UAPI private expedited commands for membarrier(2). */
+#define MB_PRIVATE_EXPEDITED 8
+#define MB_REGISTER_PRIVATE_EXPEDITED 16
+
+static long membarrier_worker(long unused)
+{
+    (void)unused;
+    require(call(283, MB_PRIVATE_EXPEDITED, 0, 0, 0, 0, 0) == 0,
+            "sibling sees address-space membarrier registration");
+    return 0;
+}
+
+static void check_membarrier(void)
+{
+    require(call(283, 0, 0, 0, 0, 0, 0) ==
+                (MB_PRIVATE_EXPEDITED | MB_REGISTER_PRIVATE_EXPEDITED),
+            "membarrier query returns supported command bits");
+    require(call(283, MB_PRIVATE_EXPEDITED, 0, 0, 0, 0, 0) == -1,
+            "private expedited requires registration");
+    require(call(283, MB_REGISTER_PRIVATE_EXPEDITED, 1, 0, 0, 0, 0) == -22 &&
+                call(283, 32, 0, 0, 0, 0, 0) == -22,
+            "membarrier rejects flags and unsupported command");
+    require(call(283, MB_PRIVATE_EXPEDITED, 0, 0, 0, 0, 0) == -1,
+            "bad registration leaves state unchanged");
+    require(call(283, MB_REGISTER_PRIVATE_EXPEDITED, 0, 0, 0, 0, 0) == 0 &&
+                call(283, MB_PRIVATE_EXPEDITED, 0, -1, 0, 0, 0) == 0,
+            "registered private expedited accepts a non-applicable cpu_id");
+
+    int clear_tid = 1;
+    long tid = spawn_clone(membarrier_worker, 0, THREAD_FLAGS, (unsigned long)stacks[0],
+                           sizeof(stacks[0]), &clear_tid, 0, &clear_tid);
+    require(tid > 0, "spawn registered membarrier sibling");
+    while (__atomic_load_n(&clear_tid, __ATOMIC_ACQUIRE) != 0)
+        call(98, (long)&clear_tid, FUTEX_WAIT_PRIVATE, tid, 0, 0, 0);
+
+    long child = call(220, 17, 0, 0, 0, 0, 0);
+    require(child >= 0, "fork membarrier caller");
+    if (child == 0) {
+        require(call(283, MB_PRIVATE_EXPEDITED, 0, 0, 0, 0, 0) == 0,
+                "fork inherits membarrier registration");
+        end_group(0);
+    }
+    int status = -1;
+    require(call(260, child, (long)&status, 0, 0, 0, 0) == child && status == 0,
+            "wait registered membarrier child");
+    out("MEMBARRIER PRIVATE EXPEDITED THREAD AND FORK OK\n");
+}
+
 __attribute__((noreturn)) void _start(void)
 {
     main_pid = call(172, 0, 0, 0, 0, 0, 0);
     require(main_pid > 0 && call(178, 0, 0, 0, 0, 0, 0) == main_pid, "main pid==tid");
     check_vm_smaps_readlink(main_pid);
+    check_signal_wait();
+    check_private_futex_requeue();
+    check_directed_rt33();
+    check_membarrier();
 
     struct sig_act act = { (unsigned long)sigint_handler, 0, 0 };
     require(call(134, 2, (long)&act, 0, 8, 0, 0) == 0, "install shared sigaction");

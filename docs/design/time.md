@@ -1,5 +1,7 @@
 # RV 时钟、gettimeofday 与 nanosleep
 
+2026-11-26，双架构磁盘入口使用 [RTC 实时时钟](realtime-clock.md)，无有效 RTC 样本时保留启动时间回退。下文保留最初 RV 时钟阶段及其后续演进记录。
+
 2026-11-25后续：[双架构 clock_nanosleep](clock-sleep.md)以真实截止在 Family 内阻塞和恢复。下文的 trap 内轮询描述 101 号 nanosleep 的历史机制。
 
 原 LTP 采样的 [CPU 信息和时钟分辨率](clock-probe-environment.md) 与上述硬件计数器共用数据来源。

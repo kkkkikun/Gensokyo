@@ -4,11 +4,6 @@
 //! counter and the state of the clock stay here. The conversion of the ticks
 //! into a time lives in the library, because it does not depend on the
 //! architecture.
-//!
-//! The kernel has no driver for a real time clock and no external source of
-//! time, so the clock of the kernel counts from the Unix epoch at the moment
-//! the boot starts it. That epoch is a software choice of this kernel, not a
-//! statement about the hardware of the machine.
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -31,10 +26,7 @@ pub fn frequency(boot_info: &gensokyo::boot::BootInfo) -> Option<u64> {
     boot_info.timebase
 }
 
-/// The clock of the kernel.
-///
-/// The clock counts from the Unix epoch, because this project has no driver
-/// for a real time clock that the kernel could read.
+/// The monotonic clock of the kernel, anchored at boot.
 pub struct Clock {
     /// The frequency of the counter in ticks per second, zero while the clock
     /// is not started.
@@ -69,16 +61,6 @@ impl Clock {
         self.frequency
             .store(timebase.frequency(), Ordering::Release);
         Ok(())
-    }
-
-    /// The seconds and the microseconds since the Unix epoch, in the signed
-    /// form that the raw call writes into the user structure.
-    ///
-    /// A clock that is not started reports the error, and the kernel never
-    /// guesses a frequency.
-    pub fn now_signed(&self) -> Result<(i64, u64), ClockError> {
-        let timebase = self.timebase()?;
-        timebase.now_signed(ticks())
     }
 
     /// Seconds and nanoseconds since boot for `clock_gettime`.
