@@ -1,3 +1,11 @@
+2026-11-27 Phase 3e 补齐下层只读文件只读 `MAP_SHARED` 与双架构捕获 `SIGSEGV` 页故障恢复（`si_addr` + `rt_sigreturn` 重执行），同冻结归档三连串行全过（`run.dVCOE5Po`/`run.RQCJQeRo`/`run.iZXx3VtU`）：双架构 × 双 libc 四组 `lmbench` 推进至通过 14 项（新增 `Protection fault`/`Pipe latency`/`Process fork+*`），并锁定下一组阻塞为单次文件写截断 `4096 B`（`write: wanted=8192 got=4096`）与 `sendfile(71)`，默认 8 组入口零回归。[阶段记录](stages/2026-11-27-ro-shared-sigsegv-lmbench.md)
+
+2026-11-27 Phase 3d 完成 `lmbench` 双架构基线摸底（四组均通过前 9 项、`unsupported=0`，第 10 项 `lat_sig prot` 报 `mmap: Not supported`），修复 `mkdir("/")` `-EEXIST`、非 `/proc` 路径跳过 `refresh_proc`、接入捕获 `SIGUSR1`/`SIGUSR2` 及 `wait4` `SA_RESTART`（消除 `run.rxSLz3cL` 捕获的 `futex_wait02` `EINTR` 回归），最终同归档 `run.gYrkJPa0`/`run.p774p739` 全通过。[阶段记录](stages/2026-11-27-lmbench-sigusr-sarestart.md)
+
+2026-11-27 Phase 3c 实现实时优先级调度（`sched_*`）、`mlock*` 与 `AF_UNIX` `socketpair(199)`，建立双架构 `cyclictest-baseline` 观测。RV64 `musl`/`glibc` 与 LA64 `glibc` 的四项 `cyclictest` 均 `success`（`run.8ASVkBSu`），默认 8 组入口零回归（`run.X2SzTJ6V`）；同步锁定 `hackbench` 400 进程触达 `MAX_LIVE_PROCESSES=64` 与 LA64 `musl` 用户态存根边界。[阶段记录](stages/2026-11-27-rt-sched-cyclictest.md)
+
+2026-11-27 Phase 3b 实现 `Family` 作用域 SysV 共享内存（`shmget`/`shmctl`/`shmat`/`shmdt`）与 `sync(81)` 并补齐 LA64 `glibc` `/usr/lib64` 绑定；原盘 `iozone` 双架构 × 双 libc 四组共 8 条命令全部 `exited=0` 且 `unsupported=0`（`run.DwN40SJa`），默认 8 组入口零回归（`run.ackrfICY`）。[阶段记录](stages/2026-11-27-sysv-shm-iozone.md)
+
 2026-11-27 Phase 3a 提升启动期 `FramePool` RAMFS 配额至 `8 MiB` 总量 / `4 MiB` 单文件并建立双架构 `iozone-baseline` 观测。RV64 `musl`/`glibc` 与 LA64 `musl` 的 `iozone -a -r 1k -s 4m` 输出完整结果行并 `exited=0`；四进程吞吐入口受 `shmget(194)` 阻塞，LA64 `glibc` 探针需补齐 `libc.so.6` 路径，默认 8 组入口无回归。[阶段记录](stages/2026-11-27-boot-ramfs-quota-iozone.md)
 
 2026-11-27 Phase 2k 接通 Family 内 IPv4 回环套接字，原盘 musl `libctest` 双架构各 217/217。[阶段记录](stages/2026-11-27-ipv4-loopback.md)

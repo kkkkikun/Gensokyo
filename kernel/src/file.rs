@@ -337,11 +337,8 @@ impl<'a> Files<'a> {
                 if permissions.write && !writable {
                     return Err(-13);
                 }
-                let Node::Memory(handle) = &node else {
-                    return Err(-95);
-                };
-                let pages =
-                    handle
+                if let Node::Memory(handle) = &node {
+                    let pages = handle
                         .shared_pages(a[5] as u64, a[1], writable)
                         .map_err(|e| match e {
                             gensokyo::fs::ramfs::Error::NoMemory => -12,
@@ -349,20 +346,23 @@ impl<'a> Files<'a> {
                             gensokyo::fs::ramfs::Error::Busy => -16,
                             _ => -22,
                         })?;
-                let mut pages = pages.into_iter();
-                // SAFETY: canonical pages own full page-aligned heap allocations;
-                // boot heap is reserved identity RAM. Family stopped users,
-                // invalidated TLBs and holds no byte borrow. Leases outlive leaves.
-                unsafe {
-                    space.map_region(address, a[1], permissions, replace, |_, _| {
-                        Ok(MemoryBacking::FileShared(
-                            pages.next().expect("shared range"),
-                        ))
-                    })
+                    let mut pages = pages.into_iter();
+                    // SAFETY: canonical pages own full page-aligned heap allocations;
+                    // boot heap is reserved identity RAM. Family stopped users,
+                    // invalidated TLBs and holds no byte borrow. Leases outlive leaves.
+                    unsafe {
+                        space.map_region(address, a[1], permissions, replace, |_, _| {
+                            Ok(MemoryBacking::FileShared(
+                                pages.next().expect("shared range"),
+                            ))
+                        })
+                    }
+                    .map_err(error)?;
+                    crate::arch::paging::flush_instructions();
+                    return Ok(address as i64);
                 }
-                .map_err(error)?;
-                crate::arch::paging::flush_instructions();
-                return Ok(address as i64);
+                // Immutable read-only lower files (ext4/FAT32) have no writers;
+                // fall through to map their read-only bytes with identical semantics.
             }
             // Read at explicit file positions: mmap never changes the shared
             // open-description offset. A closed fd cannot invalidate the

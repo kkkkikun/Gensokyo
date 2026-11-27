@@ -53,7 +53,7 @@ for flavor in musl glibc; do
 bind /lib /glibc/lib
 bind-file-optional /lib/ld-musl-riscv64-sf.so.1 /musl/lib/libc.so
 bind-file-optional /lib/ld-musl-riscv64.so.1 /musl/lib/libc.so
-group-command lmbench-$flavor /$flavor 180 /$flavor/busybox sh /$flavor/lmbench_testcode.sh
+group-command lmbench-$flavor /$flavor 240 /$flavor/busybox sh /$flavor/lmbench_testcode.sh
 bind-group lmbench-$flavor /bin /$flavor
 bind-group-file lmbench-$flavor /bin/sh /$flavor/busybox
 bind-group-file lmbench-$flavor /bin/cp /$flavor/busybox
@@ -64,7 +64,7 @@ bind-optional /lib64 /glibc/lib
 bind-optional /usr /glibc
 bind-optional /usr/lib64 /glibc/lib
 bind-file-optional /lib64/ld-musl-loongarch-lp64d.so.1 /musl/lib/libc.so
-group-command lmbench-$flavor /$flavor 180 /$flavor/busybox sh /$flavor/lmbench_testcode.sh
+group-command lmbench-$flavor /$flavor 240 /$flavor/busybox sh /$flavor/lmbench_testcode.sh
 bind-group lmbench-$flavor /bin /$flavor
 bind-group-file lmbench-$flavor /bin/sh /$flavor/busybox
 bind-group-file lmbench-$flavor /bin/cp /$flavor/busybox
@@ -75,7 +75,7 @@ PLAN
     sha256sum "$kernel" >>"$evidence/kernels.sha256"
     boot=0
     env DISK="$image" INITRD= QEMU_CONTEST_DEVICES=1 QEMU_DISK_READONLY=1 MEMORY=1G QEMU_SMP=1 \
-        timeout --foreground --kill-after=2s 240s bash scripts/run.sh "$arch" \
+        timeout --foreground --kill-after=2s 300s bash scripts/run.sh "$arch" \
         >"$evidence/$flavor.serial.log" 2>&1 || boot=$?
     printf '%s\n' "$boot" >"$evidence/$flavor.status"
     echo "lmbench observation: $arch $flavor QEMU=$boot ($evidence)"

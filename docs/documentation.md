@@ -1,5 +1,13 @@
 # 文档资产维护指南
 
+2026-11-27 [Phase 3e 阶段记录](stages/2026-11-27-ro-shared-sigsegv-lmbench.md)收录只读下层文件 `MAP_SHARED`、双架构捕获 `SIGSEGV` 页故障恢复（`si_addr` + `rt_sigreturn`）、双架构探针及 `lmbench` 四组推进至 14 项通过的实测与下一组阻塞（单次写 `4096 B` 截断、`sendfile(71)`）。
+
+2026-11-27 [Phase 3d 阶段记录](stages/2026-11-27-lmbench-sigusr-sarestart.md)收录 `lmbench` 双架构基线（前 9 项通过、第 10 项 `lat_sig prot` 缺只读文件 `MAP_SHARED`/捕获 `SIGSEGV`）、非 `/proc` 快速路径、`mkdir("/")` `-EEXIST`、`SIGUSR1`/`SIGUSR2` 与 `wait4` `SA_RESTART` 回归修复。
+
+2026-11-27 [实时优先级调度与 `AF_UNIX` `socketpair` 设计](design/rt-sched-socketpair.md)与 [Phase 3c 阶段记录](stages/2026-11-27-rt-sched-cyclictest.md)收录 `sched_*`/`mlock*`/`socketpair(199)` 实现、双架构定向探针及 `cyclictest_testcode.sh` 四组原盘实测与 `hackbench` 进程上限边界。
+
+2026-11-27 [SysV 共享内存与 `sync` 设计](design/sysv-shm.md)与 [Phase 3b 阶段记录](stages/2026-11-27-sysv-shm-iozone.md)收录 `Rc<OwnedFrames>` 共享段、`shmid64_ds` ABI、LA64 `glibc` `/usr/lib64` 绑定修正及双架构 × 双 libc 全量 `iozone` 通关证据。
+
 2026-11-27 [Phase 3a 阶段记录](stages/2026-11-27-boot-ramfs-quota-iozone.md)与[有界 RAMFS 设计](design/bounded-ramfs.md)收录 `PageSource::Frames` 启动期 `8 MiB`/`4 MiB` 配额、双架构配额探针、`iozone-baseline` 四组原盘实测及 `shmget(194)`/`sync(81)`/LA64 `glibc` `libc.so.6` 剩余阻塞。
 
 2026-11-27 [IPv4 回环套接字设计](design/ipv4-loopback.md)与 [Phase 2k 阶段记录](stages/2026-11-27-ipv4-loopback.md)收录端口、报文、连接、超时和双架构原盘验收。

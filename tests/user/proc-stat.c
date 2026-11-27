@@ -1559,6 +1559,48 @@ static void test_mkdir_root_and_sigusr1(long me)
     out("MKDIR ROOT EEXIST AND CAUGHT SIGUSR1 OK\n");
 }
 
+static volatile unsigned long segv_target = 0;
+static volatile unsigned long segv_seen_addr = 0;
+static volatile int segv_hits = 0;
+
+static void segv_handler(int sig, unsigned char *info, void *ucontext)
+{
+    (void)ucontext;
+    if (sig == 11) {
+        segv_hits += 1;
+        segv_seen_addr = *(unsigned long *)(info + 16);
+        require(call(226, (long)segv_target, 4096, 1, 0) == 0, "mprotect PROT_READ in SIGSEGV");
+    }
+}
+
+static void test_ro_shared_mmap_and_caught_sigsegv(void)
+{
+    long fd = call(56, -100, (long)"/musl/basic/proc_stat_probe", 0, 0);
+    require(fd >= 0, "open readonly lower disk file");
+    long map = call6(222, 0, 4096, 1, 1, fd, 0);
+    require(map > 0 && (map & 4095) == 0, "readonly MAP_SHARED on lower disk file");
+    volatile unsigned char *bytes = (volatile unsigned char *)map;
+    require(bytes[0] == 0x7f && bytes[1] == 'E' && bytes[2] == 'L' && bytes[3] == 'F',
+            "readonly MAP_SHARED reads ELF magic");
+    require(call6(222, 0, 4096, 3, 1, fd, 0) == -13, "writable MAP_SHARED on readonly file EACCES");
+    close(fd);
+
+    segv_target = (unsigned long)map;
+    segv_seen_addr = 0;
+    segv_hits = 0;
+    unsigned long act[4] = {(unsigned long)segv_handler, 4 /* SA_SIGINFO */, 0, 0};
+    require(call(134, 11, (long)act, 0, 8) == 0, "install SIGSEGV handler");
+    require(call(226, map, 4096, 0, 0) == 0, "mprotect PROT_NONE before fault");
+    unsigned char first = bytes[0];
+    require(segv_hits == 1 && segv_seen_addr == (unsigned long)map && first == 0x7f,
+            "caught SIGSEGV recovers and re-executes faulting load");
+    act[0] = 0;
+    act[1] = 0;
+    require(call(134, 11, (long)act, 0, 8) == 0, "restore SIGSEGV default");
+    require(call(215, map, 4096, 0, 0) == 0, "unmap readonly MAP_SHARED");
+    out("RO SHARED MMAP AND CAUGHT SIGSEGV RECOVERY OK\n");
+}
+
 __attribute__((noreturn)) void _start(void)
 {
     long me = call(172, 0, 0, 0, 0);
@@ -1605,6 +1647,7 @@ __attribute__((noreturn)) void _start(void)
     test_sysv_shm_and_sync();
     test_sched_rt_mlock_and_socketpair();
     test_mkdir_root_and_sigusr1(me);
+    test_ro_shared_mmap_and_caught_sigsegv();
     test_clock_environment();
     test_realtime_clock();
     test_clock_sleep(me);

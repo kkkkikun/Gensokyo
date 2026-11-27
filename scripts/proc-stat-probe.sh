@@ -56,6 +56,7 @@ assert text.count("BOOT RAMFS FOUR MIB AND AGGREGATE QUOTA OK\n") == 1
 assert text.count("SYSV SHM SYNC FORK STAT RMID AND REAP OK\n") == 1
 assert text.count("SCHED RT MLOCK AND UNIX SOCKETPAIR OK\n") == 1
 assert text.count("MKDIR ROOT EEXIST AND CAUGHT SIGUSR1 OK\n") == 1
+assert text.count("RO SHARED MMAP AND CAUGHT SIGSEGV RECOVERY OK\n") == 1
 assert text.count("MASKED TERM REACHED UNBLOCK\n") == 1
 assert text.count("DEFAULT TERM INT MASK IGNORE REAP OK\n") == 1
 assert text.count("SIGINT FRAME SIGRETURN EINTR REMAINDER AND BAD FRAME OK\n") == 1

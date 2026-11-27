@@ -1,5 +1,13 @@
 # AI 使用记录
 
+2026-11-27（Phase 3e，Antigravity）：在未提交工作树上实现下层只读文件只读 `MAP_SHARED`、`SignalInfo::fault`（`si_addr`/`SEGV_ACCERR`）、双架构用户页故障统一上送 `UserEvent::PageFault` 及捕获 `SIGSEGV` 交付与恢复，在 `proc-stat.c` 补齐双架构定向探针并提升 `lmbench-probe.sh` 预算；完成本地 338 项单测/四组 Clippy/29 项脚本回归及同冻结归档三连串行远端验收（`run.dVCOE5Po`、`run.RQCJQeRo`、`run.iZXx3VtU`），同步维护阶段与换手文档；未执行新增 Git 提交。[阶段记录](stages/2026-11-27-ro-shared-sigsegv-lmbench.md)
+
+2026-11-27（Phase 3d，Antigravity）：开展 `lmbench` 本地 RV64 与远端双架构摸底，定位并实现非 `/proc` 跳过 `refresh_proc`、`mkdir("/")` `-EEXIST`、捕获 `SIGUSR1`/`SIGUSR2` 与 `lmbench-probe.sh`，保留中间失败 `run.AKuehZQp` 及 `run.rxSLz3cL` 捕获的 LA64 `futex_wait02` `EINTR` 回归，实现 `wait4` `SA_RESTART` 自动重启并在最终同冻结归档通过 `run.gYrkJPa0` 与 `run.p774p739`，同步更新全部过程与换手文档；未执行新增 Git 提交。[阶段记录](stages/2026-11-27-lmbench-sigusr-sarestart.md)
+
+2026-11-27（Phase 3c，Antigravity）：只读分析官方原盘 `cyclictest_testcode.sh` 与 `hackbench`，通过本地 RV64 基线定位 `120`/`121` 缺失，实现每线程实时优先级调度、`sched_*`（`118`–`122`/`125`–`126`）、`mlock*`（`228`–`231`）与 `AF_UNIX` `socketpair(199)`，扩展双架构 `proc-stat` 探针并新增 `scripts/cyclictest-probe.sh`；完成本地 338 项单测/四组 Clippy/29 项脚本回归及同冻结归档三连串行远端验收（`run.ZK4gieqr`、`run.8ASVkBSu`、`run.X2SzTJ6V`），如实记录 `hackbench` `MAX_LIVE_PROCESSES=64` 与 LA64 `musl` 静态存根边界并维护文档；未执行任何新增 Git 提交。[阶段记录](stages/2026-11-27-rt-sched-cyclictest.md)
+
+2026-11-27（里程碑提交整理 + Phase 3b，Antigravity）：按用户明确授权从远端真实冻结快照（`run.IupYd0hi`、`run.3h2cdW1y`、`run.4gGA3HQF`）与当前工作树整理并完成 4 笔本地里程碑提交（`20e9f1f`、`cf50fda`、`1165d94`、`ed1c7eb`，每笔均通过本地 `make check`，未推送）。随后推进 Phase 3b：只读检查 LA64 `ld.so` 搜索路径并修正 `scripts/iozone-probe.sh`，新增 `kernel/src/shm.rs`、扩展 `user_vm.rs`/`syscall.rs`/`process.rs` 接入 `sync(81)` 与 `shmget`/`shmctl`/`shmat`/`shmdt`，扩展双架构 `proc-stat` 探针，完成本地 338 项单测/四组 Clippy/29 项脚本回归及同冻结归档远端三连串行验收（`run.tz6sCZzr`、`run.DwN40SJa`、`run.ackrfICY`）并维护文档；未提交 Phase 3b 改动。[阶段记录](stages/2026-11-27-sysv-shm-iozone.md)
+
 2026-11-27（Phase 3a，Codex 先行实现与触发远端验证 + Antigravity 接手核对与收口）：Codex 在额度耗尽前完成了 RV64 原盘 `iozone` 首轮诊断、`RootState::new` 帧后端 `8 MiB`/`4 MiB` 配额分级、双架构 `test_boot_file_quota` 探针、`scripts/iozone-probe.sh` 与 `scripts/remote.sh` `iozone-baseline` 入口，执行本地 `make check` 与远端 `run.h53mg719`、`run.BEDrUAeQ` 并启动 `run.x9c7sMYd`。Antigravity 接手后等待 `run.x9c7sMYd` 结束，交叉核对三轮冻结源码归档与双架构默认内核 SHA-256、定位 `run.BEDrUAeQ` 中 LA64 `glibc` `Exited(127)` 的 `libc.so.6` 缺失日志，并补齐阶段、设计、调试、路线与换手文档；未执行任何 Git 暂存、提交或推送。[阶段记录](stages/2026-11-27-boot-ramfs-quota-iozone.md)
 
 2026-11-27，Codex 实现和验证 IPv4 回环套接字，核对原盘差异、定向探针及归档，维护阶段记录。[记录](stages/2026-11-27-ipv4-loopback.md)

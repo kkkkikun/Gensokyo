@@ -331,6 +331,41 @@ impl Thread<'_, '_> {
         Ok(())
     }
 
+    fn deliver_fault_signal(
+        &mut self,
+        proc_sig: &mut gensokyo::task::signal::SignalState,
+        space: &mut UserAddressSpace<'_, '_>,
+        context: UserContext,
+        fault_address: usize,
+    ) -> Result<(), ()> {
+        let sig = gensokyo::task::signal::SIGSEGV;
+        if self.signals.is_blocked(sig) {
+            return Err(());
+        }
+        let action = proc_sig.action(sig);
+        if matches!(
+            action.handler,
+            gensokyo::task::signal::SIG_DFL | gensokyo::task::signal::SIG_IGN
+        ) {
+            return Err(());
+        }
+        let slot = self
+            .signal_frames
+            .iter_mut()
+            .find(|base| **base == 0)
+            .ok_or(())?;
+        let frame_mask = self.signals.mask();
+        let info = gensokyo::task::signal::SignalInfo::fault(sig, fault_address);
+        let (base, handler) =
+            crate::signal_frame::enter(space, context, action.handler as usize, &info, frame_mask)
+                .ok_or(())?;
+        *slot = base;
+        self.context = Some(handler);
+        self.state = State::Ready;
+        proc_sig.enter_handler_for(&mut self.signals, sig, action);
+        Ok(())
+    }
+
     fn sigreturn(&mut self, space: &UserAddressSpace<'_, '_>, sp: usize) -> Result<(), ()> {
         let top = self
             .signal_frames
@@ -3039,19 +3074,40 @@ pub fn run<'pool, 'storage>(
                     .context = Some(context);
             }
             UserEvent::PageFault { context, fault } => {
-                let grew = family.processes[proc_idx]
-                    .as_mut()
-                    .expect("fault process")
-                    .space
-                    .as_mut()
-                    .expect("live space")
-                    .grow_stack_page(fault.fault_address)
-                    .is_ok();
+                let stack_candidate = fault.fault_address >= gensokyo::mm::user::STACK_GROW_LOW
+                    && fault.fault_address < gensokyo::mm::user::USER_VA_END
+                    && fault.fault_address >= context.stack_pointer().saturating_sub(4096)
+                    && {
+                        #[cfg(target_arch = "riscv64")]
+                        {
+                            matches!(fault.cause, 13 | 15)
+                        }
+                        #[cfg(target_arch = "loongarch64")]
+                        {
+                            matches!(fault.cause, 1 | 2)
+                        }
+                    };
+                let process = family.processes[proc_idx].as_mut().expect("fault process");
+                let space = process.space.as_mut().expect("live space");
+                let grew = stack_candidate && space.grow_stack_page(fault.fault_address).is_ok();
                 if grew {
                     family.threads[index]
                         .as_mut()
                         .expect("fault thread")
                         .context = Some(context);
+                } else if !space.file_eof_fault(fault.fault_address)
+                    && family.threads[index]
+                        .as_mut()
+                        .expect("fault thread")
+                        .deliver_fault_signal(
+                            &mut process.signals,
+                            space,
+                            context,
+                            fault.fault_address,
+                        )
+                        .is_ok()
+                {
+                    // Caught SIGSEGV handler frame installed; resume into handler.
                 } else {
                     family.stop_process(proc_idx, Some(index), UserEnd::Faulted(fault));
                 }

@@ -55,6 +55,7 @@ pub struct SignalInfo {
     pub number: u8,
     code: i32,
     sender: u32,
+    addr: Option<usize>,
     child: Option<ChildExit>,
 }
 
@@ -69,6 +70,17 @@ impl SignalInfo {
             number,
             code,
             sender,
+            addr: None,
+            child: None,
+        }
+    }
+
+    pub fn fault(number: u8, fault_address: usize) -> Self {
+        Self {
+            number,
+            code: 2, // SEGV_ACCERR
+            sender: 0,
+            addr: Some(fault_address),
             child: None,
         }
     }
@@ -89,6 +101,8 @@ impl SignalInfo {
             bytes[24..28].copy_from_slice(&status.to_le_bytes());
             bytes[32..40].copy_from_slice(&child.user_time.to_le_bytes());
             bytes[40..48].copy_from_slice(&child.system_time.to_le_bytes());
+        } else if let Some(addr) = self.addr {
+            bytes[16..24].copy_from_slice(&(addr as u64).to_le_bytes());
         } else if self.code != 0x80 {
             // SI_KERNEL has no sender payload.
             bytes[16..20].copy_from_slice(&self.sender.to_le_bytes());
@@ -752,6 +766,7 @@ impl SignalState {
                 number,
                 code,
                 sender: 0,
+                addr: None,
                 child: Some(child),
             });
         }

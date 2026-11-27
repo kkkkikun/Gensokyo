@@ -1,3 +1,54 @@
+# 最新换手（2026-11-27，Phase 3e）
+
+工作树基线 `ed1c7eb16057967f302cfce5d902a2b8b5c18416`，暂存区为空，当前无在途远端或后台任务。未提交增量包含 Phase 3b（SysV SHM、`sync(81)`、全量 `iozone` 双架构通关）、Phase 3c（实时优先级调度、`mlock*`、`AF_UNIX` `socketpair(199)`、`cyclictest` 基线）、Phase 3d（非 `/proc` 跳过 `refresh_proc`、`mkdir("/")` `-EEXIST`、捕获 `SIGUSR1`/`SIGUSR2`、`wait4` `SA_RESTART`）与 Phase 3e（只读下层文件 `MAP_SHARED`、双架构捕获 `SIGSEGV` 页故障恢复与 `si_addr` 编码）。
+
+Phase 3e 同一冻结归档 `f76b85b036d1356af627af96e50cf965a9d8a349862e7d066fb971d067999890` 三连串行一次全过（默认产物逐字节一致：`kernel-rv` `c4cdb837...`、`kernel-la` `202e2ef4...`）：
+- `run.dVCOE5Po`（`pthread-check`）：`Status: 0`，338 项宿主单测、双架构 `RO SHARED MMAP AND CAUGHT SIGSEGV RECOVERY OK` 及全部核心探针通过。
+- `run.RQCJQeRo`（`lmbench-baseline run.OUXVQt2c`）：`Status: 0`，原盘只读哈希一致、帧与根堆均 `balanced=true`；RV64/LA64 × `musl`/`glibc` 四组均通过 **14** 项 `lmbench`（新增 `Protection fault`、`Pipe latency`、`Process fork+exit`、`Process fork+execve`、`Process fork+/bin/sh -c`），随后在 `lmdd` 报 `write: wanted=8192 got=4096`、`File /var/tmp/XXX write bandwidth:0 KB/sec`、`lat_pagefault: /var/tmp/XXX too small` 及 `unsupported=[71]`（`sendfile`）并于 `240 s` 超时。
+- `run.iZXx3VtU`（`default-entry-check run.OUXVQt2c`）：`Status: 0`，双架构各 8 组默认入口与资源回收全部通过。
+
+下一轮建议：(1) 先按用户授权将 Phase 3b–3e 整理为本地提交；(2) 继续推进 `lmbench` 后半段：放开普通文件单次写 `4096 B` 截断（修复 `lmdd` 写带宽与 `lat_pagefault` 文件尺寸）、接入 `sendfile(71)`，并复测剩余 9 项 `lmbench` 基准。[Phase 3e 阶段记录](stages/2026-11-27-ro-shared-sigsegv-lmbench.md)
+
+---
+
+# 最新换手（2026-11-27，Phase 3d）
+
+工作树基线 `ed1c7eb16057967f302cfce5d902a2b8b5c18416`，暂存区为空，当前无在途远端或后台任务。未提交增量包含 Phase 3b（SysV 共享内存、`sync(81)`、全量 `iozone` 双架构通关）、Phase 3c（实时优先级调度、`mlock*`、`AF_UNIX` `socketpair(199)`、`cyclictest` 基线）与 Phase 3d（非 `/proc` 跳过 `refresh_proc`、`mkdir("/")` `-EEXIST`、捕获 `SIGUSR1`/`SIGUSR2`、`wait4` `SA_RESTART` 与 `lmbench-baseline`）。
+
+Phase 3d 关键证据：
+- `run.n1HIHzpb`（`lmbench-baseline`，归档 `299140eb...`）：RV64/LA64 × `musl`/`glibc` 四组均通过前 9 项 `lmbench`（含 `lat_sig catch`，`unsupported=0`），在第 10 项 `lat_sig prot` 报 `mmap: Not supported` 后于 180s 超时，帧与根堆均平衡。
+- 修复 `run.rxSLz3cL` 捕获的 LA64 `futex_wait02` `waitpid EINTR` 回归（实现 `State::Waiting` `SA_RESTART`）后，同一冻结归档 `d45410c7bb0938eda16cea3de460dbb39ac3e8813f0c03391abd2eb979d172bb` 串行全过 `run.gYrkJPa0`（`pthread-check`，`Status: 0`，338 项宿主单测与双架构 `MKDIR ROOT EEXIST AND CAUGHT SIGUSR1 OK`）和 `run.p774p739`（`default-entry-check`，`Status: 0`，双架构各 8 组全通过），默认产物逐字节一致（`kernel-rv` `145197a2...`、`kernel-la` `36affc88...`）。
+
+下一轮建议：(1) 先按用户授权将 Phase 3b–3d 整理为本地提交；(2) 为 `lmbench` 第 10 项 `lat_sig prot` 补齐只读下层文件 `MAP_SHARED` 映射与捕获 `SIGSEGV` 交付以打通后半段 14 项 `lmbench` 基准。[Phase 3d 阶段记录](stages/2026-11-27-lmbench-sigusr-sarestart.md)
+
+---
+
+# 最新换手（2026-11-27，Phase 3c）
+
+工作树基线 `ed1c7eb16057967f302cfce5d902a2b8b5c18416`，暂存区为空，当前无在途远端或后台任务。当前未提交增量包含 Phase 3b（SysV 共享内存、`sync(81)`、全量 `iozone` 双架构通关）与 Phase 3c（实时优先级调度、`sched_*`、`mlock*`、`AF_UNIX` `socketpair(199)` 与 `cyclictest-baseline`）。
+
+Phase 3c 同一冻结归档 `5232f7adb8e1600633c7ccf585abb71064bd6c5f69ed943e9a71e5b4779d13f0` 串行通过三轮远端验收（三轮默认产物逐字节一致：`kernel-rv` `9e20f6af...`、`kernel-la` `159ba299...`）：
+- `run.ZK4gieqr`（`pthread-check`）：`Status: 0`，338 项宿主单测、双架构 `SCHED RT MLOCK AND UNIX SOCKETPAIR OK` 及核心探针全通过。
+- `run.8ASVkBSu`（`cyclictest-baseline run.OUXVQt2c`）：`Status: 0`，原盘只读哈希一致、帧与根堆均 `balanced=true`；RV64 `musl`/`glibc` 与 LA64 `glibc` 的 `NO_STRESS_P1/P8` 及 `STRESS_P1/P8` 均 `success` 并输出真实微秒延迟；`hackbench` 400 进程触达 `MAX_LIVE_PROCESSES=64`（`capacity=1`）提前退出并残留 1 个 `poll` 孤儿至 120s 超时；LA64 `musl` 静态 `cyclictest` 未发起 `120`/`121` 即在用户态返回 `ENOSYS`。
+- `run.X2SzTJ6V`（`default-entry-check run.OUXVQt2c`）：`Status: 0`，双架构各 8 组默认入口与资源回收全部通过。
+
+下一轮建议：(1) 先按用户授权将 Phase 3b + 3c 整理为本地提交；(2) 推进原盘 `lmbench` 基线摸底，或扩充更多 `Summary: passed` LTP 测例至 `config/boot-plan*.conf`，或评估 COW `fork` 与扩展进程槽上限以支撑 `hackbench` 400 并发。[Phase 3c 阶段记录](stages/2026-11-27-rt-sched-cyclictest.md)
+
+---
+
+# 最新换手（2026-11-27，Phase 3b）
+
+工作树基线 `ed1c7eb16057967f302cfce5d902a2b8b5c18416`（已按用户授权将 Phase 1–3a 整理为 4 笔本地里程碑提交：`20e9f1f`、`cf50fda`、`1165d94`、`ed1c7eb`，未 `git push`），暂存区为空，当前无在途远端或后台任务。
+
+Phase 3b 未提交改动实现了 `Family` 作用域 SysV 共享内存（[shm.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/shm.rs)、`shmget(194)`/`shmctl(195)`/`shmat(196)`/`shmdt(197)`、`UserAddressSpace::map_shared_frames`）与 `sync(81)`，并在 [iozone-probe.sh](file:///w:/home/kikun/Competition/core/Gensokyo/scripts/iozone-probe.sh) 补齐 LA64 `glibc` `/usr/lib64` 绑定。同一冻结归档 `4e0f7ccc52cb2884f87fd98515bf77cfc7655d98dd5f5e0298e009ccd1e94cf6` 串行一次全过三轮远端验收（三轮默认产物逐字节一致：`kernel-rv` `24ab67b8...`、`kernel-la` `fac27c19...`）：
+- `run.tz6sCZzr`（`pthread-check`）：`Status: 0`，338 项宿主单测、双架构 `SYSV SHM SYNC FORK STAT RMID AND REAP OK` 及全部核心探针通过。
+- `run.DwN40SJa`（`iozone-baseline run.OUXVQt2c`）：`Status: 0`，RV64/LA64 × `musl`/`glibc` 四组共 8 条命令全部 `exited=0`、`unsupported=0`（输出完整 `4096 1` 行与 4 进程吞吐数据），原盘只读哈希一致、帧与根堆均 `balanced=true`。
+- `run.ackrfICY`（`default-entry-check run.OUXVQt2c`）：`Status: 0`，双架构各 8 组默认入口与资源回收全部通过。
+
+下一轮建议：推进原盘 `lmbench` / `cyclictest` 基线摸底，或扩充更多 `Summary: passed` LTP 测例至 `config/boot-plan*.conf`，并按用户授权决定何时提交 Phase 3b 改动。[Phase 3b 阶段记录](stages/2026-11-27-sysv-shm-iozone.md)
+
+---
+
 # 最新换手（2026-11-27，Phase 3a）
 
 工作树基线 `67a6aff41c8e77cb961b40c731bbc1d44df5802f`，暂存区为空，当前无在途远端或后台任务。本阶段改动为 [overlay.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/fs/overlay.rs)（`PageSource::Frames` 启动期 RAMFS 扩至 `8 MiB` 总量 / `4 MiB` 单文件，`PageSource::Heap` 保持原默认配额）、[proc-stat.c](file:///w:/home/kikun/Competition/core/Gensokyo/tests/user/proc-stat.c)、[proc-stat-probe.sh](file:///w:/home/kikun/Competition/core/Gensokyo/scripts/proc-stat-probe.sh)、[iozone-probe.sh](file:///w:/home/kikun/Competition/core/Gensokyo/scripts/iozone-probe.sh) 与 [remote.sh](file:///w:/home/kikun/Competition/core/Gensokyo/scripts/remote.sh)。

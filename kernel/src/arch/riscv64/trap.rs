@@ -367,12 +367,7 @@ fn handle_user_trap(frame: &mut TrapFrame) -> usize {
         fault_address: frame.stval,
         program_counter: frame.sepc,
     };
-    if !interrupt
-        && matches!(code, 13 | 15)
-        && frame.stval >= gensokyo::mm::user::STACK_GROW_LOW
-        && frame.stval < gensokyo::mm::user::USER_VA_END
-        && frame.stval >= frame.registers[2].saturating_sub(4096)
-    {
+    if !interrupt && matches!(code, 12 | 13 | 15) {
         crate::user::record_process_event(crate::user::UserEvent::PageFault {
             context: frame.to_user_context(),
             fault,

@@ -353,11 +353,7 @@ fn handle_user_trap(frame: &mut TrapFrame) -> usize {
         fault_address: frame.badv,
         program_counter: frame.era,
     };
-    if matches!(code, 1 | 2)
-        && frame.badv >= gensokyo::mm::user::STACK_GROW_LOW
-        && frame.badv < gensokyo::mm::user::USER_VA_END
-        && frame.badv >= frame.registers[3].saturating_sub(4096)
-    {
+    if matches!(code, 1..=7) {
         crate::user::record_process_event(crate::user::UserEvent::PageFault {
             context: frame.to_user_context(),
             fault,
