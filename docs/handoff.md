@@ -1,13 +1,19 @@
-# 最新换手（2026-11-27，Phase 3e）
+# 最新换手（2026-11-27，Phase 3b–3e 已整理本地提交）
 
-工作树基线 `ed1c7eb16057967f302cfce5d902a2b8b5c18416`，暂存区为空，当前无在途远端或后台任务。未提交增量包含 Phase 3b（SysV SHM、`sync(81)`、全量 `iozone` 双架构通关）、Phase 3c（实时优先级调度、`mlock*`、`AF_UNIX` `socketpair(199)`、`cyclictest` 基线）、Phase 3d（非 `/proc` 跳过 `refresh_proc`、`mkdir("/")` `-EEXIST`、捕获 `SIGUSR1`/`SIGUSR2`、`wait4` `SA_RESTART`）与 Phase 3e（只读下层文件 `MAP_SHARED`、双架构捕获 `SIGSEGV` 页故障恢复与 `si_addr` 编码）。
+工作树干净、暂存区为空，当前无在途远端或后台任务（预存未跟踪文件 `72`、`73` 保留不动）。已按用户授权将 Phase 3b–3e 拆分为 4 笔本地提交（均已通过本地 `make check`，未执行 `git push`）：
+- `39e8688` `feat(ipc): implement SysV shared memory, sync and LA64 glibc iozone support`（Phase 3b，对应远端冻结归档 `4e0f7ccc...`：`run.tz6sCZzr`/`run.DwN40SJa`/`run.ackrfICY`，双架构 × 双 libc `iozone` 8/8 `exited=0`）
+- `b1db15a` `feat(task): add RT priority scheduling, mlock and AF_UNIX socketpair`（Phase 3c，对应远端冻结归档 `5232f7ad...`：`run.ZK4gieqr`/`run.8ASVkBSu`/`run.X2SzTJ6V`，RV64 `musl`/`glibc` 与 LA64 `glibc` `cyclictest` 4/4 `success`）
+- `356f58b` `feat(task): add SIGUSR1/2, wait4 SA_RESTART, /proc fast-path and lmbench probe`（Phase 3d，对应远端冻结归档 `d45410c7...`：`run.gYrkJPa0`/`run.p774p739`，修复 LA64 `futex_wait02` `EINTR` 回归）
+- `fa8404d` `feat(mm): support read-only lower MAP_SHARED and caught SIGSEGV recovery`（Phase 3e，对应远端冻结归档 `f76b85b0...`：`run.dVCOE5Po`/`run.RQCJQeRo`/`run.iZXx3VtU`，默认产物 `kernel-rv` `c4cdb837...`、`kernel-la` `202e2ef4...`）
 
-Phase 3e 同一冻结归档 `f76b85b036d1356af627af96e50cf965a9d8a349862e7d066fb971d067999890` 三连串行一次全过（默认产物逐字节一致：`kernel-rv` `c4cdb837...`、`kernel-la` `202e2ef4...`）：
-- `run.dVCOE5Po`（`pthread-check`）：`Status: 0`，338 项宿主单测、双架构 `RO SHARED MMAP AND CAUGHT SIGSEGV RECOVERY OK` 及全部核心探针通过。
-- `run.RQCJQeRo`（`lmbench-baseline run.OUXVQt2c`）：`Status: 0`，原盘只读哈希一致、帧与根堆均 `balanced=true`；RV64/LA64 × `musl`/`glibc` 四组均通过 **14** 项 `lmbench`（新增 `Protection fault`、`Pipe latency`、`Process fork+exit`、`Process fork+execve`、`Process fork+/bin/sh -c`），随后在 `lmdd` 报 `write: wanted=8192 got=4096`、`File /var/tmp/XXX write bandwidth:0 KB/sec`、`lat_pagefault: /var/tmp/XXX too small` 及 `unsupported=[71]`（`sendfile`）并于 `240 s` 超时。
-- `run.iZXx3VtU`（`default-entry-check run.OUXVQt2c`）：`Status: 0`，双架构各 8 组默认入口与资源回收全部通过。
+Phase 3e 关键观测（`run.RQCJQeRo` `lmbench-baseline run.OUXVQt2c`）：
+- RV64/LA64 × `musl`/`glibc` 四组均通过 **14** 项 `lmbench` 基准（新增 `Protection fault`、`Pipe latency`、`Process fork+exit`、`Process fork+execve`、`Process fork+/bin/sh -c`），双架构默认 8 组入口零回归（`run.iZXx3VtU`），帧与根堆均 `balanced=true`。
+- 下一组阻塞已精准锁定：(1) 普通文件单次 `write` 被截断为 `4096 B`（`write: wanted=8192 got=4096`），导致 `lmdd` 报 `File /var/tmp/XXX write bandwidth:0 KB/sec` 与 `lat_pagefault: /var/tmp/XXX too small`；(2) `unsupported sequence=[71]`（`SYS_SENDFILE`）；(3) 后续子测在 `240 s` 预算内超时。
 
-下一轮建议：(1) 先按用户授权将 Phase 3b–3e 整理为本地提交；(2) 继续推进 `lmbench` 后半段：放开普通文件单次写 `4096 B` 截断（修复 `lmdd` 写带宽与 `lat_pagefault` 文件尺寸）、接入 `sendfile(71)`，并复测剩余 9 项 `lmbench` 基准。[Phase 3e 阶段记录](stages/2026-11-27-ro-shared-sigsegv-lmbench.md)
+下一轮接手建议（Phase 3f）：
+1. 放开普通文件单次 `write` 的 `4096 B` 截断上限（支持单次大块写或循环分块写），恢复 `lmdd` 写带宽与 `/var/tmp/XXX` 文件尺寸以解锁 `lat_pagefault`/`lat_mmap`/`bw_*`；
+2. 接入 `SYS_SENDFILE (71)`（普通文件到文件/管道/socket 拷贝）；
+3. 补齐双架构定向探针后，串行执行 `pthread-check`、`lmbench-baseline run.OUXVQt2c` 与 `default-entry-check run.OUXVQt2c`（远端任务继续严格串行、`</dev/null` 重定向、复用 `run.OUXVQt2c` 只读原盘，未经明确授权不 `git commit`/`push`）。[Phase 3e 阶段记录](stages/2026-11-27-ro-shared-sigsegv-lmbench.md)
 
 ---
 
