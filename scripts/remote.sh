@@ -91,6 +91,13 @@ case "${1:-smoke}" in
         }
         task='bash scripts/iozone-probe.sh dual'
         ;;
+    cyclictest-baseline)
+        dual_asset_run=${2:-}
+        [[ "$dual_asset_run" =~ ^run\.[a-zA-Z0-9]{8}$ ]] || {
+            echo 'Expected a previous run.XXXXXXXX with both official compressed disks' >&2; exit 2;
+        }
+        task='bash scripts/cyclictest-probe.sh dual'
+        ;;
     libctest-baseline)
         dual_asset_run=${2:-}
         [[ "$dual_asset_run" =~ ^run\.[a-zA-Z0-9]{8}$ ]] || {

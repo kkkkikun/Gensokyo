@@ -122,6 +122,8 @@ struct Thread<'pool, 'storage> {
     /// Zero is a vacant slot, never a valid user frame address.
     signal_frames: [usize; 4],
     own_cpu: gensokyo::task::accounting::Cpu,
+    sched_policy: i32,
+    sched_priority: i32,
 }
 
 impl Thread<'_, '_> {
@@ -1520,6 +1522,7 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
         let proc_idx = caller.proc_idx;
         let caller_ctx = caller.context.expect("saved clone continuation");
         let caller_mask = caller.signals.mask();
+        let caller_sched = (caller.sched_policy, caller.sched_priority);
         let free_thread = self.threads.iter().position(Option::is_none);
         let result = if let Some(thread_slot) = free_thread {
             let process = self.processes[proc_idx]
@@ -1566,6 +1569,8 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
                                 signals: gensokyo::task::signal::ThreadSignals::forked(caller_mask),
                                 signal_frames: [0; 4],
                                 own_cpu: Default::default(),
+                                sched_policy: caller_sched.0,
+                                sched_priority: caller_sched.1,
                             });
                             self.processes[proc_idx]
                                 .as_mut()
@@ -1611,6 +1616,11 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
         let caller_ctx = caller.context.expect("saved fork continuation");
         let caller_mask = caller.signals.mask();
         let caller_frames = caller.signal_frames;
+        let caller_sched = if caller.sched_policy & 0x4000_0000 != 0 {
+            (0, 0)
+        } else {
+            (caller.sched_policy, caller.sched_priority)
+        };
         let free_proc = self.processes.iter().position(Option::is_none);
         let free_thread = self.threads.iter().position(Option::is_none);
         let parent_frames = self.processes[parent_proc_idx]
@@ -1734,6 +1744,8 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
                                                     ),
                                                 signal_frames: caller_frames,
                                                 own_cpu: Default::default(),
+                                                sched_policy: caller_sched.0,
+                                                sched_priority: caller_sched.1,
                                             });
                                             self.children += 1;
                                             self.fork_frames.record(parent_frames, free_after);
@@ -1983,6 +1995,8 @@ pub fn run<'pool, 'storage>(
         signals: gensokyo::task::signal::ThreadSignals::new(),
         signal_frames: [0; 4],
         own_cpu: Default::default(),
+        sched_policy: 0,
+        sched_priority: 0,
     });
     let mut cursor = 0usize;
     // A syscall event is an ownership boundary, not necessarily a voluntary
@@ -2127,13 +2141,22 @@ pub fn run<'pool, 'storage>(
         if family.processes.iter().all(Option::is_none) {
             break;
         }
-        let index = (0..family.threads.len())
-            .map(|offset| (cursor + offset) % family.threads.len())
-            .find(|&index| {
-                family.threads[index]
-                    .as_ref()
-                    .is_some_and(|thread| matches!(thread.state, State::Ready))
-            });
+        let max_prio = family
+            .threads
+            .iter()
+            .flatten()
+            .filter(|thread| matches!(thread.state, State::Ready))
+            .map(|thread| thread.sched_priority)
+            .max();
+        let index = max_prio.and_then(|prio| {
+            (0..family.threads.len())
+                .map(|offset| (cursor + offset) % family.threads.len())
+                .find(|&index| {
+                    family.threads[index].as_ref().is_some_and(|thread| {
+                        matches!(thread.state, State::Ready) && thread.sched_priority == prio
+                    })
+                })
+        });
         let Some(index) = index else {
             // Every thread can be blocked. Kernel IRQs stay disabled, so poll
             // wait conditions, sleep deadlines and the budget at the loop head.
@@ -2573,6 +2596,144 @@ pub fn run<'pool, 'storage>(
                                     0
                                 }
                             }
+                        }
+                    }
+                    crate::syscall::SYS_SCHED_SETPARAM
+                    | crate::syscall::SYS_SCHED_SETSCHEDULER
+                    | crate::syscall::SYS_SCHED_GETSCHEDULER
+                    | crate::syscall::SYS_SCHED_GETPARAM
+                    | crate::syscall::SYS_SCHED_SETAFFINITY => {
+                        let req_id = a[0] as u32 as i32;
+                        let target_idx = if req_id == 0 {
+                            Some(index)
+                        } else if req_id > 0 {
+                            family.threads.iter().position(|slot| {
+                                slot.as_ref().is_some_and(|t| t.tid.get() == req_id as u32)
+                            })
+                        } else {
+                            None
+                        };
+                        match (request.number, target_idx) {
+                            (_, None) if req_id < 0 => -22,
+                            (_, None) => -3,
+                            (crate::syscall::SYS_SCHED_GETSCHEDULER, Some(tidx)) => {
+                                i64::from(family.threads[tidx].as_ref().unwrap().sched_policy)
+                            }
+                            (crate::syscall::SYS_SCHED_GETPARAM, Some(tidx)) => {
+                                if a[1] == 0 {
+                                    -22
+                                } else {
+                                    let prio =
+                                        family.threads[tidx].as_ref().unwrap().sched_priority;
+                                    let space = family.processes[proc_idx]
+                                        .as_ref()
+                                        .expect("sched caller")
+                                        .space
+                                        .as_ref()
+                                        .expect("live space");
+                                    if space.check_writable(a[1], 4).is_err()
+                                        || space.copy_to_user(a[1], &prio.to_le_bytes()).is_err()
+                                    {
+                                        -14
+                                    } else {
+                                        0
+                                    }
+                                }
+                            }
+                            (crate::syscall::SYS_SCHED_SETPARAM, Some(tidx)) => {
+                                if a[1] == 0 {
+                                    -22
+                                } else {
+                                    let space = family.processes[proc_idx]
+                                        .as_ref()
+                                        .expect("sched caller")
+                                        .space
+                                        .as_ref()
+                                        .expect("live space");
+                                    let mut raw = [0u8; 4];
+                                    if space.check_readable(a[1], 4).is_err()
+                                        || space.copy_from_user(a[1], &mut raw).is_err()
+                                    {
+                                        -14
+                                    } else {
+                                        let prio = i32::from_le_bytes(raw);
+                                        let t = family.threads[tidx].as_mut().unwrap();
+                                        let base = t.sched_policy & !0x4000_0000;
+                                        let valid = match base {
+                                            1 | 2 => (1..=99).contains(&prio),
+                                            0 | 3 | 5 => prio == 0,
+                                            _ => false,
+                                        };
+                                        if valid {
+                                            t.sched_priority = prio;
+                                            0
+                                        } else {
+                                            -22
+                                        }
+                                    }
+                                }
+                            }
+                            (crate::syscall::SYS_SCHED_SETSCHEDULER, Some(tidx)) => {
+                                let policy = a[1] as u32 as i32;
+                                let reset = policy & 0x4000_0000;
+                                let base = policy & !0x4000_0000;
+                                if a[2] == 0 {
+                                    -22
+                                } else {
+                                    let space = family.processes[proc_idx]
+                                        .as_ref()
+                                        .expect("sched caller")
+                                        .space
+                                        .as_ref()
+                                        .expect("live space");
+                                    let mut raw = [0u8; 4];
+                                    if space.check_readable(a[2], 4).is_err()
+                                        || space.copy_from_user(a[2], &mut raw).is_err()
+                                    {
+                                        -14
+                                    } else {
+                                        let prio = i32::from_le_bytes(raw);
+                                        let valid = match base {
+                                            1 | 2 => (1..=99).contains(&prio),
+                                            0 | 3 | 5 => prio == 0,
+                                            _ => false,
+                                        };
+                                        if valid {
+                                            let t = family.threads[tidx].as_mut().unwrap();
+                                            t.sched_policy = base | reset;
+                                            t.sched_priority = prio;
+                                            0
+                                        } else {
+                                            -22
+                                        }
+                                    }
+                                }
+                            }
+                            (crate::syscall::SYS_SCHED_SETAFFINITY, Some(_)) => {
+                                if a[1] == 0 {
+                                    -22
+                                } else {
+                                    let space = family.processes[proc_idx]
+                                        .as_ref()
+                                        .expect("affinity caller")
+                                        .space
+                                        .as_ref()
+                                        .expect("live space");
+                                    let len = a[1].min(8);
+                                    let mut raw = [0u8; 8];
+                                    if space.check_readable(a[2], a[1]).is_err()
+                                        || space.copy_from_user(a[2], &mut raw[..len]).is_err()
+                                    {
+                                        -14
+                                    } else if raw[0] & 1 == 0 {
+                                        // Single-core machine only exposes CPU 0.
+                                        -22
+                                    } else {
+                                        0
+                                    }
+                                }
+                            }
+                            _ => unreachable!("decoded sched request"),
                         }
                     }
                     123 => {

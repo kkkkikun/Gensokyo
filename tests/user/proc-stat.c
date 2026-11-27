@@ -1460,6 +1460,71 @@ static void test_sysv_shm_and_sync(void)
     out("SYSV SHM SYNC FORK STAT RMID AND REAP OK\n");
 }
 
+static void test_sched_rt_mlock_and_socketpair(void)
+{
+    require(call(125, 1, 0, 0, 0) == 99 && call(126, 1, 0, 0, 0) == 1,
+            "SCHED_FIFO priority bounds");
+    require(call(125, 0, 0, 0, 0) == 0 && call(126, 0, 0, 0, 0) == 0,
+            "SCHED_OTHER priority bounds");
+    require(call(125, 99, 0, 0, 0) == -22, "invalid sched policy rejected");
+
+    int param = 50;
+    require(call(119, 0, 1 | 0x40000000, (long)&param, 0) == 0,
+            "sched_setscheduler FIFO with RESET_ON_FORK");
+    require(call(120, 0, 0, 0, 0) == (1 | 0x40000000), "sched_getscheduler readback");
+    int got = -1;
+    require(call(121, 0, (long)&got, 0, 0) == 0 && got == 50, "sched_getparam readback");
+    param = 100;
+    require(call(118, 0, (long)&param, 0, 0) == -22, "out-of-range RT prio rejected");
+    param = 40;
+    require(call(118, 0, (long)&param, 0, 0) == 0, "sched_setparam updates prio");
+
+    unsigned long mask = 1;
+    require(call(122, 0, sizeof(mask), (long)&mask, 0) == 0, "sched_setaffinity CPU 0");
+    mask = 0;
+    require(call(122, 0, sizeof(mask), (long)&mask, 0) == -22, "empty affinity rejected");
+
+    require(call(230, 0, 0, 0, 0) == -22 && call(230, 3, 0, 0, 0) == 0
+                && call(231, 0, 0, 0, 0) == 0,
+            "mlockall and munlockall");
+    require(call(228, (long)&got, 4, 0, 0) == 0 && call(229, (long)&got, 4, 0, 0) == 0,
+            "mlock and munlock");
+
+    int sv[2] = {-1, -1};
+    require(call(199, 1, 1 | 0x80000, 0, (long)sv) == 0 && sv[0] >= 0 && sv[1] >= 0,
+            "AF_UNIX SOCK_STREAM socketpair");
+    require(call(25, sv[0], 1, 0, 0) == 1 && call(25, sv[1], 1, 0, 0) == 1,
+            "socketpair CLOEXEC");
+
+    long child = fork();
+    if (child == 0) {
+        int cprio = -1;
+        require(call(120, 0, 0, 0, 0) == 0
+                    && call(121, 0, (long)&cprio, 0, 0) == 0 && cprio == 0,
+                "SCHED_RESET_ON_FORK resets child");
+        close(sv[0]);
+        char buf[4] = {0};
+        require(call(63, sv[1], (long)buf, 4, 0) == 2 && buf[0] == 'h' && buf[1] == 'i',
+                "child reads socketpair");
+        require(call(64, sv[1], (long)"ok", 2, 0) == 2, "child writes socketpair");
+        close(sv[1]);
+        end(0);
+    }
+    close(sv[1]);
+    require(call(64, sv[0], (long)"hi", 2, 0) == 2, "parent writes socketpair");
+    char reply[4] = {0};
+    require(call(63, sv[0], (long)reply, 4, 0) == 2 && reply[0] == 'o' && reply[1] == 'k',
+            "parent reads socketpair reply");
+    int status = -1;
+    require(call(260, child, (long)&status, 0, 0) == child && status == 0, "wait socketpair child");
+    require(call(63, sv[0], (long)reply, 4, 0) == 0, "socketpair EOF after peer close");
+    close(sv[0]);
+
+    param = 0;
+    require(call(119, 0, 0, (long)&param, 0) == 0, "restore SCHED_OTHER");
+    out("SCHED RT MLOCK AND UNIX SOCKETPAIR OK\n");
+}
+
 __attribute__((noreturn)) void _start(void)
 {
     long me = call(172, 0, 0, 0, 0);
@@ -1504,6 +1569,7 @@ __attribute__((noreturn)) void _start(void)
     test_loopback_sockets();
     test_boot_file_quota();
     test_sysv_shm_and_sync();
+    test_sched_rt_mlock_and_socketpair();
     test_clock_environment();
     test_realtime_clock();
     test_clock_sleep(me);

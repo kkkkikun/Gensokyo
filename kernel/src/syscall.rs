@@ -118,8 +118,20 @@ pub const SYS_EXIT: usize = 93;
 pub const SYS_EXIT_GROUP: usize = 94;
 pub const SYS_TKILL: usize = 130;
 pub const SYS_TGKILL: usize = 131;
+pub const SYS_SCHED_SETPARAM: usize = 118;
+pub const SYS_SCHED_SETSCHEDULER: usize = 119;
+pub const SYS_SCHED_GETSCHEDULER: usize = 120;
+pub const SYS_SCHED_GETPARAM: usize = 121;
+pub const SYS_SCHED_SETAFFINITY: usize = 122;
+pub const SYS_SCHED_GETAFFINITY: usize = 123;
 /// Voluntarily hand the integer context back to the kernel dispatcher.
 pub const SYS_SCHED_YIELD: usize = 124;
+pub const SYS_SCHED_GET_PRIORITY_MAX: usize = 125;
+pub const SYS_SCHED_GET_PRIORITY_MIN: usize = 126;
+pub const SYS_MLOCK: usize = 228;
+pub const SYS_MUNLOCK: usize = 229;
+pub const SYS_MLOCKALL: usize = 230;
+pub const SYS_MUNLOCKALL: usize = 231;
 pub const SYS_CLONE: usize = 220;
 pub const SYS_CLONE3: usize = 435;
 pub const SYS_WAIT4: usize = 260;
@@ -373,11 +385,60 @@ pub fn dispatch(request: &SyscallRequest, user: &mut UserAddressSpace<'_, '_>) -
                 request.args[2] as u32 as i32,
             ],
         }),
-        96 | SYS_FUTEX | 99 | 100 | SYS_CLOCK_NANOSLEEP | 123 | 153 | 163 | 164 | SYS_GETRUSAGE
-        | SYS_SYSINFO | 221 | 261 | 278 | SYS_MEMBARRIER => SyscallOutcome::Thread(ThreadRequest {
+        96
+        | SYS_FUTEX
+        | 99
+        | 100
+        | SYS_CLOCK_NANOSLEEP
+        | SYS_SCHED_SETPARAM
+        | SYS_SCHED_SETSCHEDULER
+        | SYS_SCHED_GETSCHEDULER
+        | SYS_SCHED_GETPARAM
+        | SYS_SCHED_SETAFFINITY
+        | SYS_SCHED_GETAFFINITY
+        | 153
+        | 163
+        | 164
+        | SYS_GETRUSAGE
+        | SYS_SYSINFO
+        | 221
+        | 261
+        | 278
+        | SYS_MEMBARRIER => SyscallOutcome::Thread(ThreadRequest {
             number: request.number,
             args: request.args,
         }),
+        SYS_SCHED_GET_PRIORITY_MAX | SYS_SCHED_GET_PRIORITY_MIN => {
+            let policy = request.args[0] as u32 as i32;
+            let value = match (request.number, policy) {
+                (SYS_SCHED_GET_PRIORITY_MAX, 1 | 2) => 99,
+                (SYS_SCHED_GET_PRIORITY_MIN, 1 | 2) => 1,
+                (_, 0 | 3 | 5) => 0,
+                _ => ERRNO_EINVAL,
+            };
+            SyscallOutcome::Return(value)
+        }
+        SYS_MLOCK | SYS_MUNLOCK => {
+            // All resident pages are pinned in RAM with no swap; validate range overflow.
+            let addr = request.args[0];
+            let len = request.args[1];
+            if len == 0 || addr.checked_add(len).is_some() {
+                SyscallOutcome::Return(0)
+            } else {
+                SyscallOutcome::Return(ERRNO_EINVAL)
+            }
+        }
+        SYS_MLOCKALL => {
+            // All resident pages are already pinned in physical RAM (no swap).
+            // MCL_CURRENT=1, MCL_FUTURE=2, MCL_ONFAULT=4.
+            let flags = request.args[0] as u32 as i32;
+            if flags == 0 || (flags & !7) != 0 {
+                SyscallOutcome::Return(ERRNO_EINVAL)
+            } else {
+                SyscallOutcome::Return(0)
+            }
+        }
+        SYS_MUNLOCKALL => SyscallOutcome::Return(0),
         #[cfg(feature = "disk-suite")]
         102 | 103 => SyscallOutcome::Thread(ThreadRequest {
             number: request.number,
@@ -452,8 +513,7 @@ pub fn dispatch(request: &SyscallRequest, user: &mut UserAddressSpace<'_, '_>) -
         | SYS_PWRITEV2
         | SYS_RENAMEAT2
         | SYS_READLINKAT
-        | 198
-        | 200..=208
+        | 198..=208
         | 242 => SyscallOutcome::File(FileRequest {
             number: request.number,
             args: request.args,

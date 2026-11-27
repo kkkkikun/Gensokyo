@@ -253,6 +253,57 @@ impl<'a> Files<'a> {
             })();
             return Some(FileOutcome::Return(result.unwrap_or_else(|e| e)));
         }
+        if nr == 199 {
+            let result = (|| {
+                if a[0] as i32 != 1 {
+                    return Err(-97);
+                }
+                let ty = a[1] as u32;
+                if ty & !(CLOEXEC | NONBLOCK) != 1 {
+                    return Err(-22);
+                }
+                if a[2] as i32 != 0 {
+                    return Err(-93);
+                }
+                space.check_writable(a[3], 8).map_err(|_| -14)?;
+                self.table
+                    .check_open_capacity_n_limited(pool, 2, nofile)
+                    .map_err(fd_error)?;
+                let left = Socket::new(false)?;
+                let right = Socket::new(false)?;
+                left.borrow_mut().state = State::Connected {
+                    remote: Address::default(),
+                    peer: Rc::downgrade(&right),
+                    rx: VecDeque::new(),
+                };
+                right.borrow_mut().state = State::Connected {
+                    remote: Address::default(),
+                    peer: Rc::downgrade(&left),
+                    rx: VecDeque::new(),
+                };
+                let status = 2 | (ty & NONBLOCK);
+                let ids = self
+                    .table
+                    .open_pair_limited(
+                        pool,
+                        [Target::Socket(left), Target::Socket(right)],
+                        [status, status],
+                        ty & CLOEXEC != 0,
+                        nofile,
+                    )
+                    .map_err(fd_error)?;
+                let mut bytes = [0; 8];
+                bytes[..4].copy_from_slice(&(ids[0] as i32).to_le_bytes());
+                bytes[4..].copy_from_slice(&(ids[1] as i32).to_le_bytes());
+                if space.copy_to_user(a[3], &bytes).is_err() {
+                    self.table.close(ids[1]).expect("socketpair rollback 1");
+                    self.table.close(ids[0]).expect("socketpair rollback 0");
+                    return Err(-14);
+                }
+                Ok(0)
+            })();
+            return Some(FileOutcome::Return(result.unwrap_or_else(|e| e)));
+        }
         let dedicated = matches!(nr, 200..=208 | 242);
         if !dedicated && !matches!(nr, 63 | 64) {
             return None;
