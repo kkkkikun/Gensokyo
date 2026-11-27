@@ -126,6 +126,26 @@ impl IovSnapshot {
 }
 
 impl<'a> Files<'a> {
+    /// True when `number` refers to an open `/proc` virtual node whose content
+    /// or metadata depends on a fresh `ReadOnlyProc` snapshot.
+    pub fn fd_is_proc(&self, number: usize) -> bool {
+        let Ok(description) = self.table.description(number) else {
+            return false;
+        };
+        matches!(
+            &description.object,
+            Target::Node {
+                node: gensokyo::fs::vfs::Node::Proc(_),
+                ..
+            }
+        )
+    }
+
+    /// True when the process's current working directory is inside `/proc`.
+    pub fn cwd_is_proc(&self) -> bool {
+        self.cwd == b"/proc" || self.cwd.starts_with(b"/proc/")
+    }
+
     /// Snapshot descriptor readiness with no effects on offsets or pipe data.
     pub fn poll_events(&self, number: i32) -> Result<u16, i64> {
         use crate::poll::{ERR, HUP, IN, NVAL, OUT, RDNORM, WRNORM};

@@ -1525,6 +1525,40 @@ static void test_sched_rt_mlock_and_socketpair(void)
     out("SCHED RT MLOCK AND UNIX SOCKETPAIR OK\n");
 }
 
+static volatile int usr1_hits = 0;
+static void usr1_handler(int sig)
+{
+    if (sig == 10) {
+        usr1_hits += 1;
+    }
+}
+
+static void test_mkdir_root_and_sigusr1(long me)
+{
+    require(call(34, -100, (long)"/", 0755, 0) == -17, "mkdir root returns EEXIST");
+    require(call(34, -100, (long)"/tmp/mk-sub", 0755, 0) == 0, "mkdir subdir");
+    require(call(35, -100, (long)"/tmp/mk-sub", 0x200, 0) == 0, "rmdir subdir");
+
+    unsigned long act[4] = {(unsigned long)usr1_handler, 0x10000000UL, 0, 0};
+    require(call(134, 10, (long)act, 0, 8) == 0, "install SIGUSR1 SA_RESTART handler");
+    usr1_hits = 0;
+    require(call(129, me, 10, 0, 0) == 0 && usr1_hits == 1, "caught SIGUSR1 delivered");
+
+    long child = fork();
+    if (child == 0) {
+        require(call(129, me, 10, 0, 0) == 0, "child sends SIGUSR1 to waiting parent");
+        end(0);
+    }
+    int status = -1;
+    require(call(260, child, (long)&status, 0, 0) == child && status == 0 && usr1_hits == 2,
+            "SA_RESTART restarts wait4 after SIGUSR1");
+
+    act[0] = 0;
+    act[1] = 0;
+    require(call(134, 10, (long)act, 0, 8) == 0, "restore SIGUSR1 default");
+    out("MKDIR ROOT EEXIST AND CAUGHT SIGUSR1 OK\n");
+}
+
 __attribute__((noreturn)) void _start(void)
 {
     long me = call(172, 0, 0, 0, 0);
@@ -1570,6 +1604,7 @@ __attribute__((noreturn)) void _start(void)
     test_boot_file_quota();
     test_sysv_shm_and_sync();
     test_sched_rt_mlock_and_socketpair();
+    test_mkdir_root_and_sigusr1(me);
     test_clock_environment();
     test_realtime_clock();
     test_clock_sleep(me);

@@ -306,6 +306,12 @@ impl Thread<'_, '_> {
                         .map_or_else(|error| error, |()| -4),
                 )
             }
+            State::Waiting(_) if action.flags & 0x1000_0000 != 0 => {
+                // Linux SA_RESTART: re-execute the 4-byte ecall/syscall after sigreturn
+                // with original argument registers preserved.
+                context.pc = context.pc.wrapping_sub(4);
+                None
+            }
             State::Waiting(_)
             | State::SignalWaiting(_)
             | State::FileWaiting(..)
@@ -832,7 +838,62 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
             .expect("live file process")
             .tgid
             .get();
-        self.refresh_proc(filesystem, Some(caller_pid));
+        let needs_proc = match request.number {
+            // Pure FD/socket/write operations never observe /proc snapshots.
+            23
+            | 24
+            | 25
+            | 29
+            | 46
+            | 47
+            | 57
+            | 59
+            | 64
+            | 66
+            | 68
+            | 70
+            | 82
+            | 83
+            | 198..=208
+            | 242
+            | 287 => false,
+            // Descriptor reads/queries only need refresh for open /proc nodes.
+            61 | 62 | 63 | 65 | 67 | 69 | 80 | 286 => self.processes[proc_idx]
+                .as_ref()
+                .and_then(|p| p.files.as_ref())
+                .is_some_and(|f| f.fd_is_proc(request.args[0])),
+            // Path syscalls: skip refresh when an absolute path is clearly not under /proc.
+            34 | 35 | 43 | 45 | 48 | 56 | 78 | 79 | 88 | 291 => {
+                let path_ptr = if matches!(request.number, 43 | 45) {
+                    request.args[0]
+                } else {
+                    request.args[1]
+                };
+                let process = self.processes[proc_idx]
+                    .as_ref()
+                    .expect("live file process");
+                let mut prefix = [0u8; 5];
+                let copied = path_ptr != 0
+                    && process
+                        .space
+                        .as_ref()
+                        .is_some_and(|s| s.copy_from_user(path_ptr, &mut prefix).is_ok());
+                if copied && prefix[0] == b'/' {
+                    &prefix == b"/proc"
+                } else if copied && prefix[0] != 0 {
+                    process
+                        .files
+                        .as_ref()
+                        .is_none_or(|f| f.cwd_is_proc() || f.fd_is_proc(request.args[0]))
+                } else {
+                    true
+                }
+            }
+            _ => true,
+        };
+        if needs_proc {
+            self.refresh_proc(filesystem, Some(caller_pid));
+        }
         let mut view = filesystem_view(filesystem);
         let outcome = {
             let thread = self.threads[thread_idx].as_mut().expect("live file thread");
@@ -920,7 +981,7 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
     /// immediately; accepted SIGINT/SIGTERM use pending dispositions and are
     /// inspected before the next user entry.
     fn kill(&mut self, caller: ProcessId, selector: i32, signal: i32) -> i64 {
-        use gensokyo::task::signal::{SIGKILL, SIGTERM};
+        use gensokyo::task::signal::{SIGKILL, SIGTERM, SIGUSR1, SIGUSR2};
         if !(0..=64).contains(&signal) {
             return -22;
         }
@@ -954,7 +1015,10 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
         if !user_found {
             return -1;
         } // A user cannot stop the kernel supervisor.
-        if !matches!(signal, SIGKILL | SIGINT | SIGTERM | SIGPIPE) {
+        if !matches!(
+            signal,
+            SIGKILL | SIGINT | SIGTERM | SIGPIPE | SIGUSR1 | SIGUSR2
+        ) {
             return -95;
         }
         let mut accepted = false;
@@ -1002,7 +1066,7 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
         tid: i32,
         signal: i32,
     ) -> i64 {
-        use gensokyo::task::signal::{SIGKILL, SIGRT_33, SIGTERM};
+        use gensokyo::task::signal::{SIGKILL, SIGRT_33, SIGTERM, SIGUSR1, SIGUSR2};
         if tid <= 0 || tgid_filter.is_some_and(|t| t <= 0) || !(0..=64).contains(&signal) {
             return -22;
         }
@@ -1025,7 +1089,10 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
             return 0;
         }
         let signal = signal as u8;
-        if !matches!(signal, SIGKILL | SIGINT | SIGTERM | SIGPIPE | SIGRT_33) {
+        if !matches!(
+            signal,
+            SIGKILL | SIGINT | SIGTERM | SIGPIPE | SIGUSR1 | SIGUSR2 | SIGRT_33
+        ) {
             return -95;
         }
         let proc_idx = self.threads[target_idx]
@@ -2912,7 +2979,6 @@ pub fn run<'pool, 'storage>(
                 mut context,
                 request,
             } => {
-                family.refresh_proc(&mut filesystem, Some(tgid.get()));
                 let mut view = filesystem_view(&mut filesystem);
                 let process = family.processes[proc_idx].as_mut().expect("memory caller");
                 let value = process.files.as_mut().expect("live file state").memory(

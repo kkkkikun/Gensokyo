@@ -444,6 +444,9 @@ impl FileSystem for RootOverlay<'_> {
         }
     }
     fn create(&mut self, path: &[u8], kind: Kind, mode: u32) -> Result<Node, FsError> {
+        if path == b"/" {
+            return Err(FsError::AlreadyExists);
+        }
         let (base, name) = parent(path)?;
         let directory = self.lookup(base)?;
         if matches!(directory, Node::Fat(_)) {

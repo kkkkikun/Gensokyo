@@ -958,6 +958,9 @@ impl FileSystem for ReadOnlyProc<'_> {
         self.lower.sync_node(node, data_only)
     }
     fn create(&mut self, path: &[u8], kind: Kind, mode: u32) -> Result<Node, FsError> {
+        if path == b"/" {
+            return Err(FsError::AlreadyExists);
+        }
         let Some(lower_path) = self.is_proc_mutation_path(path)? else {
             return Err(FsError::ReadOnly);
         };

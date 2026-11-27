@@ -14,7 +14,9 @@ pub const SIG_DFL: u64 = 0;
 pub const SIG_IGN: u64 = 1;
 pub const SIGINT: u8 = 2;
 pub const SIGKILL: u8 = 9;
+pub const SIGUSR1: u8 = 10;
 pub const SIGSEGV: u8 = 11;
+pub const SIGUSR2: u8 = 12;
 pub const SIGPIPE: u8 = 13;
 pub const SIGALRM: u8 = 14;
 pub const SIGTERM: u8 = 15;
@@ -30,8 +32,10 @@ pub const SIG_SETMASK: i32 = 2;
 
 const UNMASKABLE_MASK: u64 = (1u64 << (SIGKILL - 1)) | (1u64 << (SIGSTOP - 1));
 pub const SIGCHLD_MASK: u64 = 1u64 << (SIGCHLD - 1);
-const DEFAULT_FATAL: [u8; 5] = [SIGINT, SIGPIPE, SIGALRM, SIGTERM, SIGRT_33];
-const CAUGHT_SIGNALS: [u8; 3] = [SIGINT, SIGPIPE, SIGRT_33];
+const DEFAULT_FATAL: [u8; 7] = [
+    SIGINT, SIGUSR1, SIGUSR2, SIGPIPE, SIGALRM, SIGTERM, SIGRT_33,
+];
+const CAUGHT_SIGNALS: [u8; 5] = [SIGINT, SIGUSR1, SIGUSR2, SIGPIPE, SIGRT_33];
 // Linux asm-generic signal flags, common to RV64 and LA64.
 const SA_NODEFER: u64 = 0x4000_0000;
 const SA_RESETHAND: u64 = 0x8000_0000;
@@ -159,6 +163,8 @@ pub struct ThreadSignals {
     mask: u64,
     pending: u64,
     int_sender: u32,
+    usr1_sender: u32,
+    usr2_sender: u32,
     pipe_sender: u32,
     term_sender: u32,
     rt33_senders: [u32; RT33_QUEUE_CAPACITY],
@@ -171,6 +177,8 @@ impl ThreadSignals {
             mask: 0,
             pending: 0,
             int_sender: 0,
+            usr1_sender: 0,
+            usr2_sender: 0,
             pipe_sender: 0,
             term_sender: 0,
             rt33_senders: [0; RT33_QUEUE_CAPACITY],
@@ -206,6 +214,8 @@ impl ThreadSignals {
             self.pending &= !(1u64 << (signum - 1));
             match signum {
                 SIGINT => self.int_sender = 0,
+                SIGUSR1 => self.usr1_sender = 0,
+                SIGUSR2 => self.usr2_sender = 0,
                 SIGPIPE => self.pipe_sender = 0,
                 SIGTERM => self.term_sender = 0,
                 SIGRT_33 => self.rt33_len = 0,
@@ -217,6 +227,8 @@ impl ThreadSignals {
     fn pending_sender(&self, signal: u8) -> u32 {
         match signal {
             SIGINT => self.int_sender,
+            SIGUSR1 => self.usr1_sender,
+            SIGUSR2 => self.usr2_sender,
             SIGPIPE => self.pipe_sender,
             SIGTERM => self.term_sender,
             SIGRT_33 => self.rt33_senders[0],
@@ -282,6 +294,8 @@ pub struct SignalState {
     mask: u64,
     pending: u64,
     int_sender: u32,
+    usr1_sender: u32,
+    usr2_sender: u32,
     pipe_sender: u32,
     term_sender: u32,
     child_exit: Option<ChildExit>,
@@ -294,6 +308,8 @@ impl SignalState {
             mask: 0,
             pending: 0,
             int_sender: 0,
+            usr1_sender: 0,
+            usr2_sender: 0,
             pipe_sender: 0,
             term_sender: 0,
             child_exit: None,
@@ -315,6 +331,8 @@ impl SignalState {
             // POSIX fork inherits dispositions/mask, never pending signals.
             pending: 0,
             int_sender: 0,
+            usr1_sender: 0,
+            usr2_sender: 0,
             pipe_sender: 0,
             term_sender: 0,
             child_exit: None,
@@ -338,6 +356,8 @@ impl SignalState {
         self.mask = 0;
         self.pending = 0;
         self.int_sender = 0;
+        self.usr1_sender = 0;
+        self.usr2_sender = 0;
         self.pipe_sender = 0;
         self.term_sender = 0;
         self.child_exit = None;
@@ -387,22 +407,25 @@ impl SignalState {
         sender: u32,
         blocked: bool,
     ) -> Result<(), i64> {
-        if !matches!(signal, SIGINT | SIGTERM | SIGPIPE) {
+        if !matches!(signal, SIGINT | SIGTERM | SIGPIPE | SIGUSR1 | SIGUSR2) {
             return Err(-95);
         }
         let action = self.action(signal).handler;
-        if !matches!(signal, SIGINT | SIGPIPE) && action != SIG_DFL && action != SIG_IGN {
+        if !matches!(signal, SIGINT | SIGPIPE | SIGUSR1 | SIGUSR2)
+            && action != SIG_DFL
+            && action != SIG_IGN
+        {
             return Err(-95); // Delivering a caught signal needs a user frame.
         }
         if action != SIG_IGN || blocked {
             let bit = 1u64 << (signal - 1);
             if self.pending & bit == 0 {
-                if signal == SIGINT {
-                    self.int_sender = sender;
-                } else if signal == SIGPIPE {
-                    self.pipe_sender = sender;
-                } else {
-                    self.term_sender = sender;
+                match signal {
+                    SIGINT => self.int_sender = sender,
+                    SIGUSR1 => self.usr1_sender = sender,
+                    SIGUSR2 => self.usr2_sender = sender,
+                    SIGPIPE => self.pipe_sender = sender,
+                    _ => self.term_sender = sender,
                 }
             }
             self.pending |= bit;
@@ -424,6 +447,8 @@ impl SignalState {
             }
             let sender = match signal {
                 SIGINT => self.int_sender,
+                SIGUSR1 => self.usr1_sender,
+                SIGUSR2 => self.usr2_sender,
                 SIGPIPE => self.pipe_sender,
                 _ => 0,
             };
@@ -435,10 +460,12 @@ impl SignalState {
     pub fn enter_handler(&mut self, signal: u8, action: SigAction) {
         let bit = 1u64 << (signal - 1);
         self.pending &= !bit;
-        if signal == SIGINT {
-            self.int_sender = 0;
-        } else if signal == SIGPIPE {
-            self.pipe_sender = 0;
+        match signal {
+            SIGINT => self.int_sender = 0,
+            SIGUSR1 => self.usr1_sender = 0,
+            SIGUSR2 => self.usr2_sender = 0,
+            SIGPIPE => self.pipe_sender = 0,
+            _ => {}
         }
         self.mask |= action.mask & !UNMASKABLE_MASK;
         if action.flags & SA_NODEFER == 0 {
@@ -627,6 +654,8 @@ impl SignalState {
             mask,
             pending: 0,
             int_sender: 0,
+            usr1_sender: 0,
+            usr2_sender: 0,
             pipe_sender: 0,
             term_sender: 0,
             child_exit: None,
@@ -656,7 +685,10 @@ impl SignalState {
         signal: u8,
         sender: u32,
     ) -> Result<(), i64> {
-        if !matches!(signal, SIGINT | SIGTERM | SIGPIPE | SIGRT_33) {
+        if !matches!(
+            signal,
+            SIGINT | SIGTERM | SIGPIPE | SIGUSR1 | SIGUSR2 | SIGRT_33
+        ) {
             return Err(-95);
         }
         let action = self.action(signal).handler;
@@ -672,6 +704,8 @@ impl SignalState {
             } else if thread.pending & bit == 0 {
                 match signal {
                     SIGINT => thread.int_sender = sender,
+                    SIGUSR1 => thread.usr1_sender = sender,
+                    SIGUSR2 => thread.usr2_sender = sender,
                     SIGPIPE => thread.pipe_sender = sender,
                     SIGTERM => thread.term_sender = sender,
                     _ => unreachable!("checked directed signal"),
@@ -736,6 +770,8 @@ impl SignalState {
         } else {
             match signal {
                 SIGINT => self.int_sender,
+                SIGUSR1 => self.usr1_sender,
+                SIGUSR2 => self.usr2_sender,
                 SIGPIPE => self.pipe_sender,
                 SIGTERM => self.term_sender,
                 _ => 0,
@@ -768,10 +804,12 @@ impl SignalState {
             thread.consume_pending(signal);
         } else {
             self.pending &= !bit;
-            if signal == SIGINT {
-                self.int_sender = 0;
-            } else if signal == SIGPIPE {
-                self.pipe_sender = 0;
+            match signal {
+                SIGINT => self.int_sender = 0,
+                SIGUSR1 => self.usr1_sender = 0,
+                SIGUSR2 => self.usr2_sender = 0,
+                SIGPIPE => self.pipe_sender = 0,
+                _ => {}
             }
         }
         thread.mask |= action.mask & !UNMASKABLE_MASK;
