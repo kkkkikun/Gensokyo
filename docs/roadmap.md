@@ -1,3 +1,7 @@
+2026-11-27 Phase 3a 提升启动期 `FramePool` RAMFS 配额至 `8 MiB` 总量 / `4 MiB` 单文件并建立双架构 `iozone-baseline` 观测。RV64 `musl`/`glibc` 与 LA64 `musl` 的 `iozone -a -r 1k -s 4m` 输出完整结果行并 `exited=0`；四进程吞吐入口受 `shmget(194)` 阻塞，LA64 `glibc` 探针需补齐 `libc.so.6` 路径，默认 8 组入口无回归。[阶段记录](stages/2026-11-27-boot-ramfs-quota-iozone.md)
+
+2026-11-27 Phase 2k 接通 Family 内 IPv4 回环套接字，原盘 musl `libctest` 双架构各 217/217。[阶段记录](stages/2026-11-27-ipv4-loopback.md)
+
 2026-11-27 Phase 2j 接通动态 TLS 所需的单核 private expedited `membarrier`。双架构原盘各 215/217，动态 `tls_get_new_dtv` 转为通过。下一轮跟踪静态、动态 `socket` 的实际前置条件。 [阶段记录](stages/2026-11-27-membarrier.md)
 
 2026-11-26 Phase 2i 接通 musl 原盘线程取消所需的定向信号 33 和 `/dev/shm`。双架构原盘各 214/217，五个取消相关项通过。下一轮定向跟踪动态 TLS 超时。 [阶段](stages/2026-11-26-thread-cancellation.md)

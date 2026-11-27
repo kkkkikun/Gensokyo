@@ -1,3 +1,22 @@
+# 最新换手（2026-11-27，Phase 3a）
+
+工作树基线 `67a6aff41c8e77cb961b40c731bbc1d44df5802f`，暂存区为空，当前无在途远端或后台任务。本阶段改动为 [overlay.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/fs/overlay.rs)（`PageSource::Frames` 启动期 RAMFS 扩至 `8 MiB` 总量 / `4 MiB` 单文件，`PageSource::Heap` 保持原默认配额）、[proc-stat.c](file:///w:/home/kikun/Competition/core/Gensokyo/tests/user/proc-stat.c)、[proc-stat-probe.sh](file:///w:/home/kikun/Competition/core/Gensokyo/scripts/proc-stat-probe.sh)、[iozone-probe.sh](file:///w:/home/kikun/Competition/core/Gensokyo/scripts/iozone-probe.sh) 与 [remote.sh](file:///w:/home/kikun/Competition/core/Gensokyo/scripts/remote.sh)。
+
+同一冻结未提交归档 `278cdfd40db6203821fdf908acd039628b30deeb8e13ec1ed3c325428869523d` 串行通过三轮远端验收（三轮默认产物逐字节一致：`kernel-rv` `13034f2e...`、`kernel-la` `0bfa3487...`）：
+- `run.h53mg719`（`pthread-check`）：`Status: 0`，337 项宿主单测、双架构 `BOOT RAMFS FOUR MIB AND AGGREGATE QUOTA OK` 及核心探针通过。
+- `run.BEDrUAeQ`（`iozone-baseline run.OUXVQt2c`）：`Status: 0`，原盘只读哈希一致、帧与根堆平衡；RV64 `musl`/`glibc` 与 LA64 `musl` 的 `iozone -a -r 1k -s 4m` 均输出完整 `4096 1` 结果行并 `exited=0`（`unsupported=[81, 81]` 即 `sync`），四进程吞吐入口均停在 `shmget(194)`（`Exited(119)`）；LA64 `glibc` 两组因缺少 `libc.so.6` 搜索路径报 `Exited(127)`（`unsupported=0`）。
+- `run.x9c7sMYd`（`default-entry-check run.OUXVQt2c`）：`Status: 0`，双架构各 8 组默认入口与资源回收全部通过。
+
+下一轮建议：(1) 修正 `scripts/iozone-probe.sh` 中 LA64 `glibc` 的动态库搜索路径以补齐 LA64 `glibc` `iozone-auto` 观测；(2) 实现 `sync(81)` 与 SysV 共享内存 `shmget(194)`/`shmctl(195)`/`shmat(196)`/`shmdt(197)`（含双架构定向探针与资源回收）以打通 `iozone -t 4` 四进程吞吐入口；或由用户审阅后对当前未提交增量进行拆分授权提交。[Phase 3a 阶段记录](stages/2026-11-27-boot-ramfs-quota-iozone.md)
+
+---
+
+# 最新换手（2026-11-27，Phase 2k）
+
+工作树以 `67a6aff` 为基线。已实现 Family 内 IPv4 回环 UDP 和 TCP，接入现有 FD、超时和回收路径。`run.zPVePwMo` 双架构定向门禁通过，`run.hQ6yZ3cq` 原盘 musl 静态及动态各模式合计 217/217。双架构各 8 组默认入口和资源回收通过。[阶段记录](stages/2026-11-27-ipv4-loopback.md)
+
+---
+
 # 最新换手（2026-11-27，Phase 2j）
 
 同一工作树基线 `67a6aff41c8e77cb961b40c731bbc1d44df5802f`。Phase 2j 已实现单核 Linux `membarrier(283)` 的私有 expedited 注册、查询与实际屏障，注册状态由地址空间持有，fork 复制，成功 exec 清除。RV64 原盘定向串口确认原死锁来自 musl 信号 34 回退，修后定向用例退出 0。

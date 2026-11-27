@@ -1,5 +1,7 @@
 # 参考来源
 
+2026-11-27，核对 libc-test 的 IPv4 socket 用例镜像，实际前置条件和结果用原盘串口复核。实现复用项目自己的 FD 和调度机制。[libc-test socket.c](https://github.com/AssemblyScript/libc-test/blob/master/src/functional/socket.c)
+
 2026-11-27，核对 Linux v6.12 membarrier UAPI、私有注册检查和 exec 清除，以及 musl v1.2.5 发布 DTV 时的私有屏障与信号回退。内核实现沿用项目单核调度，实际原盘调用见本轮串口。[Linux UAPI](https://github.com/gregkh/linux/blob/v6.12/include/uapi/linux/membarrier.h) · [Linux 实现](https://github.com/gregkh/linux/blob/v6.12/kernel/sched/membarrier.c) · [musl dynlink](https://git.musl-libc.org/cgit/musl/tree/ldso/dynlink.c?h=v1.2.5) · [musl membarrier](https://git.musl-libc.org/cgit/musl/tree/src/linux/membarrier.c?h=v1.2.5)
 
 2026-11-26，核对 musl v1.2.5 用户态取消处理、阻塞调用的 `EINTR` 路径和 `shm_open` 的取消禁用。实际信号号与原盘调用由本地串口和只读提取验证。[pthread_cancel.c](https://git.musl-libc.org/cgit/musl/tree/src/thread/pthread_cancel.c?h=v1.2.5) · [shm_open.c](https://git.musl-libc.org/cgit/musl/tree/src/mman/shm_open.c?h=v1.2.5) · [libc-test pthread_cancel-points.c](https://repo.or.cz/libc-test.git/blob/HEAD:/src/functional/pthread_cancel-points.c)

@@ -1,5 +1,9 @@
 # AI 使用记录
 
+2026-11-27（Phase 3a，Codex 先行实现与触发远端验证 + Antigravity 接手核对与收口）：Codex 在额度耗尽前完成了 RV64 原盘 `iozone` 首轮诊断、`RootState::new` 帧后端 `8 MiB`/`4 MiB` 配额分级、双架构 `test_boot_file_quota` 探针、`scripts/iozone-probe.sh` 与 `scripts/remote.sh` `iozone-baseline` 入口，执行本地 `make check` 与远端 `run.h53mg719`、`run.BEDrUAeQ` 并启动 `run.x9c7sMYd`。Antigravity 接手后等待 `run.x9c7sMYd` 结束，交叉核对三轮冻结源码归档与双架构默认内核 SHA-256、定位 `run.BEDrUAeQ` 中 LA64 `glibc` `Exited(127)` 的 `libc.so.6` 缺失日志，并补齐阶段、设计、调试、路线与换手文档；未执行任何 Git 暂存、提交或推送。[阶段记录](stages/2026-11-27-boot-ramfs-quota-iozone.md)
+
+2026-11-27，Codex 实现和验证 IPv4 回环套接字，核对原盘差异、定向探针及归档，维护阶段记录。[记录](stages/2026-11-27-ipv4-loopback.md)
+
 2026-11-27，Codex 从只读原盘定位动态 TLS 的 membarrier 回退死锁，复用 Family 地址空间生命周期与原有用户态边界实现实际屏障，编写宿主及用户探针，执行反例、正式双架构回归并维护文档。[Phase 2j 阶段记录](stages/2026-11-27-membarrier.md)
 
 2026-11-26，Codex 按只读原盘串口定位信号 33 和共享文件路径，复用队列、信号帧和 RAMFS 入口做实现及验证，保留中间归档、拒绝原因和最终双架构门禁。[阶段记录](stages/2026-11-26-thread-cancellation.md)

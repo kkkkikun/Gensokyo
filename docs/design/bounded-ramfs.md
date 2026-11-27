@@ -1,5 +1,7 @@
 # 有界 RAMFS 与统一 VFS 节点
 
+2026-11-27，`RootState::new` 对 `PageSource::Frames(..)` 启动期 RAMFS 启用 `8 MiB` 总数据配额与 `4 MiB` 单文件上限（节点上限维持 `256`），使原盘 `iozone` `4 MiB` 自动测量可实际完成且不占用固定内核堆；`PageSource::Heap` 夹具继续沿用 `512 KiB` / `128 KiB` 默认上限。[Phase 3a 阶段记录](../stages/2026-11-27-boot-ramfs-quota-iozone.md)
+
 2026-11-26，实际内核挂载采用由 `FramePool` 分配的分页载荷。常规 FD I/O 与共享映射引用同一页，quota 与 `st_blocks` 使用整页容量。页的拥有权穿过打开句柄和 mmap lease，最后持有者释放时归还帧。显式预分配与逻辑 EOF 分开。每族日志列出真实空闲帧与 RAMFS 保留帧，整个命名空间结束后核对纯空闲帧和堆。下文早期连续缓冲和首次 mmap 转换记录对应历史阶段。[设计与证据](../stages/2026-11-26-ramfs-frames.md)
 
 2026-11-25，`statfs` 和 `fstatfs` 通过节点所有者报告 RAMFS 配额和只读 ext4 几何。RAM 统计按已计费容量，包含 unlink 后存活节点与 KEEP_SIZE 预留。总可用空间独立于单文件上限。[设计边界与证据](../stages/2026-11-25-statfs.md)

@@ -1,5 +1,9 @@
 # 验证与调试记录
 
+2026-11-27 Phase 3a。首轮 RV64 原盘 `iozone` 暴露两处独立阻塞：自动测量 `-a -r 1k -s 4m` 写至第 128 个 `1 KiB` 块触发 `128 KiB` 单文件上限（`write: File too large`，`Exited(74)`），四进程吞吐 `-t 4 -i 0 -i 1 -r 1k -s 1m` 停在未实现的 `shmget(194)`（`Error 38`，`Exited(119)`）。将 `RootState::new` 中 `PageSource::Frames` 启动期配额提升至 `8 MiB` 总量 / `4 MiB` 单文件（堆后端维持原上限）后，双架构配额探针（`run.h53mg719`）与默认 8 组入口（`run.x9c7sMYd`）均通过；`run.BEDrUAeQ` 中 RV64 `musl`/`glibc` 与 LA64 `musl` 自动测量输出完整 `4096 1` 结果行并 `exited=0`（含 2 次未实现的 `sync(81)`），四进程入口仍停在 `shmget(194)`；LA64 `glibc` 两组因动态链接器报 `libc.so.6: cannot open shared object file` 退出 `Exited(127)`，待在探针中补齐库搜索路径。[阶段记录](stages/2026-11-27-boot-ramfs-quota-iozone.md)
+
+2026-11-27 Phase 2k，原盘仅剩各架构的静态和动态 `socket`。由串口和用例确认 IPv4 通配绑定、临时端口、UDP 回环及 TCP 监听与接受。实装后两架构各 217/217。[记录](stages/2026-11-27-ipv4-loopback.md)
+
 2026-11-27 Phase 2j。RV64 原盘动态 TLS 跟踪确认注册与屏障不支持后，musl 向十个线程发送信号 34，各次均为 `EOPNOTSUPP`，主线程与工作线程停在 futex。实装单核私有 expedited 注册与 fence 后，同原盘、同 DTB 夹具退出 0，回退消失。首次定向运行也保留自定义 DTB 的重复 `fw-cfg` 拒绝与修正证据。[阶段记录](stages/2026-11-27-membarrier.md)
 
 2026-11-26 Phase 2i。原盘跟踪确认 `rt_sigaction(33)` 成功而 `tkill(tid,33)` 返回 `EOPNOTSUPP`。支持信号 33 后，原盘取消与信号量用例通过，取消点套件只剩 `shm_open` 场景。跟踪捕获该场景的 `openat("/dev/shm/testshm")`，供给真实 RAMFS 目录后 RV64 同盘静态三例通过。保留动态本机直启的 startup entropy 失败和正式容器结果。[阶段记录](stages/2026-11-26-thread-cancellation.md)

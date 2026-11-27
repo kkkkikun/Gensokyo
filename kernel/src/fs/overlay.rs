@@ -37,15 +37,18 @@ pub struct RootState {
 }
 impl RootState {
     pub fn new(source: PageSource) -> Result<Self, FsError> {
+        let mut limits = Limits {
+            nodes: 256,
+            ..Limits::default()
+        };
+        if matches!(source, PageSource::Frames(..)) {
+            // Charge benchmark-sized payloads to the frame pool. Heap-only
+            // fixtures keep the smaller defaults and never reserve this budget.
+            limits.data_capacity = 8 * 1024 * 1024;
+            limits.file_bytes = 4 * 1024 * 1024;
+        }
         Ok(Self {
-            memory: MemoryVolume::with_backing(
-                Limits {
-                    nodes: 256,
-                    ..Limits::default()
-                },
-                Timestamp::default(),
-                source,
-            )?,
+            memory: MemoryVolume::with_backing(limits, Timestamp::default(), source)?,
             shadows: Vec::new(),
             fat: None,
         })

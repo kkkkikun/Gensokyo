@@ -1382,6 +1382,31 @@ static void test_loopback_sockets(void)
     out("IPV4 LOOPBACK UDP TCP FLAGS AND TIMEOUT OK\n");
 }
 
+static void test_boot_file_quota(void)
+{
+    const long capacity = 4 * 1024 * 1024;
+    const char *paths[] = {"/tmp/quota-a", "/tmp/quota-b", "/tmp/quota-c"};
+    long files[3];
+    for (int i = 0; i < 3; ++i) {
+        files[i] = call(56, -100, (long)paths[i], 0xc2, 0600);
+        require(files[i] >= 0, "create quota fixture file");
+    }
+    require(call(46, files[0], capacity, 0, 0) == 0, "allocate four MiB file");
+    require(call(68, files[0], (long)"x", 1, capacity - 1) == 1,
+            "write last byte of four MiB file");
+    require(call(46, files[0], capacity + 1, 0, 0) == -27, "per-file limit");
+    require(call(46, files[1], capacity, 0, 0) == 0, "allocate remaining boot quota");
+    require(call(64, files[2], (long)"x", 1, 0) == -28, "aggregate frame-backed quota");
+    require(call(46, files[1], 0, 0, 0) == 0
+                && call(64, files[2], (long)"x", 1, 0) == 1,
+            "released capacity is reusable");
+    for (int i = 0; i < 3; ++i) {
+        close(files[i]);
+        require(call(35, -100, (long)paths[i], 0, 0) == 0, "remove quota fixture file");
+    }
+    out("BOOT RAMFS FOUR MIB AND AGGREGATE QUOTA OK\n");
+}
+
 __attribute__((noreturn)) void _start(void)
 {
     long me = call(172, 0, 0, 0, 0);
@@ -1424,6 +1449,7 @@ __attribute__((noreturn)) void _start(void)
     test_memory_devices();
     test_dev_shm();
     test_loopback_sockets();
+    test_boot_file_quota();
     test_clock_environment();
     test_realtime_clock();
     test_clock_sleep(me);

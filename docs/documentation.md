@@ -1,5 +1,9 @@
 # 文档资产维护指南
 
+2026-11-27 [Phase 3a 阶段记录](stages/2026-11-27-boot-ramfs-quota-iozone.md)与[有界 RAMFS 设计](design/bounded-ramfs.md)收录 `PageSource::Frames` 启动期 `8 MiB`/`4 MiB` 配额、双架构配额探针、`iozone-baseline` 四组原盘实测及 `shmget(194)`/`sync(81)`/LA64 `glibc` `libc.so.6` 剩余阻塞。
+
+2026-11-27 [IPv4 回环套接字设计](design/ipv4-loopback.md)与 [Phase 2k 阶段记录](stages/2026-11-27-ipv4-loopback.md)收录端口、报文、连接、超时和双架构原盘验收。
+
 2026-11-27 [单核 membarrier 设计](design/membarrier.md)和 [Phase 2j 阶段记录](stages/2026-11-27-membarrier.md)记录动态 TLS 原盘死锁、信号 34 回退、地址空间注册与实际 fence、正反例和双架构门禁。
 
 2026-11-26 [线程定向信号与共享文件设计](design/thread-cancellation.md)及 [Phase 2i 阶段记录](stages/2026-11-26-thread-cancellation.md)记录 signal 33、挂起续体、`SI_TKILL`、共享文件所有权和双架构原盘验证。

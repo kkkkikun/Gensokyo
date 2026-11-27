@@ -52,6 +52,7 @@ assert text.count("CPUINFO AND CLOCK RESOLUTION OK\n") == 1
 assert text.count("NULL ZERO CHAR STAT AND DEVICE IO OK\n") == 1
 assert text.count("DEV SHM CREATE MAP UNLINK OK\n") == 1
 assert text.count("IPV4 LOOPBACK UDP TCP FLAGS AND TIMEOUT OK\n") == 1
+assert text.count("BOOT RAMFS FOUR MIB AND AGGREGATE QUOTA OK\n") == 1
 assert text.count("MASKED TERM REACHED UNBLOCK\n") == 1
 assert text.count("DEFAULT TERM INT MASK IGNORE REAP OK\n") == 1
 assert text.count("SIGINT FRAME SIGRETURN EINTR REMAINDER AND BAD FRAME OK\n") == 1
