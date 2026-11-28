@@ -1,5 +1,7 @@
 # 2026-11-27 Phase 3b SysV 共享内存、`sync` 与全量 `iozone` 双架构通关
 
+本阶段实测范围为自动段和首个四进程吞吐段，覆盖双架构、双 libc 四组。原盘脚本八段由后续 Phase 3o 单独验证。[完整脚本阶段记录](2026-11-27-phase3o-iozone-suite.md)
+
 以本地里程碑提交 `ed1c7eb` 为基线，解决 Phase 3a（`run.BEDrUAeQ`）留下的全部三项 `iozone` 缺口：
 1. **LA64 `glibc` 动态库路径**：通过只读检查原盘 `ld-linux-loongarch-lp64d.so.1` 默认搜索路径确认其仅搜索 `/usr/lib64/`；在 [iozone-probe.sh](file:///w:/home/kikun/Competition/core/Gensokyo/scripts/iozone-probe.sh) 补齐 `bind-optional /usr /glibc` 与 `bind-optional /usr/lib64 /glibc/lib`（并将四进程吞吐预算调整至 `120 s`）。
 2. **SysV 共享内存与 `sync`**：新增 [shm.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/shm.rs)，在 [user_vm.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/mm/user_vm.rs)、[syscall.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/syscall.rs) 与 [process.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/process.rs) 接入 `sync(81)`、`shmget(194)`、`shmctl(195)`、`shmat(196)`、`shmdt(197)`。[设计](../design/sysv-shm.md)

@@ -84,12 +84,13 @@ case "${1:-smoke}" in
         }
         task='bash scripts/libcbench-probe.sh dual'
         ;;
-    iozone-baseline)
+    iozone-baseline|iozone-suite)
         dual_asset_run=${2:-}
         [[ "$dual_asset_run" =~ ^run\.[a-zA-Z0-9]{8}$ ]] || {
             echo 'Expected a previous run.XXXXXXXX with both official compressed disks' >&2; exit 2;
         }
         task='bash scripts/iozone-probe.sh dual'
+        if [[ "$1" == iozone-suite ]]; then task='bash scripts/iozone-probe.sh dual suite'; fi
         ;;
     cyclictest-baseline)
         dual_asset_run=${2:-}
@@ -115,6 +116,13 @@ case "${1:-smoke}" in
             echo 'Expected a previous run.XXXXXXXX with both official compressed disks' >&2; exit 2;
         }
         task='bash scripts/net-probe.sh dual'
+        ;;
+    unixbench-baseline)
+        dual_asset_run=${2:-}
+        [[ "$dual_asset_run" =~ ^run\.[a-zA-Z0-9]{8}$ ]] || {
+            echo 'Expected a previous run.XXXXXXXX with both official compressed disks' >&2; exit 2;
+        }
+        task='bash scripts/unixbench-probe.sh dual'
         ;;
     libctest-baseline)
         dual_asset_run=${2:-}
