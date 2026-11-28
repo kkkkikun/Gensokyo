@@ -10,6 +10,7 @@ use gensokyo::{fd, mm::user::UserAddressSpace};
 
 const NONBLOCK: u32 = 0x800;
 const CLOEXEC: u32 = 0x80000;
+const PEEK: usize = 0x2;
 const DONTWAIT: usize = 0x40;
 const LOOPBACK: u32 = 0x7f000001;
 const STREAM_CAP: usize = 16384;
@@ -108,7 +109,10 @@ struct Datagram {
     bytes: Vec<u8>,
 }
 enum State {
-    Datagram(VecDeque<Datagram>),
+    Datagram {
+        peer: Option<Address>,
+        rx: VecDeque<Datagram>,
+    },
     Fresh,
     Listener {
         backlog: usize,
@@ -125,6 +129,13 @@ pub(crate) struct Socket {
     local: Address,
     datagram: bool,
     timeout: Option<gensokyo::time::Timespec>,
+    reuse_addr: bool,
+    keepalive: bool,
+    tcp_nodelay: bool,
+    sndbuf: u32,
+    rcvbuf: u32,
+    shut_rd: bool,
+    shut_wr: bool,
     state: State,
 }
 
@@ -134,8 +145,18 @@ impl Socket {
             local: Address::default(),
             datagram,
             timeout: None,
+            reuse_addr: false,
+            keepalive: false,
+            tcp_nodelay: false,
+            sndbuf: STREAM_CAP as u32,
+            rcvbuf: STREAM_CAP as u32,
+            shut_rd: false,
+            shut_wr: false,
             state: if datagram {
-                State::Datagram(VecDeque::new())
+                State::Datagram {
+                    peer: None,
+                    rx: VecDeque::new(),
+                }
             } else {
                 State::Fresh
             },
@@ -153,11 +174,17 @@ impl Socket {
         if self.datagram {
             return Err(-89);
         }
+        if self.shut_wr {
+            return Err(-32);
+        }
         let State::Connected { peer, .. } = &self.state else {
             return Err(-107);
         };
         let peer = peer.upgrade().ok_or(-32i64)?;
         let mut peer = peer.borrow_mut();
+        if peer.shut_rd {
+            return Err(-32);
+        }
         let State::Connected { rx, .. } = &mut peer.state else {
             return Err(-32);
         };
@@ -177,12 +204,16 @@ impl Socket {
     pub(super) fn events(&self) -> u16 {
         use crate::poll::{HUP, IN, OUT, RDNORM, WRNORM};
         let (read, write, hup) = match &self.state {
-            State::Datagram(rx) => (!rx.is_empty(), true, false),
+            State::Datagram { rx, .. } => (!rx.is_empty(), true, false),
             State::Listener { pending, .. } => (!pending.is_empty(), false, false),
             State::Connected { peer, rx, .. } => match peer.upgrade() {
                 Some(peer) => {
-                    let writable = matches!(&peer.borrow().state, State::Connected { rx, .. } if rx.len() < STREAM_CAP);
-                    (!rx.is_empty(), writable, false)
+                    let peer_ref = peer.borrow();
+                    let writable = !self.shut_wr
+                        && !peer_ref.shut_rd
+                        && matches!(&peer_ref.state, State::Connected { rx, .. } if rx.len() < STREAM_CAP);
+                    let readable = !rx.is_empty() || peer_ref.shut_wr || self.shut_rd;
+                    (readable, writable, peer_ref.shut_wr && self.shut_wr)
                 }
                 None => (true, true, true),
             },
@@ -207,8 +238,34 @@ impl Network {
             s.datagram == datagram && s.local.overlaps(addr)
         })
     }
+    fn find_datagram(&self, addr: Address, from: Address) -> Option<Endpoint> {
+        let mut fallback = None;
+        for socket in self.bound.iter().filter_map(Weak::upgrade) {
+            let s = socket.borrow();
+            if !s.datagram || !s.local.overlaps(addr) {
+                continue;
+            }
+            match s.state {
+                State::Datagram { peer: Some(p), .. }
+                    if p.port == from.port && (p.ip == 0 || p.ip == from.ip) =>
+                {
+                    drop(s);
+                    return Some(socket);
+                }
+                State::Datagram { peer: None, .. } if fallback.is_none() => {
+                    drop(s);
+                    fallback = Some(socket);
+                }
+                _ => {}
+            }
+        }
+        fallback
+    }
     fn bind(&mut self, socket: &Endpoint, mut addr: Address) -> Result<Address, i64> {
-        let datagram = socket.borrow().datagram;
+        let (datagram, reuse) = {
+            let s = socket.borrow();
+            (s.datagram, s.reuse_addr)
+        };
         if socket.borrow().local.port != 0 {
             return Err(-22);
         }
@@ -229,8 +286,21 @@ impl Network {
                     break;
                 }
             }
-        } else if self.find(addr, datagram).is_some() {
-            return Err(-98);
+        } else {
+            let conflict = self.bound.iter().filter_map(Weak::upgrade).any(|existing| {
+                let s = existing.borrow();
+                if s.datagram != datagram || !s.local.overlaps(addr) {
+                    return false;
+                }
+                if datagram && reuse && s.reuse_addr {
+                    // Allow SO_REUSEADDR datagram listener alongside connected peers.
+                    return matches!(s.state, State::Datagram { peer: None, .. });
+                }
+                true
+            });
+            if conflict {
+                return Err(-98);
+            }
         }
         self.bound.try_reserve(1).map_err(|_| -12)?;
         self.bound.push(Rc::downgrade(socket));
@@ -335,7 +405,7 @@ impl<'a> Files<'a> {
             })();
             return Some(FileOutcome::Return(result.unwrap_or_else(|e| e)));
         }
-        let dedicated = matches!(nr, 200..=208 | 242);
+        let dedicated = matches!(nr, 200..=210 | 242);
         if !dedicated && !matches!(nr, 63 | 64) {
             return None;
         }
@@ -349,7 +419,9 @@ impl<'a> Files<'a> {
             Err(_) => return None,
         };
         let flags = if matches!(nr, 206 | 207) { a[3] } else { 0 };
-        if flags & !(DONTWAIT | if nr == 206 { 0x4000 } else { 0 }) != 0 {
+        let allowed =
+            DONTWAIT | if nr == 206 { 0x4000 } else { 0 } | if nr == 207 { PEEK } else { 0 };
+        if flags & !allowed != 0 {
             return Some(FileOutcome::Return(-95));
         }
         let result = self.socket_request(pool, space, &socket, request, nofile);
@@ -451,6 +523,32 @@ impl<'a> Files<'a> {
                 Ok(fd as i64)
             }
             203 => {
+                if socket.borrow().datagram {
+                    if a[2] < 2 {
+                        return Err(-22);
+                    }
+                    let mut fam = [0u8; 2];
+                    space.copy_from_user(a[1], &mut fam).map_err(|_| -14)?;
+                    if u16::from_le_bytes(fam) == 0 {
+                        // AF_UNSPEC dissolves a datagram socket association.
+                        if let State::Datagram { peer, .. } = &mut socket.borrow_mut().state {
+                            *peer = None;
+                        }
+                        return Ok(0);
+                    }
+                    let destination = Address::read(space, a[1], a[2])?.routed();
+                    if !destination.local() {
+                        return Err(-101);
+                    }
+                    if destination.port == 0 {
+                        return Err(-22);
+                    }
+                    self.network.borrow_mut().autobind(socket, destination.ip)?;
+                    if let State::Datagram { peer, .. } = &mut socket.borrow_mut().state {
+                        *peer = Some(destination);
+                    }
+                    return Ok(0);
+                }
                 let destination = Address::read(space, a[1], a[2])?.routed();
                 if !destination.local() {
                     return Err(-101);
@@ -509,6 +607,9 @@ impl<'a> Files<'a> {
                 } else {
                     match s.state {
                         State::Connected { remote, .. } => remote,
+                        State::Datagram {
+                            peer: Some(remote), ..
+                        } => remote,
                         _ => return Err(-107),
                     }
                 };
@@ -518,23 +619,167 @@ impl<'a> Files<'a> {
             206 | 64 => self.socket_send(space, socket, request),
             207 | 63 => Self::socket_recv(space, socket, request),
             208 => {
-                // asm-generic SO_RCVTIMEO_OLD uses two LP64 timeval words.
-                if a[1] as i32 != 1 || !matches!(a[2] as i32, 20 | 66) {
-                    return Err(-92);
+                let level = a[1] as i32;
+                let opt = a[2] as i32;
+                let val_ptr = a[3];
+                let optlen = a[4];
+                match (level, opt) {
+                    (1, 20 | 66 | 21 | 67) => {
+                        // asm-generic SO_RCVTIMEO/SO_SNDTIMEO use two LP64 timeval words.
+                        if optlen < 16 {
+                            return Err(-22);
+                        }
+                        let mut bytes = [0; 16];
+                        space.copy_from_user(val_ptr, &mut bytes).map_err(|_| -14)?;
+                        let sec = i64::from_le_bytes(bytes[..8].try_into().unwrap());
+                        let usec = i64::from_le_bytes(bytes[8..].try_into().unwrap());
+                        if !(0..1_000_000).contains(&usec) {
+                            return Err(-33);
+                        }
+                        let t = gensokyo::time::Timespec::new(sec, usec * 1000).map_err(|_| -33)?;
+                        if matches!(opt, 20 | 66) {
+                            socket.borrow_mut().timeout = (sec != 0 || usec != 0).then_some(t);
+                        }
+                        Ok(0)
+                    }
+                    (1, 2 | 5 | 7 | 8 | 9 | 15 | 32 | 33) => {
+                        if optlen < 4 {
+                            return Err(-22);
+                        }
+                        let mut bytes = [0u8; 4];
+                        space.copy_from_user(val_ptr, &mut bytes).map_err(|_| -14)?;
+                        let v = i32::from_le_bytes(bytes);
+                        let mut s = socket.borrow_mut();
+                        match opt {
+                            2 => s.reuse_addr = v != 0,
+                            9 => s.keepalive = v != 0,
+                            7 | 32 => {
+                                let clamped = (v.max(1024) as u32).saturating_mul(2).min(262_144);
+                                s.sndbuf = clamped;
+                            }
+                            8 | 33 => {
+                                let clamped = (v.max(1024) as u32).saturating_mul(2).min(262_144);
+                                s.rcvbuf = clamped;
+                            }
+                            _ => {}
+                        }
+                        Ok(0)
+                    }
+                    (1, 13) => {
+                        // SO_LINGER: two i32 fields.
+                        if optlen < 8 {
+                            return Err(-22);
+                        }
+                        let mut bytes = [0u8; 8];
+                        space.copy_from_user(val_ptr, &mut bytes).map_err(|_| -14)?;
+                        Ok(0)
+                    }
+                    (6, 1..=6) => {
+                        // IPPROTO_TCP options (TCP_NODELAY, TCP_MAXSEG, TCP_CORK, keepalive).
+                        if optlen < 4 {
+                            return Err(-22);
+                        }
+                        let mut bytes = [0u8; 4];
+                        space.copy_from_user(val_ptr, &mut bytes).map_err(|_| -14)?;
+                        if opt == 1 {
+                            socket.borrow_mut().tcp_nodelay = i32::from_le_bytes(bytes) != 0;
+                        }
+                        Ok(0)
+                    }
+                    (0, 1 | 2 | 10) => {
+                        // IPPROTO_IP (IP_TOS, IP_TTL, IP_MTU_DISCOVER).
+                        if optlen < 4 {
+                            return Err(-22);
+                        }
+                        let mut bytes = [0u8; 4];
+                        space.copy_from_user(val_ptr, &mut bytes).map_err(|_| -14)?;
+                        Ok(0)
+                    }
+                    _ => Err(-92),
                 }
-                if a[4] < 16 {
+            }
+            209 => {
+                let level = a[1] as i32;
+                let opt = a[2] as i32;
+                let val_ptr = a[3];
+                let len_ptr = a[4];
+                let mut len_bytes = [0u8; 4];
+                space
+                    .copy_from_user(len_ptr, &mut len_bytes)
+                    .map_err(|_| -14)?;
+                let user_len = usize::try_from(i32::from_le_bytes(len_bytes)).map_err(|_| -22)?;
+                space.check_writable(len_ptr, 4).map_err(|_| -14)?;
+                let s = socket.borrow();
+                let write_i32 = |v: i32| -> Result<i64, i64> {
+                    let n = user_len.min(4);
+                    if n != 0 {
+                        space
+                            .copy_to_user(val_ptr, &v.to_le_bytes()[..n])
+                            .map_err(|_| -14)?;
+                    }
+                    space
+                        .copy_to_user(len_ptr, &(n as u32).to_le_bytes())
+                        .map_err(|_| -14)?;
+                    Ok(0)
+                };
+                match (level, opt) {
+                    (1, 2) => write_i32(i32::from(s.reuse_addr)),
+                    (1, 3) => write_i32(if s.datagram { 2 } else { 1 }),
+                    (1, 4) => write_i32(0),
+                    (1, 7) => write_i32(s.sndbuf as i32),
+                    (1, 8) => write_i32(s.rcvbuf as i32),
+                    (1, 9) => write_i32(i32::from(s.keepalive)),
+                    (1, 20 | 66) => {
+                        let mut bytes = [0u8; 16];
+                        if let Some(t) = s.timeout {
+                            bytes[..8].copy_from_slice(&t.seconds().to_le_bytes());
+                            bytes[8..].copy_from_slice(&(t.nanoseconds() / 1000).to_le_bytes());
+                        }
+                        let n = user_len.min(16);
+                        if n != 0 {
+                            space.copy_to_user(val_ptr, &bytes[..n]).map_err(|_| -14)?;
+                        }
+                        space
+                            .copy_to_user(len_ptr, &(n as u32).to_le_bytes())
+                            .map_err(|_| -14)?;
+                        Ok(0)
+                    }
+                    (6, 1) => write_i32(i32::from(s.tcp_nodelay)),
+                    (6, 2) => write_i32(1460),
+                    (6, 11) => {
+                        // TCP_INFO: bounded zeroed snapshot.
+                        let n = user_len.min(256);
+                        let zeros = [0u8; 256];
+                        if n != 0 {
+                            space.copy_to_user(val_ptr, &zeros[..n]).map_err(|_| -14)?;
+                        }
+                        space
+                            .copy_to_user(len_ptr, &(n as u32).to_le_bytes())
+                            .map_err(|_| -14)?;
+                        Ok(0)
+                    }
+                    _ => Err(-92),
+                }
+            }
+            210 => {
+                let how = a[1] as i32;
+                if !matches!(how, 0..=2) {
                     return Err(-22);
                 }
-                let mut bytes = [0; 16];
-                space.copy_from_user(a[3], &mut bytes).map_err(|_| -14)?;
-                let sec = i64::from_le_bytes(bytes[..8].try_into().unwrap());
-                let usec = i64::from_le_bytes(bytes[8..].try_into().unwrap());
-                if !(0..1_000_000).contains(&usec) {
-                    return Err(-33);
+                let mut s = socket.borrow_mut();
+                match s.state {
+                    State::Connected { .. } => {
+                        if how == 0 || how == 2 {
+                            s.shut_rd = true;
+                        }
+                        if how == 1 || how == 2 {
+                            s.shut_wr = true;
+                        }
+                        Ok(0)
+                    }
+                    State::Datagram { .. } => Ok(0),
+                    State::Fresh | State::Listener { .. } => Err(-107),
                 }
-                let t = gensokyo::time::Timespec::new(sec, usec * 1000).map_err(|_| -33)?;
-                socket.borrow_mut().timeout = (sec != 0 || usec != 0).then_some(t);
-                Ok(0)
             }
             _ => Err(-95),
         }
@@ -552,10 +797,16 @@ impl<'a> Files<'a> {
         }
         let s = socket.borrow();
         if s.datagram {
-            if request.number == 64 || a[4] == 0 {
-                return Err(-89);
-            }
-            let destination = Address::read(space, a[4], a[5])?.routed();
+            let destination = if request.number == 64 || a[4] == 0 {
+                match s.state {
+                    State::Datagram {
+                        peer: Some(dest), ..
+                    } => dest,
+                    _ => return Err(-89),
+                }
+            } else {
+                Address::read(space, a[4], a[5])?.routed()
+            };
             if !destination.local() {
                 return Err(-101);
             }
@@ -574,9 +825,9 @@ impl<'a> Files<'a> {
             drop(s);
             let mut net = self.network.borrow_mut();
             let from = net.autobind(socket, destination.ip)?;
-            if let Some(receiver) = net.find(destination, true) {
+            if let Some(receiver) = net.find_datagram(destination, from) {
                 let mut receiver = receiver.borrow_mut();
-                let State::Datagram(rx) = &mut receiver.state else {
+                let State::Datagram { rx, .. } = &mut receiver.state else {
                     unreachable!("datagram state");
                 };
                 // UDP drops packets when the receive queue is full.
@@ -587,25 +838,15 @@ impl<'a> Files<'a> {
             }
             return Ok(a[2] as i64);
         }
-        let State::Connected { peer, .. } = &s.state else {
-            return Err(-107);
-        };
-        let peer = peer.upgrade().ok_or(-32i64)?;
-        let mut peer = peer.borrow_mut();
-        let State::Connected { rx, .. } = &mut peer.state else {
-            return Err(-32);
-        };
-        let count = a[2].min(4096).min(STREAM_CAP - rx.len());
-        if count == 0 {
-            return if a[2] == 0 { Ok(0) } else { Err(-11) };
-        }
+        drop(s);
         let mut buffer = [0; 4096];
-        space
-            .copy_from_user(a[1], &mut buffer[..count])
-            .map_err(|_| -14)?;
-        rx.try_reserve(count).map_err(|_| -12)?;
-        rx.extend(buffer[..count].iter().copied());
-        Ok(count as i64)
+        socket
+            .borrow()
+            .send_stream(&mut buffer[..a[2].min(4096)], |bytes| {
+                space.copy_from_user(a[1], bytes).map_err(|_| -14)?;
+                Ok(bytes.len())
+            })
+            .map(|n| n as i64)
     }
 
     fn socket_recv(
@@ -625,9 +866,10 @@ impl<'a> Files<'a> {
         } else {
             None
         };
+        let peek = request.number == 207 && a[3] & PEEK != 0;
         let mut s = socket.borrow_mut();
         match &mut s.state {
-            State::Datagram(rx) => {
+            State::Datagram { rx, .. } => {
                 let packet = rx.front().ok_or(-11i64)?;
                 let count = a[2].min(packet.bytes.len());
                 if count != 0 {
@@ -636,7 +878,9 @@ impl<'a> Files<'a> {
                         .map_err(|_| -14)?;
                 }
                 AddressOut::write(space, address, packet.from)?;
-                rx.pop_front();
+                if !peek {
+                    rx.pop_front();
+                }
                 Ok(count as i64)
             }
             State::Connected { remote, peer, rx } => {
@@ -644,7 +888,8 @@ impl<'a> Files<'a> {
                     return Ok(0);
                 }
                 if rx.is_empty() {
-                    return if peer.strong_count() == 0 {
+                    let peer_shut_wr = peer.upgrade().is_none_or(|p| p.borrow().shut_wr);
+                    return if s.shut_rd || peer_shut_wr {
                         Ok(0)
                     } else {
                         Err(-11)
@@ -657,7 +902,9 @@ impl<'a> Files<'a> {
                 }
                 space.copy_to_user(a[1], &bytes[..count]).map_err(|_| -14)?;
                 AddressOut::write(space, address, *remote)?;
-                rx.drain(..count);
+                if !peek {
+                    rx.drain(..count);
+                }
                 Ok(count as i64)
             }
             _ => Err(-107),

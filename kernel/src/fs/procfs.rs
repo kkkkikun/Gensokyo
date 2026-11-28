@@ -246,9 +246,11 @@ enum DeviceRoot {
     Unavailable,
 }
 
-const DEVICES: [(&[u8], DeviceKind); 3] = [
+const DEVICES: [(&[u8], DeviceKind); 5] = [
     (b"null", DeviceKind::Null),
     (b"zero", DeviceKind::Zero),
+    (b"random", DeviceKind::Random),
+    (b"urandom", DeviceKind::Urandom),
     (b"rtc0", DeviceKind::Rtc),
 ];
 
@@ -779,6 +781,9 @@ impl FileSystem for ReadOnlyProc<'_> {
                 out.fill(0);
                 Ok(out.len())
             }
+            Node::Device(DeviceKind::Random | DeviceKind::Urandom) => {
+                Err(FsError::Unsupported("random device uses entropy stream"))
+            }
             _ => self.lower.read_at(node, offset, out),
         }
     }
@@ -1085,8 +1090,17 @@ mod tests {
 
         let dir = fs.lookup(b"/dev").unwrap();
         let entries = fs.read_dir(&dir, b"/dev").unwrap();
-        assert_eq!(entries.len(), 4);
+        assert_eq!(entries.len(), 6);
         assert!(matches!(fs.lookup(b"/dev/rtc0"), Err(FsError::NotFound)));
+        let random = fs.lookup(b"/dev/random").unwrap();
+        let urandom = fs.lookup(b"/dev/urandom").unwrap();
+        assert_eq!(
+            (
+                fs.metadata(&random).unwrap().1.rdev,
+                fs.metadata(&urandom).unwrap().1.rdev
+            ),
+            (0x108, 0x109)
+        );
         let null = fs.lookup(b"/dev/null").unwrap();
         let zero = fs.lookup(b"/dev/./zero").unwrap();
         let (device, null_meta) = fs.metadata(&null).unwrap();

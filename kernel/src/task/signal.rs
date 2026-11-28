@@ -35,7 +35,7 @@ pub const SIGCHLD_MASK: u64 = 1u64 << (SIGCHLD - 1);
 const DEFAULT_FATAL: [u8; 7] = [
     SIGINT, SIGUSR1, SIGUSR2, SIGPIPE, SIGALRM, SIGTERM, SIGRT_33,
 ];
-const CAUGHT_SIGNALS: [u8; 5] = [SIGINT, SIGUSR1, SIGUSR2, SIGPIPE, SIGRT_33];
+const CAUGHT_SIGNALS: [u8; 6] = [SIGINT, SIGUSR1, SIGUSR2, SIGPIPE, SIGALRM, SIGRT_33];
 // Linux asm-generic signal flags, common to RV64 and LA64.
 const SA_NODEFER: u64 = 0x4000_0000;
 const SA_RESETHAND: u64 = 0x8000_0000;
@@ -571,17 +571,15 @@ impl SignalState {
             None
         };
         if let Some(mask) = next_mask {
-            for signal in [SIGALRM, SIGTERM] {
-                let bit = 1u64 << (signal - 1);
-                let handler = self.action(signal).handler;
-                if self.pending & bit != 0
-                    && mask & bit == 0
-                    && handler != SIG_DFL
-                    && handler != SIG_IGN
-                {
-                    // Would require a real user signal frame.
-                    return -95;
-                }
+            let bit = 1u64 << (SIGTERM - 1);
+            let handler = self.action(SIGTERM).handler;
+            if self.pending & bit != 0
+                && mask & bit == 0
+                && handler != SIG_DFL
+                && handler != SIG_IGN
+            {
+                // Would require a real user signal frame.
+                return -95;
             }
         }
         if oldset != 0 && !memory.write_slice(oldset, &self.mask.to_le_bytes()) {
@@ -882,16 +880,14 @@ impl SignalState {
             None
         };
         if let Some(mask) = next_mask {
-            for signal in [SIGALRM, SIGTERM] {
-                let bit = 1u64 << (signal - 1);
-                let handler = self.action(signal).handler;
-                if (self.pending & bit != 0 || thread.pending & bit != 0)
-                    && mask & bit == 0
-                    && handler != SIG_DFL
-                    && handler != SIG_IGN
-                {
-                    return -95;
-                }
+            let bit = 1u64 << (SIGTERM - 1);
+            let handler = self.action(SIGTERM).handler;
+            if (self.pending & bit != 0 || thread.pending & bit != 0)
+                && mask & bit == 0
+                && handler != SIG_DFL
+                && handler != SIG_IGN
+            {
+                return -95;
             }
         }
         if oldset != 0 && !memory.write_slice(oldset, &thread.mask.to_le_bytes()) {
@@ -1368,5 +1364,29 @@ mod tests {
             0
         );
         assert_eq!(proc_sig.take_default_pipe_for(&mut thread), Some(SIGPIPE));
+    }
+
+    #[test]
+    fn caught_sigalrm_is_delivered_with_si_kernel() {
+        let mut proc_sig = SignalState::new();
+        let thread = ThreadSignals::new();
+        let mut mem = VecMemory::new(128);
+        mem.data[32..56].copy_from_slice(
+            &SigAction {
+                handler: 0x4000,
+                ..SigAction::default()
+            }
+            .to_bytes(),
+        );
+        assert_eq!(
+            proc_sig.rt_sigaction(&mut mem, i32::from(SIGALRM), 32, 0, 8),
+            0
+        );
+        proc_sig.raise_alarm();
+        assert!(!proc_sig.alarm_terminates_for(&thread));
+        let (action, info) = proc_sig.caught_for(&thread).expect("caught SIGALRM");
+        assert_eq!(info.number, SIGALRM);
+        assert_eq!(action.handler, 0x4000);
+        assert_eq!(info.to_bytes()[8..12], 0x80i32.to_le_bytes());
     }
 }

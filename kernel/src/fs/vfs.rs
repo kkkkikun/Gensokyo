@@ -30,6 +30,8 @@ pub enum DeviceKind {
     Rtc,
     Null,
     Zero,
+    Random,
+    Urandom,
 }
 impl DeviceKind {
     pub(super) fn inode(self) -> u64 {
@@ -38,6 +40,8 @@ impl DeviceKind {
             Self::Rtc => 2,
             Self::Null => 3,
             Self::Zero => 4,
+            Self::Random => 5,
+            Self::Urandom => 6,
         }
     }
     pub(super) fn rdev(self) -> u64 {
@@ -47,6 +51,8 @@ impl DeviceKind {
             Self::Rtc => (10 << 8) | 135,
             Self::Null => (1 << 8) | 3,
             Self::Zero => (1 << 8) | 5,
+            Self::Random => (1 << 8) | 8,
+            Self::Urandom => (1 << 8) | 9,
         }
     }
 }
@@ -55,7 +61,12 @@ impl Node {
     /// The stateless memory character devices with ordinary byte I/O.
     pub fn memory_device(&self) -> Option<DeviceKind> {
         match self {
-            Self::Device(kind @ (DeviceKind::Null | DeviceKind::Zero)) => Some(*kind),
+            Self::Device(
+                kind @ (DeviceKind::Null
+                | DeviceKind::Zero
+                | DeviceKind::Random
+                | DeviceKind::Urandom),
+            ) => Some(*kind),
             _ => None,
         }
     }
@@ -85,7 +96,9 @@ impl Node {
             Self::Fat(n) => n.mode(),
             Self::Device(DeviceKind::Root) => 0o040555,
             Self::Device(DeviceKind::Rtc) => 0o020444,
-            Self::Device(DeviceKind::Null | DeviceKind::Zero) => 0o020666,
+            Self::Device(
+                DeviceKind::Null | DeviceKind::Zero | DeviceKind::Random | DeviceKind::Urandom,
+            ) => 0o020666,
             Self::Proc(kind) => {
                 if kind.is_directory() {
                     0o040555

@@ -1359,6 +1359,42 @@ impl<'a> Files<'a> {
         match kind {
             DeviceKind::Null => return Ok(0),
             DeviceKind::Zero => {}
+            DeviceKind::Random | DeviceKind::Urandom => {
+                use gensokyo::random_io::{Source, SourceError, MAX_READ};
+                let mut copied = 0;
+                let mut scratch = [0u8; MAX_READ];
+                for &(address, length) in vectors {
+                    let mut cursor = address;
+                    let end = address + length.min(MAX_READ - copied);
+                    while cursor < end {
+                        let chunk = (PAGE_SIZE - cursor % PAGE_SIZE).min(end - cursor);
+                        if space.check_writable(cursor, chunk).is_err() {
+                            return if copied == 0 { Err(-14) } else { Ok(copied) };
+                        }
+                        if let Err(err) = crate::entropy::Stream.fill(&mut scratch[..chunk]) {
+                            return if copied != 0 {
+                                Ok(copied)
+                            } else {
+                                Err(match err {
+                                    SourceError::Exhausted => -5,
+                                    SourceError::Unseeded | SourceError::Busy => -11,
+                                })
+                            };
+                        }
+                        let ok = space.copy_to_user(cursor, &scratch[..chunk]).is_ok();
+                        scratch[..chunk].fill(0);
+                        if !ok {
+                            return if copied == 0 { Err(-14) } else { Ok(copied) };
+                        }
+                        copied += chunk;
+                        cursor += chunk;
+                    }
+                    if copied == MAX_READ {
+                        break;
+                    }
+                }
+                return Ok(copied);
+            }
             _ => unreachable!("checked memory device"),
         }
         let mut copied = 0;

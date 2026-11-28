@@ -109,6 +109,13 @@ case "${1:-smoke}" in
             lmbench-context) task='bash scripts/lmbench-probe.sh dual context' ;;
         esac
         ;;
+    net-baseline)
+        dual_asset_run=${2:-}
+        [[ "$dual_asset_run" =~ ^run\.[a-zA-Z0-9]{8}$ ]] || {
+            echo 'Expected a previous run.XXXXXXXX with both official compressed disks' >&2; exit 2;
+        }
+        task='bash scripts/net-probe.sh dual'
+        ;;
     libctest-baseline)
         dual_asset_run=${2:-}
         [[ "$dual_asset_run" =~ ^run\.[a-zA-Z0-9]{8}$ ]] || {

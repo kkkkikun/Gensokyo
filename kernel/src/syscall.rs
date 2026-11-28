@@ -515,7 +515,7 @@ pub fn dispatch(request: &SyscallRequest, user: &mut UserAddressSpace<'_, '_>) -
         | SYS_PWRITEV2
         | SYS_RENAMEAT2
         | SYS_READLINKAT
-        | 198..=208
+        | 198..=210
         | 242 => SyscallOutcome::File(FileRequest {
             number: request.number,
             args: request.args,
