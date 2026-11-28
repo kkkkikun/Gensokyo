@@ -1,5 +1,11 @@
 # 文档资产维护指南
 
+2026-11-29 [Phase 4c 阶段记录](stages/2026-11-29-phase4c-ltp-164-expansion.md)收录 `boot_plan.rs` LTP 选例扩容（`MAX_BYTES=32768`/`MAX_SELECTED=256`）、双架构 × 双 libc 四组自动化实盘筛选 297 例锁定 123 例全过（默认 LTP 由每组 41 例扩至 **164 例**、四组 656 ELF），以及 `run.LA61BvzA`/`run.S20BAQek` 服务器验收。
+
+2026-11-28 [Phase 4b 阶段记录](stages/2026-11-28-phase4b-default-cyclictest-lmbench.md)收录 `MAX_LIVE_PROCESSES=512`（`TaskTable::live` 堆预分配）、`MAX_OPEN_FILES=1024`、`Family` 调度热路径 `proc_high`/`thread_high` 高水位优化（`lmbench` 较 `run.tDhOcwUB` 提速 20–40%），以及双架构默认启动计划扩至 **24 组（12/12 官方套件全覆盖）** 的服务器实证（`run.2pj85WvI`/`run.ANBiZZFK` 全过，RV64 24/24 通过 `run.gd7PKGj1`、LA64 24/24 通过 `run.7A2g7TIj`）。
+
+2026-11-28 [Phase 4a 阶段记录](stages/2026-11-28-phase4a-default-iozone-unixbench.md)收录双架构默认启动计划由 16 组扩至 20 组（接入 `iozone-musl`/`glibc` 7/8 段与 `unixbench-musl`/`glibc` 24/24 项正数结果，帧后端 RAMFS 配额扩至 `96 MiB`/`48 MiB`、`boot_plan.rs` `MAX_GROUPS=20`/`MAX_BUDGET_SECONDS=600`），以及三连串行服务器验收（`run.Fk5p24sD`、`run.e6q4LHUS`、`run.RYGqbX0Z`，三轮内核逐字节一致）。
+
 2026-11-28 [Phase 3v 阶段记录](stages/2026-11-28-phase3v-default-ltp-expansion.md)收录双架构默认 `ltp-musl`/`ltp-glibc` 由每组 12 例扩至 41 例（四组合计 894 TPASS、+370 TPASS，全部 `exited=0`、`unsupported=0`）、`boot_plan.rs` 上限扩展与 `check-default-entry.py` 逐例断言，以及同归档 `run.R3o62K24`/`run.rejhgPj9`/`run.OUSNQ5Pa` 三连串行验收（RV64 266 s、LA64 257 s）。
 
 2026-11-28 [Phase 3u 阶段记录](stages/2026-11-28-phase3u-default-libctest.md)收录双架构默认启动计划扩至 16 组（接入 `libctest-musl` 217/217 与 `libctest-glibc` 179/217）、`check-default-entry.py` 逐例校验与反例，以及同归档 `run.BmJLRq4F`/`run.0chuvBaO`/`run.QkPyIPqH` 三连串行验收（RV64 245 s、LA64 247 s，帧与堆平衡）。

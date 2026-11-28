@@ -1,5 +1,11 @@
 # AI 使用记录
 
+2026-11-29（Phase 4c，Antigravity）：放宽 `boot_plan.rs` LTP 选例上限（`MAX_BYTES=32768`/`MAX_SELECTED=256`），对双架构 × 双 libc 只读原盘 297 个 LTP 候选执行自动化筛选并锁定 123 例四组全过（默认 LTP 由 41→164 例/组），更新 `config/boot-plan*.conf` 与 `check-default-entry.py`；通过本地 343 单测、双架构 Clippy、29 项脚本回归、`make all` 及服务器 `run.LA61BvzA`/`run.S20BAQek`；按用户明确授权整理 Phase 4a–4c 提交并推送至 `origin/main` 供官网评测。[阶段记录](stages/2026-11-29-phase4c-ltp-164-expansion.md)
+
+2026-11-28（Phase 4b，Antigravity）：将 `MAX_LIVE_PROCESSES` 扩至 512（`TaskTable::live` 改为堆预分配）、`MAX_OPEN_FILES` 扩至 1024 以支持 `cyclictest`/`hackbench` 400 进程；定位并修复扩容引发的 `process.rs` 调度全表扫描退化（新增 `proc_high`/`thread_high` 高水位并修正 `cursor` 轮转顺序）；将 `cyclictest` 与 `lmbench` 纳入双架构默认启动（24 组 / 12 套官方基准全覆盖）与 `check-default-entry.py` 校验，完成服务器验收（`run.2pj85WvI`、`run.ANBiZZFK`、`run.gd7PKGj1` RV64 24/24、`run.7A2g7TIj` LA64 24/24）并更新文档；Phase 4a–4b 改动留在未提交工作树，未执行 Git 暂存、提交或推送。[阶段记录](stages/2026-11-28-phase4b-default-cyclictest-lmbench.md)
+
+2026-11-28（Phase 4a，Antigravity）：按用户授权将 Phase 3q–3v 拆分为 7 笔本地 Conventional Commits（`9c9e35b`..`7c6e7f0`）并逐笔验证拆分快照。随后实测 `unixbench_testcode.sh` 定位 `fstime` 32 MiB 配额与 `/bin/true` 绑定缺口，扩展帧后端 RAMFS 配额（`96 MiB`/`48 MiB`）与 `boot_plan.rs`（`MAX_GROUPS=20`、`MAX_BUDGET_SECONDS=600`），将 `iozone-musl`/`glibc` 与 `unixbench-musl`/`glibc` 纳入双架构默认启动与 `check-default-entry.py` 校验，修正 `proc-stat.c` 配额探针断言并完成三连串行服务器验收（`run.Fk5p24sD`、`run.e6q4LHUS`、`run.RYGqbX0Z`）与文档更新；Phase 4a 改动留在未提交工作树，未执行 Git 暂存、提交或推送。[阶段记录](stages/2026-11-28-phase4a-default-iozone-unixbench.md)
+
 2026-11-28（Phase 3v，Antigravity）：核实 `vfat-mount` 真实边界后，对双架构原盘 36 个候选 LTP 原 ELF 做本地实盘筛选，将四组全过的 29 例纳入默认 `ltp-musl`/`ltp-glibc`（每组 12→41 例），扩展 `boot_plan.rs` `MAX_SELECTED`/`MAX_BYTES` 与 `check-default-entry.py` 逐例断言；完成本地检查及同归档 `e5e625b9...` 三连串行服务器验收（`run.R3o62K24`、`run.rejhgPj9`、`run.OUSNQ5Pa`），重建本地默认产物并更新文档与换手；未执行任何 Git 暂存、提交或推送。[阶段记录](stages/2026-11-28-phase3v-default-ltp-expansion.md)
 
 2026-11-28（Phase 3u，Antigravity）：本地验证 LA64 以 `/glibc/busybox sh` 解释未修改的 `/musl/libctest_testcode.sh` 通过 217/217 后，将 `MAX_GROUPS` 扩至 16、在 `config/boot-plan*.conf` 接入双架构 `libctest-musl`/`libctest-glibc`，扩展 `scripts/check-default-entry.py` 逐例校验与正反例测试；完成本地全套检查及同归档 `a831d56c...` 三连串行服务器验收（`run.BmJLRq4F`、`run.0chuvBaO`、`run.QkPyIPqH`），重建本地默认产物并更新文档与换手；未执行任何 Git 暂存、提交或推送。[阶段记录](stages/2026-11-28-phase3u-default-libctest.md)

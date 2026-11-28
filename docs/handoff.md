@@ -1,3 +1,40 @@
+# 最新换手（2026-11-29，Phase 4c）
+
+Phase 4a–4c 已按用户授权整理为本地 Conventional Commits 并推送至 `origin/main` 供官网评测；预存 `72`、`73`、`vendor/` 与只读原盘保留，无在途后台或远端任务。
+
+- **当前默认入口**：双架构各 **24 组（官方 12/12 套件全覆盖）**，其中 `ltp-musl`/`ltp-glibc` 已由每组 41 例扩至 **164 例**（新增 123 例经 RV64/LA64 × musl/glibc 四组实盘筛选全过，`exited=0`、`unsupported=0`、`failed=0`、`broken=0`）。
+- **验证**：`run.LA61BvzA`（`contest-check`）与 `run.S20BAQek`（`pthread-check`）通过（`kernel-rv` `41f35043...`、`kernel-la` `7ad6c45d...` 两轮逐字节一致），本地 343 单测、双架构 Clippy、29 项 Python 回归与 `make all` 全过。[Phase 4c 阶段记录](stages/2026-11-29-phase4c-ltp-164-expansion.md)
+
+下一轮优先建议：根据官网评测反馈校准各套件实际得分，继续筛选剩余原盘 LTP 失败簇补齐高频通用 syscall，并按性能分反馈评估 COW `fork` 与热路径优化。
+
+---
+
+# 最新换手（2026-11-29，Phase 4b）
+
+基线为 `HEAD = 7c6e7f0`，Phase 4a–4b 改动留在未提交工作树，暂存区为空，预存 `72`、`73`、`vendor/` 与只读原盘保留，无在途后台或远端任务，本地默认 `kernel-rv`/`kernel-la` 已重建。
+
+- **Phase 4b（进程/文件扩容、调度高水位优化与默认 24 组 / 12 套官方基准全覆盖）**：`MAX_LIVE_PROCESSES` 扩至 `512`（`TaskTable::live` 改堆预分配）、`MAX_OPEN_FILES` 扩至 `1024`，`Family` 新增 `proc_high`/`thread_high` 消除每次系统调用的空槽全表扫描（`lmbench` 较 `run.tDhOcwUB` 提速 20–40%），将 `cyclictest-musl`/`glibc` 与 `lmbench-musl`/`glibc` 接入 `config/boot-plan*.conf`（每架构 **24 组 / 12 套全覆盖**）与 `check-default-entry.py`。
+  - `run.2pj85WvI`（`contest-check`，`Status: 0`）与 `run.ANBiZZFK`（`pthread-check`，`Status: 0`）全通过（343 单测、双架构 Clippy、全套探针与最小/空/无盘退化）。
+  - **RV64 24/24 全过**：`run.gd7PKGj1`（1741 s，168 顶层 ELF），`cyclictest` 两组均 4/4 `success` + `kill hackbench: success`，`lmbench` 两组 `exited=0`、`unsupported=0`、`lat_ctx` 2..96 全过，帧堆平衡。
+  - **LA64 24/24 全过**：`run.7A2g7TIj`（2261 s，168 顶层 ELF），`cyclictest-glibc` 4/4 `success` + `kill hackbench: success`、`lmbench` 两组 `exited=0`、`unsupported=0`、`lat_ctx` 2..96 全过，帧堆平衡（同轮 RV64 `lmbench-musl` 因 QEMU 宿主机抖动触发 `1,000,000 µs` 校准回退超 900 s 预算）。[Phase 4b 阶段记录](stages/2026-11-28-phase4b-default-cyclictest-lmbench.md)
+
+下一轮优先建议：(1) 按用户授权拆分提交 Phase 4a–4b；(2) 进入阶段 2/3：核查 glibc `libctest` 剩余 38 项中的真实内核缺口，并启动 LTP 2,820 例规模化筛选与高频 syscall 补齐（同时可结合官网评测校准 12/12 全套件实际得分）。继续遵守 16 逻辑 CPU 串行、只读原盘与逐项 Git 授权规则。
+
+---
+
+# 最新换手（2026-11-28，Phase 4a）
+
+基线为 `HEAD = 7c6e7f0`（Phase 3q–3v 已拆分为 7 笔本地提交 `9c9e35b`..`7c6e7f0`），Phase 4a 改动留在未提交工作树，暂存区为空，预存 `72`、`73`、`vendor/` 与只读原盘保留，无在途后台或远端任务。
+
+- **Phase 4a（默认启动扩至双架构各 20 组，接入 `iozone` 与 `UnixBench`）**：放宽帧后端 RAMFS 配额至 `96 MiB`/`48 MiB`（堆后端保持 `16 MiB`），`boot_plan.rs` 扩至 `MAX_GROUPS=20`、`MAX_BUDGET_SECONDS=600`，将 `iozone-musl`/`glibc` 与 `unixbench-musl`/`glibc`（附 `/bin/true` 绑定）纳入 `config/boot-plan*.conf` 与 `scripts/check-default-entry.py` 逐项校验，同步更新 `tests/user/proc-stat.c` 配额断言。三轮串行服务器验收通过且默认内核逐字节一致（`kernel-rv` `be872bc5...`、`kernel-la` `8aac065a...`）：
+  - `run.Fk5p24sD`（`default-entry-check run.OUXVQt2c`，`Status: 0`）：双架构各 20 组 / 164 次顶层 ELF 执行全过（RV64 **1330 s**、LA64 **1351 s**），`iozone` 四组各 7/8 正数段、`UnixBench` 四组共 **96/96** 正数结果且 `unsupported=0`，既有 16 组零回归，帧与根堆均 `balanced=true`。
+  - `run.e6q4LHUS`（`contest-check`，`Status: 0`）：最小盘、空盘、无盘启动退化全通过。
+  - `run.RYGqbX0Z`（`pthread-check`，`Status: 0`）：343 宿主单测、双架构默认/`contest` Clippy 与全套双架构定向探针（含 48 MiB / 96 MiB 配额检查）全通过；本地 29 项 Python 回归通过。[Phase 4a 阶段记录](stages/2026-11-28-phase4a-default-iozone-unixbench.md)
+
+下一轮优先建议（Phase 4b）：(1) 解决 `cyclictest_testcode.sh` 中 `hackbench` 400 进程容量上限导致的提前退出并接入默认启动；(2) 实测完整 `lmbench_testcode.sh` 清除卡点并接入默认启动，达成 12/12 官方套件全覆盖；(3) 随后推进 LTP 规模化筛选。继续遵守 16 逻辑 CPU 串行、只读原盘与逐项 Git 授权规则。
+
+---
+
 # 最新换手（2026-11-28，Phase 3v）
 
 基线仍为 `HEAD = 9b82eb3`，Phase 3q–3v 留在未提交工作树，暂存区为空，预存 `72`、`73`、`vendor/` 与只读原盘保留，无在途后台或远端任务，本地默认 `kernel-rv`/`kernel-la` 已重建。
