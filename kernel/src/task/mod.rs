@@ -47,7 +47,7 @@ pub const MAX_PROCESS_ID: u32 = 0x8000;
 ///
 /// One user slice runs at a time. Process execution state lives outside this
 /// identity allocator; an exited child keeps its reservation until reaped.
-pub const MAX_LIVE_PROCESSES: usize = 128;
+pub const MAX_LIVE_PROCESSES: usize = 512;
 /// Maximum reserved secondary thread identifiers (in addition to thread-group leaders).
 pub const MAX_LIVE_THREADS: usize = 64;
 
@@ -208,8 +208,9 @@ pub struct TaskTable {
     /// The search continues after the last identifier that was handed out, so
     /// an identifier is only reused after it was released.
     next_candidate: u32,
-    /// The live processes. The slot order does not matter.
-    live: [Option<ProcessIdentity>; MAX_LIVE_PROCESSES],
+    /// Preallocated live process slots. Fixed capacity after construction so
+    /// spawn/exit paths never allocate and the boot stack stays bounded.
+    live: alloc::vec::Vec<Option<ProcessIdentity>>,
     /// How many slots are in use.
     live_count: usize,
     /// Secondary (non-leader) threads: `(tid, tgid)`.
@@ -217,16 +218,18 @@ pub struct TaskTable {
     /// Count of reserved secondary threads.
     thread_count: usize,
     /// Kernel continuation owns the initial session and adopts/reaps user
-    /// orphans. No user VM/FD/context, and not one of the 64 user slots.
+    /// orphans. No user VM/FD/context, and not one of the user slots.
     supervisor: Option<ProcessIdentity>,
 }
 
 impl TaskTable {
-    /// An empty table.
-    pub const fn new() -> Self {
+    /// An empty table with preallocated fixed-capacity process slots.
+    pub fn new() -> Self {
+        let mut live = alloc::vec::Vec::new();
+        live.resize(MAX_LIVE_PROCESSES, None);
         Self {
             next_candidate: 1,
-            live: [None; MAX_LIVE_PROCESSES],
+            live,
             live_count: 0,
             threads: [None; MAX_LIVE_THREADS],
             thread_count: 0,

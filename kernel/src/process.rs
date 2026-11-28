@@ -433,6 +433,10 @@ struct Family<'pool, 'storage, 'table, 'files> {
     shm: gensokyo::shm::ShmTable<'pool, 'storage>,
     processes: Vec<Option<Process<'pool, 'storage, 'files>>>,
     threads: Vec<Option<Thread<'pool, 'storage>>>,
+    /// Exclusive upper bounds of occupied slots so scheduler/waiter/timer scans
+    /// scale with active tasks instead of total table capacity.
+    proc_high: usize,
+    thread_high: usize,
     root: ProcessId,
     root_end: Option<UserEnd>,
     resumptions: usize,
@@ -586,10 +590,23 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
         }
     }
 
+    fn trim_proc_high(&mut self) {
+        while self.proc_high > 0 && self.processes[self.proc_high - 1].is_none() {
+            self.proc_high -= 1;
+        }
+    }
+
+    fn trim_thread_high(&mut self) {
+        while self.thread_high > 0 && self.threads[self.thread_high - 1].is_none() {
+            self.thread_high -= 1;
+        }
+    }
+
     fn reap(&mut self, proc_idx: usize) {
         let process = self.processes[proc_idx]
             .take()
             .expect("zombie process slot");
+        self.trim_proc_high();
         assert!(process.zombie.is_some() && process.space.is_none() && process.live_threads == 0);
         self.table
             .exit(process.tgid)
@@ -818,6 +835,7 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
             .is_some_and(|p| p.live_threads > 1);
         self.finish_thread_and_wake(thread_idx, shared_mm);
         let thread = self.threads[thread_idx].take().expect("exiting thread");
+        self.trim_thread_high();
         let process = self.processes[proc_idx]
             .as_mut()
             .expect("thread owning process");
@@ -1484,7 +1502,7 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
     }
 
     fn reap_orphans(&mut self) {
-        for proc_idx in 0..self.processes.len() {
+        for proc_idx in 0..self.proc_high {
             let orphan = self.processes[proc_idx].as_ref().is_some_and(|process| {
                 process.zombie.is_some()
                     && self.table.lookup(process.tgid).is_some_and(|id| {
@@ -1509,7 +1527,7 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
             .tgid;
         let mut has_child = false;
         let mut zombie = None;
-        for (proc_idx, process) in self.processes.iter().enumerate() {
+        for (proc_idx, process) in self.processes[..self.proc_high].iter().enumerate() {
             let Some(process) = process else {
                 continue;
             };
@@ -1600,7 +1618,7 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
     }
 
     fn wake_waiters(&mut self) {
-        for index in 0..self.threads.len() {
+        for index in 0..self.thread_high {
             let request = self.threads[index]
                 .as_ref()
                 .and_then(|thread| match thread.state {
@@ -1678,6 +1696,7 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
                                 sched_policy: caller_sched.0,
                                 sched_priority: caller_sched.1,
                             });
+                            self.thread_high = self.thread_high.max(thread_slot + 1);
                             self.processes[proc_idx]
                                 .as_mut()
                                 .expect("live process")
@@ -1853,6 +1872,9 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
                                                 sched_policy: caller_sched.0,
                                                 sched_priority: caller_sched.1,
                                             });
+                                            self.proc_high = self.proc_high.max(proc_slot + 1);
+                                            self.thread_high =
+                                                self.thread_high.max(thread_slot + 1);
                                             self.children += 1;
                                             self.fork_frames.record(parent_frames, free_after);
                                             (identity.pid().get() as i64, None)
@@ -2047,6 +2069,8 @@ pub fn run<'pool, 'storage>(
         shm: gensokyo::shm::ShmTable::new(),
         processes: Vec::new(),
         threads: Vec::new(),
+        proc_high: 0,
+        thread_high: 0,
         root,
         root_end: None,
         resumptions: 0,
@@ -2104,6 +2128,8 @@ pub fn run<'pool, 'storage>(
         sched_policy: 0,
         sched_priority: 0,
     });
+    family.proc_high = 1;
+    family.thread_high = 1;
     let mut cursor = 0usize;
     // A syscall event is an ownership boundary, not necessarily a voluntary
     // scheduling point. Bound consecutive completed calls to avoid both
@@ -2125,12 +2151,12 @@ pub fn run<'pool, 'storage>(
         // U entry. A fatal signal wins over reentry even when a sleep is due.
         let now = crate::arch::time::ticks();
         #[cfg(feature = "disk-suite")]
-        for process in family.processes.iter_mut().flatten() {
+        for process in family.processes[..family.proc_high].iter_mut().flatten() {
             if process.zombie.is_none() && process.real_timer.take_due(now) {
                 process.signals.raise_alarm();
             }
         }
-        for index in 0..family.threads.len() {
+        for index in 0..family.thread_high {
             let signal = {
                 let Some(thread) = family.threads[index].as_mut() else {
                     continue;
@@ -2182,7 +2208,7 @@ pub fn run<'pool, 'storage>(
             }
         }
         // Retry owned blocking file requests on the kernel root.
-        for index in 0..family.threads.len() {
+        for index in 0..family.thread_high {
             let request = family.threads[index]
                 .as_ref()
                 .and_then(|thread| match thread.state {
@@ -2213,7 +2239,7 @@ pub fn run<'pool, 'storage>(
                 }
             }
         }
-        for index in 0..family.threads.len() {
+        for index in 0..family.thread_high {
             let request = family.threads[index]
                 .as_ref()
                 .and_then(|thread| match thread.state {
@@ -2244,19 +2270,20 @@ pub fn run<'pool, 'storage>(
                 }
             }
         }
-        if family.processes.iter().all(Option::is_none) {
+        if family.proc_high == 0 {
             break;
         }
-        let max_prio = family
-            .threads
+        let max_prio = family.threads[..family.thread_high]
             .iter()
             .flatten()
             .filter(|thread| matches!(thread.state, State::Ready))
             .map(|thread| thread.sched_priority)
             .max();
         let index = max_prio.and_then(|prio| {
-            (0..family.threads.len())
-                .map(|offset| (cursor + offset) % family.threads.len())
+            let bound = family.thread_high;
+            let start = cursor % bound;
+            (0..bound)
+                .map(|offset| (start + offset) % bound)
                 .find(|&index| {
                     family.threads[index].as_ref().is_some_and(|thread| {
                         matches!(thread.state, State::Ready) && thread.sched_priority == prio
@@ -2269,18 +2296,16 @@ pub fn run<'pool, 'storage>(
             core::hint::spin_loop();
             continue;
         };
-        cursor = (index + 1) % family.threads.len();
+        cursor = index + 1;
         #[cfg(feature = "disk-suite")]
         {
-            let timer_earliest = family
-                .processes
+            let timer_earliest = family.processes[..family.proc_high]
                 .iter()
                 .flatten()
                 .filter(|process| process.zombie.is_none())
                 .filter_map(|process| process.real_timer.deadline())
                 .min();
-            let waiter_earliest = family
-                .threads
+            let waiter_earliest = family.threads[..family.thread_high]
                 .iter()
                 .flatten()
                 .filter_map(|thread| match thread.state {
@@ -2298,8 +2323,7 @@ pub fn run<'pool, 'storage>(
                     _ => None,
                 })
                 .min();
-            let ready_count = family
-                .threads
+            let ready_count = family.threads[..family.thread_high]
                 .iter()
                 .flatten()
                 .filter(|thread| matches!(thread.state, State::Ready))
@@ -2512,6 +2536,7 @@ pub fn run<'pool, 'storage>(
                                 .is_some_and(|t| t.proc_idx == proc_idx)
                             {
                                 let dead = family.threads[other_idx].take().expect("sibling");
+                                family.trim_thread_high();
                                 if dead.tid != tgid && family.table.thread_group(dead.tid).is_some()
                                 {
                                     family

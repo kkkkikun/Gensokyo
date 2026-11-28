@@ -11,7 +11,7 @@ use core::cell::{RefCell, RefMut};
 use core::marker::PhantomData;
 
 pub const MAX_FDS: usize = 256;
-pub const MAX_OPEN_FILES: usize = 512;
+pub const MAX_OPEN_FILES: usize = 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -533,19 +533,20 @@ mod tests {
     #[test]
     fn open_description_limit_is_distinct_from_per_process_limit() {
         let pool = OpenFiles::new().unwrap();
-        let mut a = Table::new();
-        let mut b = Table::new();
-        let mut c = Table::new();
-        for i in 0..MAX_FDS {
-            a.open(&pool, i, 0, false).unwrap();
-            b.open(&pool, i, 0, false).unwrap();
+        let mut tables: Vec<_> = (0..MAX_OPEN_FILES / MAX_FDS)
+            .map(|_| Table::new())
+            .collect();
+        let mut overflow = Table::new();
+        for table in &mut tables {
+            for i in 0..MAX_FDS {
+                table.open(&pool, i, 0, false).unwrap();
+            }
         }
-        assert_eq!(c.open(&pool, 5, 0, false), Err(Error::OpenFilesFull));
-        a.close(0).unwrap();
-        assert_eq!(c.open(&pool, 5, 0, false), Ok(0));
-        drop(a);
-        drop(b);
-        drop(c);
+        assert_eq!(overflow.open(&pool, 5, 0, false), Err(Error::OpenFilesFull));
+        tables[0].close(0).unwrap();
+        assert_eq!(overflow.open(&pool, 5, 0, false), Ok(0));
+        drop(tables);
+        drop(overflow);
         assert_eq!(pool.live_descriptions(), 0);
     }
 }
