@@ -401,7 +401,7 @@ impl<'a> Files<'a> {
             Some(filesystem) => Some(filesystem.lookup(cwd).map_err(fs_error)?),
             None => None,
         };
-        let mut table = fd::Table::new();
+        let mut table = fd::Table::try_new().map_err(fd_error)?;
         table
             .open(pool, Target::Input, 0, false)
             .map_err(fd_error)?;

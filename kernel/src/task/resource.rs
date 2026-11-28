@@ -65,10 +65,11 @@ mod tests {
         let before = n;
         assert_eq!(n.set(Limit { soft: 5, hard: 4 }), Err(-22));
         assert_eq!(n, before);
+        let max_fds = crate::fd::MAX_FDS as u64;
         assert_eq!(
             n.set(Limit {
-                soft: 129,
-                hard: 129
+                soft: max_fds + 1,
+                hard: max_fds + 1,
             }),
             Err(-1)
         );
@@ -78,7 +79,12 @@ mod tests {
         n.set(before.get()).unwrap();
         assert_eq!(child.soft(), 0);
         assert_eq!(n, before);
-        child.set(Limit { soft: 3, hard: 128 }).unwrap();
+        child
+            .set(Limit {
+                soft: 3,
+                hard: max_fds,
+            })
+            .unwrap();
         assert_eq!(n, before);
         assert_eq!(Limit::from_bytes(child.get().bytes()), child.get());
     }

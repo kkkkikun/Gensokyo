@@ -279,9 +279,9 @@ __attribute__((noreturn)) void _start(void) {
     require(call(64,100,(long)"FD high descriptor output OK\n",29,0)==29,"FD FAIL high fd write\n");
     require(call(24,1,1,0,0)==-22 && call(24,1,101,1,0)==-22,"FD FAIL dup3 flags/same fd\n");
     require(call(57,100,0,0,0)==0,"FD FAIL high fd close\n");
-    long ids[128]; int count=0;
-    while(count<128){long n=call(23,1,0,0,0);if(n==-24)break;require(n>=3,"FD FAIL exhaust dup\n");ids[count++]=n;}
-    require(count==125,"FD FAIL descriptor capacity\n");
+    long ids[256]; int count=0;
+    while(count<256){long n=call(23,1,0,0,0);if(n==-24)break;require(n>=3,"FD FAIL exhaust dup\n");ids[count++]=n;}
+    require(count==253,"FD FAIL descriptor capacity\n");
     for(int i=0;i<count;++i)require(call(57,ids[i],0,0,0)==0,"FD FAIL exhaust cleanup\n");
     require(call(23,1,0,0,0)==3 && call(57,3,0,0,0)==0,"FD FAIL descriptor reuse\n");
     out("FD capacity/reuse and invalid targets OK\n");

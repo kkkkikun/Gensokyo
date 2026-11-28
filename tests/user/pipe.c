@@ -1,11 +1,22 @@
 /* Original raw-ABI IPC probe: data, blocking, EOF, flags and default SIGPIPE. */
 typedef unsigned long word;
-static long call(long n,long x0,long x1,long x2,long x3){
-    register long a0 __asm__("a0")=x0; register long a1 __asm__("a1")=x1;
-    register long a2 __asm__("a2")=x2; register long a3 __asm__("a3")=x3;
-    register long a4 __asm__("a4")=0; register long a5 __asm__("a5")=0;
-    register long a7 __asm__("a7")=n;
-    __asm__ volatile("ecall":"+r"(a0):"r"(a1),"r"(a2),"r"(a3),"r"(a4),"r"(a5),"r"(a7):"memory");return a0;
+static long call(long number, long x0, long x1, long x2, long x3) {
+#if defined(__loongarch__)
+    register long a0 __asm__("$a0") = x0, a1 __asm__("$a1") = x1;
+    register long a2 __asm__("$a2") = x2, a3 __asm__("$a3") = x3;
+    register long a4 __asm__("$a4") = 0, a5 __asm__("$a5") = 0;
+    register long a7 __asm__("$a7") = number;
+    __asm__ volatile("syscall 0" : "+r"(a0) : "r"(a1), "r"(a2), "r"(a3),
+                     "r"(a4), "r"(a5), "r"(a7) : "memory");
+#else
+    register long a0 __asm__("a0") = x0, a1 __asm__("a1") = x1;
+    register long a2 __asm__("a2") = x2, a3 __asm__("a3") = x3;
+    register long a4 __asm__("a4") = 0, a5 __asm__("a5") = 0;
+    register long a7 __asm__("a7") = number;
+    __asm__ volatile("ecall" : "+r"(a0) : "r"(a1), "r"(a2), "r"(a3),
+                     "r"(a4), "r"(a5), "r"(a7) : "memory");
+#endif
+    return a0;
 }
 static void out(const char *s){long n=0;while(s[n])++n;call(64,1,(long)s,n,0);}
 __attribute__((noreturn)) static void end(long n){call(93,n,0,0,0);for(;;){}}
@@ -90,9 +101,9 @@ __attribute__((noreturn)) void _start(void){
     if(child==0){call(64,p[1],(long)"x",1,0);require(0,"default SIGPIPE returned");}
     call(57,p[1],0,0,0);
     require(call(260,child,(long)&status,0,0)==child && status==13,"SIGPIPE wait status");
-    long ids[128];int count=0;while(count<124){long fd=call(23,1,0,0,0);require(fd>=0,"fill fd table");ids[count++]=fd;}
+    long ids[256];int count=0;while(count<252){long fd=call(23,1,0,0,0);require(fd>=0,"fill fd table");ids[count++]=fd;}
     require(call(59,(long)p,0,0,0)==-24,"atomic pair needs two slots");
-    long last=call(23,1,0,0,0);require(last==127,"failed pair left last slot free");call(57,last,0,0,0);
+    long last=call(23,1,0,0,0);require(last==255,"failed pair left last slot free");call(57,last,0,0,0);
     for(int i=0;i<count;++i)call(57,ids[i],0,0,0);
     require(call(59,(long)p,0,0,0)==0 && p[0]==3 && p[1]==4,"pair reuse");
     call(57,p[0],0,0,0);call(57,p[1],0,0,0);

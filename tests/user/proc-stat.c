@@ -670,6 +670,14 @@ static void test_pselect_sets(void)
     readers[1] = 1UL << (high - 64);
     require(select_sets(128, readers, 0, 0, &zero, 0) == -9
             && readers[1] == (1UL << (high - 64)), "full 128-fd scan catches closed bit");
+    long very_high = call(25, fds[0], 0, 200, 0);
+    require(very_high >= 200 && very_high < 256, "fourth-word pipe descriptor");
+    unsigned long wide_readers[4] = {0, 0, 0, 1UL << (very_high - 192)};
+    require(select_sets(very_high + 1, wide_readers, 0, 0, &zero, 0) == 1
+            && wide_readers[3] == (1UL << (very_high - 192)), "fourth ABI word ready");
+    close(very_high);
+    require(select_sets(256, wide_readers, 0, 0, &zero, 0) == -9
+            && wide_readers[3] == (1UL << (very_high - 192)), "full 256-fd scan catches closed bit");
     close(fds[0]);
     close(fds[1]);
 

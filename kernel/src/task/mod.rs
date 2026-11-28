@@ -47,7 +47,7 @@ pub const MAX_PROCESS_ID: u32 = 0x8000;
 ///
 /// One user slice runs at a time. Process execution state lives outside this
 /// identity allocator; an exited child keeps its reservation until reaped.
-pub const MAX_LIVE_PROCESSES: usize = 64;
+pub const MAX_LIVE_PROCESSES: usize = 128;
 /// Maximum reserved secondary thread identifiers (in addition to thread-group leaders).
 pub const MAX_LIVE_THREADS: usize = 64;
 

@@ -76,7 +76,7 @@ case "${1:-smoke}" in
         }
         task='bash scripts/default-entry-check.sh'
         ;;
-    pthread-check) task='make check && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target riscv64imac-unknown-none-elf --features contest -- -D warnings && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target loongarch64-unknown-none-softfloat --features contest -- -D warnings && bash scripts/pthread-probe.sh && bash scripts/thread-probe.sh && bash scripts/proc-stat-probe.sh && bash scripts/wait-rusage-probe.sh && bash scripts/exec-probe.sh && bash scripts/abi-probe.sh && bash scripts/msync-probe.sh && make all' ;;
+    pthread-check) task='make check && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target riscv64imac-unknown-none-elf --features contest -- -D warnings && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target loongarch64-unknown-none-softfloat --features contest -- -D warnings && bash scripts/pthread-probe.sh && bash scripts/thread-probe.sh && bash scripts/proc-stat-probe.sh && bash scripts/wait-rusage-probe.sh && bash scripts/exec-probe.sh && bash scripts/abi-probe.sh && bash scripts/msync-probe.sh && bash scripts/fd-probe.sh && bash scripts/nofile-probe.sh riscv64 && bash scripts/nofile-probe.sh loongarch64 && bash scripts/pipe-probe.sh riscv64 && bash scripts/pipe-probe.sh loongarch64 && make all' ;;
     libcbench-baseline)
         dual_asset_run=${2:-}
         [[ "$dual_asset_run" =~ ^run\.[a-zA-Z0-9]{8}$ ]] || {
@@ -98,12 +98,16 @@ case "${1:-smoke}" in
         }
         task='bash scripts/cyclictest-probe.sh dual'
         ;;
-    lmbench-baseline)
+    lmbench-baseline|lmbench-focused|lmbench-context)
         dual_asset_run=${2:-}
         [[ "$dual_asset_run" =~ ^run\.[a-zA-Z0-9]{8}$ ]] || {
             echo 'Expected a previous run.XXXXXXXX with both official compressed disks' >&2; exit 2;
         }
-        task='bash scripts/lmbench-probe.sh dual'
+        case "$1" in
+            lmbench-baseline) task='bash scripts/lmbench-probe.sh dual' ;;
+            lmbench-focused) task='bash scripts/lmbench-probe.sh dual focused' ;;
+            lmbench-context) task='bash scripts/lmbench-probe.sh dual context' ;;
+        esac
         ;;
     libctest-baseline)
         dual_asset_run=${2:-}

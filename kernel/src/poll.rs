@@ -1,7 +1,7 @@
 //! Linux LP64 pollfd and fd_set codecs. The bounded snapshots own input
 //! values during a wait, even if a child shares the underlying user page.
 
-use alloc::vec::Vec;
+use alloc::{boxed::Box, vec::Vec};
 use gensokyo::mm::user::{validate_user_range, UserAddressSpace};
 
 use crate::file::Files;
@@ -23,7 +23,7 @@ const RESULT_OFFSET: usize = 6;
 /// count, invalid-fd and output rules stay in the corresponding codec.
 pub enum ReadyFds {
     Poll(PollFds),
-    Select(SelectFds),
+    Select(Box<SelectFds>),
 }
 
 impl ReadyFds {
@@ -49,14 +49,16 @@ impl ReadyFds {
     }
 }
 
-/// The descriptor table has exactly two 64-bit words. Linux clamps nfds to
-/// its table size, ignores bits at or above nfds and copies whole ABI words.
-const _: () = assert!(gensokyo::fd::MAX_FDS == u128::BITS as usize);
+/// The descriptor table spans a fixed multiple of 64-bit ABI words. Linux
+/// clamps nfds to its table size, ignores bits at or above nfds and copies
+/// whole ABI words.
+const FD_SET_WORDS: usize = gensokyo::fd::MAX_FDS / 64;
+const _: () = assert!(gensokyo::fd::MAX_FDS % 64 == 0);
 pub struct SelectFds {
     addresses: [usize; 3],
     width: usize,
-    requested: [u128; 3],
-    ready: [u128; 3],
+    requested: [[u64; FD_SET_WORDS]; 3],
+    ready: [[u64; FD_SET_WORDS]; 3],
 }
 
 impl SelectFds {
@@ -64,30 +66,45 @@ impl SelectFds {
         space: &UserAddressSpace<'_, '_>,
         count: i32,
         addresses: [usize; 3],
-    ) -> Result<Self, i64> {
+    ) -> Result<Box<Self>, i64> {
         let usable = usize::try_from(count)
             .map_err(|_| -22i64)?
             .min(gensokyo::fd::MAX_FDS);
-        let width = usable.div_ceil(64) * 8;
-        let mut requested = [0; 3];
+        let words = usable.div_ceil(64);
+        let width = words * 8;
+        let mut requested = [[0u64; FD_SET_WORDS]; 3];
         if usable != 0 {
-            let limit = u128::MAX >> (128 - usable);
+            let tail_bits = usable % 64;
+            let tail_mask = if tail_bits == 0 {
+                u64::MAX
+            } else {
+                (1u64 << tail_bits) - 1
+            };
             for (address, set) in addresses.into_iter().zip(&mut requested) {
                 if address != 0 {
-                    let mut bytes = [0; 16];
+                    let mut bytes = [0u8; FD_SET_WORDS * 8];
                     space
                         .copy_from_user(address, &mut bytes[..width])
                         .map_err(|_| -14i64)?;
-                    *set = u128::from_le_bytes(bytes) & limit;
+                    for (word_index, slot) in set.iter_mut().take(words).enumerate() {
+                        let start = word_index * 8;
+                        let mut value =
+                            u64::from_le_bytes(bytes[start..start + 8].try_into().unwrap());
+                        if word_index + 1 == words {
+                            value &= tail_mask;
+                        }
+                        *slot = value;
+                    }
                 }
             }
         }
-        Ok(Self {
+        Box::try_new(Self {
             addresses,
             width,
             requested,
-            ready: [0; 3],
+            ready: [[0u64; FD_SET_WORDS]; 3],
         })
+        .map_err(|_| -12i64)
     }
 
     /// LP64 pselect6 passes a pointer to (sigset pointer, size_t), or NULL.
@@ -112,34 +129,43 @@ impl SelectFds {
         // Linux v6.12 fs/select.c: HUP and ERR wake a read selection, ERR
         // wakes a write selection, while exceptional readiness needs PRI.
         const EVENTS: [u16; 3] = [IN | RDNORM | HUP | ERR, OUT | WRNORM | ERR, PRI];
-        let mut wanted = self.requested[0] | self.requested[1] | self.requested[2];
         let mut pending_error = None;
-        self.ready = [0; 3];
-        while wanted != 0 {
-            let fd = wanted.trailing_zeros();
-            let bit = 1u128 << fd;
-            wanted &= !bit;
-            let events = match files.poll_events(fd as i32) {
-                Ok(events) if events & NVAL != 0 => return Err(-9),
-                Ok(events) => events,
-                // Still inspect later indices for EBADF, as Linux validates
-                // the complete requested fd set before testing readiness.
-                Err(error) => {
-                    pending_error = Some(error);
-                    continue;
-                }
-            };
-            for ((source, output), interest) in
-                self.requested.iter().zip(&mut self.ready).zip(EVENTS)
-            {
-                if source & bit != 0 && events & interest != 0 {
-                    *output |= bit;
+        self.ready = [[0u64; FD_SET_WORDS]; 3];
+        for word in 0..FD_SET_WORDS {
+            let mut wanted =
+                self.requested[0][word] | self.requested[1][word] | self.requested[2][word];
+            while wanted != 0 {
+                let bit_index = wanted.trailing_zeros();
+                let bit = 1u64 << bit_index;
+                wanted &= !bit;
+                let fd = word * 64 + bit_index as usize;
+                let events = match files.poll_events(fd as i32) {
+                    Ok(events) if events & NVAL != 0 => return Err(-9),
+                    Ok(events) => events,
+                    // Still inspect later indices for EBADF, as Linux validates
+                    // the complete requested fd set before testing readiness.
+                    Err(error) => {
+                        pending_error = Some(error);
+                        continue;
+                    }
+                };
+                for ((source, output), interest) in
+                    self.requested.iter().zip(&mut self.ready).zip(EVENTS)
+                {
+                    if source[word] & bit != 0 && events & interest != 0 {
+                        output[word] |= bit;
+                    }
                 }
             }
         }
         match pending_error {
             Some(error) => Err(error),
-            None => Ok(self.ready.iter().map(|set| set.count_ones() as usize).sum()),
+            None => Ok(self
+                .ready
+                .iter()
+                .flatten()
+                .map(|word| word.count_ones() as usize)
+                .sum()),
         }
     }
 
@@ -152,10 +178,15 @@ impl SelectFds {
                 .check_writable(address, self.width)
                 .map_err(|_| -14i64)?;
         }
-        for (address, set) in self.addresses.into_iter().zip(self.ready) {
+        for (address, set) in self.addresses.into_iter().zip(&self.ready) {
             if address != 0 {
+                let mut bytes = [0u8; FD_SET_WORDS * 8];
+                for (word_index, word) in set.iter().enumerate() {
+                    let start = word_index * 8;
+                    bytes[start..start + 8].copy_from_slice(&word.to_le_bytes());
+                }
                 space
-                    .copy_to_user(address, &set.to_le_bytes()[..self.width])
+                    .copy_to_user(address, &bytes[..self.width])
                     .map_err(|_| -14i64)?;
             }
         }

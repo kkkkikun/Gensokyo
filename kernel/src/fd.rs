@@ -10,8 +10,8 @@ use alloc::vec::Vec;
 use core::cell::{RefCell, RefMut};
 use core::marker::PhantomData;
 
-pub const MAX_FDS: usize = 128;
-pub const MAX_OPEN_FILES: usize = 256;
+pub const MAX_FDS: usize = 256;
+pub const MAX_OPEN_FILES: usize = 512;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -114,14 +114,9 @@ struct Descriptor<'a, T> {
 }
 
 /// A process-owned table. Dropping it closes all descriptors without allocating.
+/// Slots live on the heap so empty process slots and kernel stacks stay small.
 pub struct Table<'a, T> {
-    slots: [Option<Descriptor<'a, T>>; MAX_FDS],
-}
-
-impl<'a, T> Default for Table<'a, T> {
-    fn default() -> Self {
-        Self::new()
-    }
+    slots: Vec<Option<Descriptor<'a, T>>>,
 }
 
 impl<'a, T> Table<'a, T> {
@@ -166,10 +161,18 @@ impl<'a, T> Table<'a, T> {
         Ok(())
     }
 
+    pub fn try_new() -> Result<Self, Error> {
+        let mut slots = Vec::new();
+        slots
+            .try_reserve_exact(MAX_FDS)
+            .map_err(|_| Error::NoMemory)?;
+        slots.resize_with(MAX_FDS, || None);
+        Ok(Self { slots })
+    }
+
+    #[cfg(test)]
     pub fn new() -> Self {
-        Self {
-            slots: core::array::from_fn(|_| None),
-        }
+        Self::try_new().expect("test fd table")
     }
 
     /// Trusted bootstrap convenience; user operations use open_limited.
@@ -359,7 +362,7 @@ impl<'a, T> Table<'a, T> {
     }
 
     pub fn fork_copy(&self) -> Result<Self, Error> {
-        let mut child = Self::new();
+        let mut child = Self::try_new()?;
         for (source, target) in self.slots.iter().zip(child.slots.iter_mut()) {
             if let Some(source) = source {
                 *target = Some(Descriptor {
@@ -522,7 +525,7 @@ mod tests {
         assert_eq!(table.duplicate(0), Err(Error::TableFull));
         table.close(17).unwrap();
         assert_eq!(table.duplicate(0), Ok(17));
-        assert_eq!(table.close(128), Err(Error::BadFd));
+        assert_eq!(table.close(MAX_FDS), Err(Error::BadFd));
         drop(table);
         assert_eq!(pool.live_descriptions(), 0);
     }

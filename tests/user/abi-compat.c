@@ -273,18 +273,19 @@ __attribute__((noreturn)) void _start(void) {
     require(call(113, 1, (long)ts0, 0, 0) == 0 && call(113, 0, (long)ts1, 0, 0) == 0, "clock_gettime mono/real");
     require(ts0[1] < 1000000000UL && ts1[1] < 1000000000UL && ts1[0] >= ts0[0], "clock_gettime range");
 
+    const word nofile_capacity = 256;
     word rlim[2], rset[2];
     require(call(261, 0, 99, 0, (long)rlim) == -22, "prlimit64 bad res");
     require(call(261, 999999, 7, 0, (long)rlim) == -3, "prlimit64 bad pid");
     require(call(261, 0, 7, 0, 1) == -14, "prlimit64 bad old ptr");
-    require(call(261, 0, 7, 0, (long)rlim) == 0 && rlim[0] == 128 && rlim[1] == 128, "prlimit64 NOFILE");
+    require(call(261, 0, 7, 0, (long)rlim) == 0 && rlim[0] == nofile_capacity && rlim[1] == nofile_capacity, "prlimit64 NOFILE");
     require(call(261, 0, 3, 0, (long)rlim) == 0 && rlim[0] == 65536 && rlim[1] == 65536, "prlimit64 STACK");
     rset[0] = 200; rset[1] = 100;
     require(call(261, 0, 7, (long)rset, 0) == -22, "prlimit64 cur>max EINVAL");
-    rset[0] = 256; rset[1] = 256;
+    rset[0] = nofile_capacity + 1; rset[1] = nofile_capacity + 1;
     require(call(261, 0, 7, (long)rset, 0) == -1, "prlimit64 raise rejected EPERM");
-    rset[0] = 128; rset[1] = 128;
-    require(call(261, 0, 7, (long)rset, (long)rlim) == 0 && rlim[0] == 128, "prlimit64 unchanged allowed");
+    rset[0] = nofile_capacity; rset[1] = nofile_capacity;
+    require(call(261, 0, 7, (long)rset, (long)rlim) == 0 && rlim[0] == nofile_capacity && rlim[1] == nofile_capacity, "prlimit64 unchanged allowed");
 
     long tmpd = call(34, -100, (long)"/tmp/abi_sub", 0755, 0);
     require(tmpd == 0, "mkdir under root /tmp");
