@@ -643,11 +643,7 @@ impl<'a> Files<'a> {
             &pid_buf[..len]
         } else if current_pid != 0
             && !exec_path.is_empty()
-            && (canonical == b"/proc/self/exe"
-                || canonical
-                    .strip_prefix(b"/proc/")
-                    .and_then(|rest| rest.strip_suffix(b"/exe"))
-                    .is_some_and(|digits| parse_u32_ascii(digits) == Some(current_pid)))
+            && gensokyo::exec::is_proc_self_exe(&canonical, current_pid)
         {
             exec_path
         } else {
@@ -795,7 +791,7 @@ impl<'a> Files<'a> {
 
     /// Normalize only AFTER filesystem lookup validated each component's
     /// directory type. Otherwise /regular/.. would incorrectly become root.
-    fn canonical(path: &[u8]) -> Result<Vec<u8>, i64> {
+    pub fn canonical(path: &[u8]) -> Result<Vec<u8>, i64> {
         let mut out = Vec::new();
         out.try_reserve_exact(path.len().max(1)).map_err(|_| -12)?;
         out.push(b'/');
@@ -2489,18 +2485,4 @@ fn format_decimal_u32(mut value: u32, out: &mut [u8; 16]) -> usize {
         out[i] = tmp[len - 1 - i];
     }
     len
-}
-
-fn parse_u32_ascii(bytes: &[u8]) -> Option<u32> {
-    if bytes.is_empty() {
-        return None;
-    }
-    let mut value = 0u32;
-    for &b in bytes {
-        if !b.is_ascii_digit() {
-            return None;
-        }
-        value = value.checked_mul(10)?.checked_add(u32::from(b - b'0'))?;
-    }
-    Some(value)
 }

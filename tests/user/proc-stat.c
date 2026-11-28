@@ -1830,8 +1830,80 @@ static void test_mremap_private_anonymous(void)
     out("MREMAP PRIVATE GROW MOVE SHRINK AND GUARD OK\n");
 }
 
+static void test_exec_proc_self_exe(void)
+{
+    char *av_bad[] = {"bad", 0};
+    char *ev[] = {0};
+    require(call(221, (long)"/proc/999999/exe", (long)av_bad, (long)ev, 0) == -2,
+            "foreign proc exe returns ENOENT");
+
+    for (int by_pid = 0; by_pid <= 1; ++by_pid) {
+        int fds[2];
+        require(call(59, (long)fds, 0, 0, 0) == 0, "proc exe pipe");
+        long child = fork();
+        if (child == 0) {
+            close(fds[0]);
+            require(call(24, fds[1], 42, 0, 0) == 42, "dup3 sentinel fd 42");
+            close(fds[1]);
+            char path[32];
+            const char *exec_path = "/proc/self/exe";
+            if (by_pid) {
+                long cpid = call(172, 0, 0, 0, 0);
+                const char *prefix = "/proc/";
+                const char *suffix = "/exe";
+                char digits[16];
+                long n = 0, d = 0;
+                while (prefix[n]) {
+                    path[n] = prefix[n];
+                    ++n;
+                }
+                do {
+                    digits[d++] = (char)('0' + (cpid % 10));
+                    cpid /= 10;
+                } while (cpid > 0);
+                while (d > 0) {
+                    path[n++] = digits[--d];
+                }
+                for (long i = 0; suffix[i]; ++i) {
+                    path[n++] = suffix[i];
+                }
+                path[n] = 0;
+                exec_path = path;
+            }
+            char *av[] = {"proc_exe_reexec", 0};
+            call(221, (long)exec_path, (long)av, (long)ev, 0);
+            require(0, "execve /proc/*/exe must not return");
+        }
+        close(fds[1]);
+        char byte = 0;
+        require(call(63, fds[0], (long)&byte, 1, 0) == 1 && byte == 'E',
+                "re-exec child wrote sentinel byte");
+        close(fds[0]);
+        int status = -1;
+        require(call(260, child, (long)&status, 0, 0) == child && status == (42 << 8),
+                "re-exec child exited 42");
+    }
+    out("EXEC PROC SELF EXE AND PID EXE OK\n");
+}
+
 __attribute__((noreturn)) void _start(void)
 {
+    if (call(25, 42, 1, 0, 0) >= 0) {
+        char link[64];
+        long len = call(78, -100, (long)"/proc/self/exe", (long)link, sizeof(link));
+        const char *expected = "/musl/basic/proc_stat_probe";
+        long elen = 0;
+        while (expected[elen]) {
+            ++elen;
+        }
+        require(len == elen, "re-exec readlinkat /proc/self/exe len");
+        for (long i = 0; i < elen; ++i) {
+            require(link[i] == expected[i], "re-exec readlinkat /proc/self/exe target");
+        }
+        require(call(64, 42, (long)"E", 1, 0) == 1, "re-exec write sentinel");
+        close(42);
+        end(42);
+    }
     long me = call(172, 0, 0, 0, 0);
     long parent = call(173, 0, 0, 0, 0);
     long fd = open_stat(me, 0);
@@ -1880,6 +1952,7 @@ __attribute__((noreturn)) void _start(void)
     test_large_write_and_sendfile(me, parent);
     test_large_read();
     test_mremap_private_anonymous();
+    test_exec_proc_self_exe();
     test_clock_environment();
     test_realtime_clock();
     test_clock_sleep(me);

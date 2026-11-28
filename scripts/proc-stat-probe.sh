@@ -60,6 +60,7 @@ assert text.count("RO SHARED MMAP AND CAUGHT SIGSEGV RECOVERY OK\n") == 1
 assert text.count("LARGE WRITE AND SENDFILE FILE PIPE SOCKET OK\n") == 1
 assert text.count("LARGE READ RAM DISK FAULT EOF AND SHARED OFFSET OK\n") == 1
 assert text.count("MREMAP PRIVATE GROW MOVE SHRINK AND GUARD OK\n") == 1
+assert text.count("EXEC PROC SELF EXE AND PID EXE OK\n") == 1
 assert text.count("MASKED TERM REACHED UNBLOCK\n") == 1
 assert text.count("DEFAULT TERM INT MASK IGNORE REAP OK\n") == 1
 assert text.count("SIGINT FRAME SIGRETURN EINTR REMAINDER AND BAD FRAME OK\n") == 1
@@ -72,7 +73,7 @@ assert text.count("FUTEX SHARED PRIVATE BITSET TIMEOUT EINTR AND ERRORS OK\n") =
 assert text.count("FUTEX REQUEUE COUNTS FIFO BITSET AND DEADLINE OK\n") == 1
 assert text.count("SHARED ANON MMAP FORK MPROTECT AND FUTEX OK\n") == 1
 assert "disk suite result: /musl/basic/proc_stat_probe: exited=0" in text
-assert "process family children=37 reaped=38" in text
+assert "process family children=39 reaped=40" in text
 assert "unsupported syscalls count=0 first=0 last=0" in text
 assert namespace_heap_verified(text)
 accounts = re.findall(r"frames=(\d+)->(\d+) live=(\d+) heap=(.+)->(.+)$", text, re.M)

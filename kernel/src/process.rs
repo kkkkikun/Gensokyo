@@ -2472,8 +2472,14 @@ pub fn run<'pool, 'storage>(
                             gensokyo::exec::copy_bytes(&input.path)?,
                             -100,
                         )?;
-                        let (node, file_len, exec_path) =
-                            resolve_exec_image(&mut view, files, &path, &mut input)?;
+                        let (node, file_len, exec_path) = resolve_exec_image(
+                            &mut view,
+                            files,
+                            &path,
+                            tgid.get(),
+                            &process.exec_path,
+                            &mut input,
+                        )?;
                         let options = crate::user_elf::RunOptions::named(&input.path);
                         crate::user_elf::prepare_image(
                             pool,
@@ -2485,7 +2491,7 @@ pub fn run<'pool, 'storage>(
                             Some(&input),
                         )
                         .map_err(exec_load_error)
-                        .map(|image| (image, ProcComm::from_path(&path), exec_path))
+                        .map(|image| (image, ProcComm::from_path(&exec_path), exec_path))
                     })()
                 };
                 match replacement {
@@ -3202,20 +3208,31 @@ pub fn run<'pool, 'storage>(
 }
 
 /// Resolve script indirection before touching the candidate address space.
+fn resolve_proc_exe(
+    path: &[u8],
+    current_pid: u32,
+    current_exec_path: &[u8],
+) -> Result<Vec<u8>, i64> {
+    let canonical = crate::file::Files::canonical(path)?;
+    if !current_exec_path.is_empty() && gensokyo::exec::is_proc_self_exe(&canonical, current_pid) {
+        return gensokyo::exec::copy_bytes(current_exec_path);
+    }
+    gensokyo::exec::copy_bytes(path)
+}
+
 /// Each path uses the caller's cwd and the same permissions as a direct exec.
+/// `/proc/self/exe` and `/proc/<pid>/exe` resolve to the caller's own image path.
 fn resolve_exec_image(
     view: &mut Option<&mut dyn crate::file::FileSystem>,
     files: &crate::file::Files<'_>,
     original_path: &[u8],
+    current_pid: u32,
+    current_exec_path: &[u8],
     input: &mut gensokyo::exec::Input,
 ) -> Result<(crate::file::Node, u64, Vec<u8>), i64> {
     use gensokyo::exec::{script_header, MAX_SCRIPT_DEPTH, SCRIPT_HEADER_BYTES};
-    let mut resolved = Vec::new();
-    resolved
-        .try_reserve_exact(original_path.len())
-        .map_err(|_| -12)?;
-    resolved.extend_from_slice(original_path);
-    let (mut node, mut size) = open_exec_image(view, original_path)?;
+    let mut resolved = resolve_proc_exe(original_path, current_pid, current_exec_path)?;
+    let (mut node, mut size) = open_exec_image(view, &resolved)?;
     let mut header = [0; SCRIPT_HEADER_BYTES];
     for depth in 0..=MAX_SCRIPT_DEPTH {
         let len = size.min(SCRIPT_HEADER_BYTES as u64) as usize;
@@ -3235,6 +3252,7 @@ fn resolve_exec_image(
         }
         let path =
             files.resolve_path(view, gensokyo::exec::copy_bytes(script.interpreter)?, -100)?;
+        let path = resolve_proc_exe(&path, current_pid, current_exec_path)?;
         (node, size) = open_exec_image(view, &path)?;
         input.redirect_script(&script, depth != 0)?;
         resolved = path;

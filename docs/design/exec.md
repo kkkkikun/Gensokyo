@@ -1,5 +1,9 @@
 # 有界 execve 事务设计（2026-11-23）
 
+## 2026-11-28 `/proc/self/exe` 与 `/proc/<pid>/exe` 执行解析
+
+`exec::is_proc_self_exe` 统一判定规范化路径是否为调用方自身的 `/proc/self/exe` 或 `/proc/<tgid>/exe`（与 `readlinkat(78)` 共用）。`process::resolve_exec_image` 在打开主映像与解析 `#!` 解释器时，将其解析为调用方当前 `process.exec_path`；`AT_EXECFN` 保留调用者原始路径，`process.exec_path` 与 `ProcComm` 更新为真实目标路径与基名，非自身 PID 仍由 VFS 返回 `-ENOENT`。该机制使 BusyBox `ash` 在无 `#!` 脚本收到 `-ENOEXEC` 后通过 `execve("/proc/self/exe", ...)` 重新调用自身得以正常工作。[Phase 3t 阶段记录](../stages/2026-11-28-phase3t-proc-self-exe-execve.md)
+
 ## 2026-11-26 流式主 ELF 与 shebang
 
 磁盘主 ELF 现与动态解释器共用 4 KiB 映射暂存页。`process::resolve_exec_image` 在旧地址空间停止运行期间，从已通过普通文件和执行权限检查的同一个 VFS 节点读取最多 256 字节。`#!` 解析器接受以换行或文件结尾终止的首行，解释器路径后保留一个可含空格的参数。解释器也使用调用方 cwd 和相同权限校验，最多重定向四次。

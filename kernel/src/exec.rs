@@ -67,6 +67,37 @@ pub fn copy_bytes(bytes: &[u8]) -> Result<Vec<u8>, i64> {
     Ok(out)
 }
 
+/// Returns true when `canonical` names the calling process's own `/proc/self/exe`
+/// or `/proc/<pid>/exe` magic symlink.
+pub fn is_proc_self_exe(canonical: &[u8], pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    if canonical == b"/proc/self/exe" {
+        return true;
+    }
+    let Some(digits) = canonical
+        .strip_prefix(b"/proc/")
+        .and_then(|rest| rest.strip_suffix(b"/exe"))
+    else {
+        return false;
+    };
+    if digits.is_empty() || !digits.iter().all(u8::is_ascii_digit) {
+        return false;
+    }
+    let mut value = 0u32;
+    for &byte in digits {
+        let Some(next) = value
+            .checked_mul(10)
+            .and_then(|v| v.checked_add(u32::from(byte - b'0')))
+        else {
+            return false;
+        };
+        value = next;
+    }
+    value == pid
+}
+
 fn string(m: &impl Memory, a: usize, cap: usize, full: i64) -> Result<Vec<u8>, i64> {
     let mut s = Vec::new();
     for i in 0..cap {
@@ -242,5 +273,17 @@ mod tests {
             MAX_ENTRIES
         );
         assert!(matches!(Input::capture(&m, 8, 32, 32), Err(-7)));
+    }
+
+    #[test]
+    fn proc_self_exe_matches_only_self_and_exact_pid() {
+        assert!(is_proc_self_exe(b"/proc/self/exe", 7));
+        assert!(is_proc_self_exe(b"/proc/7/exe", 7));
+        assert!(!is_proc_self_exe(b"/proc/self/exe", 0));
+        assert!(!is_proc_self_exe(b"/proc/8/exe", 7));
+        assert!(!is_proc_self_exe(b"/proc/7/exe/", 7));
+        assert!(!is_proc_self_exe(b"/proc//exe", 7));
+        assert!(!is_proc_self_exe(b"/proc/abc/exe", 7));
+        assert!(!is_proc_self_exe(b"/proc/9999999999999/exe", 7));
     }
 }
