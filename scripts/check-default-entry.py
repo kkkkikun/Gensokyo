@@ -1,10 +1,8 @@
 #!/usr/bin/env python3
 """Validate one unmodified default-entry boot serial log against official release disks.
 
-Checks global boot/shutdown/accounting invariants, strict 8-group ordering,
-basic execution + optional upstream offline checkers, LTP subset exit/Summary,
-BusyBox 53/53 plus real `free`/`df`/`hwclock`/`which ls`/`dmesg` outputs,
-and Lua 9/9.
+Checks boot/shutdown/accounting, ordered groups, basic execution and optional
+upstream checkers, LTP summaries, BusyBox, Lua, Netperf, iperf3, and libc-bench.
 """
 from pathlib import Path
 import argparse
@@ -26,8 +24,15 @@ EXPECTED_GROUPS = [
     "busybox-glibc",
     "lua-musl",
     "lua-glibc",
+    "netperf-musl",
+    "netperf-glibc",
+    "iperf-musl",
+    "iperf-glibc",
+    "libcbench-musl",
+    "libcbench-glibc",
 ]
 
+ADDED_LTP = ("lseek01", "preadv01", "pwritev01", "preadv202")
 EXPECTED_LTP = [
     "exit01",
     "fdatasync01",
@@ -37,7 +42,44 @@ EXPECTED_LTP = [
     "poll01",
     "preadv201",
     "pselect02",
+    *ADDED_LTP,
 ]
+NETWORK_CASES = {
+    "netperf": ["UDP_STREAM", "TCP_STREAM", "UDP_RR", "TCP_RR", "TCP_CRR"],
+    "iperf": ["BASIC_UDP", "BASIC_TCP", "PARALLEL_UDP", "PARALLEL_TCP", "REVERSE_UDP", "REVERSE_TCP"],
+}
+LIBCBENCH_CASES = [
+    'b_malloc_sparse (0)',
+    'b_malloc_bubble (0)',
+    'b_malloc_tiny1 (0)',
+    'b_malloc_tiny2 (0)',
+    'b_malloc_big1 (0)',
+    'b_malloc_big2 (0)',
+    'b_malloc_thread_stress (0)',
+    'b_malloc_thread_local (0)',
+    'b_string_strstr ("abcdefghijklmnopqrstuvwxyz")',
+    'b_string_strstr ("azbycxdwevfugthsirjqkplomn")',
+    'b_string_strstr ("aaaaaaaaaaaaaacccccccccccc")',
+    'b_string_strstr ("aaaaaaaaaaaaaaaaaaaaaaaaac")',
+    'b_string_strstr ("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaac")',
+    'b_string_memset (0)',
+    'b_string_strchr (0)',
+    'b_string_strlen (0)',
+    'b_pthread_createjoin_serial1 (0)',
+    'b_pthread_createjoin_serial2 (0)',
+    'b_pthread_create_serial1 (0)',
+    'b_pthread_uselesslock (0)',
+    'b_utf8_bigbuf (0)',
+    'b_utf8_onebyone (0)',
+    'b_stdio_putcgetc (0)',
+    'b_stdio_putcgetc_unlocked (0)',
+    'b_regex_compile ("(a|b|c)*d*b")',
+    'b_regex_search ("(a|b|c)*d*b")',
+    'b_regex_search ("a{25}b")',
+]
+LTP_SUMMARY = re.compile(
+    r"Summary:\s*\npassed\s+(\d+)\s*\nfailed\s+(\d+)\s*\nbroken\s+(\d+)\s*\nskipped\s+(\d+)\s*\nwarnings\s+(\d+)"
+)
 
 
 def parse_case_accounts(text: str) -> list[dict]:
@@ -48,11 +90,11 @@ def parse_case_accounts(text: str) -> list[dict]:
         end = begins[index + 1].start() if index + 1 < len(begins) else len(text)
         chunk = text[start:end]
         path = match.group(1)
-        results = re.findall(
+        results = list(re.finditer(
             r"^Gensokyo: disk suite result: " + re.escape(path) + r": (.+)$",
             chunk,
             re.M,
-        )
+        ))
         accounts = re.findall(
             r"^Gensokyo: disk suite accounting: "
             + re.escape(path)
@@ -74,7 +116,8 @@ def parse_case_accounts(text: str) -> list[dict]:
             {
                 "start": start,
                 "path": path,
-                "result": results[0],
+                "result": results[0][1],
+                "result_at": start + results[0].start(),
                 "frames": int(frames_a),
                 "unsupported_calls": list(map(int, audits[0])) if len(audits) == 1 else None,
             }
@@ -156,11 +199,22 @@ def check_ltp_group(flavor: str, segment: str, rows: list[dict]) -> dict:
         assert segment.count(f"RUN LTP CASE {name}\n") == 1, f"{path}: missing RUN marker"
         assert segment.count(f"FAIL LTP CASE {name} : 0\n") == 1, f"{path}: missing FAIL..:0 marker"
 
-    summaries = re.findall(
-        r"Summary:\s*\npassed\s+(\d+)\s*\nfailed\s+(\d+)\s*\nbroken\s+(\d+)\s*\nskipped\s+(\d+)\s*\nwarnings\s+(\d+)",
-        segment,
+    for name in ADDED_LTP:
+        case = re.search(
+            rf"^RUN LTP CASE {name}\n(.*?)^FAIL LTP CASE {name} : 0$",
+            segment,
+            re.M | re.S,
+        )
+        assert case is not None, f"ltp-{flavor}/{name}: missing case boundaries"
+        case_summaries = LTP_SUMMARY.findall(case[1])
+        assert len(case_summaries) == 1, f"ltp-{flavor}/{name}: {case_summaries}"
+        passed, failed, broken, _, _ = map(int, case_summaries[0])
+        assert passed > 0 and failed == broken == 0, f"ltp-{flavor}/{name}: {case_summaries}"
+
+    summaries = LTP_SUMMARY.findall(segment)
+    assert len(summaries) >= 6 + len(ADDED_LTP), (
+        f"ltp-{flavor}: too few LTP Summary blocks: {len(summaries)}"
     )
-    assert len(summaries) >= 6, f"ltp-{flavor}: expected >=6 LTP Summary blocks, got {len(summaries)}"
     totals = {"passed": 0, "failed": 0, "broken": 0, "skipped": 0, "warnings": 0}
     for p, f, b, s, w in summaries:
         totals["passed"] += int(p)
@@ -271,6 +325,48 @@ def check_lua_group(flavor: str, segment: str, command_row: dict) -> dict:
     }
 
 
+def check_network_group(kind: str, flavor: str, segment: str, command_row: dict, end: int) -> dict:
+    label = f"{kind}-{flavor}"
+    assert command_row["path"] == f"/{flavor}/busybox", command_row
+    assert command_row["unsupported_calls"] == [0, 0, 0], command_row
+    assert command_row["result_at"] > end, f"{label}: command ended before END marker"
+    results = re.findall(rf"^====== {kind} ([A-Z_]+) end: (\S+) ======$", segment, re.M)
+    assert results == [(name, "success") for name in NETWORK_CASES[kind]], (
+        f"{label}: unexpected results {results}"
+    )
+    result = command_row["result"]
+    if kind == "iperf" and result != "exited=0":
+        # The original script leaves its daemon in the process family.
+        timeout = re.fullmatch(r"timed-out deadline=(\d+) observed=(\d+)", result)
+        assert timeout is not None and int(timeout[2]) >= int(timeout[1]), (label, result)
+    else:
+        assert result == "exited=0", (label, result)
+    return {"passed": len(results), "failed": 0, "unsupported_calls": [0, 0, 0], "command_result": result}
+
+
+def check_libcbench_group(flavor: str, segment: str, command_row: dict, end: int) -> dict:
+    label = f"libcbench-{flavor}"
+    assert command_row["path"] == f"/{flavor}/busybox", command_row
+    assert command_row["unsupported_calls"] == [0, 0, 0], command_row
+    assert command_row["result"] == "exited=0" and command_row["result_at"] > end, command_row
+
+    headers = re.findall(r"^b_[a-z0-9_]+ \([^\n]*\)$", segment, re.M)
+    assert headers == LIBCBENCH_CASES, f"{label}: unexpected case list {headers}"
+    results = re.findall(
+        r"^(b_[a-z0-9_]+ \([^\n]*\))\n[ \t]+time: (\d+\.\d+), "
+        r"virt: \d+, res: \d+, dirty: \d+$",
+        segment, re.M,
+    )
+    assert [case for case, _ in results] == LIBCBENCH_CASES, f"{label}: missing timing rows"
+    seconds = [float(value) for _, value in results]
+    assert all(time > 0 for time in seconds), f"{label}: non-positive measurement"
+    return {
+        "passed": len(results),
+        "total_measured_seconds": round(sum(seconds), 6),
+        "unsupported_calls": command_row["unsupported_calls"],
+    }
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--arch", choices=("riscv64", "loongarch64"), required=True)
@@ -308,7 +404,6 @@ def main() -> int:
     )
 
     all_rows = parse_case_accounts(text)
-    assert len(all_rows) == 86, f"expected 86 ELF executions (33+33+8+8+4), got {len(all_rows)}"
 
     last_end = -1
     spans = {}
@@ -323,7 +418,14 @@ def main() -> int:
         last_end = finish
         spans[label] = (begin, finish)
 
-    command_labels = [label for label in EXPECTED_GROUPS if label.startswith(("busybox-", "lua-"))]
+    command_labels = [
+        label for label in EXPECTED_GROUPS if not label.startswith(("basic-", "ltp-"))
+    ]
+    # Each basic group discovers 32 scored programs and one auxiliary ELF.
+    expected_executions = 2 * (33 + len(EXPECTED_LTP)) + len(command_labels)
+    assert len(all_rows) == expected_executions, (
+        f"expected {expected_executions} ELF executions, got {len(all_rows)}"
+    )
     command_markers = re.findall(r"^Gensokyo: boot command: (.+)$", text, re.M)
     assert command_markers == command_labels, f"boot command order {command_markers} != {command_labels}"
 
@@ -345,8 +447,12 @@ def main() -> int:
             assert len(matching) == 1, f"{label}: expected 1 command row before START, got {matching}"
             if kind == "busybox":
                 groups_summary[label] = check_busybox_group(flavor, segment, matching[0])
-            else:
+            elif kind == "lua":
                 groups_summary[label] = check_lua_group(flavor, segment, matching[0])
+            elif kind == "libcbench":
+                groups_summary[label] = check_libcbench_group(flavor, segment, matching[0], finish)
+            else:
+                groups_summary[label] = check_network_group(kind, flavor, segment, matching[0], finish)
 
     summary = {
         "schema": 1,
@@ -361,7 +467,7 @@ def main() -> int:
         "groups": groups_summary,
     }
     Path(args.out).write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
-    print(f"DEFAULT ENTRY PASS ({args.arch}): all 8 groups, free/df/hwclock/dmesg/which_ls & resource reclamation verified")
+    print(f"DEFAULT ENTRY PASS ({args.arch}): all {len(EXPECTED_GROUPS)} groups, workload checks and resource reclamation verified")
     return 0
 
 

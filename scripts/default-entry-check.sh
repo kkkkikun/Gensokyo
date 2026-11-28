@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Verify the unmodified default build and default boot-plan*.conf on both
-# official pre-20250615 disks (Basic, LTP, BusyBox and Lua in one boot per arch).
+# official pre-20250615 disks (Basic, LTP, BusyBox, Lua, Netperf, iperf3 and libc-bench).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -48,16 +48,19 @@ for arch in riscv64 loongarch64; do
     printf '%s\n' "$before" >"$evidence/$arch-disk-before.sha256"
 
     boot=0
+    started=$SECONDS
     env DISK="$image" INITRD= QEMU_CONTEST_DEVICES=1 QEMU_DISK_READONLY=1 MEMORY=1G QEMU_SMP=1 \
         timeout --foreground --kill-after=2s 450s bash scripts/run.sh "$arch" \
         >"$evidence/$arch.serial.log" 2>&1 || boot=$?
     printf '%s\n' "$boot" >"$evidence/$arch.status"
+    elapsed=$((SECONDS - started))
+    printf '%s\n' "$elapsed" >"$evidence/$arch.host-seconds"
 
     after=$(sha256sum "$image" | cut -d ' ' -f 1)
     printf '%s\n' "$after" >"$evidence/$arch-disk-after.sha256"
     rm -f -- "$image"
 
-    echo "Default entry observation: $arch QEMU=$boot ($evidence)"
+    echo "Default entry observation: $arch QEMU=$boot elapsed=${elapsed}s ($evidence)"
     grep -E 'Gensokyo: (boot ok|boot plan finished|root namespace (active|released|frames released)|PANIC:|shutdown)|^#### OS COMP TEST GROUP |^testcase (busybox|lua) |^(Mem|Swap):|^/dev/vda ' \
         "$evidence/$arch.serial.log" || true
 

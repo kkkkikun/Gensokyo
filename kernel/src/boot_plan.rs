@@ -4,10 +4,13 @@
 //! runner, including explicit program selection and literal argv for one
 //! command. Parse the whole plan before claiming a device or emitting markers.
 
-const MAX_BYTES: usize = 4096;
-const MAX_GROUPS: usize = 8;
-const MAX_SELECTED: usize = 8;
+use alloc::vec::Vec;
+
 use crate::fs::namespace::{Binding, MAX_BINDINGS};
+
+const MAX_BYTES: usize = 4096;
+const MAX_GROUPS: usize = 14;
+const MAX_SELECTED: usize = 12;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Bindings<'a> {
@@ -80,8 +83,7 @@ pub struct PlanError {
 }
 
 pub struct Plan<'a> {
-    groups: [Option<Group<'a>>; MAX_GROUPS],
-    length: usize,
+    groups: Vec<Group<'a>>,
     bindings: Bindings<'a>,
 }
 
@@ -98,7 +100,7 @@ impl<'a> Plan<'a> {
         merged
     }
     pub fn groups(&self) -> impl Iterator<Item = Group<'a>> + '_ {
-        self.groups.iter().flatten().copied()
+        self.groups.iter().copied()
     }
 }
 
@@ -129,9 +131,18 @@ pub fn parse(input: &[u8]) -> Result<Plan<'_>, PlanError> {
         line: 0,
         reason: "invalid UTF-8",
     })?;
+    // The boot caller keeps the plan while running user programs on the same
+    // kernel stack. Keep one bounded group allocation instead of an array of
+    // inline group bindings on that stack.
+    let mut groups = Vec::new();
+    groups
+        .try_reserve_exact(MAX_GROUPS)
+        .map_err(|_| PlanError {
+            line: 0,
+            reason: "unable to allocate boot groups",
+        })?;
     let mut plan = Plan {
-        groups: [None; MAX_GROUPS],
-        length: 0,
+        groups,
         bindings: Bindings::EMPTY,
     };
     for (index, line) in text.lines().enumerate() {
@@ -179,7 +190,6 @@ pub fn parse(input: &[u8]) -> Result<Plan<'_>, PlanError> {
                 let group = plan
                     .groups
                     .iter_mut()
-                    .flatten()
                     .find(|group| group.label == label)
                     .ok_or_else(|| fail("binding requires a declared group"))?;
                 if group.bindings.contains(entry.at) {
@@ -273,10 +283,10 @@ pub fn parse(input: &[u8]) -> Result<Plan<'_>, PlanError> {
         }) {
             return Err(fail("duplicate label or directory"));
         }
-        if plan.length == MAX_GROUPS {
+        if plan.groups.len() == MAX_GROUPS {
             return Err(fail("too many groups"));
         }
-        plan.groups[plan.length] = Some(Group {
+        plan.groups.push(Group {
             label,
             directory: directory.as_bytes(),
             budget_seconds,
@@ -285,9 +295,8 @@ pub fn parse(input: &[u8]) -> Result<Plan<'_>, PlanError> {
             command,
             bindings: Bindings::EMPTY,
         });
-        plan.length += 1;
     }
-    if plan.length == 0 {
+    if plan.groups.is_empty() {
         return Err(PlanError {
             line: 0,
             reason: "empty plan",
@@ -381,9 +390,37 @@ mod tests {
             "group-ltp ltp /musl 15 case case",
             "group-ltp ltp /musl 15 ../case",
             "group-ltp ltp /musl 15 LD_LIBRARY_PATH=/a:/b exit01",
-            "group-ltp ltp /musl 15 a b c d e f g h i",
         ] {
             assert!(parse(bad.as_bytes()).is_err(), "{bad}");
+        }
+        let mut full = alloc::string::String::from("group-ltp ltp /musl 15");
+        for index in 0..MAX_SELECTED {
+            full.push_str(&alloc::format!(" case{index}"));
+        }
+        let plan = parse(full.as_bytes()).unwrap();
+        assert_eq!(
+            plan.groups().next().unwrap().selected().unwrap().count(),
+            MAX_SELECTED
+        );
+        full.push_str(" one_too_many");
+        assert!(parse(full.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn default_plans_fit_the_group_limit_and_configured_budgets() {
+        assert!(
+            core::mem::size_of::<Plan<'_>>()
+                <= core::mem::size_of::<Bindings<'_>>() + 4 * core::mem::size_of::<usize>()
+        );
+        for bytes in [
+            include_bytes!("../../config/boot-plan.conf").as_slice(),
+            include_bytes!("../../config/boot-plan-la.conf").as_slice(),
+        ] {
+            let plan = parse(bytes).unwrap();
+            assert_eq!(plan.groups().count(), MAX_GROUPS);
+            // Directory and LTP groups apply their budget per ELF.
+            let budget: u32 = plan.groups().map(|g| u32::from(g.budget_seconds)).sum();
+            assert_eq!(budget, 710);
         }
     }
 

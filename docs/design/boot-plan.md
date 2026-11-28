@@ -1,5 +1,17 @@
 # 默认构建与配置化启动组
 
+## 2026-11-28 默认 14 组及 libc-bench
+
+两份默认计划在 iperf 后追加两个原盘 libc-bench 组，各组预算 90 秒。计划仍在堆上一次可失败预留组空间，上限增至 14。验收要求每组 27 条正数计时并在 END 后退出 0，记录完整默认 QEMU 运行时间。本轮双架构分别为 181 秒和 176 秒。[阶段记录](../stages/2026-11-28-phase3p-default-libcbench.md)
+
+## 2026-11-27 默认 12 组及计划存储
+
+在 Netperf 后追加两组原盘 iperf3，每组预算 45 秒。检查器要求子测全通过且组 END 后才完成进程族回收，保留期限回收的外层结果。`Plan` 在堆已初始化后一次可失败预留最多 12 个组，组字段仍借用原配置，组内绑定计数维持 8。计划解析成功后才打开设备；64 KiB 启动栈和保护页保持。[阶段记录](../stages/2026-11-27-phase3n-default-iperf.md)
+
+## 2026-11-27 双架构默认 10 组及 Netperf
+
+计划容量为 10 组、每组最多 12 个 LTP 名称，仍限制输入为 4096 字节。两份默认计划追加两个 Netperf 组，扩展两组原盘 LTP。每个 Netperf 命令预算 20 秒。目录及 LTP 预算按 ELF 生效。RV64 使用 musl soft-float 可选解释器绑定，LA64 将 glibc 的 `/usr/lib64` 限于 Netperf 组。真实原盘通过 10 组，最小盘仍只运行两组，空盘无组。下文保留此前设计与证据。[阶段记录](../stages/2026-11-27-phase3m-default-netperf-ltp.md)
+
 ## 2026-11-26 双架构默认 8 组入口与组作用域绑定
 
 - 默认 [boot-plan.conf](file:///w:/home/kikun/Competition/core/Gensokyo/config/boot-plan.conf) 与 [boot-plan-la.conf](file:///w:/home/kikun/Competition/core/Gensokyo/config/boot-plan-la.conf) 扩展至 `MAX_GROUPS = 8` 满载配置：保留前四组 `basic-{musl,glibc}`、`ltp-{musl,glibc}`，追加 `busybox-musl`、`busybox-glibc`、`lua-musl` 与 `lua-glibc` 四条 `group-command`（每组 `90` 秒预算）。
