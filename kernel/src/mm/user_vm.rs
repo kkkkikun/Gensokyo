@@ -561,6 +561,158 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
         self.commit_mapped_pages(address, end, replace, old_count, fresh)
     }
 
+    /// Resize a contiguous private anonymous range with uniform permissions.
+    /// The brk reservation, shared/file mappings and the signal restorer are
+    /// excluded. A move preserves frame ownership and contents. Only the new
+    /// tail allocates zeroed frames; a failed move leaves the old PTEs intact.
+    ///
+    /// # Safety
+    /// Same inactive-root, flushed-TLB and sole-hart contract as map_region.
+    /// Synchronize instruction fetch before returning to a relocated mapping.
+    pub unsafe fn remap_private_anonymous(
+        &mut self,
+        address: usize,
+        old_length: usize,
+        new_length: usize,
+        may_move: bool,
+    ) -> Result<usize, UserError> {
+        if old_length.max(new_length) > MAX_MAP_BYTES {
+            return Err(UserError::NoFrames);
+        }
+        let old_end = Self::vm_range(address, old_length)?;
+        validate_user_range(address, old_end - address)?;
+        self.check_restorer_overlap(address, old_end)?;
+        if new_length == 0 {
+            return Err(UserError::OutOfRange);
+        }
+        let old_size = old_end - address;
+        let new_size = page_ceil(new_length);
+        let lo = self.pages.partition_point(|page| page.address < address);
+        let hi = self.pages.partition_point(|page| page.address < old_end);
+        let source = &self.pages[lo..hi];
+        if source.len() != old_size / PAGE_SIZE
+            || self
+                .heap
+                .as_ref()
+                .is_some_and(|heap| address < heap.limit && heap.start < old_end)
+        {
+            return Err(UserError::NotMapped);
+        }
+        let permissions = source[0].permissions;
+        for (index, page) in source.iter().enumerate() {
+            if page.address != address + index * PAGE_SIZE
+                || !page.anonymous
+                || page.permissions != permissions
+            {
+                return Err(UserError::NotMapped);
+            }
+            self.verify_owned_page(page)?;
+        }
+        if new_size < old_size {
+            // SAFETY: the validated tail belongs to the same inactive root.
+            unsafe { self.unmap_region(address + new_size, old_size - new_size)? };
+            return Ok(address);
+        }
+        if new_size == old_size {
+            return Ok(address);
+        }
+        let extra = (new_size - old_size) / PAGE_SIZE;
+        if self.data_pages() + extra > MAX_VM_PAGES {
+            return Err(UserError::OutOfMemory);
+        }
+        let target = if validate_user_range(address, new_size).is_ok()
+            && self.region_free(old_end, new_size - old_size)
+        {
+            address
+        } else if may_move {
+            self.find_mapping(0, new_size)?
+        } else {
+            return Err(UserError::NoFrames);
+        };
+        self.check_restorer_overlap(target, target + new_size)?;
+        self.pages
+            .try_reserve(extra)
+            .map_err(|_| UserError::OutOfMemory)?;
+        let mut tail = Vec::new();
+        tail.try_reserve_exact(extra)
+            .map_err(|_| UserError::OutOfMemory)?;
+        let visible = permissions.read || permissions.write || permissions.execute;
+        for index in 0..extra {
+            let frame = if visible {
+                UserFrame::Private(self.allocate_user_frame()?)
+            } else {
+                UserFrame::Reserved
+            };
+            tail.push(UserPage {
+                address: target + old_size + index * PAGE_SIZE,
+                frame,
+                permissions,
+                beyond_eof: false,
+                anonymous: true,
+            });
+        }
+        if target == address {
+            self.commit_mapped_pages(old_end, address + new_size, false, 0, tail)?;
+        } else {
+            self.move_anonymous_pages(lo..hi, target, tail)?;
+        }
+        Ok(target)
+    }
+
+    fn move_anonymous_pages(
+        &mut self,
+        source: core::ops::Range<usize>,
+        target: usize,
+        tail: Vec<UserPage<'pool, 'storage>>,
+    ) -> Result<(), UserError> {
+        // The destination is free. Stage both the removals and additions in
+        // candidate tables so failure cannot publish aliases or lose pages.
+        let (mut tables, mut store) = self.shadow_tables()?;
+        for (index, page) in self.pages[source.clone()].iter().enumerate() {
+            if page.visible() {
+                let physical = page.frame.address().ok_or(UserError::HeapInvariant)?;
+                tables
+                    .unmap(&mut store, VirtAddr(page.address))
+                    .map_err(UserError::Page)?;
+                tables
+                    .map(
+                        &mut store,
+                        VirtAddr(target + index * PAGE_SIZE),
+                        physical,
+                        PAGE_SIZE,
+                        page.permissions,
+                    )
+                    .map_err(UserError::Page)?;
+            }
+        }
+        for page in &tail {
+            if page.visible() {
+                let physical = page.frame.address().ok_or(UserError::HeapInvariant)?;
+                tables
+                    .map(
+                        &mut store,
+                        VirtAddr(page.address),
+                        physical,
+                        PAGE_SIZE,
+                        page.permissions,
+                    )
+                    .map_err(UserError::Page)?;
+            }
+        }
+        self.tables = tables;
+        let old_store = core::mem::replace(&mut self.store, store);
+        // Capacity for the tail was reserved before preparing the tables.
+        // Only addresses change; the original page records keep their frames.
+        for (index, page) in self.pages[source].iter_mut().enumerate() {
+            page.address = target + index * PAGE_SIZE;
+        }
+        self.pages.extend(tail);
+        self.pages.sort_unstable_by_key(|page| page.address);
+        drop(old_store);
+        self.record_resident_peak();
+        Ok(())
+    }
+
     /// Map existing reference-counted pool frames (for SysV shared memory) into
     /// `[address, address + pages.len() * PAGE_SIZE)`.
     ///
@@ -1019,6 +1171,55 @@ mod tests {
         drop(ktables);
         drop(kstore);
         assert_eq!(pool.free_frames(), page_count);
+    }
+
+    #[test]
+    fn anonymous_remap_table_failure_keeps_source_and_frames() {
+        let mut bitmap = [0u64; 1];
+        with_test_arena(32, &mut bitmap, |pool, ram, _, _| {
+            let mut space = UserAddressSpace::new(Format::Sv39, pool, ram).unwrap();
+            let source = MMAP_BASE;
+            // SAFETY: host test owns these inactive roots and all frames.
+            unsafe {
+                space
+                    .map_region(source, 2 * PAGE_SIZE, Permissions::RW, false, |_, _| {
+                        Ok(MemoryBacking::Anonymous)
+                    })
+                    .unwrap();
+            }
+            space.copy_to_user(source, b"anchor").unwrap();
+            let before = space.mapping_at(source).unwrap().physical;
+            let baseline = pool.free_frames();
+            let mut held = Vec::new();
+            while pool.free_frames() > 1 {
+                held.push(pool.allocate().unwrap());
+            }
+            // One free frame funds the tail, then the candidate root fails.
+            // SAFETY: these are still inactive test roots with no address aliases.
+            let result =
+                unsafe { space.remap_private_anonymous(source, PAGE_SIZE, 2 * PAGE_SIZE, true) };
+            assert!(matches!(result, Err(UserError::Page(PageError::NoFrames))));
+            assert_eq!(pool.free_frames(), 1);
+            assert_eq!(space.mapping_at(source).unwrap().physical, before);
+            let mut marker = [0; 6];
+            space.copy_from_user(source, &mut marker).unwrap();
+            assert_eq!(&marker, b"anchor");
+            drop(held);
+            assert_eq!(pool.free_frames(), baseline);
+            // SAFETY: the source root remains inactive and uniquely owned.
+            let target =
+                unsafe { space.remap_private_anonymous(source, PAGE_SIZE, 2 * PAGE_SIZE, true) }
+                    .unwrap();
+            assert_ne!(target, source);
+            assert!(space.mapping_at(source).is_none());
+            assert_eq!(space.mapping_at(target).unwrap().physical, before);
+            space.copy_from_user(target, &mut marker).unwrap();
+            assert_eq!(&marker, b"anchor");
+            space
+                .copy_from_user(target + PAGE_SIZE, &mut marker)
+                .unwrap();
+            assert_eq!(marker, [0; 6]);
+        });
     }
 
     #[test]

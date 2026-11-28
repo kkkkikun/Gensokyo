@@ -35,3 +35,10 @@ Phase 2b（对应 [roadmap.md](../roadmap.md) Phase 2 第二阶段）围绕 Phas
 `map_region` 用 `UserFrame::Reserved` 表示首次建立的私有匿名 `PROT_NONE` 页。预约仍占地址和虚拟页额度，这些页没有数据帧和用户叶表项。fork 复制预约记录。首次 `mprotect` 提升权限时，`protect_region` 先收齐清零帧，随后安装叶表项，最后发布权限与帧所有权。准备帧不足时，临时帧随局部对象回收，原预约保留。已经拥有数据帧的页改成 `PROT_NONE` 后保留其数据。
 
 RV64 与 LA64 共用该机制。单次映射上限为 128 MiB，地址空间页记录上限为 65536，`disk-suite` 堆为 16 MiB。无可用地址提示时，64/128 MiB 的请求优先查找 64 MiB 对齐的空段，以减少 glibc arena 的对齐重试。普通可访问匿名映射继续提前分配数据帧，预约元数据以页为单位占用内核堆。结果与已执行门禁见 [Phase 2d 阶段记录](../stages/2026-11-26-phase2d-libctest.md)。
+
+## Phase 3r 私有匿名 `mremap(216)`
+
+`SYS_MREMAP (216)` 在 [file.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/file.rs) 校验 `flags`（支持 `0` 与 `MREMAP_MAYMOVE = 1`，其余合法位组合返回 `-EOPNOTSUPP`，非法位返回 `-EINVAL`），由 [user_vm.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/mm/user_vm.rs) 的 `remap_private_anonymous` 执行：
+- 源区间必须为页对齐、权限一致的连续私有匿名映射，且不与 `brk` 保留区或信号 restorer 重叠。
+- 缩小直接调用 `unmap_region` 回收尾页；扩展优先原地追加零页（`PROT_NONE` 保持 `UserFrame::Reserved`）。
+- 原地尾部被占且设置 `MREMAP_MAYMOVE` 时，`move_anonymous_pages` 在候选页表（`shadow_tables()`）上先移除旧 PTE、以原物理帧安装新址 PTE 并映射新尾页，成功后再切换活动表并更新 `self.pages` 地址，确保搬移或页表分配失败时不丢失原映射且不泄漏临时帧。成功后执行双架构 `flush_instructions()`。验证记录见 [Phase 3r 阶段记录](../stages/2026-11-28-phase3r-mremap.md)。

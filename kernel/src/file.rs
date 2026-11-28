@@ -252,6 +252,39 @@ impl<'a> Files<'a> {
                 _ => return Err(-22),
             }
         }
+        if request.number == crate::syscall::SYS_MREMAP {
+            // Linux UAPI <linux/mman.h>. Only the private anonymous resize
+            // forms used by the original glibc workload are supported.
+            const MAYMOVE: usize = 1;
+            const FIXED_OR_DONTUNMAP: usize = 2 | 4;
+            let flags = a[3];
+            if flags & !(MAYMOVE | FIXED_OR_DONTUNMAP) != 0
+                || (flags & FIXED_OR_DONTUNMAP != 0 && flags & MAYMOVE == 0)
+            {
+                return Err(-22);
+            }
+            if flags & FIXED_OR_DONTUNMAP != 0 {
+                return Err(-95);
+            }
+            // SAFETY: the memory service runs on the inactive user root,
+            // after the only hart has stopped user code and flushed its TLB.
+            let remapped =
+                unsafe { space.remap_private_anonymous(a[0], a[1], a[2], flags & MAYMOVE != 0) };
+            #[cfg(feature = "syscall-audit-detail")]
+            crate::println!(
+                "Gensokyo: user elf: mremap old={:#x} old_len={:#x} new_len={:#x} result={:?}",
+                a[0],
+                a[1],
+                a[2],
+                remapped,
+            );
+            let address = remapped.map_err(|err| match err {
+                UserError::NotMapped => -14,
+                other => error(other),
+            })?;
+            crate::arch::paging::flush_instructions();
+            return Ok(address as i64);
+        }
         if request.number == 215 {
             // SAFETY: family invokes this service only at an inactive-root
             // boundary, with SIE=0 and all prior user TLB entries invalidated.

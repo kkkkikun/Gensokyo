@@ -83,6 +83,7 @@ pub const SYS_SHMGET: usize = 194;
 pub const SYS_SHMCTL: usize = 195;
 pub const SYS_SHMAT: usize = 196;
 pub const SYS_SHMDT: usize = 197;
+pub const SYS_MREMAP: usize = 216;
 pub const SYS_PREADV2: usize = 286;
 pub const SYS_PWRITEV2: usize = 287;
 pub const SYS_STATX: usize = 291;
@@ -457,8 +458,8 @@ pub fn dispatch(request: &SyscallRequest, user: &mut UserAddressSpace<'_, '_>) -
             })
         }
         178 => SyscallOutcome::Return(gettid()),
-        215 | 222 | 226 | SYS_MSYNC | SYS_MADVISE | SYS_SHMGET | SYS_SHMCTL | SYS_SHMAT
-        | SYS_SHMDT => SyscallOutcome::Memory(MemoryRequest {
+        215 | SYS_MREMAP | 222 | 226 | SYS_MSYNC | SYS_MADVISE | SYS_SHMGET | SYS_SHMCTL
+        | SYS_SHMAT | SYS_SHMDT => SyscallOutcome::Memory(MemoryRequest {
             number: request.number,
             args: request.args,
         }),

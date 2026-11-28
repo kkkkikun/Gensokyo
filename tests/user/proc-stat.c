@@ -1796,6 +1796,40 @@ static void test_large_read(void)
     out("LARGE READ RAM DISK FAULT EOF AND SHARED OFFSET OK\n");
 }
 
+static void test_mremap_private_anonymous(void)
+{
+    const long page = 4096;
+    long base = call6(222, 0, 4 * page, 0, 0x22, -1, 0);
+    require(base > 0 && call(215, base, 2 * page, 0, 0) == 0, "reserve remap guard");
+    require(call6(222, base, page, 3, 0x100022, -1, 0) == base, "map remap source");
+    volatile unsigned char *source = (volatile unsigned char *)base;
+    source[0] = 0x41;
+    source[page - 1] = 0x52;
+    require(call(216, base, page, 2 * page, 0) == base, "grow remap in place");
+    require(source[0] == 0x41 && source[page - 1] == 0x52
+            && source[page] == 0 && source[2 * page - 1] == 0, "grow preserves and zeroes");
+    source[page] = 0x63;
+    require(call(216, base, 2 * page, 3 * page, 0) == -12 && source[page] == 0x63,
+            "blocked remap growth leaves source intact");
+    require(call(216, base + 1, page, page, 0) == -22
+            && call(216, base, 2 * page, 0, 0) == -22
+            && call(216, base, 2 * page, 2 * page, 8) == -22,
+            "remap rejects invalid alignment, size and flags");
+
+    long moved = call(216, base, 2 * page, 3 * page, 1);
+    require(moved > 0 && moved != base, "relocate blocked growth");
+    volatile unsigned char *dest = (volatile unsigned char *)moved;
+    require(dest[0] == 0x41 && dest[page - 1] == 0x52 && dest[page] == 0x63
+            && dest[2 * page] == 0 && dest[3 * page - 1] == 0, "move retains bytes and zeroes tail");
+    require(call(226, base, 2 * page, 1, 0) == -12, "move releases old mappings");
+    require(call(216, moved, 3 * page, page - 17, 0) == moved && dest[page - 1] == 0x52
+            && call(226, moved + page, page, 1, 0) == -12, "shrink rounds and releases tail");
+    require(call(226, base + 2 * page, 2 * page, 3, 0) == 0, "blocked guard still reserved");
+    require(call(215, moved, page, 0, 0) == 0
+            && call(215, base + 2 * page, 2 * page, 0, 0) == 0, "release remap fixtures");
+    out("MREMAP PRIVATE GROW MOVE SHRINK AND GUARD OK\n");
+}
+
 __attribute__((noreturn)) void _start(void)
 {
     long me = call(172, 0, 0, 0, 0);
@@ -1845,6 +1879,7 @@ __attribute__((noreturn)) void _start(void)
     test_ro_shared_mmap_and_caught_sigsegv();
     test_large_write_and_sendfile(me, parent);
     test_large_read();
+    test_mremap_private_anonymous();
     test_clock_environment();
     test_realtime_clock();
     test_clock_sleep(me);
