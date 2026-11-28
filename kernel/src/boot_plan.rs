@@ -9,7 +9,7 @@ use alloc::vec::Vec;
 use crate::fs::namespace::{Binding, MAX_BINDINGS};
 
 const MAX_BYTES: usize = 4096;
-const MAX_GROUPS: usize = 14;
+const MAX_GROUPS: usize = 16;
 const MAX_SELECTED: usize = 12;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -420,7 +420,7 @@ mod tests {
             assert_eq!(plan.groups().count(), MAX_GROUPS);
             // Directory and LTP groups apply their budget per ELF.
             let budget: u32 = plan.groups().map(|g| u32::from(g.budget_seconds)).sum();
-            assert_eq!(budget, 710);
+            assert_eq!(budget, 920);
         }
     }
 

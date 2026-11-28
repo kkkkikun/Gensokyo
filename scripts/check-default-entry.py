@@ -30,6 +30,8 @@ EXPECTED_GROUPS = [
     "iperf-glibc",
     "libcbench-musl",
     "libcbench-glibc",
+    "libctest-musl",
+    "libctest-glibc",
 ]
 
 ADDED_LTP = ("lseek01", "preadv01", "pwritev01", "preadv202")
@@ -367,6 +369,54 @@ def check_libcbench_group(flavor: str, segment: str, command_row: dict, end: int
     }
 
 
+def check_libctest_group(
+    arch: str, flavor: str, segment: str, command_row: dict, end: int
+) -> dict:
+    label = f"libctest-{flavor}"
+    expected_shell = (
+        "/glibc/busybox" if arch == "loongarch64" and flavor == "musl" else f"/{flavor}/busybox"
+    )
+    assert command_row["path"] == expected_shell, command_row
+    assert command_row["unsupported_calls"] == [0, 0, 0], command_row
+    assert command_row["result"] == "exited=0" and command_row["result_at"] > end, command_row
+
+    cases = re.findall(
+        r"^========== START entry-(static|dynamic)\.exe ([^\n]+) ==========\n"
+        r"(.*?)"
+        r"^========== END entry-\1\.exe \2 ==========$",
+        segment,
+        re.M | re.S,
+    )
+    counts = {"static": [0, 0], "dynamic": [0, 0]}
+    for mode, name, body in cases:
+        counts[mode][0] += 1
+        pass_markers = len(re.findall(r"^Pass!$", body, re.M))
+        fail_lines = re.findall(r"^FAIL .+$", body, re.M)
+        if pass_markers == 1 and not fail_lines:
+            counts[mode][1] += 1
+        else:
+            assert pass_markers == 0 and fail_lines, f"{label}/{mode}/{name}: ambiguous body"
+    assert counts["static"][0] == 107 and counts["dynamic"][0] == 110, (
+        f"{label}: expected 107 static and 110 dynamic cases, got {counts}"
+    )
+    if flavor == "musl":
+        assert counts["static"][1] == 107 and counts["dynamic"][1] == 110, (
+            f"{label}: expected 217/217 passed, got {counts}"
+        )
+    else:
+        assert counts["static"][1] == 89 and counts["dynamic"][1] == 90, (
+            f"{label}: expected 89/107 static and 90/110 dynamic passed, got {counts}"
+        )
+    return {
+        "static_executed": counts["static"][0],
+        "static_passed": counts["static"][1],
+        "dynamic_executed": counts["dynamic"][0],
+        "dynamic_passed": counts["dynamic"][1],
+        "total_passed": counts["static"][1] + counts["dynamic"][1],
+        "unsupported_calls": command_row["unsupported_calls"],
+    }
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--arch", choices=("riscv64", "loongarch64"), required=True)
@@ -451,6 +501,10 @@ def main() -> int:
                 groups_summary[label] = check_lua_group(flavor, segment, matching[0])
             elif kind == "libcbench":
                 groups_summary[label] = check_libcbench_group(flavor, segment, matching[0], finish)
+            elif kind == "libctest":
+                groups_summary[label] = check_libctest_group(
+                    args.arch, flavor, segment, matching[0], finish
+                )
             else:
                 groups_summary[label] = check_network_group(kind, flavor, segment, matching[0], finish)
 

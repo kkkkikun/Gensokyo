@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Verify the unmodified default build and default boot-plan*.conf on both
-# official pre-20250615 disks (Basic, LTP, BusyBox, Lua, Netperf, iperf3 and libc-bench).
+# official pre-20250615 disks (Basic, LTP, BusyBox, Lua, Netperf, iperf3, libc-bench and libctest).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -50,7 +50,7 @@ for arch in riscv64 loongarch64; do
     boot=0
     started=$SECONDS
     env DISK="$image" INITRD= QEMU_CONTEST_DEVICES=1 QEMU_DISK_READONLY=1 MEMORY=1G QEMU_SMP=1 \
-        timeout --foreground --kill-after=2s 450s bash scripts/run.sh "$arch" \
+        timeout --foreground --kill-after=2s 540s bash scripts/run.sh "$arch" \
         >"$evidence/$arch.serial.log" 2>&1 || boot=$?
     printf '%s\n' "$boot" >"$evidence/$arch.status"
     elapsed=$((SECONDS - started))
