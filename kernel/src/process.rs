@@ -1105,7 +1105,7 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
         tid: i32,
         signal: i32,
     ) -> i64 {
-        use gensokyo::task::signal::{SIGKILL, SIGRT_33, SIGTERM, SIGUSR1, SIGUSR2};
+        use gensokyo::task::signal::{SIGKILL, SIGRT_32, SIGRT_33, SIGTERM, SIGUSR1, SIGUSR2};
         if tid <= 0 || tgid_filter.is_some_and(|t| t <= 0) || !(0..=64).contains(&signal) {
             return -22;
         }
@@ -1130,7 +1130,7 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
         let signal = signal as u8;
         if !matches!(
             signal,
-            SIGKILL | SIGINT | SIGTERM | SIGPIPE | SIGUSR1 | SIGUSR2 | SIGRT_33
+            SIGKILL | SIGINT | SIGTERM | SIGPIPE | SIGUSR1 | SIGUSR2 | SIGRT_32 | SIGRT_33
         ) {
             return -95;
         }

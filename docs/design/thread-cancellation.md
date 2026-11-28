@@ -1,4 +1,6 @@
-# 线程定向信号 33 与 POSIX 共享文件
+# 线程定向信号 32/33 与 POSIX 共享文件
+
+2026-11-28，Phase 3s 按与信号 33 相同的每线程 8 槽有界 FIFO、`SI_TKILL` 信号帧和停驻 `EINTR` 机制接入 `SIGRT_32`（32 号信号，glibc 内部取消信号 `SIGCANCEL`），详见 [Phase 3s 阶段记录](../stages/2026-11-28-phase3s-sigrt32-glibc-cancel.md)。
 
 2026-11-27，动态链接器发布 TLS 时可使用 [单核 membarrier](membarrier.md)，避免进入原盘 libc 的信号 34 回退。
 

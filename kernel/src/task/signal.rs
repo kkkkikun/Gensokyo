@@ -1,6 +1,6 @@
 //! Per-process dispositions and shared pending signals, plus per-thread masks
-//! and directed pending signals. Real-time signal 33 uses a bounded
-//! per-thread FIFO and shares the user handler ABI with SIGINT and SIGPIPE.
+//! and directed pending signals. Real-time signals 32 and 33 use bounded
+//! per-thread FIFOs and share the user handler ABI with SIGINT and SIGPIPE.
 //! Child exit notifications are consumed synchronously by rt_sigtimedwait.
 
 use alloc::{boxed::Box, vec::Vec};
@@ -22,9 +22,11 @@ pub const SIGALRM: u8 = 14;
 pub const SIGTERM: u8 = 15;
 pub const SIGCHLD: u8 = 17;
 pub const SIGSTOP: u8 = 19;
-/// Linux realtime signal used internally for cancellation by the disk musl.
+/// Linux realtime signals used internally for thread cancellation by glibc (32)
+/// and musl (33).
+pub const SIGRT_32: u8 = 32;
 pub const SIGRT_33: u8 = 33;
-const RT33_QUEUE_CAPACITY: usize = 8;
+const RT_QUEUE_CAPACITY: usize = 8;
 
 pub const SIG_BLOCK: i32 = 0;
 pub const SIG_UNBLOCK: i32 = 1;
@@ -32,10 +34,12 @@ pub const SIG_SETMASK: i32 = 2;
 
 const UNMASKABLE_MASK: u64 = (1u64 << (SIGKILL - 1)) | (1u64 << (SIGSTOP - 1));
 pub const SIGCHLD_MASK: u64 = 1u64 << (SIGCHLD - 1);
-const DEFAULT_FATAL: [u8; 7] = [
-    SIGINT, SIGUSR1, SIGUSR2, SIGPIPE, SIGALRM, SIGTERM, SIGRT_33,
+const DEFAULT_FATAL: [u8; 8] = [
+    SIGINT, SIGUSR1, SIGUSR2, SIGPIPE, SIGALRM, SIGTERM, SIGRT_32, SIGRT_33,
 ];
-const CAUGHT_SIGNALS: [u8; 6] = [SIGINT, SIGUSR1, SIGUSR2, SIGPIPE, SIGALRM, SIGRT_33];
+const CAUGHT_SIGNALS: [u8; 7] = [
+    SIGINT, SIGUSR1, SIGUSR2, SIGPIPE, SIGALRM, SIGRT_32, SIGRT_33,
+];
 // Linux asm-generic signal flags, common to RV64 and LA64.
 const SA_NODEFER: u64 = 0x4000_0000;
 const SA_RESETHAND: u64 = 0x8000_0000;
@@ -181,7 +185,9 @@ pub struct ThreadSignals {
     usr2_sender: u32,
     pipe_sender: u32,
     term_sender: u32,
-    rt33_senders: [u32; RT33_QUEUE_CAPACITY],
+    rt32_senders: [u32; RT_QUEUE_CAPACITY],
+    rt32_len: usize,
+    rt33_senders: [u32; RT_QUEUE_CAPACITY],
     rt33_len: usize,
 }
 
@@ -195,7 +201,9 @@ impl ThreadSignals {
             usr2_sender: 0,
             pipe_sender: 0,
             term_sender: 0,
-            rt33_senders: [0; RT33_QUEUE_CAPACITY],
+            rt32_senders: [0; RT_QUEUE_CAPACITY],
+            rt32_len: 0,
+            rt33_senders: [0; RT_QUEUE_CAPACITY],
             rt33_len: 0,
         }
     }
@@ -232,6 +240,7 @@ impl ThreadSignals {
                 SIGUSR2 => self.usr2_sender = 0,
                 SIGPIPE => self.pipe_sender = 0,
                 SIGTERM => self.term_sender = 0,
+                SIGRT_32 => self.rt32_len = 0,
                 SIGRT_33 => self.rt33_len = 0,
                 _ => {}
             }
@@ -245,6 +254,7 @@ impl ThreadSignals {
             SIGUSR2 => self.usr2_sender,
             SIGPIPE => self.pipe_sender,
             SIGTERM => self.term_sender,
+            SIGRT_32 => self.rt32_senders[0],
             SIGRT_33 => self.rt33_senders[0],
             _ => 0,
         }
@@ -253,7 +263,10 @@ impl ThreadSignals {
     // Consume one delivered instance. Disposition changes use discard_pending
     // instead, since they flush the full queue for that signal.
     fn consume_pending(&mut self, signal: u8) {
-        if signal == SIGRT_33 && self.rt33_len > 1 {
+        if signal == SIGRT_32 && self.rt32_len > 1 {
+            self.rt32_senders.copy_within(1..self.rt32_len, 0);
+            self.rt32_len -= 1;
+        } else if signal == SIGRT_33 && self.rt33_len > 1 {
             self.rt33_senders.copy_within(1..self.rt33_len, 0);
             self.rt33_len -= 1;
         } else {
@@ -699,7 +712,7 @@ impl SignalState {
     ) -> Result<(), i64> {
         if !matches!(
             signal,
-            SIGINT | SIGTERM | SIGPIPE | SIGUSR1 | SIGUSR2 | SIGRT_33
+            SIGINT | SIGTERM | SIGPIPE | SIGUSR1 | SIGUSR2 | SIGRT_32 | SIGRT_33
         ) {
             return Err(-95);
         }
@@ -709,7 +722,11 @@ impl SignalState {
         }
         if action != SIG_IGN || thread.is_blocked(signal) {
             let bit = 1u64 << (signal - 1);
-            if signal == SIGRT_33 {
+            if signal == SIGRT_32 {
+                let slot = thread.rt32_senders.get_mut(thread.rt32_len).ok_or(-11i64)?;
+                *slot = sender;
+                thread.rt32_len += 1;
+            } else if signal == SIGRT_33 {
                 let slot = thread.rt33_senders.get_mut(thread.rt33_len).ok_or(-11i64)?;
                 *slot = sender;
                 thread.rt33_len += 1;
@@ -922,56 +939,49 @@ mod tests {
     use alloc::vec;
 
     #[test]
-    fn realtime_33_preserves_sender_fifo_mask_and_capacity() {
-        let mut proc_sig = SignalState::new();
-        let mut target = ThreadSignals::new();
-        let other = ThreadSignals::new();
-        let mut memory = VecMemory::new(128);
-        let action = SigAction {
-            handler: 0x1234,
-            flags: 4,
-            mask: 0,
-        };
-        memory.data[16..40].copy_from_slice(&action.to_bytes());
-        assert_eq!(
-            proc_sig.rt_sigaction(&mut memory, SIGRT_33.into(), 16, 0, 8),
-            0
-        );
-        let bit = 1u64 << (SIGRT_33 - 1);
-        target.restore_mask(bit);
-        for sender in 1..=RT33_QUEUE_CAPACITY as u32 {
-            assert_eq!(
-                proc_sig.queue_thread_signal(&mut target, SIGRT_33, sender),
-                Ok(())
-            );
-        }
-        assert_eq!(
-            proc_sig.queue_thread_signal(&mut target, SIGRT_33, 90),
-            Err(-11)
-        );
-        assert!(proc_sig.caught_for(&target).is_none());
-        assert!(proc_sig.caught_for(&other).is_none());
-        let first = proc_sig.take_waited(&mut target, bit).unwrap();
-        assert_eq!((first.number, first.sender, first.code), (SIGRT_33, 1, -6));
+    fn realtime_32_and_33_preserve_sender_fifo_mask_and_capacity() {
+        for sig in [SIGRT_32, SIGRT_33] {
+            let mut proc_sig = SignalState::new();
+            let mut target = ThreadSignals::new();
+            let other = ThreadSignals::new();
+            let mut memory = VecMemory::new(128);
+            let action = SigAction {
+                handler: 0x1234,
+                flags: 4,
+                mask: 0,
+            };
+            memory.data[16..40].copy_from_slice(&action.to_bytes());
+            assert_eq!(proc_sig.rt_sigaction(&mut memory, sig.into(), 16, 0, 8), 0);
+            let bit = 1u64 << (sig - 1);
+            target.restore_mask(bit);
+            for sender in 1..=RT_QUEUE_CAPACITY as u32 {
+                assert_eq!(
+                    proc_sig.queue_thread_signal(&mut target, sig, sender),
+                    Ok(())
+                );
+            }
+            assert_eq!(proc_sig.queue_thread_signal(&mut target, sig, 90), Err(-11));
+            assert!(proc_sig.caught_for(&target).is_none());
+            assert!(proc_sig.caught_for(&other).is_none());
+            let first = proc_sig.take_waited(&mut target, bit).unwrap();
+            assert_eq!((first.number, first.sender, first.code), (sig, 1, -6));
 
-        target.restore_mask(0);
-        let (caught, info) = proc_sig.caught_for(&target).unwrap();
-        assert_eq!((caught, info.sender), (action, 2));
-        proc_sig.enter_handler_for(&mut target, info.number, caught);
-        assert!(target.is_blocked(SIGRT_33));
-        for sender in 3..=RT33_QUEUE_CAPACITY as u32 {
-            assert_eq!(
-                proc_sig.take_waited(&mut target, bit).unwrap().sender,
-                sender
-            );
+            target.restore_mask(0);
+            let (caught, info) = proc_sig.caught_for(&target).unwrap();
+            assert_eq!((caught, info.sender), (action, 2));
+            proc_sig.enter_handler_for(&mut target, info.number, caught);
+            assert!(target.is_blocked(sig));
+            for sender in 3..=RT_QUEUE_CAPACITY as u32 {
+                assert_eq!(
+                    proc_sig.take_waited(&mut target, bit).unwrap().sender,
+                    sender
+                );
+            }
+            assert!(proc_sig.take_waited(&mut target, bit).is_none());
+            assert_eq!(proc_sig.queue_thread_signal(&mut target, sig, 91), Ok(()));
+            target.discard_pending(sig);
+            assert!(proc_sig.take_waited(&mut target, bit).is_none());
         }
-        assert!(proc_sig.take_waited(&mut target, bit).is_none());
-        assert_eq!(
-            proc_sig.queue_thread_signal(&mut target, SIGRT_33, 91),
-            Ok(())
-        );
-        target.discard_pending(SIGRT_33);
-        assert!(proc_sig.take_waited(&mut target, bit).is_none());
     }
 
     #[test]

@@ -567,23 +567,25 @@ static void check_signal_wait(void)
     out("SIGTIMEDWAIT ABI AND CHILD REAP OK\n");
 }
 
-static int rt33_ready, rt33_hits, rt33_tid, rt33_gate;
+static int rt_sig_active, rt33_ready, rt33_hits, rt33_tid, rt33_gate;
 
 static void rt33_handler(int signal, const int *info, const void *context)
 {
-    require(signal == 33 && info[0] == 33 && info[1] == 0 && info[2] == -6
+    int expected = __atomic_load_n(&rt_sig_active, __ATOMIC_ACQUIRE);
+    require(signal == expected && info[0] == expected && info[1] == 0 && info[2] == -6
                 && info[4] == main_pid && info[5] == 0 && context != 0,
-            "RT33 frame carries SI_TKILL and sender");
+            "RT signal frame carries SI_TKILL and sender");
     require(call(178, 0, 0, 0, 0, 0, 0) == __atomic_load_n(&rt33_tid, __ATOMIC_ACQUIRE),
-            "RT33 handler runs in the target");
+            "RT handler runs in the target");
     __atomic_fetch_add(&rt33_hits, 1, __ATOMIC_RELEASE);
 }
 
 static long rt33_worker(long masked)
 {
-    unsigned long mask = 1UL << (33 - 1);
+    int sig = __atomic_load_n(&rt_sig_active, __ATOMIC_ACQUIRE);
+    unsigned long mask = 1UL << (sig - 1);
     if (masked)
-        require(call(135, 0, (long)&mask, 0, 8, 0, 0) == 0, "mask RT33");
+        require(call(135, 0, (long)&mask, 0, 8, 0, 0) == 0, "mask RT signal");
     int tid = (int)call(178, 0, 0, 0, 0, 0, 0);
     __atomic_store_n(&rt33_tid, tid, __ATOMIC_RELEASE);
     __atomic_store_n(&rt33_ready, 1, __ATOMIC_RELEASE);
@@ -592,19 +594,20 @@ static long rt33_worker(long masked)
     if (masked) {
         require(result == 0 && __atomic_load_n(&rt33_hits, __ATOMIC_ACQUIRE) == 0,
                 "masked target keeps both directed signals pending");
-        require(call(135, 1, (long)&mask, 0, 8, 0, 0) == 0, "unmask RT33");
-        require(__atomic_load_n(&rt33_hits, __ATOMIC_ACQUIRE) == 2, "both RT33 handlers returned");
+        require(call(135, 1, (long)&mask, 0, 8, 0, 0) == 0, "unmask RT signal");
+        require(__atomic_load_n(&rt33_hits, __ATOMIC_ACQUIRE) == 2, "both RT handlers returned");
     } else {
         require(result == -4 && __atomic_load_n(&rt33_hits, __ATOMIC_ACQUIRE) == 1,
-                "RT33 interrupts the parked futex continuation with EINTR");
+                "RT signal interrupts the parked futex continuation with EINTR");
     }
     return 0;
 }
 
-static void check_directed_rt33(void)
+static void check_directed_rt(int sig)
 {
+    __atomic_store_n(&rt_sig_active, sig, __ATOMIC_RELEASE);
     struct sig_act act = {(unsigned long)rt33_handler, 0x18000004, 0};
-    require(call(134, 33, (long)&act, 0, 8, 0, 0) == 0, "install RT33 handler");
+    require(call(134, sig, (long)&act, 0, 8, 0, 0) == 0, "install RT handler");
     for (int masked = 0; masked <= 1; ++masked) {
         int clear_tid = 1;
         __atomic_store_n(&rt33_ready, 0, __ATOMIC_RELEASE);
@@ -612,13 +615,13 @@ static void check_directed_rt33(void)
         long tid = spawn_clone(rt33_worker, masked, THREAD_FLAGS,
                                (unsigned long)stacks[0], sizeof(stacks[0]),
                                &clear_tid, 0, &clear_tid);
-        require(tid > 0, "spawn RT33 receiver");
+        require(tid > 0, "spawn RT receiver");
         while (!__atomic_load_n(&rt33_ready, __ATOMIC_ACQUIRE))
             call(98, (long)&rt33_ready, FUTEX_WAIT_PRIVATE, 0, 0, 0, 0);
         call(124, 0, 0, 0, 0, 0, 0); /* Let the receiver finish parking. */
-        require(call(130, tid, 33, 0, 0, 0, 0) == 0, "tkill RT33");
+        require(call(130, tid, sig, 0, 0, 0, 0) == 0, "tkill RT signal");
         if (masked) {
-            require(call(131, main_pid, tid, 33, 0, 0, 0) == 0, "tgkill RT33");
+            require(call(131, main_pid, tid, sig, 0, 0, 0) == 0, "tgkill RT signal");
             require(__atomic_load_n(&rt33_hits, __ATOMIC_ACQUIRE) == 0, "mask defers delivery");
             require(call(98, (long)&rt33_gate, FUTEX_WAKE_PRIVATE, 1, 0, 0, 0) == 1,
                     "masked waiter remains queued");
@@ -626,6 +629,13 @@ static void check_directed_rt33(void)
         while (__atomic_load_n(&clear_tid, __ATOMIC_ACQUIRE) != 0)
             call(98, (long)&clear_tid, FUTEX_WAIT_PRIVATE, tid, 0, 0, 0);
     }
+}
+
+static void check_directed_rt33(void)
+{
+    check_directed_rt(32);
+    out("DIRECTED RT32 SI_TKILL FIFO AND FUTEX EINTR OK\n");
+    check_directed_rt(33);
     out("DIRECTED RT33 SI_TKILL FIFO AND FUTEX EINTR OK\n");
 }
 
