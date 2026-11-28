@@ -1,17 +1,21 @@
 #!/usr/bin/env bash
-# Observe the official libctest static and dynamic case scripts
-# against unmodified pre-20250615 release disks.
+# Check the release wrapper or observe standalone musl case scripts.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 if [[ ${1:-} == dual ]]; then
     status=0
-    bash "$0" riscv64 official-rv.img.xz || status=1
-    bash "$0" loongarch64 official-la.img.xz || status=1
+    bash "$0" riscv64 official-rv.img.xz "${2:-observe}" || status=1
+    bash "$0" loongarch64 official-la.img.xz "${2:-observe}" || status=1
     make all
     exit "$status"
 fi
 arch=${1:?architecture required}
 asset=$(realpath "${2:?official disk required}")
+mode=${3:-observe}
+case "$mode" in
+    observe|suite|cases) ;;
+    *) echo 'Expected observe, suite, or cases' >&2; exit 2 ;;
+esac
 case "$arch" in
     riscv64)
         plan=config/boot-plan.conf; kernel=kernel-rv
@@ -47,6 +51,60 @@ if [[ "$asset" == *.xz ]]; then
 fi
 [[ $(stat -c %s "$image") == 4294967296 ]]
 sha256sum "$image" | cut -d ' ' -f 1 >"$evidence/disk-before.sha256"
+
+if [[ "$mode" != observe ]]; then
+    status=0
+    host_timeout=330
+    if [[ "$mode" == cases ]]; then host_timeout=630; fi
+    for flavor in musl glibc; do
+        cat >"$plan" <<PLAN
+bind /lib /$flavor/lib
+bind-optional /lib64 /$flavor/lib
+bind /bin /$flavor
+bind-file-optional /bin/sh /$flavor/busybox
+PLAN
+        if [[ "$mode" == suite ]]; then
+            cat >>"$plan" <<PLAN
+group-command libctest-$flavor /$flavor 300 /$flavor/busybox sh /$flavor/libctest_testcode.sh
+PLAN
+        else
+            cat >>"$plan" <<PLAN
+group-command libctest-$flavor-static /$flavor 300 /$flavor/busybox sh /$flavor/run-static.sh
+group-command libctest-$flavor-dynamic /$flavor 300 /$flavor/busybox sh /$flavor/run-dynamic.sh
+PLAN
+        fi
+        if [[ "$flavor" == musl ]]; then
+            printf 'bind-file-optional %s /musl/lib/libc.so\n' "$interpreter" >>"$plan"
+        elif [[ "$arch" == loongarch64 ]]; then
+            cat >>"$plan" <<'PLAN'
+bind-optional /usr /glibc
+bind-optional /usr/lib64 /glibc/lib
+PLAN
+        fi
+        for entry in static dynamic; do
+            debugfs -R "cat /$flavor/run-$entry.sh" "$image" \
+                >"$evidence/$flavor.$entry.sh" 2>"$evidence/$flavor.$entry.debugfs.log"
+        done
+        cp -- "$plan" "$evidence/$flavor.plan"
+        make build ARCH="$arch" FEATURES=contest,syscall-audit-detail
+        sha256sum "$kernel" >>"$evidence/kernels.sha256"
+        boot=0
+        started=$SECONDS
+        env DISK="$image" INITRD= QEMU_CONTEST_DEVICES="${QEMU_CONTEST_DEVICES:-1}" \
+            QEMU_DISK_READONLY=1 MEMORY=1G QEMU_SMP=1 \
+            timeout --foreground --kill-after=2s "${host_timeout}s" bash scripts/run.sh "$arch" \
+            >"$evidence/$flavor.serial.log" 2>&1 || boot=$?
+        elapsed=$((SECONDS - started))
+        printf '%s\n' "$boot" >"$evidence/$flavor.status"
+        printf '%s\n' "$elapsed" >"$evidence/$flavor.host-seconds"
+        echo "libctest observation: $arch $flavor QEMU=$boot elapsed=${elapsed}s ($evidence)"
+        if [[ "$boot" != 0 ]]; then status=1; fi
+        python3 -B scripts/check-libctest-suite.py "$flavor" "$evidence" --mode "$mode" || status=1
+    done
+    sha256sum "$image" | cut -d ' ' -f 1 >"$evidence/disk-after.sha256"
+    cmp "$evidence/disk-before.sha256" "$evidence/disk-after.sha256"
+    exit "$status"
+fi
 
 # The original wrapper execs two scripts without shebangs. Invoke each
 # through BusyBox sh and keep the original case lists and working directory.

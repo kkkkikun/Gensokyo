@@ -124,12 +124,16 @@ case "${1:-smoke}" in
         }
         task='bash scripts/unixbench-probe.sh dual'
         ;;
-    libctest-baseline)
+    libctest-baseline|libctest-suite|libctest-cases)
         dual_asset_run=${2:-}
         [[ "$dual_asset_run" =~ ^run\.[a-zA-Z0-9]{8}$ ]] || {
             echo 'Expected a previous run.XXXXXXXX with both official compressed disks' >&2; exit 2;
         }
-        task='bash scripts/libctest-probe.sh dual'
+        case "$1" in
+            libctest-baseline) task='bash scripts/libctest-probe.sh dual' ;;
+            libctest-suite) task='bash scripts/libctest-probe.sh dual suite' ;;
+            libctest-cases) task='bash scripts/libctest-probe.sh dual cases' ;;
+        esac
         ;;
     thread-core) task='make check && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target riscv64imac-unknown-none-elf --features contest -- -D warnings && bash scripts/probe-user.sh && make all' ;;
     thread-probe) task='bash scripts/thread-probe.sh && make all' ;;
