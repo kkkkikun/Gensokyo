@@ -32,6 +32,14 @@ EXPECTED_GROUPS = [
     "libcbench-glibc",
     "libctest-musl",
     "libctest-glibc",
+    "iozone-musl",
+    "iozone-glibc",
+    "unixbench-musl",
+    "unixbench-glibc",
+    "cyclictest-musl",
+    "cyclictest-glibc",
+    "lmbench-musl",
+    "lmbench-glibc",
 ]
 
 ADDED_LTP = (
@@ -68,6 +76,129 @@ ADDED_LTP = (
     "umask01",
     "uname02",
     "writev01",
+    "alarm02",
+    "alarm03",
+    "alarm05",
+    "brk02",
+    "chdir04",
+    "chmod01",
+    "chown01",
+    "chown02",
+    "chown05",
+    "clock_getres01",
+    "close02",
+    "creat01",
+    "creat03",
+    "dup04",
+    "dup06",
+    "dup07",
+    "dup203",
+    "dup204",
+    "dup205",
+    "dup206",
+    "dup207",
+    "dup3_01",
+    "dup3_02",
+    "exit_group01",
+    "fallocate03",
+    "fchmod01",
+    "fchmodat01",
+    "fchown01",
+    "fchown02",
+    "fcntl02",
+    "fcntl03",
+    "fcntl04",
+    "fcntl08",
+    "fcntl12",
+    "fork01",
+    "fork03",
+    "fork04",
+    "fork07",
+    "fork08",
+    "fork10",
+    "fstat03",
+    "fstatfs02",
+    "ftruncate03",
+    "geteuid01",
+    "getpgid02",
+    "getpgrp01",
+    "getpid02",
+    "getppid02",
+    "getrlimit01",
+    "getrlimit02",
+    "getrlimit03",
+    "getsid01",
+    "getsid02",
+    "kill03",
+    "kill06",
+    "lseek07",
+    "mmap02",
+    "mmap05",
+    "mmap06",
+    "mmap15",
+    "nanosleep02",
+    "nanosleep04",
+    "open01",
+    "open03",
+    "openat01",
+    "pipe01",
+    "pipe02",
+    "pipe03",
+    "pipe06",
+    "pipe08",
+    "pipe10",
+    "pipe11",
+    "pipe12",
+    "pread02",
+    "preadv02",
+    "pselect03",
+    "pwrite02",
+    "pwritev02",
+    "read01",
+    "read04",
+    "rmdir01",
+    "sched_get_priority_max02",
+    "sched_get_priority_min02",
+    "select03",
+    "select04",
+    "sendfile02",
+    "sendfile03",
+    "sendfile04",
+    "sendfile05",
+    "sendfile06",
+    "setpgid02",
+    "shmdt01",
+    "shmdt02",
+    "signal01",
+    "signal02",
+    "signal04",
+    "socket02",
+    "socketpair02",
+    "stat02",
+    "tgkill01",
+    "tgkill03",
+    "time01",
+    "tkill01",
+    "tkill02",
+    "truncate02",
+    "unlink07",
+    "unlinkat01",
+    "wait01",
+    "wait02",
+    "wait401",
+    "wait402",
+    "waitpid03",
+    "waitpid04",
+    "waitpid06",
+    "waitpid07",
+    "waitpid08",
+    "waitpid09",
+    "write01",
+    "write02",
+    "write03",
+    "write05",
+    "write06",
+    "writev07",
 )
 EXPECTED_LTP = [
     "exit01",
@@ -451,6 +582,172 @@ def check_libctest_group(
     }
 
 
+IOZONE_SECTIONS = (
+    ("automatic", ()),
+    ("throughput write/read", ("initial writers", "rewriters", "readers", "re-readers")),
+    ("throughput random-read", ("initial writers", "rewriters", "random readers", "random writers")),
+    ("throughput read-backwards", ("initial writers", "rewriters", "reverse readers")),
+    ("throughput stride-read", ("initial writers", "rewriters", "stride readers")),
+    ("throughput fwrite/fread", ("fwriters", "freaders")),
+    ("throughput pwrite/pread", ("pwrite writers", "pread readers")),
+    ("throughtput pwritev/preadv", ()),
+)
+UNIXBENCH_TESTS = (
+    "DHRY2",
+    "WHETSTONE",
+    "SYSCALL",
+    "CONTEXT",
+    "PIPE",
+    "SPAWN",
+    "EXECL",
+    "FS_WRITE_SMALL",
+    "FS_READ_SMALL",
+    "FS_COPY_SMALL",
+    "FS_WRITE_MIDDLE",
+    "FS_READ_MIDDLE",
+    "FS_COPY_MIDDLE",
+    "FS_WRITE_BIG",
+    "FS_READ_BIG",
+    "FS_COPY_BIG",
+    "ARITHOH",
+    "SHORT",
+    "INT",
+    "LONG",
+    "FLOAT",
+    "DOUBLE",
+    "HANOI",
+    "EXEC",
+)
+
+
+def check_iozone_group(flavor: str, segment: str, command_row: dict, end: int) -> dict:
+    label = f"iozone-{flavor}"
+    assert command_row["path"] == f"/{flavor}/busybox", command_row
+    assert command_row["unsupported_calls"] == [0, 0, 0], command_row
+    assert command_row["result"] == "exited=0" and command_row["result_at"] > end, command_row
+
+    titles = list(re.finditer(r"^iozone (.+) measurements$", segment, re.M))
+    assert [t[1] for t in titles] == [name for name, _ in IOZONE_SECTIONS], (
+        f"{label}: unexpected iozone section titles {[t[1] for t in titles]}"
+    )
+    tp_re = re.compile(
+        r"^[ \t]*(Children see|Parent sees) throughput for\s+4\s+([\w -]+?)"
+        r"\s*=\s*(\d+(?:\.\d+)?) kB/sec[ \t]*$",
+        re.M,
+    )
+    measured_sections = 0
+    for idx, title in enumerate(titles):
+        name, labels = IOZONE_SECTIONS[idx]
+        stop = titles[idx + 1].start() if idx + 1 < len(titles) else len(segment)
+        body = segment[title.end():stop]
+        assert body.count("iozone test complete.") == 1, f"{label}/{name}: missing completion"
+        if name == "automatic":
+            rows = re.findall(r"^[ \t]*4096[ \t]+1((?:[ \t]+\d+){13})[ \t]*$", body, re.M)
+            assert len(rows) == 1 and all(int(v) > 0 for v in rows[0].split()), f"{label}: bad auto row"
+            measured_sections += 1
+        elif name == "throughtput pwritev/preadv":
+            assert "Selected test not available on the version." in body, f"{label}: unexpected vector body"
+        else:
+            metrics = {f"{rep}: {metric}": float(val) for rep, metric, val in tp_re.findall(body)}
+            for rep in ("Children see", "Parent sees"):
+                for metric in labels:
+                    assert metrics.get(f"{rep}: {metric}", 0) > 0, (
+                        f"{label}/{name}: missing {rep} {metric}"
+                    )
+            measured_sections += 1
+    assert measured_sections == 7, f"{label}: expected 7 measured sections, got {measured_sections}"
+    return {
+        "sections_total": len(IOZONE_SECTIONS),
+        "sections_measured": measured_sections,
+        "vector_unavailable_in_release_binary": True,
+        "unsupported_calls": command_row["unsupported_calls"],
+    }
+
+
+def check_unixbench_group(flavor: str, segment: str, command_row: dict, end: int) -> dict:
+    label = f"unixbench-{flavor}"
+    assert command_row["path"] == f"/{flavor}/busybox", command_row
+    assert command_row["unsupported_calls"] == [0, 0, 0], command_row
+    assert command_row["result"] == "exited=0" and command_row["result_at"] > end, command_row
+
+    measurements = {}
+    for name, value in re.findall(
+        r"^Unixbench ([A-Z0-9_]+) test\([^)]+\): (\d+(?:\.\d+)?)$", segment, re.M
+    ):
+        measurements[name] = float(value)
+    missing = [name for name in UNIXBENCH_TESTS if measurements.get(name, 0) <= 0]
+    assert not missing, f"{label}: missing/non-positive UnixBench results: {missing}"
+    return {
+        "tests_measured": len(UNIXBENCH_TESTS),
+        "measurements": {name: measurements[name] for name in UNIXBENCH_TESTS},
+        "unsupported_calls": command_row["unsupported_calls"],
+    }
+
+
+def check_cyclictest_group(
+    arch: str, flavor: str, segment: str, command_row: dict, end: int
+) -> dict:
+    label = f"cyclictest-{flavor}"
+    assert command_row["path"] == f"/{flavor}/busybox", command_row
+    assert command_row["result_at"] > end, command_row
+    assert (
+        command_row["result"] == "exited=0" or command_row["result"].startswith("timed-out ")
+    ), command_row
+    # cyclictest probes optional get_mempolicy(236) once per run.
+    assert command_row["unsupported_calls"] in ([0, 0, 0], [4, 236, 236]), command_row
+
+    phases = ("NO_STRESS_P1", "NO_STRESS_P8", "STRESS_P1", "STRESS_P8")
+    outcomes = {}
+    for phase in phases:
+        m = re.findall(rf"^====== cyclictest {phase} end: (success|fail) ======$", segment, re.M)
+        assert len(m) == 1, f"{label}: missing/duplicate {phase} end marker"
+        outcomes[phase] = m[0]
+    if not (arch == "loongarch64" and flavor == "musl"):
+        assert all(v == "success" for v in outcomes.values()), f"{label}: {outcomes}"
+    kill_m = re.findall(r"^====== kill hackbench: (.+) ======$", segment, re.M)
+    assert kill_m == ["success"], f"{label}: unexpected kill hackbench result {kill_m}"
+    return {
+        "phases": outcomes,
+        "kill_hackbench": kill_m[0],
+        "outer_result": command_row["result"],
+        "unsupported_calls": command_row["unsupported_calls"],
+    }
+
+
+def check_lmbench_group(flavor: str, segment: str, command_row: dict, end: int) -> dict:
+    label = f"lmbench-{flavor}"
+    assert command_row["path"] == f"/{flavor}/busybox", command_row
+    assert command_row["unsupported_calls"] == [0, 0, 0], command_row
+    assert command_row["result"] == "exited=0" and command_row["result_at"] > end, command_row
+
+    required_patterns = {
+        "simple_syscall": r"^Simple syscall: (\d+(?:\.\d+)?) microseconds$",
+        "simple_stat": r"^Simple stat: (\d+(?:\.\d+)?) microseconds$",
+        "select_100": r"^Select on 100 fd's: (\d+(?:\.\d+)?) microseconds$",
+        "prot_fault": r"^Protection fault: (\d+(?:\.\d+)?) microseconds$",
+        "pipe_latency": r"^Pipe latency: (\d+(?:\.\d+)?) microseconds$",
+        "fork_exit": r"^Process fork\+exit: (\d+(?:\.\d+)?) microseconds$",
+        "write_bw": r"^File /var/tmp/XXX write bandwidth:(\d+(?:\.\d+)?) KB/sec$",
+        "pipe_bw": r"^Pipe bandwidth: (\d+(?:\.\d+)?) MB/sec$",
+    }
+    metrics = {}
+    for key, pat in required_patterns.items():
+        m = re.findall(pat, segment, re.M)
+        assert len(m) == 1 and float(m[0]) > 0, f"{label}: missing/non-positive {key}"
+        metrics[key] = float(m[0])
+    ctx_sizes = (2, 4, 8, 16, 24, 32, 64, 96)
+    ctx = {}
+    for size in ctx_sizes:
+        m = re.findall(rf"^{size} (\d+(?:\.\d+)?)$", segment, re.M)
+        assert len(m) >= 1 and float(m[-1]) > 0, f"{label}: missing lat_ctx size={size}"
+        ctx[str(size)] = float(m[-1])
+    return {
+        "metrics": metrics,
+        "lat_ctx_us": ctx,
+        "unsupported_calls": command_row["unsupported_calls"],
+    }
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--arch", choices=("riscv64", "loongarch64"), required=True)
@@ -539,6 +836,16 @@ def main() -> int:
                 groups_summary[label] = check_libctest_group(
                     args.arch, flavor, segment, matching[0], finish
                 )
+            elif kind == "iozone":
+                groups_summary[label] = check_iozone_group(flavor, segment, matching[0], finish)
+            elif kind == "unixbench":
+                groups_summary[label] = check_unixbench_group(flavor, segment, matching[0], finish)
+            elif kind == "cyclictest":
+                groups_summary[label] = check_cyclictest_group(
+                    args.arch, flavor, segment, matching[0], finish
+                )
+            elif kind == "lmbench":
+                groups_summary[label] = check_lmbench_group(flavor, segment, matching[0], finish)
             else:
                 groups_summary[label] = check_network_group(kind, flavor, segment, matching[0], finish)
 
