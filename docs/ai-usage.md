@@ -1,5 +1,29 @@
 # AI 使用记录
 
+2026-11-28（Codex）核对四份原盘包装脚本和历史计时，接入默认启动，扩展逐项检查器并用反例验证，执行限核双架构服务器测试及证据复核。[阶段记录](stages/2026-11-28-phase3p-default-libcbench.md)
+
+2026-11-27（Codex）编写完整 Iozone 原盘门禁和逐段解析，执行服务器串行验证、原 ELF 与内核探针对照、证据重放和换手记录维护。[阶段记录](stages/2026-11-27-phase3o-iozone-suite.md)
+
+2026-11-27（Codex）接入默认 iperf3，验证串口判定反例，依据 LA64 陷阱和反汇编定位并修复启动计划栈占用，执行限核服务器串行验收并整理换手证据。[阶段记录](stages/2026-11-27-phase3n-default-iperf.md)
+
+2026-11-27（Codex）设计并实现默认 Netperf/LTP 扩容，修正 RV64 NOFILE 夹具、补全 LA64 探针构建，定位原盘动态加载失败并在用户授权的限核服务器串行复测、取回和复核证据。[阶段记录](stages/2026-11-27-phase3m-default-netperf-ltp.md)
+
+2026-11-27（Codex）核对冻结源码并在用户授权后执行六项串行服务器验收，限制容器使用 16 个逻辑 CPU，独立复核原盘哈希、串口和取回状态，在本地隔离副本验证 NOFILE 夹具修正。[阶段记录](stages/2026-11-27-phase3l-server-validation.md)
+
+2026-11-27（Phase 3l，Antigravity）：摸底官方原盘 `UnixBench` 代表二进制并核实 `multi.sh` 原盘 `0644` 权限边界，新增双架构门禁 `scripts/unixbench-probe.sh`（`unixbench-baseline`），本地通过 29 项脚本回归与 RV64/LA64 × `musl`/`glibc` 四组共 32/32 实测（未改动内核，默认构建产物与 Phase 3k 逐字节一致），同步维护阶段与换手文档；未执行远端上传或 Git 提交。[Phase 3l 阶段记录](stages/2026-11-27-unixbench.md)
+
+2026-11-27（Phase 3k，Antigravity）：摸底官方原盘 `netperf_testcode.sh` 与 `iperf_testcode.sh`，依次定位并实现 `/dev/random`+`/dev/urandom`（复用 `entropy::Stream`）、UDP `connect`/`SO_REUSEADDR` 共存绑定与优先路由/`MSG_PEEK`、`setsockopt(208)`/`getsockopt(209)`/`shutdown(210)` 及捕获 `SIGALRM`；新增 `scripts/net-probe.sh`（`net-baseline`）与 `SIGALRM` 宿主单测（累计 340 项），本地通过 `make check`、双架构离线 `contest` Clippy、29 项脚本回归及 RV64/LA64 × `musl`/`glibc` 四组 `netperf` 5/5 + `iperf3` 6/6（44/44 全过），恢复默认 `kernel-rv`/`kernel-la` 并更新文档与换手；未执行远端上传或 Git 提交。[Phase 3k 阶段记录](stages/2026-11-27-netperf-iperf.md)
+
+2026-11-27（Phase 3j，Antigravity）：定位 `RootOverlay::lookup` 每次查表重读下层 ext4 根 inode 的根因并核实原盘 `/musl/hello` 为上游 51 B 残留脚本；在 `kernel/src/fs/overlay.rs` 实现借用期 `lower_root` 缓存与空 shadow 短路并新增 `CountingLower` 宿主单测（累计 339 项），本地通过 `make check`、双架构离线 `contest` Clippy、RV64 `persistent-probe.sh` 与 RV64 原盘 `lmbench` 前后对照（`Simple stat` 23.4×、`open/close` 15.2×、块请求 10.1× 降幅），恢复默认 `kernel-rv`/`kernel-la` 并更新文档与换手；未执行远端上传或 Git 提交。[Phase 3j 阶段记录](stages/2026-11-27-overlay-root-cache.md)
+
+2026-11-27（Phase 3i，Antigravity）：接手 Codex Phase 3h 换手，在未提交工作树上将 `MAX_FDS`/`MAX_OPEN_FILES`/`MAX_LIVE_PROCESSES` 扩展至 `256/512/128`，将 `fd::Table::slots` 迁至可失败堆 `Vec` 并把 `SelectFds` 泛化为 4-word 装箱结构以修复首轮 `clippy::large_enum_variant`；同步更新 `nofile`/`fd`/`pipe`/`proc-stat` 探针与 `scripts/lmbench-probe.sh` `context` 8 档门禁，本地通过 338 宿主单测、双架构默认/`contest` Clippy、29 项脚本回归、RV64 四项定向探针及双架构四组原盘 `lat_ctx` 2–96（32 行），并定位 `suite` 模式下 `Overlay` 下层 ext4 查盘瓶颈；未执行远端上传或 Git 提交。[Phase 3i 阶段记录](stages/2026-11-27-fd-proc-scaling-lmbench.md)
+
+2026-11-27 Phase 3h，Codex 用隔离诊断快照采样 RV64 musl 校准时钟、寄存器及 ELF 指令，完成原盘预算对照，增加上下文切换回归入口和结果校验，运行双架构四组本地验证并整理换手。[Phase 3h 阶段记录](stages/2026-11-27-lmbench-context.md)
+
+2026-11-27 Phase 3g，Codex 实现并复核普通读分段拷贝与偏移，编写双架构 C 探针及本地 LA64 Rust 原始 ABI 对照，增加原盘定向脚本，在忽略目录内采集 `lat_ctx` 用户态 PC、反汇编和校准对照，维护文档。[Phase 3g 阶段记录](stages/2026-11-27-large-read-lmbench.md)
+
+2026-11-27 Phase 3f，Codex 接手定位并实现普通文件大块写入、`sendfile(71)` 与双架构原始 ABI 探针，运行本地检查、同夹具对照和指定的串行服务器验收，核对产物及原盘日志并更新设计、阶段和换手记录。[Phase 3f 阶段记录](stages/2026-11-27-large-write-sendfile.md)
+
 2026-11-27（Phase 3e，Antigravity）：在未提交工作树上实现下层只读文件只读 `MAP_SHARED`、`SignalInfo::fault`（`si_addr`/`SEGV_ACCERR`）、双架构用户页故障统一上送 `UserEvent::PageFault` 及捕获 `SIGSEGV` 交付与恢复，在 `proc-stat.c` 补齐双架构定向探针并提升 `lmbench-probe.sh` 预算；完成本地 338 项单测/四组 Clippy/29 项脚本回归及同冻结归档三连串行远端验收（`run.dVCOE5Po`、`run.RQCJQeRo`、`run.iZXx3VtU`），同步维护阶段与换手文档；未执行新增 Git 提交。[阶段记录](stages/2026-11-27-ro-shared-sigsegv-lmbench.md)
 
 2026-11-27（Phase 3d，Antigravity）：开展 `lmbench` 本地 RV64 与远端双架构摸底，定位并实现非 `/proc` 跳过 `refresh_proc`、`mkdir("/")` `-EEXIST`、捕获 `SIGUSR1`/`SIGUSR2` 与 `lmbench-probe.sh`，保留中间失败 `run.AKuehZQp` 及 `run.rxSLz3cL` 捕获的 LA64 `futex_wait02` `EINTR` 回归，实现 `wait4` `SA_RESTART` 自动重启并在最终同冻结归档通过 `run.gYrkJPa0` 与 `run.p774p739`，同步更新全部过程与换手文档；未执行新增 Git 提交。[阶段记录](stages/2026-11-27-lmbench-sigusr-sarestart.md)

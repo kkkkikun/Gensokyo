@@ -1,5 +1,27 @@
 # 验证与调试记录
 
+2026-11-27 Phase 3o。四组 Iozone 原盘脚本退出 0，末段仍提示 `Selected test not available on the version.`，只有普通写吞吐。ELF 符号、原盘直接命令和服务器双架构位置向量探针区分已存在的内核 ABI 与发行二进制能力。严格门禁保留 28 项实测与四项缺失。[阶段记录](stages/2026-11-27-phase3o-iozone-suite.md)
+
+2026-11-27 Phase 3n。定长启动计划扩至 12 组后，LA64 在定向探针和原盘启动触发栈下方保护页。符号和串口定位故障地址 `0x802f5000`，栈下界 `0x802f6000`。组存储移到一次有界、可失败的堆分配后，`run_plan` 栈帧由 16,880 降至 11,008 字节，同一 LA64 ELF 与盘的本地复现转为通过，服务器三项复验通过。[阶段记录](stages/2026-11-27-phase3n-default-iperf.md)
+
+2026-11-27 Phase 3m。修正上轮 RV64 ABI NOFILE 旧断言并补验双架构容量探针。默认原盘首轮 RV64 musl 缺 soft-float 解释器别名，LA64 glibc 缺 `/usr/lib64` 只读绑定。通过串口与原 ELF 头确认后追加绑定，四组 Netperf 各 5/5。最小盘入口因独立源码资产缺失的退出及复用历史资产后的结果均保留。[阶段记录](stages/2026-11-27-phase3m-default-netperf-ltp.md)
+
+2026-11-27 服务器 `pthread-check` 在 RV64 ABI 夹具报 `ABI FAIL prlimit64 NOFILE`。夹具仍预期默认 128 和拒绝 256，Phase 3i 的真实默认值已为 256。本地冻结副本更新为默认 256 和拒绝 257 后，RV64 ABI 探针通过。保留原失败日志和诊断副本，工作树夹具尚待同步。[阶段记录](stages/2026-11-27-phase3l-server-validation.md)
+
+2026-11-27 Phase 3l。未改内核代码即在双架构 × 双 libc 原盘通过 8 类代表性 `UnixBench` 程序（`dhry2reg`/`whetstone-double`/`syscall`/`context1`/`pipe`/`spawn`/`fstime`/`hanoi`，共 32/32 `exited=0`、`unsupported=0`、帧堆平衡，证据 `logs/unixbench-riscv64.XokEPCPv` 与 `logs/unixbench-loongarch64.H9hYMaCg`）；新增 `scripts/unixbench-probe.sh` 与 `unixbench-baseline`，同时核实原盘 `multi.sh` 为 `0644` 无执行位且缺 `sort.src`，内核返回 `-EACCES` 符合 Linux 语义。[Phase 3l 阶段记录](stages/2026-11-27-unixbench.md)
+
+2026-11-27 Phase 3k。摸底官方原盘 `netperf_testcode.sh` 与 `iperf_testcode.sh`（`logs/net-baseline-rv.R0TD5BzI`）依次定位并修复 4 处缺口：(1) 接入 `/dev/random` 与 `/dev/urandom`（复用 `entropy::Stream`）；(2) 实现 UDP `connect(203)`、`AF_UNSPEC` 解绑、已连接 UDP `send`/`write`/`getpeername`、`SO_REUSEADDR` 已连接/监听共存绑定与 `MSG_PEEK`；(3) 补齐 `setsockopt(208)`/`getsockopt(209)`/`shutdown(210)`；(4) 将 `SIGALRM` 纳入 `CAUGHT_SIGNALS`。340 项宿主单测、双架构默认/`contest` Clippy 与 29 项脚本回归全过；新增 `scripts/net-probe.sh` 在本地 RV64/LA64 × `musl`/`glibc` 四组一次通过 `netperf` 5/5 + `iperf3` 6/6（共 44/44 `success`，`unsupported=0`，原盘哈希不变，帧与根堆均平衡）。[Phase 3k 阶段记录](stages/2026-11-27-netperf-iperf.md)
+
+2026-11-27 Phase 3j。定位 `RootOverlay::lookup` 每次查表都重读无缓存的下层 ext4 根 inode（`lower.lookup("/")` + `lower.metadata(root)`），在 `RootOverlay` 借用期内缓存 `lower_root` 与 `(dev, inode)` 键并在 `shadows.is_empty()` 时短路。新增 `CountingLower` 宿主单测（累计 339 项）、双架构默认/`contest` Clippy 与 RV64 `persistent-probe.sh`（`logs/persistent-probe.q0fKE7DU`）全过；同机 RV64 原盘 `lmbench` `Simple stat` 从 `2508.67 µs` 降至 `106.99 µs`（23.4×），`Simple open/close` 从 `2656.43 µs` 降至 `174.27 µs`（15.2×），VirtIO 块请求从 `77,705` 降至 `7,702`（10.1×）；同时核实原盘 `/musl/hello` 为上游 51 B 残留脚本，不作修改。[Phase 3j 阶段记录](stages/2026-11-27-overlay-root-cache.md)
+
+2026-11-27 Phase 3i。将 `MAX_FDS` 扩至 256、`MAX_OPEN_FILES` 扩至 512、`MAX_LIVE_PROCESSES` 扩至 128，`fd::Table::slots` 迁至可失败堆 `Vec`，`SelectFds` 扩至 4-word（256 bit）并按首轮 `contest` Clippy `large_enum_variant` 提示装箱至 `ReadyFds::Select(Box<SelectFds>)`。本地 338 宿主单测、双架构默认/`contest` Clippy、29 脚本回归及 RV64 `nofile`/`pipe`/`proc-stat`（新增 `fd>=200` 第 4 word `pselect6`）/`fd` 探针全过；双架构 × 双 libc 原盘 `lat_ctx` 完整 8 档（2–96 进程，共 32 行）一次通关，峰值堆 2.53–4.00 MiB / 16 MiB、帧与根堆平衡。本地 RV64 `suite` 试跑在 240 s 超时，实测 `/var/tmp/lmbench` 触发 `77,705` 次下层 VirtIO 块读（`Simple stat: 2508.67 µs`），锁定 `Overlay` 下层查盘开销为整套脚本主要耗时瓶颈。[Phase 3i 阶段记录](stages/2026-11-27-fd-proc-scaling-lmbench.md)
+
+2026-11-27 Phase 3h。RV64 musl 原 ELF 在 20 秒预算到期时仍用 1 s 目标校准，尚未派生子进程。389 次时钟样本无逆序，同一未覆盖校准参数的两进程命令在独立 90 秒预算内通过。独立 120 秒门禁验证双架构四组的 24 条 2–32 进程结果。[Phase 3h 阶段记录](stages/2026-11-27-lmbench-context.md)
+
+2026-11-27 Phase 3g。普通文件 `read(63)` 的累计 4 KiB 上限导致原盘 `bw_file_rd` 遇到正数短读。旧内核在两架构的 64 KiB 对照探针均退出 99，新内核按页读取后通过。RV64 musl 独立 `lat_ctx` 两进程用例超时时仍未 fork，临时诊断内核捕获 `l_overhead` 指针追逐循环中的 PC。仅在对照中设置 `LOOP_O=0` 后用例退出 0，默认参数的校准边界继续保留。[Phase 3g 阶段记录](stages/2026-11-27-large-read-lmbench.md)
+
+2026-11-27 Phase 3f。原盘 `run.RQCJQeRo` 的 `lmdd` 请求 8192 B 只写入 4096 B，旧默认 RV64 内核也在新定向夹具的同一断言退出 99。根因是累计写入上限与暂存页大小绑定。修正循环写入并接通 `sendfile(71)` 后，`run.yfuiQhYl` 的双架构探针通过，`run.S8NipMjR` 四组恢复写带宽和页故障测量、未知调用归零，继续输出至 `lat_ctx` 前。四组仍触发 240 秒预算，保留完整串口及停驻状态。[Phase 3f 阶段记录](stages/2026-11-27-large-write-sendfile.md)
+
 2026-11-27 Phase 3e。针对 `run.n1HIHzpb` 暴露的 `lmbench` 第 10 项 `lat_sig prot` 阻塞，允许下层只读盘文件以只读 `MAP_SHARED` 复用只读 `FilePrivate` 映射（可写仍返 `-EACCES`），在双架构将全部用户态页故障统一以 `UserEvent::PageFault` 上送，并实现带 `si_addr`/`SEGV_ACCERR` 的捕获 `SIGSEGV` 交付与 `rt_sigreturn` 恢复重执行。同冻结归档 `f76b85b0...` 三连串行一次全过（`run.dVCOE5Po`、`run.RQCJQeRo`、`run.iZXx3VtU`，默认 `kernel-rv`/`kernel-la` 逐字节一致）：RV64/LA64 × `musl`/`glibc` 四组均通过 14 项 `lmbench`（新增 `Protection fault`、`Pipe latency`、`Process fork+exit`、`Process fork+execve`、`Process fork+/bin/sh -c`），随后在 `lmdd` 暴露 `write: wanted=8192 got=4096`（导致 `lat_pagefault: /var/tmp/XXX too small`）与 `unsupported=[71]`（`sendfile`）并于 `240 s` 超时，帧与根堆均平衡。[阶段记录](stages/2026-11-27-ro-shared-sigsegv-lmbench.md)
 
 2026-11-27 Phase 3d。本地与远端 `lmbench_testcode.sh` 摸底定位三处根因：(1) `service_file` 与 `UserEvent::Memory` 此前无条件刷新 `procfs`，已改为仅在路径/cwd/FD 涉及 `/proc` 时刷新；(2) `mkdir -p /var/tmp` 因 `mkdir("/")` 返回 `-EINVAL` 失败，已修正为 `-EEXIST`；(3) 接入 `SIGUSR1`/`SIGUSR2` 捕获信号后，`run.n1HIHzpb` 四组均通过前 9 项 `lmbench`（含 `lat_sig catch`，`unsupported=0`）并在第 10 项 `lat_sig prot` 报 `mmap: Not supported`。串行回归 `run.rxSLz3cL` 在 LA64 `futex_wait02` 捕获 `waitpid` 被 `SA_RESTART` `SIGUSR1` 打断返回 `EINTR`，在 `deliver_pending` 补齐 `State::Waiting` `SA_RESTART` 自动重启后，`run.gYrkJPa0`（`pthread-check`）与 `run.p774p739`（`default-entry-check`）同冻结归档双架构全通过。另保留 `run.AKuehZQp` 编译失败记录。[阶段记录](stages/2026-11-27-lmbench-sigusr-sarestart.md)

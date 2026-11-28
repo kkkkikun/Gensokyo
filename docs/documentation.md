@@ -1,5 +1,29 @@
 # 文档资产维护指南
 
+2026-11-28 [Phase 3p 阶段记录](stages/2026-11-28-phase3p-default-libcbench.md)收录 libc-bench 默认启动、108 项正数测量、整次默认 QEMU 耗时，以及三项串行服务器验收。
+
+2026-11-27 [Phase 3o 阶段记录](stages/2026-11-27-phase3o-iozone-suite.md)收录 Iozone 原盘完整八段门禁、四个向量段不可用的对照，以及独立耗时与默认入口取舍。
+
+2026-11-27 [Phase 3n 阶段记录](stages/2026-11-27-phase3n-default-iperf.md)收录默认 iperf3、后台服务期限回收判定、LA64 启动栈保护页故障与同夹具复验。
+
+2026-11-27 [Phase 3m 阶段记录](stages/2026-11-27-phase3m-default-netperf-ltp.md)收录默认 LTP 与 Netperf 扩容、双架构动态链接路径差异、NOFILE 夹具修正和同一快照的定向、原盘与最小盘验收。
+
+2026-11-27 [Phase 3f–3l 服务器验收](stages/2026-11-27-phase3l-server-validation.md)收录同一冻结归档的六项串行测试、16 逻辑 CPU 约束、取回状态、NOFILE 夹具反例和原盘脚本边界。
+
+2026-11-27 [Phase 3l 阶段记录](stages/2026-11-27-unixbench.md)收录 `UnixBench` 8 类代表程序双架构 × 双 libc（32/32）免改内核一次通关、`multi.sh` 原盘 `0644` 权限核实及 12 套官方基准覆盖总览。
+
+2026-11-27 [Phase 3k 阶段记录](stages/2026-11-27-netperf-iperf.md)收录 `/dev/random`+`/dev/urandom`、UDP `connect`/`SO_REUSEADDR`/`MSG_PEEK`、`setsockopt`/`getsockopt`/`shutdown`、捕获 `SIGALRM` 及双架构 × 双 libc `netperf`（5/5）+ `iperf3`（6/6）共 44 项全量通关证据。
+
+2026-11-27 [Phase 3j 阶段记录](stages/2026-11-27-overlay-root-cache.md)收录 `RootOverlay` 下层只读根缓存、RAMFS 路径 0 次下层查盘单测、RV64 `persistent-probe` 及 `lmbench` `Simple stat` 23.4× / `open/close` 15.2× 提速与 VirtIO 块请求 10× 降幅实测。
+
+2026-11-27 [Phase 3i 阶段记录](stages/2026-11-27-fd-proc-scaling-lmbench.md)收录 `MAX_FDS=256`、`MAX_OPEN_FILES=512`、`MAX_LIVE_PROCESSES=128`、堆上 `fd::Table`、4-word 装箱 `SelectFds`、RV64 定向探针与双架构四组 `lat_ctx` 全 8 档（2–96 进程，32 行）原盘通关及 `suite` 路径查找瓶颈观测。
+
+2026-11-27 [Phase 3h 阶段记录](stages/2026-11-27-lmbench-context.md)收录 `lat_ctx` 自动校准采样、短/长预算对照、2–32 进程双架构原盘门禁、原盘哈希与资源回收记录。
+
+2026-11-27 [Phase 3g 阶段记录](stages/2026-11-27-large-read-lmbench.md)收录普通文件大块读取、双架构同夹具对照、原盘定向读带宽验证与 `lat_ctx` 校准超时诊断。
+
+2026-11-27 [Phase 3f 阶段记录](stages/2026-11-27-large-write-sendfile.md)收录普通文件 `write(64)` 分块写入、`sendfile(71)`、双架构回归、原盘进展和 `lat_ctx` 超时现场。
+
 2026-11-27 [Phase 3e 阶段记录](stages/2026-11-27-ro-shared-sigsegv-lmbench.md)收录只读下层文件 `MAP_SHARED`、双架构捕获 `SIGSEGV` 页故障恢复（`si_addr` + `rt_sigreturn`）、双架构探针及 `lmbench` 四组推进至 14 项通过的实测与下一组阻塞（单次写 `4096 B` 截断、`sendfile(71)`）。
 
 2026-11-27 [Phase 3d 阶段记录](stages/2026-11-27-lmbench-sigusr-sarestart.md)收录 `lmbench` 双架构基线（前 9 项通过、第 10 项 `lat_sig prot` 缺只读文件 `MAP_SHARED`/捕获 `SIGSEGV`）、非 `/proc` 快速路径、`mkdir("/")` `-EEXIST`、`SIGUSR1`/`SIGUSR2` 与 `wait4` `SA_RESTART` 回归修复。

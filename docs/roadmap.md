@@ -1,3 +1,11 @@
+2026-11-27 Phase 3l 新增 `scripts/unixbench-probe.sh`（`unixbench-baseline`），在未修改内核的前提下于 RV64/LA64 × `musl`/`glibc` 原盘一次通过 8 类代表性 `UnixBench` 程序共 32/32（`unsupported=0`、帧堆平衡），完成官方 `pre-20250615` 全部 12 套基准的双架构覆盖。[阶段记录](stages/2026-11-27-unixbench.md)
+
+2026-11-27 Phase 3k 补齐 `/dev/random`+`/dev/urandom`、UDP `connect`/`SO_REUSEADDR`/`MSG_PEEK`、`setsockopt`/`getsockopt`/`shutdown` 与捕获 `SIGALRM`，新增 `scripts/net-probe.sh`（`net-baseline`），本地验证 340 项宿主单测、双架构默认/`contest` Clippy、29 项脚本回归及 RV64/LA64 × `musl`/`glibc` 四组 `netperf`（5/5）+ `iperf3`（6/6）共 44/44 全量通关（`unsupported=0`、帧堆平衡）。[阶段记录](stages/2026-11-27-netperf-iperf.md)
+
+2026-11-27 Phase 3j 在 `RootOverlay` 内缓存只读下层根节点与 `(dev, inode)` 键，使 RAMFS 路径查表免于重复读取下层 ext4 磁盘；通过 339 宿主单测、双架构默认/`contest` Clippy、RV64 `persistent-probe`，使同机 RV64 原盘 `lmbench` `Simple stat` 提速 23.4×（`2508.67 -> 106.99 µs`）、`open/close` 提速 15.2×（`2656.43 -> 174.27 µs`）、VirtIO 块请求减少 10.1×（`77,705 -> 7,702`）。[阶段记录](stages/2026-11-27-overlay-root-cache.md)
+
+2026-11-27 Phase 3i 将 `MAX_FDS`/`MAX_OPEN_FILES`/`MAX_LIVE_PROCESSES` 扩至 `256/512/128`（堆上 `fd::Table` + 4-word 装箱 `SelectFds`），本地验证 338 宿主单测、双架构默认/`contest` Clippy、RV64 `nofile`/`pipe`/`proc-stat`/`fd` 探针，并在双架构 × 双 libc 原盘一次跑通 `lat_ctx` 全部 8 档（2–96 进程，32 行，`unsupported=0`、帧堆平衡）；同步锁定 `Overlay` 下层 ext4 查盘为整套 `lmbench_testcode.sh` 超时主因。[阶段记录](stages/2026-11-27-fd-proc-scaling-lmbench.md)
+
 2026-11-27 Phase 3e 补齐下层只读文件只读 `MAP_SHARED` 与双架构捕获 `SIGSEGV` 页故障恢复（`si_addr` + `rt_sigreturn` 重执行），同冻结归档三连串行全过（`run.dVCOE5Po`/`run.RQCJQeRo`/`run.iZXx3VtU`）：双架构 × 双 libc 四组 `lmbench` 推进至通过 14 项（新增 `Protection fault`/`Pipe latency`/`Process fork+*`），并锁定下一组阻塞为单次文件写截断 `4096 B`（`write: wanted=8192 got=4096`）与 `sendfile(71)`，默认 8 组入口零回归。[阶段记录](stages/2026-11-27-ro-shared-sigsegv-lmbench.md)
 
 2026-11-27 Phase 3d 完成 `lmbench` 双架构基线摸底（四组均通过前 9 项、`unsupported=0`，第 10 项 `lat_sig prot` 报 `mmap: Not supported`），修复 `mkdir("/")` `-EEXIST`、非 `/proc` 路径跳过 `refresh_proc`、接入捕获 `SIGUSR1`/`SIGUSR2` 及 `wait4` `SA_RESTART`（消除 `run.rxSLz3cL` 捕获的 `futex_wait02` `EINTR` 回归），最终同归档 `run.gYrkJPa0`/`run.p774p739` 全通过。[阶段记录](stages/2026-11-27-lmbench-sigusr-sarestart.md)

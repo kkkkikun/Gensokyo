@@ -1,3 +1,148 @@
+# 最新换手（2026-11-28，Phase 3f–3p 本地提交整理）
+
+Phase 3f–3p 依现有功能和证据边界整理为下列本地提交。拆分后的五个代码快照均通过本地 `make check` 和 RV64/LA64 `contest` Clippy。独立基准门禁另跑 29 项 Python 回归和脚本语法检查。各阶段的服务器证据仍对应阶段记录所列冻结归档。提交预演日志在 `logs/phase3p-commit-prep.ySmkeHac/`。
+
+- `192d70b851e3` `feat(fs): support large scalar I/O and sendfile`
+- `81e77ddbcbc8` `feat(task): scale descriptor and process limits`
+- `27fc14d8e2ab` `perf(fs): cache the read-only overlay root`
+- `0b9ebf3985e5` `feat(net): complete loopback socket options and alarms`
+- `934b69770640` `feat(boot): run additional release-disk workloads by default`
+- `27df6419ce5e` `test(bench): verify release UnixBench and Iozone sections`
+
+本次提交索引随以上代码提交保存。预存的 `72`、`73` 留在工作树，原盘、`vendor/`、默认构建和服务器原始日志保留。下一轮自本地新 HEAD 接续。后续源码可同步到已授权的既有比赛服务器，仍使用最多 16 个逻辑 CPU 串行运行。后续 Git 暂存、提交、推送及官网操作单独授权。
+
+---
+
+# 最新换手（2026-11-28，Phase 3p）
+
+同一工作树，HEAD 为 `a9d6fca7eab16dab85959db8bef7224141c91aa8`，暂存区为空，无在途任务。Phase 3f–3p 未提交，预存 `72`、`73`、`vendor/` 和原盘保留。默认启动扩至 RV64、LA64 各 14 组，四组 libc-bench 共 108/108，双架构整次 QEMU 分别为 181 秒和 176 秒。两种 libc 的 Basic 离线裁定仍各 30/32，剩余 mount/umount。
+
+最终归档的 `run.ukHh84sk`（定向）、`run.JCCSfCVw`（原盘默认入口）、`run.4gMoYKux`（最小盘、空盘、无盘）均通过并取回。默认内核已重建。[阶段记录](stages/2026-11-28-phase3p-default-libcbench.md)
+
+接手先读 `AGENTS.md`、本段、Phase 3o/3p 阶段记录与 `logs/handoff-2026-11-28-phase3p.json`。保持 16 逻辑 CPU 串行、复用只读原盘资产，用户授权代码同步到既有比赛服务器测试。Git 暂存、提交、推送及官网操作须逐项另获授权。下一轮可核对完整 libctest 原盘包装脚本、两种 libc 对应的文件与组边界，以及合并启动耗时。Iozone 的原 ELF 向量段仍不可用，维持独立门禁。
+
+---
+
+# 最新换手（2026-11-27，Phase 3o）
+
+同一工作树，HEAD `a9d6fca7eab16dab85959db8bef7224141c91aa8`，暂存区为空，无在途任务。Phase 3f–3o 未提交，`72`、`73`、`vendor/` 和只读原盘保留。默认每架构仍为 Phase 3n 的 12 组，内核与计划指纹一致。
+
+- `iozone-suite run.OUXVQt2c` 执行四份原盘完整八段。第一至第七段共 28/28。四个原 ELF 均打印向量测试不可用，然后输出普通写入吞吐并退出 0，严格门禁退出 1、证据取回 0。单独启动耗时 RV64 108/113 秒、LA64 119/122 秒。
+- 同一归档的 `run.5tpIao1w` 双架构定位向量探针通过。原盘 Iozone 维持独立门禁，默认入口沿用上一阶段。受测归档、串口、重放摘要和复现命令见[阶段记录](stages/2026-11-27-phase3o-iozone-suite.md)。
+
+接手续读 `AGENTS.md`、此段、Phase 3n/3o 阶段记录与 `logs/handoff-2026-11-27-phase3o.json`，核对工作树与空暂存区。用户已授权代码同步至既有比赛服务器，按 16 逻辑 CPU 严格串行、复用只读原盘并取回日志。Git 和平台操作仍须单独授权。下一轮可先核对原盘 libc-bench 包装脚本、四组真实计数与默认入口的整次预算，再决定集成。
+
+---
+
+# 最新换手（2026-11-27，Phase 3n）
+
+同一工作树为 Windows `w:/home/kikun/Competition/core/Gensokyo`、WSL `/home/kikun/Competition/core/Gensokyo`。HEAD 为 `a9d6fca7eab16dab85959db8bef7224141c91aa8`，暂存区为空，Phase 3f–3n 未提交，保留预存未跟踪文件 `72`、`73`、`vendor/` 和原盘。无在途远端或本地任务。最终工作树、内核及日志指纹见 `logs/handoff-2026-11-27-phase3n.json`。
+
+- 默认双架构各 12 组。四个 LTP 组各 131 TPASS，Netperf 20/20，iperf 24/24，iperf 原盘脚本残留后台进程在组 END 后按 45 秒预算回收，保留外层 timed-out 状态。Basic 离线检查各 30/32，保留 mount/umount 缺口。
+- 为解决 LA64 的启动栈保护页回归，将计划组存储改为一次有界、可失败的堆分配。保留 64 KiB 栈和保护页，LA64 同一夹具的失败和通过串口均留存。
+- 同一冻结归档串行验收通过 `run.zNSWcLmr`（pthread）、`run.Js6wOQUO`（默认原盘）和 `run.il2jLA6C`（最小盘、空盘、无盘）。结果均已取回。当前默认内核已在本地重建。[Phase 3n 阶段记录](stages/2026-11-27-phase3n-default-iperf.md)
+
+### 接续说明
+
+```text
+在同一工作树接手，先读 AGENTS.md、docs/handoff.md、Phase 3m/3n 阶段记录和 logs/handoff-2026-11-27-phase3n.json。核对 HEAD、空暂存区、未提交 diff 和预存 72/73。保留工作树、vendor 与只读盘，不 reset、stash、clean。代码同步到既有比赛服务器测试已获用户授权，复用 run.OUXVQt2c 原盘，将 Docker 配额和亲和性限制为 16 逻辑 CPU，严格串行并取回结果。Git 暂存、提交、推送和官网操作须另获明确授权。
+
+下一轮可先独立验证 iozone_testcode.sh 完整八段。此前门禁只测自动段和首个吞吐段，见 Phase 3b。核对每段测量和完整启动耗时后再决定默认集成。也可按用户授权拆分审阅 Phase 3f–3n。不要用脚本结束标记、独立门禁或本地结果推断官网分数。
+```
+
+---
+
+# 最新换手（2026-11-27，Phase 3m）
+
+默认入口扩至双架构各 10 组。每个 LTP 组增加四个原 ELF，从 113 增至 131 TPASS，四组 Netperf 共 20/20。最终同一归档经 `run.jUDFCUKC`、`run.pqz1u1wf`、`run.fRpb467I` 串行通过定向、原盘与最小盘/空盘/无盘检查，RV64 ABI 和 LA64 fd/nofile/pipe 缺口已补验。HEAD 仍为 `a9d6fca`，暂存区空，无在途任务。原盘 Basic 本地离线检查器每组 30/32，`mount` 与 `umount` 留存。具体配置、失败过程与日志见[阶段记录](stages/2026-11-27-phase3m-default-netperf-ltp.md)。
+
+---
+
+# 最新换手（2026-11-27，Phase 3f–3l 服务器验收）
+
+同一冻结源码归档在 16 个逻辑 CPU 内串行完成六项服务器任务，六份结果已取回，无在途任务。网络 44/44、UnixBench 32/32、独立 `lat_ctx` 32 行、完整 `lmbench` 四组脚本退出 0、双架构各 8 组默认入口检查器通过。`pthread-check` 在 RV64 ABI 夹具的旧 NOFILE 断言退出，340 项宿主测试和双架构 `proc-stat` 在此之前已通过。本地隔离副本更新断言后探针通过。后续探针覆盖状态、完整 `lmbench` `/tmp/hello` 报错和默认组 `mount` 非零状态见[阶段记录](stages/2026-11-27-phase3l-server-validation.md)。
+
+---
+
+# 最新换手（2026-11-27，Phase 3l）
+
+`HEAD = a9d6fca`，Phase 3f–3l 全部改动保留在未提交工作树，暂存区为空，预存未跟踪 `72`、`73` 保留，当前无在途后台或远端任务。工作树摘要见 `logs/handoff-2026-11-27-phase3l.json`。
+
+- **本轮改动**：新增双架构 `UnixBench` 门禁 `scripts/unixbench-probe.sh` 并在 `scripts/remote.sh` 注册 `unixbench-baseline`（未改内核源码）；核实原盘 `multi.sh` 为 `0644` 无执行位且缺 `sort.src`。
+- **本地验证**：`bash -n` 与 29 项 Python 脚本回归通过；`scripts/unixbench-probe.sh` 在 RV64/LA64 × `musl`/`glibc` 四组一次通过 8 类代表程序共 **32/32**（`dhry2reg`/`whetstone-double`/`syscall`/`context1`/`pipe`/`spawn`/`fstime`/`hanoi`，全部 `exited=0`、`unsupported=0`、原盘哈希不变、帧与根堆平衡），证据在 `logs/unixbench-riscv64.XokEPCPv` 与 `logs/unixbench-loongarch64.H9hYMaCg`。默认产物 `kernel-rv`（`64e5f7ba...`）与 `kernel-la`（`5b061bf8...`）与 Phase 3k 逐字节一致。
+- **里程碑与下一步**：官方 `pre-20250615` 全部 **12/12** 套基准均已完成双架构本地/远端验证。下一步建议：(1) 获用户授权后在远端容器（QEMU 10.0.2）串行补跑 `pthread-check`、`net-baseline`、`unixbench-baseline`、`lmbench-context`、`lmbench-baseline` 与 `default-entry-check`；(2) 扩展 `config/boot-plan*.conf`（扩充 `Summary: passed` LTP 测例及已通关套件）准备官网提分；(3) 审阅拆分 Phase 3f–3l 本地提交。 [Phase 3l 阶段记录](stages/2026-11-27-unixbench.md)
+
+---
+
+# 最新换手（2026-11-27，Phase 3k）
+
+`HEAD = a9d6fca`，Phase 3f–3k 全部改动保留在未提交工作树，暂存区为空，预存未跟踪 `72`、`73` 保留，当前无在途后台或远端任务。工作树摘要见 `logs/handoff-2026-11-27-phase3k.json`。
+
+- **本轮改动**：接入 `/dev/random`+`/dev/urandom`（`vfs.rs`/`procfs.rs`/`file.rs` 复用 `entropy::Stream`）、UDP `connect`/`AF_UNSPEC`/`SO_REUSEADDR` 共存绑定与对端优先路由/`MSG_PEEK`、`setsockopt(208)`/`getsockopt(209)`/`shutdown(210)`（`syscall.rs`/`socket_io.rs`）以及捕获 `SIGALRM`（`task/signal.rs`）；新增双架构门禁 `scripts/net-probe.sh`（`scripts/remote.sh net-baseline`）。
+- **本地验证**：`make check`（340 宿主单测 + 双架构默认 Clippy）、双架构离线 `contest` Clippy、29 项脚本回归全过；`scripts/net-probe.sh` 在 RV64/LA64 × `musl`/`glibc` 四组一次通过 `netperf` **5/5** + `iperf3` **6/6**（共 **44/44 `success`**、`unsupported=0`、原盘哈希不变、帧与根堆平衡），证据在 `logs/net-riscv64.wiuWPDzm` 与 `logs/net-loongarch64.mkWnt4ci`。已执行 `make all` 恢复默认 `kernel-rv`（`64e5f7ba...`）与 `kernel-la`（`5b061bf8...`）。
+- **下一步**：(1) 探索 `unixbench_testcode.sh` 或扩充 `boot-plan*.conf`（将已通关的 `libcbench`/`libctest`/`iozone`/`cyclictest`/`netperf`/`iperf`/`lmbench` 与更多 `Summary: passed` LTP 测例纳入正式默认启动计划）；(2) 获用户授权后串行运行远端验收（`pthread-check`、`net-baseline`、`lmbench-context`、`lmbench-baseline`、`default-entry-check`）；(3) 由用户审阅拆分 Phase 3f–3k 本地提交。 [Phase 3k 阶段记录](stages/2026-11-27-netperf-iperf.md)
+
+---
+
+# 最新换手（2026-11-27，Phase 3j）
+
+`HEAD = a9d6fca`，Phase 3f–3j 全部改动保留在未提交工作树，暂存区为空，预存未跟踪 `72`、`73` 保留，当前无在途后台或远端任务。工作树摘要见 `logs/handoff-2026-11-27-phase3j.json`。
+
+- **本轮改动**：在 `kernel/src/fs/overlay.rs` 为 `RootOverlay` 增加借用期只读 `lower_root: Option<(Node, (u64, u64))>` 缓存与 `shadows.is_empty()` 短路，消除 RAMFS 路径查表对下层 ext4 根 inode 的重复磁盘读取，并新增 `CountingLower` 宿主单测（总计 339 项）。同时核实官方原盘 `/musl/hello` 为上游 51 B 残留脚本，不作特判。
+- **本地验证**：`make check`（339 宿主单测 + 双架构默认 Clippy）、双架构离线 `contest` Clippy、RV64 `persistent-probe.sh`（`logs/persistent-probe.q0fKE7DU`）全部通过；RV64 原盘 `lmbench-probe.sh ... suite` 对照（`logs/lmbench-riscv64.eC8fMN8b`）证实 `Simple stat` 提速 **23.4×**（`2508.67 -> 106.99 µs`）、`Simple open/close` 提速 **15.2×**（`2656.43 -> 174.27 µs`）、VirtIO 块请求降 **10.1×**（`77,705 -> 7,702`）。已执行 `make all` 恢复默认 `kernel-rv`（`3305f0fa...`）与 `kernel-la`（`2d2868f3...`）。
+- **下一步**：(1) 获用户授权后串行运行远端 `pthread-check`（补验 LA64 C 探针）、`lmbench-context run.OUXVQt2c`、`lmbench-baseline run.OUXVQt2c`（实测叠加 Phase 3i+3j 后整套 `lmbench_testcode.sh` 在服务器 QEMU 10.0.2 下能否 240 s 内收口）与 `default-entry-check run.OUXVQt2c`；(2) 或由用户审阅后将 Phase 3f–3j 拆分为本地提交。 [Phase 3j 阶段记录](stages/2026-11-27-overlay-root-cache.md)
+
+---
+
+# 最新换手（2026-11-27，Phase 3i）
+
+`HEAD = a9d6fca`，Phase 3f–3i 内核、探针与脚本改动均保留在未提交工作树，暂存区为空，预存未跟踪 `72`、`73` 保留，当前无在途后台或远端任务。工作树摘要见 `logs/handoff-2026-11-27-phase3i.json`。
+
+- **核心改动**：`MAX_FDS=256`、`MAX_OPEN_FILES=512`、`MAX_LIVE_PROCESSES=128`；`fd::Table::slots` 迁至可失败堆 `Vec`（`Table::try_new()`），`SelectFds` 扩至 4-word（256-bit）并装箱至 `ReadyFds::Select(Box<SelectFds>)`；更新 `nofile`/`fd`/`pipe`/`proc-stat`（新增第 4 word `fd>=200` `pselect6`）与 `scripts/lmbench-probe.sh` `context` 全 8 档（`2 4 8 16 24 32 64 96`，组预算 240 s）。
+- **本地验证**：`make check`（338 宿主单测 + 双架构默认 Clippy）、双架构离线 `contest` Clippy、29 项脚本回归、RV64 `nofile`/`pipe`/`proc-stat`/`fd` 探针全通过；双架构 × 双 libc 原盘 `lmbench-probe.sh ... context` 全部 8 档 32 行一次通关（`exited=0`、`children=247 reaped=248`、`unsupported=0`、峰值堆 2.53–4.00 MiB / 16 MiB、原盘哈希不变、帧与根堆平衡），证据在 `logs/lmbench-riscv64.MQVNcX7b` 与 `logs/lmbench-loongarch64.lweeTvsA`。已执行 `make all` 恢复默认 `kernel-rv`/`kernel-la`。
+- **完整脚本瓶颈与下一步**：本地 RV64 `suite` 试跑（`logs/lmbench-riscv64.AKhjl9IU`）在 240 s 超时，实测 `/var/tmp/lmbench` 触发 `77,705` 次下层 VirtIO 块读（`Simple stat: 2508.67 µs`）。下一轮优先：(1) 优化 `Overlay` 路径查找（RAMFS 覆盖短路下层 ext4 查询或加只读块缓存）以压缩 `lmbench_testcode.sh` 耗时；(2) 排查 `lat_proc shell` 的 `sh: /tmp/hello: not found`；(3) 获用户授权后串行补跑远端 `pthread-check`、`lmbench-context run.OUXVQt2c`、`lmbench-focused run.OUXVQt2c`、`lmbench-baseline run.OUXVQt2c` 与 `default-entry-check run.OUXVQt2c`，并由用户决定 Phase 3f–3i 的提交拆分。 [Phase 3i 阶段记录](stages/2026-11-27-fd-proc-scaling-lmbench.md)
+
+---
+
+# 最新换手（2026-11-27，Phase 3h）
+
+`HEAD = a9d6fca`，Phase 3f/3g 内核和 Phase 3h 脚本均保留在未提交工作树，暂存区为空。预存未跟踪 `72`、`73` 保留。四个原盘来宾和校准诊断均已结束，本轮无远端任务。工作树摘要和证据位置见 `logs/handoff-2026-11-27-lmbench-context.json`。
+
+- 上下文切换门禁 `scripts/lmbench-probe.sh <arch> <image> context` 使用原 ELF 自动校准，覆盖 2、4、8、16、24、32 进程。本地 RV64、LA64 各两种 libc 均退出 0，合计 24 行，原盘哈希一致、无未知调用，帧、根堆和任务全部回收。校验器用四份原始串口重放，并拒绝了拆成两行的测量记录。
+- RV64 musl 的 20 秒两进程超时发生在首次 fork 之前的 1 s 目标校准。389 次计时无倒退，同一原 ELF 在 90 秒独立预算内退出 0。复现快照与样本见 [Phase 3h 阶段记录](stages/2026-11-27-lmbench-context.md)。
+- 接手先读 `AGENTS.md` 和本阶段记录，再核对 `git status`、空暂存区和摘要。下一轮优先独立观察 48/64/96 进程下的 `pipe2`、fork 限额及关闭回收。现有表 128 槽，64/96 个数据管道本身就需要 128/192 个槽。完整原盘脚本仍待验证。
+- 本地原盘复现使用 QEMU 9.2.1 和 `QEMU_CONTEST_DEVICES=0`，从项目根目录运行下列命令。LA64 将架构换为 `loongarch64`，镜像换为同目录的 `sdcard-la.img`。
+
+```bash
+export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
+QEMU_CONTEST_DEVICES=0 bash scripts/lmbench-probe.sh riscv64 \
+    logs/candidate-2026-11-26.RLEd2DuW/protocol/sdcard-rv.img context </dev/null
+```
+
+- 远端补验保留 Phase 3g 的审批边界。获得新快照上传授权后，按串行运行 `bash scripts/remote.sh lmbench-context run.OUXVQt2c </dev/null`，并根据任务需要补跑 `pthread-check` 与 `default-entry-check run.OUXVQt2c`。Git 暂存、提交和推送遵照 `AGENTS.md` 的用户授权要求。
+
+---
+
+# 最新换手（2026-11-27，Phase 3g）
+
+`HEAD = a9d6fca`，Phase 3f/3g 作为未提交增量保留，暂存区为空。普通文件 `read(63)` 按页循环传输，双架构本地只读夹具验证 64 KiB、EOF、跨页故障前缀、共享游标和跨块下层盘读取。338 项宿主测试、双架构两套 Clippy、29 项脚本回归、RV64 向量读探针通过。本机 LA64 C 工具链缺失，实际 LA64 来宾验证使用独立的 Rust 原始 ABI 夹具。
+
+`lmbench-focused` 在本地只读原盘的四组中均完成两种 512 KiB 文件读子测。独立 `lat_ctx` 两进程仅 RV64 glibc 完成。RV64 musl 捕获的超时 PC 位于未创建子进程时的 `l_overhead`，`LOOP_O=0` 的对照通过。下一步可独立追踪校准迭代和真实计时样本。
+
+自动审批拒绝本轮未提交源码上传，理由是目标主机缺少独立信任验证且上一轮批准范围仅覆盖原快照。本轮无远端 run ID。远端补验入口为 `pthread-check`、`lmbench-focused run.OUXVQt2c` 与 `default-entry-check run.OUXVQt2c`，继续按只读原盘、严格串行执行。 [Phase 3g 阶段记录](stages/2026-11-27-large-read-lmbench.md)
+
+---
+
+# 最新换手（2026-11-27，Phase 3f）
+
+当前 `HEAD = a9d6fca`，Phase 3f 保留为未提交工作树增量，暂存区为空，预存未跟踪 `72`、`73` 保留。三个远端任务均已退出并取回日志。
+
+- 普通文件 `write(64)` 以页缓冲循环写入，单次 8192 B、跨页访问错误前缀、追加与共享偏移通过定向回归。接入 `sendfile(71)`，覆盖普通文件输入到文件、管道、流套接字的实际字节传输和输入偏移。定位与向量写入沿用其原转移上限。
+- 使用同一冻结归档串行完成 `run.yfuiQhYl`（`pthread-check`，338 项宿主单测、双架构定向探针）、`run.S8NipMjR`（`lmbench-baseline run.OUXVQt2c`）和 `run.5tYIHLNk`（`default-entry-check run.OUXVQt2c`，每架构 8 组默认入口通过）。三轮默认内核哈希一致。
+- `lmbench` 四组恢复写入带宽、页故障测量、映射及读带宽子测输出，未支持调用计数均为 0。四组在 `lat_ctx` 输出结果前触发 240 秒预算。已知普通读 4 KiB 上限会影响至少 RV64 musl 的 `bw_file_rd` 数字，见 ELF 反汇编证据。下一阶段先独立定位 `lat_ctx` 的停驻位置和预算，再按实际请求长度验证普通读带宽。继续复用 `run.OUXVQt2c` 只读原盘并保持远端串行。 [Phase 3f 阶段记录](stages/2026-11-27-large-write-sendfile.md)
+
+---
+
 # 最新换手（2026-11-27，Phase 3b–3e 已整理本地提交）
 
 工作树干净、暂存区为空，当前无在途远端或后台任务（预存未跟踪文件 `72`、`73` 保留不动）。已按用户授权将 Phase 3b–3e 拆分为 4 笔本地提交（均已通过本地 `make check`，未执行 `git push`）：
