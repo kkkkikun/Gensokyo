@@ -8,9 +8,9 @@ use alloc::vec::Vec;
 
 use crate::fs::namespace::{Binding, MAX_BINDINGS};
 
-const MAX_BYTES: usize = 4096;
+const MAX_BYTES: usize = 8192;
 const MAX_GROUPS: usize = 16;
-const MAX_SELECTED: usize = 12;
+const MAX_SELECTED: usize = 48;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Bindings<'a> {
