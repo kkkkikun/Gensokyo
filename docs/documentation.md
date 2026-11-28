@@ -1,5 +1,17 @@
 # 文档资产维护指南
 
+2026-11-28 [Phase 3v 阶段记录](stages/2026-11-28-phase3v-default-ltp-expansion.md)收录双架构默认 `ltp-musl`/`ltp-glibc` 由每组 12 例扩至 41 例（四组合计 894 TPASS、+370 TPASS，全部 `exited=0`、`unsupported=0`）、`boot_plan.rs` 上限扩展与 `check-default-entry.py` 逐例断言，以及同归档 `run.R3o62K24`/`run.rejhgPj9`/`run.OUSNQ5Pa` 三连串行验收（RV64 266 s、LA64 257 s）。
+
+2026-11-28 [Phase 3u 阶段记录](stages/2026-11-28-phase3u-default-libctest.md)收录双架构默认启动计划扩至 16 组（接入 `libctest-musl` 217/217 与 `libctest-glibc` 179/217）、`check-default-entry.py` 逐例校验与反例，以及同归档 `run.BmJLRq4F`/`run.0chuvBaO`/`run.QkPyIPqH` 三连串行验收（RV64 245 s、LA64 247 s，帧与堆平衡）。
+
+2026-11-28 [Phase 3t 阶段记录](stages/2026-11-28-phase3t-proc-self-exe-execve.md)与[execve 设计](design/exec.md)收录 `execve` 对 `/proc/self/exe` 与 `/proc/<pid>/exe` 的解析、343 项宿主单测、双架构重执行探针，以及同归档 `run.IJt7iwBq`/`run.IB7wozsJ`/`run.5pgypFxQ` 串行实证（原盘 `libctest_testcode.sh` 包装脚本 RV64 musl 217/217、RV64/LA64 glibc 各 179/217、默认 14 组零回归）。
+
+2026-11-28 [Phase 3s 阶段记录](stages/2026-11-28-phase3s-sigrt32-glibc-cancel.md)与[线程定向信号设计](design/thread-cancellation.md)收录 `SIGRT_32`（glibc `SIGCANCEL`）独立有界 FIFO 与 `tkill`/`tgkill` 接入、342 项宿主单测、双架构 `RT32` 探针，以及同归档 `run.roP6EMRO`/`run.vz365QtY`/`run.pSKZk5j9` 串行实证（双架构 glibc `libctest` 均升至 179/217 且四组 `unsupported=0`、默认 14 组零回归）。
+
+2026-11-28 [Phase 3r 阶段记录](stages/2026-11-28-phase3r-mremap.md)与[虚存扩展设计](design/vm-scaling.md)收录私有匿名 `mremap(216)` 原地扩展/搬移/缩小与失败回滚实现、342 项宿主单测、双架构定向探针，以及 `run.pa7AsruV`/`run.1aYNPpbr`/`run.58kj8bf8` 串行实证（四组 `libctest` 未支持调用归零、默认 14 组零回归）。
+
+2026-11-28 [Phase 3q 阶段记录](stages/2026-11-28-phase3q-libctest-suite.md)收录七笔本地拆分提交、libctest 原盘包装失败、四组原子脚本逐例回执和 glibc 未支持调用。
+
 2026-11-28 [Phase 3p 阶段记录](stages/2026-11-28-phase3p-default-libcbench.md)收录 libc-bench 默认启动、108 项正数测量、整次默认 QEMU 耗时，以及三项串行服务器验收。
 
 2026-11-27 [Phase 3o 阶段记录](stages/2026-11-27-phase3o-iozone-suite.md)收录 Iozone 原盘完整八段门禁、四个向量段不可用的对照，以及独立耗时与默认入口取舍。

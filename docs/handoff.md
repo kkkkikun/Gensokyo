@@ -1,3 +1,67 @@
+# 最新换手（2026-11-28，Phase 3v）
+
+基线仍为 `HEAD = 9b82eb3`，Phase 3q–3v 留在未提交工作树，暂存区为空，预存 `72`、`73`、`vendor/` 与只读原盘保留，无在途后台或远端任务，本地默认 `kernel-rv`/`kernel-la` 已重建。
+
+- **Phase 3v（默认 LTP 扩容至每组 41 例、四组合计 894 TPASS）**：`boot_plan.rs` `MAX_SELECTED` 扩至 48、`MAX_BYTES` 扩至 8192；经本地双架构筛选 36 例后，将四组全过的 29 个原 LTP 测例纳入 `config/boot-plan*.conf` 与 `scripts/check-default-entry.py` 逐例校验。同归档 `e5e625b95e6f8267c6e545e6f62e4e77d43c6a7e91185e0136207c3f8576ca33` 串行通过三轮服务器验收（三轮容器默认产物 `kernel-rv` `1a4253fc...`、`kernel-la` `b27c892f...` 逐字节一致）：
+  - `run.R3o62K24`（`default-entry-check run.OUXVQt2c`，容器退出 `0`）：双架构各 16 组 / 160 次顶层 ELF 执行全过（RV64 **266 s**、LA64 **257 s**），每架构 `ltp-musl` 41 例 **223 TPASS**、`ltp-glibc` 41 例 **224 TPASS**（`failed=0`、`broken=0`、`unsupported=0`），其余 14 组零回归，帧与根堆均 `balanced=true`。
+  - `run.rejhgPj9`（`contest-check`，`Status: 0`）：最小盘、空盘、无盘启动退化全部通过。
+  - `run.OUSNQ5Pa`（`pthread-check`，`Status: 0`）：343 项宿主单测、双架构默认/`contest` Clippy 与全套双架构定向探针全部通过；本地 29 项 Python 回归通过。[Phase 3v 阶段记录](stages/2026-11-28-phase3v-default-ltp-expansion.md)
+
+下一轮优先建议：(1) 经用户明确授权后，按功能边界将工作树中已验证的 Phase 3q–3v 拆分为本地 Conventional Commits；(2) 如继续扩充覆盖，可进一步筛选更多原盘 LTP 测例，或结合官网总时长预算评估 `cyclictest`/`UnixBench`/`lmbench` 接入。继续遵守 16 逻辑 CPU 串行、只读原盘与逐项 Git 授权规则。
+
+---
+
+# 最新换手（2026-11-28，Phase 3u）
+
+基线仍为 `HEAD = 9b82eb3`，Phase 3q–3u 留在未提交工作树，暂存区为空，预存 `72`、`73`、`vendor/` 与只读原盘保留，无在途后台或远端任务，本地默认 `kernel-rv`/`kernel-la` 已重建。
+
+- **Phase 3u（默认启动扩至双架构各 16 组，接入 `libctest`）**：`boot_plan.rs` `MAX_GROUPS` 扩至 16、`config/boot-plan*.conf` 接入 `libctest-musl` 与 `libctest-glibc`（LA64 musl 以同盘 `/glibc/busybox sh` 解释未修改的 `/musl/libctest_testcode.sh`），`scripts/check-default-entry.py` 新增逐例校验与正反例测试。同归档 `a831d56c1179bb144f7bbace87da2ecec7be30cf566052124e809de67b7c7bdf` 串行通过三轮服务器验收（三轮容器默认产物 `kernel-rv` `de6d4a9e...`、`kernel-la` `36c5ce20...` 逐字节一致）：
+  - `run.BmJLRq4F`（`default-entry-check run.OUXVQt2c`，`Status: 0`）：双架构各 16 组全部通过（RV64 **245 s**、LA64 **247 s**），每架构 `libctest-musl` **217/217**、`libctest-glibc` **179/217**（四组 `unsupported=0`），既有 14 组零回归，帧与根堆均 `balanced=true`。
+  - `run.0chuvBaO`（`contest-check`，`Status: 0`）：最小盘、空盘、无盘启动退化全部通过。
+  - `run.QkPyIPqH`（`pthread-check`，`Status: 0`）：343 项宿主单测、双架构默认/`contest` Clippy 与全套双架构定向探针全部通过；本地 29 项 Python 回归通过。[Phase 3u 阶段记录](stages/2026-11-28-phase3u-default-libctest.md)
+
+下一轮可：(1) 经用户明确授权后，按功能边界将 Phase 3q–3u 拆分为本地 Conventional Commits；(2) 或结合官网单架构总时长预算，评估是否继续把 `cyclictest` / `lmbench` / `UnixBench` 纳入默认启动计划。继续遵守 16 逻辑 CPU 串行、只读原盘与逐项 Git 授权规则。
+
+---
+
+# 最新换手（2026-11-28，Phase 3t）
+
+基线仍为 `HEAD = 9b82eb3`，Phase 3q–3t 留在未提交工作树，暂存区为空，预存 `72`、`73`、`vendor/` 与只读原盘保留，无在途后台或远端任务，本地默认 `kernel-rv`/`kernel-la` 已重建。
+
+- **Phase 3t（`execve` `/proc/self/exe` 与 `/proc/<pid>/exe`）**：在 `exec.rs`/`file.rs`/`process.rs` 接入自身 `/proc/self/exe` 与 `/proc/<tgid>/exe` 的 `execve` 解析并复用至 `readlinkat`，新增 `exec.rs` 单测（累计 343 项）与双架构 `proc-stat` 自我重执行探针。同归档 `3de03676af6b3000e08b68b1a30b76c1a1a83f8732de8dd4c27654bb9a125e10` 串行通过三轮服务器验证（默认产物 `kernel-rv` `b05f019f...`、`kernel-la` `13fdf4c3...` 三轮逐字节一致）：
+  - `run.IJt7iwBq`（`pthread-check`，`Status: 0`）：343 宿主单测、双架构默认/`contest` Clippy、全套双架构定向探针（含双架构 `EXEC PROC SELF EXE AND PID EXE OK`）通过；本地 29 项 Python 回归通过。
+  - `run.IB7wozsJ`（`libctest-suite run.OUXVQt2c`，`Task status: 1`，`Evidence fetch status: 0`）：四组均 `unsupported=0`；原盘 `libctest_testcode.sh` 包装脚本中 RV64 musl 0→**217/217**（18 s）、RV64 glibc 0→**179/217**（46 s）、LA64 glibc **179/217**（52 s）；LA64 musl 仍 0/217（上游 BusyBox `sh` 在 `-ENOEXEC` 后不发起回退 `execve`，显式解释入口 `libctest-cases` 为 217/217）。
+  - `run.5pgypFxQ`（`default-entry-check run.OUXVQt2c`，`Status: 0`）：双架构默认 14 组与帧/堆回收全部通过。[Phase 3t 阶段记录](stages/2026-11-28-phase3t-proc-self-exe-execve.md)
+
+下一轮可：(1) 评估将已全量通关的 `libctest`（musl，17–18 s/架构）或 `UnixBench` 代表项纳入默认启动计划以提升官网覆盖；(2) 经用户明确授权后将 Phase 3q–3t 拆分为本地提交。继续遵守 16 逻辑 CPU 串行、只读原盘与逐项 Git 授权规则。
+
+---
+
+# 最新换手（2026-11-28，Phase 3r–3s）
+
+基线仍为 `HEAD = 9b82eb3`，Phase 3q（`libctest` 门禁）、Phase 3r（私有匿名 `mremap(216)`）与 Phase 3s（线程定向信号 32 `SIGRT_32`）留在未提交工作树，暂存区为空，预存 `72`、`73`、`vendor/` 与只读原盘保留，无在途后台或远端任务，本地默认 `kernel-rv`/`kernel-la` 已重建。
+
+- **Phase 3r（`mremap(216)` 收口）**：Codex 实现私有匿名 `remap_private_anonymous` / `move_anonymous_pages` 与双架构 `proc-stat` 探针，同归档 `a5109f0a...` 串行通过 `run.pa7AsruV`（`pthread-check`）、`run.1aYNPpbr`（`libctest-cases`，20 次 `mremap` 均成功、四组 `unsupported=0`）与 `run.58kj8bf8`（`default-entry-check`，14 组零回归）；Antigravity 接手完成日志复核与文档归档。[Phase 3r 阶段记录](stages/2026-11-28-phase3r-mremap.md)
+- **Phase 3s（`SIGRT_32` / glibc `SIGCANCEL`）**：在 `kernel/src/task/signal.rs` 与 `kernel/src/process.rs` 补齐信号 32 独立有界 FIFO 与 `tkill`/`tgkill` 投递，扩展宿主单测与双架构 `pthread-probe`；只读确认原盘 `/glibc/lib` 不含 `libgcc_s.so.1` 且 `setvbuf_unget` 为用户态自旋。同归档 `c974175be2c4f07451cbfffa5aa80eca71098107c03c8e58a3f086cb185456e9` 串行通过三轮服务器验证（默认产物 `kernel-rv` `aca28834...`、`kernel-la` `543f01e6...` 三轮逐字节一致）：
+  - `run.roP6EMRO`（`pthread-check`，`Status: 0`）：342 宿主单测、双架构默认/`contest` Clippy、全套双架构定向探针（含 `DIRECTED RT32`）通过；本地 29 项 Python 回归通过。
+  - `run.vz365QtY`（`libctest-cases run.OUXVQt2c`，`Task status: 1`，`Evidence fetch status: 0`）：四组均 `unsupported=0`；RV64/LA64 musl 各 **217/217**，RV64 glibc 由 177→**179/217**（89+90，45 s），LA64 glibc 由 178→**179/217**（89+90，52 s）。
+  - `run.pSKZk5j9`（`default-entry-check run.OUXVQt2c`，`Status: 0`）：双架构默认 14 组与帧/堆回收全部通过。[Phase 3s 阶段记录](stages/2026-11-28-phase3s-sigrt32-glibc-cancel.md)
+
+下一轮可：(1) 排查 `libctest_testcode.sh` 在 RV64 与 LA64 musl 无法直接执行无 shebang `./run-static.sh` 的 BusyBox/内核交互；(2) 评估将已全量通关的 `libctest`（musl）或 `UnixBench` 代表项纳入默认启动计划；(3) 经用户明确授权后拆分提交 Phase 3q–3s。继续遵守 16 逻辑 CPU 串行、只读原盘与逐项 Git 授权规则。
+
+---
+
+# 最新换手（2026-11-28，Phase 3q）
+
+Phase 3f–3p 已整理为七笔本地提交，HEAD 为 `9b82eb3`，第一笔为 `192d70b`。Phase 3q 验证脚本与说明留在工作树，暂存区为空，预存的 `72`、`73` 和只读原盘保留，无在途任务。
+
+- 原盘 libctest 包装脚本 `run.XnSnneVy` 中三组无法直接运行无 shebang 子脚本，LA64 glibc 实际通过 178/217。
+- 显式解释原子脚本的 `run.2rcKsoEa` 中，两架构 musl 各 217/217，RV64 glibc 为 177/217，LA64 glibc 为 178/217。两组 glibc 各有 10 次未支持 `mremap(216)`，有逐例失败清单。两轮严格任务状态 1、取回状态 0，均复用只读原盘，默认仍各 14 组。[阶段记录](stages/2026-11-28-phase3q-libctest-suite.md)
+
+下一轮先读 `AGENTS.md`、本段、阶段记录和 `logs/handoff-2026-11-28-phase3q.json`。可先将 glibc 失败样本独立定位，核对 `mremap` 的真实参数和调用者。若继续服务器测试，沿用用户已授权代码同步、16 逻辑 CPU 串行和只读盘。Phase 3q 或后续 Git 暂存、提交、推送及官网操作须另获用户授权。
+
+---
+
 # 最新换手（2026-11-28，Phase 3f–3p 本地提交整理）
 
 Phase 3f–3p 依现有功能和证据边界整理为下列本地提交。拆分后的五个代码快照均通过本地 `make check` 和 RV64/LA64 `contest` Clippy。独立基准门禁另跑 29 项 Python 回归和脚本语法检查。各阶段的服务器证据仍对应阶段记录所列冻结归档。提交预演日志在 `logs/phase3p-commit-prep.ySmkeHac/`。

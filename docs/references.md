@@ -1,5 +1,13 @@
 # 参考来源
 
+2026-11-28 Phase 3t。核对 Linux `proc(5)` 中 `/proc/self/exe` 与 `/proc/<pid>/exe` 魔法符号链接及 `execve(2)` `ENOEXEC` 规范，实际 BusyBox 回退调用链由本地双架构只读原盘追踪独立确认，实现复用项目既有 `process.exec_path` 与 `Files::canonical`。[阶段记录](stages/2026-11-28-phase3t-proc-self-exe-execve.md)
+
+2026-11-28 Phase 3s。核对 glibc NPTL 内部取消信号定义（`SIGCANCEL = __SIGRTMIN = 32`），实际失败现象、原盘 `/glibc/lib` 缺 `libgcc_s.so.1` 及修复后结果均通过只读原盘与串口独立确认，实现复用项目既有的线程定向实时信号队列与信号帧路径。[阶段记录](stages/2026-11-28-phase3s-sigrt32-glibc-cancel.md)
+
+2026-11-28 Phase 3r。核对 Linux UAPI `<linux/mman.h>` 的 `MREMAP_MAYMOVE`（`1`）、`MREMAP_FIXED`（`2`）、`MREMAP_DONTUNMAP`（`4`）及 `mremap(2)` 语义，实际调用参数由原盘 `sscanf_long` 串口独立确认，实现复用项目既有 `UserAddressSpace` 页表与帧所有权机制。[阶段记录](stages/2026-11-28-phase3r-mremap.md)
+
+2026-11-28 Phase 3q。通过本机 Linux UAPI `/usr/include/asm-generic/unistd.h` 确认 216 为 `mremap`，用 pre-20250615 原盘脚本、原 ELF 及真实串口核对 libctest 用例清单和结果。[阶段记录](stages/2026-11-28-phase3q-libctest-suite.md)
+
 2026-11-27 Phase 3f。用本机 Linux UAPI `/usr/include/asm-generic/unistd.h` 核对 LP64 `__NR3264_sendfile = 71`，用 WSL Linux `os.sendfile` 复核显式和隐式输入偏移、EOF 与 `O_APPEND` 的 `EINVAL`。原盘脚本与读带宽行为由只读 ext4 提取及 ELF 反汇编确认，记录在 `logs/phase3f-linux-abi.log` 和 `logs/phase3f-rv-musl-bw-file-read.disassembly.log`。传输实现复用本项目 VFS 和流端点接口。
 
 2026-11-27，核对 libc-test 的 IPv4 socket 用例镜像，实际前置条件和结果用原盘串口复核。实现复用项目自己的 FD 和调度机制。[libc-test socket.c](https://github.com/AssemblyScript/libc-test/blob/master/src/functional/socket.c)

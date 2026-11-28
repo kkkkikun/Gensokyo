@@ -1,5 +1,17 @@
 # AI 使用记录
 
+2026-11-28（Phase 3v，Antigravity）：核实 `vfat-mount` 真实边界后，对双架构原盘 36 个候选 LTP 原 ELF 做本地实盘筛选，将四组全过的 29 例纳入默认 `ltp-musl`/`ltp-glibc`（每组 12→41 例），扩展 `boot_plan.rs` `MAX_SELECTED`/`MAX_BYTES` 与 `check-default-entry.py` 逐例断言；完成本地检查及同归档 `e5e625b9...` 三连串行服务器验收（`run.R3o62K24`、`run.rejhgPj9`、`run.OUSNQ5Pa`），重建本地默认产物并更新文档与换手；未执行任何 Git 暂存、提交或推送。[阶段记录](stages/2026-11-28-phase3v-default-ltp-expansion.md)
+
+2026-11-28（Phase 3u，Antigravity）：本地验证 LA64 以 `/glibc/busybox sh` 解释未修改的 `/musl/libctest_testcode.sh` 通过 217/217 后，将 `MAX_GROUPS` 扩至 16、在 `config/boot-plan*.conf` 接入双架构 `libctest-musl`/`libctest-glibc`，扩展 `scripts/check-default-entry.py` 逐例校验与正反例测试；完成本地全套检查及同归档 `a831d56c...` 三连串行服务器验收（`run.BmJLRq4F`、`run.0chuvBaO`、`run.QkPyIPqH`），重建本地默认产物并更新文档与换手；未执行任何 Git 暂存、提交或推送。[阶段记录](stages/2026-11-28-phase3u-default-libctest.md)
+
+2026-11-28（Phase 3t，Antigravity）：追踪原盘 `libctest_testcode.sh` 的 `execve` 调用链，定位 RV64 BusyBox `ash` 的 `/proc/self/exe` 回退与 LA64 musl BusyBox 无回退行为；在 `exec.rs`/`file.rs`/`process.rs` 实现 `/proc/self/exe` 与 `/proc/<pid>/exe` 的 `execve` 解析并新增宿主单测（343 项）与双架构 `proc-stat` 重执行探针；完成本地全套检查、RV64 原盘包装脚本 217/217 实测与同归档 `3de03676...` 三连串行服务器验收（`run.IJt7iwBq`、`run.IB7wozsJ`、`run.5pgypFxQ`），重建本地默认产物并更新文档与换手；未执行任何 Git 暂存、提交或推送。[阶段记录](stages/2026-11-28-phase3t-proc-self-exe-execve.md)
+
+2026-11-28（Phase 3s，Antigravity）：基于 `run.1aYNPpbr` 串口与只读原盘排查 glibc `libctest` 失败，定位并实现线程定向实时信号 32（`SIGRT_32`，glibc `SIGCANCEL`）及对应宿主单测与双架构 `pthread-probe` 覆盖，完成本地 342 单测/四组 Clippy/29 项脚本回归/RV64 实盘定向验证，以及同归档 `c974175b...` 三连串行服务器验收（`run.roP6EMRO`、`run.vz365QtY`、`run.pSKZk5j9`），重建本地默认产物并同步更新文档与换手；未执行任何 Git 暂存、提交或推送。[阶段记录](stages/2026-11-28-phase3s-sigrt32-glibc-cancel.md)
+
+2026-11-28（Phase 3r，Codex 先行实现与服务器验证 + Antigravity 接手核对与收口）：Codex 完成 `run.lTuVhveZ` 参数诊断、私有匿名 `mremap(216)` 实现与宿主/双架构探针，并执行同归档三连串行验证（`run.pa7AsruV`、`run.1aYNPpbr`、`run.58kj8bf8`）；Antigravity 接手复核四份远端日志、确认四组 `unsupported=0` 与双架构默认产物 SHA-256 一致，补齐阶段、设计、调试与来源记录。[阶段记录](stages/2026-11-28-phase3r-mremap.md)
+
+2026-11-28（Codex）按实际依赖拆分并独立检查 Phase 3f–3p 七笔本地提交，建立 libctest 原盘包装与原子脚本严格对照，复核真通过数、未支持调用及证据取回。[阶段记录](stages/2026-11-28-phase3q-libctest-suite.md)
+
 2026-11-28（Codex）核对四份原盘包装脚本和历史计时，接入默认启动，扩展逐项检查器并用反例验证，执行限核双架构服务器测试及证据复核。[阶段记录](stages/2026-11-28-phase3p-default-libcbench.md)
 
 2026-11-27（Codex）编写完整 Iozone 原盘门禁和逐段解析，执行服务器串行验证、原 ELF 与内核探针对照、证据重放和换手记录维护。[阶段记录](stages/2026-11-27-phase3o-iozone-suite.md)

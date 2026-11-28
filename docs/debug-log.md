@@ -1,5 +1,17 @@
 # 验证与调试记录
 
+2026-11-28 Phase 3v。先核实 `mount_vfat(40)`/`umount2(39)` 已完整实装，原盘返 `-ENOENT` 系无 MBR 分区所致，不做伪造。随后对双架构原盘 36 个候选 LTP 原 ELF 本地实盘筛选，剔除 7 项（`fstatfs01`/`fsync01`/`getgid01`/`gettid01`/`msync01`/`sysinfo01`/`uname01`），将全过 29 例纳入默认 `ltp-musl`/`ltp-glibc`（每组 12→41 例）；放宽 `boot_plan.rs` `MAX_BYTES`（4096→8192）解决首次 `make check` 触发的 `plan too large`。同归档 `e5e625b9...` 串行通过 `run.R3o62K24`（16 组 / 160 ELF，RV64 266 s、LA64 257 s，每架构 `ltp-musl` 223 TPASS、`ltp-glibc` 224 TPASS）、`run.rejhgPj9`（最小盘/空盘/无盘）与 `run.OUSNQ5Pa`（343 单测 + 全套双架构定向探针）。[阶段记录](stages/2026-11-28-phase3v-default-ltp-expansion.md)
+
+2026-11-28 Phase 3u。针对 LA64 `/musl/busybox sh` 不重试 `-ENOEXEC` 导致无法直接跑 `/musl/libctest_testcode.sh` 的上游差异，在 `boot-plan-la.conf` 改用同盘 `/glibc/busybox sh` 解释未修改的 `/musl/libctest_testcode.sh`，本地实测即达 217/217。将 `MAX_GROUPS` 扩至 16 并扩展 `check-default-entry.py` 后，同归档 `a831d56c...` 串行通过 `run.BmJLRq4F`（双架构 16 组原盘：RV64 245 s、LA64 247 s，四组 `libctest` 共 792/868 通过且 `unsupported=0`）、`run.0chuvBaO`（最小盘/空盘/无盘）与 `run.QkPyIPqH`（343 宿主单测 + 全套双架构定向探针）。[阶段记录](stages/2026-11-28-phase3u-default-libctest.md)
+
+2026-11-28 Phase 3t。通过 `execve` 路径追踪确认 RV64 musl/glibc 原盘 `libctest_testcode.sh` 报 `not found` 源于 BusyBox `ash` 在 `-ENOEXEC (-8)` 后回退调用 `execve("/proc/self/exe", ...)` 而内核返回 `-ENOENT (-2)`；LA64 musl 的 BusyBox `sh` 则在 `-ENOEXEC` 后直接打印 `Exec format error` 且不重试。接入 `execve` 对 `/proc/self/exe` 与 `/proc/<pid>/exe` 的解析后，同归档 `3de03676...` 串行通过 `run.IJt7iwBq`（343 宿主单测 + 双架构 `EXEC PROC SELF EXE` 探针）、`run.IB7wozsJ`（原盘 `libctest_testcode.sh`：RV64 musl 0→217/217、RV64 glibc 0→179/217、LA64 glibc 179/217、四组 `unsupported=0`）与 `run.5pgypFxQ`（双架构默认 14 组零回归）。[阶段记录](stages/2026-11-28-phase3t-proc-self-exe-execve.md)
+
+2026-11-28 Phase 3s。基于 `run.1aYNPpbr` 串口定位双架构 glibc 静态取消测例报 `Operation not supported` 源于内核未放行信号 32（glibc `SIGCANCEL`）；只读确认两张原盘 `/glibc/lib` 缺 `libgcc_s.so.1`（导致动态取消测例中止），本地 RV64 3 秒诊断确认 `setvbuf_unget` 为用户态自旋。接入 `SIGRT_32` 后，同归档 `c974175b...` 串行通过 `run.roP6EMRO`（342 宿主单测 + 双架构 `DIRECTED RT32` 探针）、`run.vz365QtY`（双架构 musl 各 217/217，RV64/LA64 glibc 均升至 179/217 且 `unsupported=0`）与 `run.pSKZk5j9`（双架构默认 14 组零回归）。[阶段记录](stages/2026-11-28-phase3s-sigrt32-glibc-cancel.md)
+
+2026-11-28 Phase 3r。诊断运行 `run.lTuVhveZ` 确认双架构 glibc 各 10 次 `mremap(216)` 均来自 `sscanf_long`（静态/动态各 5 次，携带 `MREMAP_MAYMOVE`，由 `0x41000` 扩至 `0x801000`）。实现 `remap_private_anonymous` 及候选页表搬移回滚后，同归档 `a5109f0a...` 串行通过 `run.pa7AsruV`（342 宿主单测 + 双架构 `MREMAP PRIVATE` 探针）、`run.1aYNPpbr`（四组 `libctest` 全部 `unsupported=0`，20 次 `mremap` 均成功）与 `run.58kj8bf8`（双架构默认 14 组零回归）。[阶段记录](stages/2026-11-28-phase3r-mremap.md)
+
+2026-11-28 Phase 3q。三个 libctest 原盘包装脚本虽退出 0，却未执行任何用例，直接运行无 shebang 的子脚本失败。显式用原 BusyBox sh 解释后两架构 musl 各 217/217，glibc 仍存在真实失败和各 10 次未支持调用 216。[阶段记录](stages/2026-11-28-phase3q-libctest-suite.md)
+
 2026-11-27 Phase 3o。四组 Iozone 原盘脚本退出 0，末段仍提示 `Selected test not available on the version.`，只有普通写吞吐。ELF 符号、原盘直接命令和服务器双架构位置向量探针区分已存在的内核 ABI 与发行二进制能力。严格门禁保留 28 项实测与四项缺失。[阶段记录](stages/2026-11-27-phase3o-iozone-suite.md)
 
 2026-11-27 Phase 3n。定长启动计划扩至 12 组后，LA64 在定向探针和原盘启动触发栈下方保护页。符号和串口定位故障地址 `0x802f5000`，栈下界 `0x802f6000`。组存储移到一次有界、可失败的堆分配后，`run_plan` 栈帧由 16,880 降至 11,008 字节，同一 LA64 ELF 与盘的本地复现转为通过，服务器三项复验通过。[阶段记录](stages/2026-11-27-phase3n-default-iperf.md)
