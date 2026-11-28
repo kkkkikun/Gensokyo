@@ -1,5 +1,7 @@
 # 参考来源
 
+2026-11-27 Phase 3f。用本机 Linux UAPI `/usr/include/asm-generic/unistd.h` 核对 LP64 `__NR3264_sendfile = 71`，用 WSL Linux `os.sendfile` 复核显式和隐式输入偏移、EOF 与 `O_APPEND` 的 `EINVAL`。原盘脚本与读带宽行为由只读 ext4 提取及 ELF 反汇编确认，记录在 `logs/phase3f-linux-abi.log` 和 `logs/phase3f-rv-musl-bw-file-read.disassembly.log`。传输实现复用本项目 VFS 和流端点接口。
+
 2026-11-27，核对 libc-test 的 IPv4 socket 用例镜像，实际前置条件和结果用原盘串口复核。实现复用项目自己的 FD 和调度机制。[libc-test socket.c](https://github.com/AssemblyScript/libc-test/blob/master/src/functional/socket.c)
 
 2026-11-27，核对 Linux v6.12 membarrier UAPI、私有注册检查和 exec 清除，以及 musl v1.2.5 发布 DTV 时的私有屏障与信号回退。内核实现沿用项目单核调度，实际原盘调用见本轮串口。[Linux UAPI](https://github.com/gregkh/linux/blob/v6.12/include/uapi/linux/membarrier.h) · [Linux 实现](https://github.com/gregkh/linux/blob/v6.12/kernel/sched/membarrier.c) · [musl dynlink](https://git.musl-libc.org/cgit/musl/tree/ldso/dynlink.c?h=v1.2.5) · [musl membarrier](https://git.musl-libc.org/cgit/musl/tree/src/linux/membarrier.c?h=v1.2.5)

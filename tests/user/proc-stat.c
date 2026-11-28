@@ -1601,6 +1601,193 @@ static void test_ro_shared_mmap_and_caught_sigsegv(void)
     out("RO SHARED MMAP AND CAUGHT SIGSEGV RECOVERY OK\n");
 }
 
+static void expect_bytes(long fd, const unsigned char *expected, long length)
+{
+    unsigned char bytes[4096];
+    while (length > 0) {
+        long chunk = length < (long)sizeof(bytes) ? length : (long)sizeof(bytes);
+        require(call(63, fd, (long)bytes, chunk, 0) == chunk, "read transfer bytes");
+        for (long i = 0; i < chunk; ++i) {
+            require(bytes[i] == expected[i], "transfer byte order");
+        }
+        expected += chunk;
+        length -= chunk;
+    }
+}
+
+static void test_large_write_and_sendfile(long me, long parent)
+{
+    const long page = 4096;
+    const long length = 2 * page;
+    const char *src = "/tmp/sendfile-source";
+    const char *dst = "/tmp/sendfile-destination";
+    long source = call(56, -100, (long)src, 0xc2, 0600);
+    long dest = call(56, -100, (long)dst, 0xc2, 0600);
+    require(source >= 0 && dest >= 0, "create sendfile fixtures");
+    long map = call6(222, 0, 3 * page, 3, 0x22, -1, 0);
+    require(map > 0, "map write pages");
+    unsigned char *data = (unsigned char *)map;
+    for (long i = 0; i < length; ++i) {
+        data[i] = (unsigned char)(i / page * 71 + i * 13);
+    }
+    require(call(226, map + length, page, 0, 0) == 0, "protect write guard page");
+    require(call(64, source, map, length, 0) == length
+                && call(62, source, 0, 2, 0) == length,
+            "one 8192-byte write grows file");
+    require(call(62, source, length - 8, 0, 0) == length - 8
+                && call(64, source, map + length - 8, 16, 0) == 8
+                && call(62, source, 0, 1, 0) == length
+                && call(64, source, map + length, 1, 0) == -14,
+            "write preserves progress before EFAULT");
+    long append = call(56, -100, (long)src, 0x401, 0);
+    require(append >= 0 && call(64, append, map, length, 0) == length
+                && call(62, append, 0, 1, 0) == 2 * length
+                && call(46, source, length, 0, 0) == 0,
+            "large append starts at EOF");
+    require(call(62, source, 0, 0, 0) == 0 && call(71, dest, source, 0, length + 1) == length
+                && call(62, source, 0, 1, 0) == length && call(62, dest, 0, 1, 0) == length
+                && call(71, dest, source, 0, 1) == 0,
+            "sendfile copies 8192 bytes and advances both offsets to EOF");
+    require(call(62, dest, 0, 0, 0) == 0, "rewind copied file");
+    expect_bytes(dest, data, length);
+
+    long offset = length - 3;
+    require(call(71, dest, source, (long)&offset, 8) == 3 && offset == length
+                && call(62, source, 0, 1, 0) == length
+                && call(62, dest, 0, 1, 0) == length + 3,
+            "explicit sendfile offset copies out independently of input FD");
+    require(call(62, dest, length, 0, 0) == length, "seek appended bytes");
+    expect_bytes(dest, data + length - 3, 3);
+
+    offset = -1;
+    require(call(71, dest, source, (long)&offset, 1) == -22, "negative sendfile offset");
+    offset = 0;
+    require(call(71, dest, source, map + length, 1) == -14
+                && call(71, append, source, (long)&offset, 1) == -22
+                && call(71, dest, append, (long)&offset, 1) == -9
+                && offset == 0 && call(62, dest, 0, 1, 0) == length + 3,
+            "sendfile rejects bad offset address, O_APPEND, and wrong input mode");
+    close(append);
+
+    int pipefd[2];
+    require(call(59, (long)pipefd, 0x800, 0, 0) == 0, "sendfile nonblocking pipe");
+    require(call(71, pipefd[1], source, (long)&offset, length) == page && offset == page,
+            "sendfile commits only pipe capacity");
+    require(call(71, pipefd[1], source, (long)&offset, page) == -11 && offset == page,
+            "full nonblocking pipe preserves source offset");
+    expect_bytes(pipefd[0], data, page);
+    require(call(71, pipefd[1], source, (long)&offset, page) == page && offset == length,
+            "sendfile resumes at next byte");
+    expect_bytes(pipefd[0], data + page, page);
+    close(pipefd[0]);
+    close(pipefd[1]);
+
+    require(call(59, (long)pipefd, 0, 0, 0) == 0
+                && call(64, pipefd[1], map, page, 0) == page,
+            "fill blocking sendfile pipe");
+    require(call(62, source, 0, 0, 0) == 0, "rewind shared input for pipe");
+    long child = fork();
+    if (child == 0) {
+        close(pipefd[1]);
+        close(await_state(me, parent, 'S'));
+        require(call(62, source, 0, 1, 0) == page, "blocked sendfile has not consumed input");
+        expect_bytes(pipefd[0], data, page);
+        expect_bytes(pipefd[0], data + page, page);
+        close(pipefd[0]);
+        end(0);
+    }
+    close(pipefd[0]);
+    require(call(62, source, page, 0, 0) == page
+                && call(71, pipefd[1], source, 0, page) == page
+                && call(62, source, 0, 1, 0) == length,
+            "blocked sendfile completes once pipe reader makes room");
+    close(pipefd[1]);
+    int status = -1;
+    require(call(260, child, (long)&status, 0, 0) == child && status == 0,
+            "reap sendfile pipe reader");
+
+    int sockets[2];
+    require(call(199, 1, 1, 0, (long)sockets) == 0, "sendfile socketpair");
+    offset = 0;
+    require(call(71, sockets[0], source, (long)&offset, length) == length && offset == length,
+            "sendfile crosses page boundary on stream socket");
+    expect_bytes(sockets[1], data, length);
+    close(sockets[0]);
+    close(sockets[1]);
+
+    long lower = call(56, -100, (long)"/musl/basic/proc_stat_probe", 0, 0);
+    long null = call(56, -100, (long)"/dev/null", 1, 0);
+    require(lower >= 0 && null >= 0 && call(71, null, lower, 0, 4) == 4
+                && call(62, lower, 0, 1, 0) == 4, "sendfile from read-only lower to null");
+    close(null);
+    close(lower);
+    close(dest);
+    close(source);
+    require(call(35, -100, (long)src, 0, 0) == 0 && call(35, -100, (long)dst, 0, 0) == 0
+                && call(215, map, 3 * page, 0, 0) == 0,
+            "release sendfile fixtures");
+    out("LARGE WRITE AND SENDFILE FILE PIPE SOCKET OK\n");
+}
+
+static void test_large_read(void)
+{
+    const long length = 65536;
+    const char *path = "/tmp/large-read";
+    long file = call(56, -100, (long)path, 0xc2, 0600);
+    require(file >= 0, "create large read fixture");
+    long map = call6(222, 0, 2 * length + 4096, 3, 0x22, -1, 0);
+    require(map > 0, "map large read pages");
+    unsigned char *source = (unsigned char *)map;
+    unsigned char *dest = source + length;
+    for (long i = 0; i < length; ++i) {
+        source[i] = (unsigned char)(i / 4096 * 37 + i * 11);
+        dest[i] = (unsigned char)~source[i];
+    }
+
+    require(call(64, file, map, length, 0) == length && call(62, file, 0, 0, 0) == 0,
+            "populate 64 KiB read fixture");
+    long alias = call(23, file, 0, 0, 0);
+    require(alias >= 0 && call(63, file, (long)dest, length, 0) == length
+                && call(62, alias, 0, 1, 0) == length,
+            "one 64 KiB read advances shared description");
+    for (long i = 0; i < length; ++i) {
+        require(dest[i] == source[i], "64 KiB read contents");
+    }
+    close(alias);
+
+    long guard = map + 2 * length;
+    require(call(226, guard, 4096, 0, 0) == 0, "protect read guard page");
+    require(call(63, file, guard, length, 0) == 0
+                && call(62, file, length - 3, 0, 0) == length - 3
+                && call(63, file, guard - 3, length, 0) == 3,
+            "EOF clamps read without touching guard");
+    require(call(62, file, 0, 0, 0) == 0
+                && call(63, file, guard, 1, 0) == -14
+                && call(62, file, 0, 1, 0) == 0
+                && call(63, file, guard - 7, 16, 0) == 7
+                && call(62, file, 0, 1, 0) == 7,
+            "read preserves only the successful prefix on EFAULT");
+    for (long i = 0; i < 7; ++i) {
+        require(dest[length - 7 + i] == source[i], "unaligned read prefix contents");
+    }
+    close(file);
+    require(call(35, -100, (long)path, 0, 0) == 0, "remove large read fixture");
+
+    long lower = call(56, -100, (long)"/musl/basic/proc_stat_probe", 0, 0);
+    require(lower >= 0 && call(62, lower, 17, 0, 0) == 17
+                && call(63, lower, (long)dest, 8192, 0) == 8192
+                && call(67, lower, map, 4096, 17) == 4096
+                && call(67, lower, map + 4096, 4096, 4113) == 4096
+                && call(62, lower, 0, 1, 0) == 8209,
+            "cross-block read from lower disk preserves positioned read cursor");
+    for (long i = 0; i < 8192; ++i) {
+        require(dest[i] == source[i], "lower read matches positioned chunks");
+    }
+    close(lower);
+    require(call(215, map, 2 * length + 4096, 0, 0) == 0, "unmap large read buffer");
+    out("LARGE READ RAM DISK FAULT EOF AND SHARED OFFSET OK\n");
+}
+
 __attribute__((noreturn)) void _start(void)
 {
     long me = call(172, 0, 0, 0, 0);
@@ -1648,6 +1835,8 @@ __attribute__((noreturn)) void _start(void)
     test_sched_rt_mlock_and_socketpair();
     test_mkdir_root_and_sigusr1(me);
     test_ro_shared_mmap_and_caught_sigsegv();
+    test_large_write_and_sendfile(me, parent);
+    test_large_read();
     test_clock_environment();
     test_realtime_clock();
     test_clock_sleep(me);

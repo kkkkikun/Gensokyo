@@ -72,6 +72,7 @@ pub const SYS_READV: usize = 65;
 pub const SYS_WRITEV: usize = 66;
 pub const SYS_PREADV: usize = 69;
 pub const SYS_PWRITEV: usize = 70;
+pub const SYS_SENDFILE: usize = 71;
 pub const SYS_PSELECT6: usize = 72;
 pub const SYS_PPOLL: usize = 73;
 pub const SYS_SYNC: usize = 81;
@@ -497,6 +498,7 @@ pub fn dispatch(request: &SyscallRequest, user: &mut UserAddressSpace<'_, '_>) -
         | 68
         | SYS_PREADV
         | SYS_PWRITEV
+        | SYS_SENDFILE
         | 79
         | 80
         | SYS_FSYNC

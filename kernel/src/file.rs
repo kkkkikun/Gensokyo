@@ -32,8 +32,8 @@ const STATX_RESERVED: u32 = 0x8000_0000;
 const F_GETPIPE_SZ: i32 = 1032;
 // Linux uapi <asm-generic/ioctls.h>: FIONREAD / TIOCINQ.
 const FIONREAD: u32 = 0x541B;
-// Linux MAX_RW_COUNT bounds stateless discard writes without touching pages.
-const MAX_DEVICE_WRITE: usize = (i32::MAX as usize) & !(PAGE_SIZE - 1);
+// Linux MAX_RW_COUNT bounds byte transfers on both LP64 targets.
+const MAX_RW_COUNT: usize = (i32::MAX as usize) & !(PAGE_SIZE - 1);
 static ZERO_PAGE: [u8; PAGE_SIZE] = [0; PAGE_SIZE];
 
 pub enum Target {
@@ -827,6 +827,15 @@ impl<'a> Files<'a> {
                     .unwrap_or_else(|e| e),
             );
         }
+        if request.number == crate::syscall::SYS_SENDFILE {
+            let result = self.sendfile(fs, space, request.args);
+            let nonblock = result == Err(-11)
+                && self
+                    .table
+                    .description(request.args[0] as i32 as usize)
+                    .is_ok_and(|description| description.status_flags & 0x800 != 0);
+            return Self::stream_outcome(result, nonblock);
+        }
         if let Some(outcome) = self.socket_io(pool, space, request, nofile) {
             return outcome;
         }
@@ -1045,12 +1054,142 @@ impl<'a> Files<'a> {
                     _ => -9,
                 })
         })();
-        Some(match result {
+        Some(Self::stream_outcome(
+            result,
+            description.status_flags & 0x800 != 0,
+        ))
+    }
+
+    fn stream_outcome(result: Result<usize, i64>, nonblock: bool) -> FileOutcome {
+        match result {
             Ok(count) => FileOutcome::Return(count as i64),
-            Err(-11) if description.status_flags & 0x800 == 0 => FileOutcome::Wait(None),
+            Err(-11) if !nonblock => FileOutcome::Wait(None),
             Err(-32) => FileOutcome::Signal(13),
             Err(error) => FileOutcome::Return(error),
-        })
+        }
+    }
+
+    /// Copy from a regular file using one staging page. This runs on the
+    /// inactive root with no scheduling or backend reentry into the FD pool.
+    /// A stream wait can replay the request only when no bytes were accepted.
+    fn sendfile(
+        &self,
+        fs: &mut Option<&mut dyn FileSystem>,
+        space: &UserAddressSpace<'_, '_>,
+        [out_fd, in_fd, offset_ptr, count, ..]: [usize; 6],
+    ) -> Result<usize, i64> {
+        use gensokyo::pipe::Error;
+        let in_fd = in_fd as i32 as usize;
+        let out_fd = out_fd as i32 as usize;
+        let (source, input_offset) = {
+            let input = self.table.description(in_fd).map_err(fd_error)?;
+            if input.status_flags & 3 == 1 {
+                return Err(-9);
+            }
+            let Target::Node { node, .. } = &input.object else {
+                return Err(if offset_ptr == 0 { -22 } else { -29 });
+            };
+            if !node.is_regular() {
+                return Err(-22);
+            }
+            (node.clone(), input.offset)
+        };
+        let position = if offset_ptr == 0 {
+            input_offset
+        } else {
+            let mut bytes = [0; 8];
+            space
+                .copy_from_user(offset_ptr, &mut bytes)
+                .map_err(|_| -14)?;
+            // Copyout must be possible before any bytes reach the output.
+            space
+                .check_writable(offset_ptr, bytes.len())
+                .map_err(|_| -14)?;
+            u64::try_from(i64::from_le_bytes(bytes)).map_err(|_| -22)?
+        };
+        let mut output = self.table.description(out_fd).map_err(fd_error)?;
+        if output.status_flags & 3 == 0 {
+            return Err(-9);
+        }
+        if output.status_flags & 0x400 != 0 {
+            return Err(-22); // Linux sendfile rejects O_APPEND.
+        }
+        let filesystem = fs.as_deref_mut().ok_or(-19)?;
+        // Snapshot EOF before writing, including when the output aliases the
+        // source inode at another offset.
+        let size = filesystem.metadata(&source).map_err(fs_error)?.1.size;
+        let limit = (count.min(MAX_RW_COUNT) as u64).min(size.saturating_sub(position)) as usize;
+        let mut copied = 0;
+        let mut buffer = [0; PAGE_SIZE];
+        let result = (|| {
+            while copied < limit {
+                let chunk = (limit - copied).min(buffer.len());
+                let read_at = position + copied as u64;
+                let bytes = &mut buffer[..chunk];
+                let sent = if let Target::Socket(socket) = &output.object {
+                    socket.borrow().send_stream(bytes, |writable| {
+                        filesystem
+                            .read_at(&source, read_at, writable)
+                            .map_err(fs_error)
+                    })?
+                } else {
+                    let got = filesystem
+                        .read_at(&source, read_at, bytes)
+                        .map_err(fs_error)?;
+                    let bytes = bytes.get(..got).ok_or(-5)?;
+                    match &output.object {
+                        Target::Node { node, .. } if node.memory_device().is_some() => got,
+                        Target::Node { node, .. } if node.is_regular() => {
+                            if output.offset > (i64::MAX as u64).saturating_sub(got as u64) {
+                                return Err(-27);
+                            }
+                            let sent = filesystem
+                                .write_at(node, output.offset, bytes)
+                                .map_err(fs_error)?;
+                            if sent > got {
+                                return Err(-5);
+                            }
+                            output.offset += sent as u64;
+                            sent
+                        }
+                        Target::Pipe(pipe) => {
+                            pipe.write(bytes, false).map_err(|error| match error {
+                                Error::WouldBlock => -11,
+                                Error::BrokenPipe => -32,
+                                _ => -9,
+                            })?
+                        }
+                        Target::Output => {
+                            for &byte in bytes {
+                                crate::arch::put_byte(byte);
+                            }
+                            got
+                        }
+                        _ => return Err(-22),
+                    }
+                };
+                if sent == 0 {
+                    break;
+                }
+                copied += sent;
+            }
+            Ok(copied)
+        })();
+        if copied == 0 {
+            return result;
+        }
+        drop(output);
+        // Only committed bytes consume input. Acquire the input description
+        // after releasing the output borrow even when both FDs alias.
+        let end = position + copied as u64;
+        if offset_ptr == 0 {
+            self.table.description(in_fd).map_err(fd_error)?.offset = end;
+        } else {
+            space
+                .copy_to_user(offset_ptr, &end.to_le_bytes())
+                .map_err(|_| -14)?;
+        }
+        Ok(copied)
     }
 
     /// Explicit-position IO never changes the shared open description offset:
@@ -1241,6 +1380,81 @@ impl<'a> Files<'a> {
         Ok(copied)
     }
 
+    fn read_node_chunk(
+        filesystem: &mut dyn FileSystem,
+        space: &UserAddressSpace<'_, '_>,
+        node: &Node,
+        position: u64,
+        address: usize,
+        bytes: &mut [u8],
+    ) -> Result<usize, i64> {
+        space
+            .check_writable(address, bytes.len())
+            .map_err(|_| -14)?;
+        let got = filesystem
+            .read_at(node, position, bytes)
+            .map_err(fs_error)?;
+        let bytes = bytes.get(..got).ok_or(-5)?;
+        space.copy_to_user(address, bytes).map_err(|_| -14)?;
+        Ok(got)
+    }
+
+    /// Read into user pages while the sole hart runs on the inactive root.
+    /// Only copied bytes consume the shared offset, including on a later
+    /// mapping or device failure. The backend cannot reenter the FD pool.
+    fn read_file(
+        fs: &mut Option<&mut dyn FileSystem>,
+        space: &UserAddressSpace<'_, '_>,
+        node: &Node,
+        start: u64,
+        address: usize,
+        count: usize,
+    ) -> Result<usize, i64> {
+        if let Some(kind) = node.memory_device() {
+            return Self::read_memory_device(space, kind, &[(address, count)]);
+        }
+        let filesystem = fs.as_deref_mut().ok_or(-19)?;
+        let size = filesystem.metadata(node).map_err(fs_error)?.1.size;
+        let paged = node.is_regular() && !matches!(node, Node::Proc(_));
+        let limit = if paged { MAX_RW_COUNT } else { PAGE_SIZE };
+        let want = (count.min(limit) as u64).min(size.saturating_sub(start)) as usize;
+        let mut copied = 0;
+        let mut buffer = [0; PAGE_SIZE];
+        let result = (|| {
+            while copied < want {
+                #[cfg(feature = "disk-suite")]
+                if crate::arch::watchdog::expired().is_some() {
+                    return Err(-4);
+                }
+                let cursor = address.checked_add(copied).ok_or(-14)?;
+                let chunk = if paged {
+                    PAGE_SIZE - cursor % PAGE_SIZE
+                } else {
+                    PAGE_SIZE
+                };
+                let length = (want - copied).min(chunk);
+                let got = Self::read_node_chunk(
+                    filesystem,
+                    space,
+                    node,
+                    start + copied as u64,
+                    cursor,
+                    &mut buffer[..length],
+                )?;
+                copied += got;
+                if got < length {
+                    break;
+                }
+            }
+            Ok(copied)
+        })();
+        if copied == 0 {
+            result
+        } else {
+            Ok(copied)
+        }
+    }
+
     fn read_node_vectors(
         fs: &mut Option<&mut dyn FileSystem>,
         space: &UserAddressSpace<'_, '_>,
@@ -1266,21 +1480,15 @@ impl<'a> Files<'a> {
                 }
                 break;
             }
-            let result = (|| {
-                // Preflight one whole bounded vector before any copyout. Later
-                // faults return the prior complete prefix cleanly.
-                space.check_writable(address, want).map_err(|_| -14)?;
-                let got = filesystem
-                    .read_at(node, position, &mut bytes[..want])
-                    .map_err(fs_error)?;
-                if got > want {
-                    return Err(-5);
-                }
-                space
-                    .copy_to_user(address, &bytes[..got])
-                    .map_err(|_| -14)?;
-                Ok(got)
-            })();
+            // Preflight one whole bounded vector before any copyout.
+            let result = Self::read_node_chunk(
+                filesystem,
+                space,
+                node,
+                position,
+                address,
+                &mut bytes[..want],
+            );
             match result {
                 Ok(got) => {
                     copied += got;
@@ -1442,7 +1650,7 @@ impl<'a> Files<'a> {
             };
             // Null and zero accept writes without reading the payload or
             // advancing a position, including with append and positioned I/O.
-            return Ok(total.min(MAX_DEVICE_WRITE) as i64);
+            return Ok(total.min(MAX_RW_COUNT) as i64);
         }
         if vector {
             Self::validate_iovecs(space, a[1], a[2])?;
@@ -1458,63 +1666,70 @@ impl<'a> Files<'a> {
         };
         // Linux pwrite with O_APPEND appends despite its explicit offset,
         // but still leaves f_pos unchanged (documented Linux/POSIX difference).
+        let scalar_write = request.number == crate::syscall::SYS_WRITE;
+        let limit = if scalar_write {
+            MAX_RW_COUNT
+        } else {
+            PAGE_SIZE
+        };
+        let mut buffer = [0; PAGE_SIZE];
         let mut written = 0;
-        for index in 0..count {
-            if written == 4096 {
-                break;
-            }
-            let (address, length) = if vector {
-                let mut record = [0; 16];
-                space
-                    .copy_from_user(a[1] + index * 16, &mut record)
-                    .map_err(|_| -14)?;
-                (
-                    u64::from_le_bytes(record[..8].try_into().unwrap()) as usize,
-                    u64::from_le_bytes(record[8..].try_into().unwrap()) as usize,
-                )
-            } else {
-                (a[1], a[2])
-            };
-            let want = length.min(4096 - written);
-            if want == 0 {
-                continue;
-            }
-            let result = (|| {
-                let end = position
-                    .checked_add(want as u64)
-                    .filter(|&n| n <= i64::MAX as u64)
-                    .ok_or(-27)?;
-                let mut buffer = [0; 4096];
-                space
-                    .copy_from_user(address, &mut buffer[..want])
-                    .map_err(|_| -14)?;
-                let got = filesystem
-                    .write_at(&node, position, &buffer[..want])
-                    .map_err(fs_error)?;
-                if got > want {
-                    return Err(-5);
-                }
-                position = end - (want - got) as u64;
-                Ok(got)
-            })();
-            match result {
-                Ok(got) => {
-                    written += got;
-                    if got != 0 && explicit_offset.is_none() {
-                        description.offset = position;
-                    }
-                    if got < length {
-                        break;
-                    }
-                }
-                Err(error) => {
-                    return if written == 0 {
-                        Err(error)
+        let result = (|| -> Result<(), i64> {
+            for index in 0..count {
+                let (address, length) = if vector {
+                    let mut record = [0; 16];
+                    space
+                        .copy_from_user(a[1] + index * 16, &mut record)
+                        .map_err(|_| -14)?;
+                    (
+                        u64::from_le_bytes(record[..8].try_into().unwrap()) as usize,
+                        u64::from_le_bytes(record[8..].try_into().unwrap()) as usize,
+                    )
+                } else {
+                    (a[1], a[2])
+                };
+                let length = length.min(limit - written);
+                let mut consumed = 0;
+                while consumed < length {
+                    let address = address.checked_add(consumed).ok_or(-14)?;
+                    // End ordinary write chunks at user page boundaries so a
+                    // fault in the next page can return the committed prefix.
+                    let chunk = if scalar_write {
+                        PAGE_SIZE - address % PAGE_SIZE
                     } else {
-                        Ok(written as i64)
+                        PAGE_SIZE
+                    };
+                    let want = (length - consumed).min(chunk);
+                    let end = position
+                        .checked_add(want as u64)
+                        .filter(|&n| n <= i64::MAX as u64)
+                        .ok_or(-27)?;
+                    space
+                        .copy_from_user(address, &mut buffer[..want])
+                        .map_err(|_| -14)?;
+                    let got = filesystem
+                        .write_at(&node, position, &buffer[..want])
+                        .map_err(fs_error)?;
+                    if got > want {
+                        return Err(-5);
+                    }
+                    position = end - (want - got) as u64;
+                    written += got;
+                    consumed += got;
+                    if got < want {
+                        return Ok(());
                     }
                 }
+                if written == limit {
+                    break;
+                }
             }
+            Ok(())
+        })();
+        if written == 0 {
+            result?;
+        } else if explicit_offset.is_none() {
+            description.offset = position;
         }
         Ok(written as i64)
     }
@@ -2147,38 +2362,13 @@ impl<'a> Files<'a> {
                         -9
                     });
                 };
-                let node = node.clone();
                 if node.is_directory() {
                     return Err(-21);
                 }
-                if let Some(kind) = node.memory_device() {
-                    return Self::read_memory_device(space, kind, &[(a[1], a[2])])
-                        .map(|n| n as i64);
+                let read = Self::read_file(fs, space, node, description.offset, a[1], a[2])?;
+                if node.memory_device().is_none() {
+                    description.offset += read as u64;
                 }
-                // Bound the single syscall, not the file. A legal short read
-                // limits kernel latency/memory and leaves the shared offset.
-                let file_size = fs
-                    .as_deref_mut()
-                    .ok_or(-19)?
-                    .metadata(&node)
-                    .map_err(fs_error)?
-                    .1
-                    .size;
-                let want = a[2]
-                    .min(4096)
-                    .min(file_size.saturating_sub(description.offset) as usize);
-                if want == 0 {
-                    return Ok(0);
-                }
-                space.check_writable(a[1], want).map_err(|_| -14)?;
-                let mut buffer = [0; 4096];
-                let read = fs
-                    .as_deref_mut()
-                    .ok_or(-19)?
-                    .read_at(&node, description.offset, &mut buffer[..want])
-                    .map_err(fs_error)?;
-                space.copy_to_user(a[1], &buffer[..read]).map_err(|_| -14)?;
-                description.offset += read as u64;
                 Ok(read as i64)
             }
             64 | 66 => {

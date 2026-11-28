@@ -18,7 +18,11 @@ open 支持 RDONLY/WRONLY/RDWR、CREAT/EXCL/TRUNC/APPEND、DIRECTORY/NOFOLLOW/CL
 
 OpenFiles 是 fallible 预分配槽池、Table 是固定槽数组。新增 `check_open_capacity` 在路径修改前检查 EMFILE/ENFILE；规范描述符路径分配在 create/truncate 前完成。其后到实际 open 不调度、不重入 FD、不把 pool 交给后端，open 本身无分配，所以失败不能悄悄创建文件或截断原文件。这个契约依赖当前封闭调用路径，不是可并发 reservation API；未来可抢占/多核必须改成真正预留槽位。
 
-write 先拷贝至最多4096B内核缓冲，再调用 write_at；一次 syscall 最多写4096B并可合法短写。writev 最多1024项，先校验整个 iovec 表、每项长度和总长度（不超过 isize::MAX），再逐向量处理；U 停止、无共享 mm/其他 hart，后端不写用户内存，表不会在两遍读取之间改变。后续数据缓冲 EFAULT/后端错误返回已成功前缀，推进相同共享 description 的 offset；首个错误无写入。零长度忽略数据地址，不推进 offset。APPEND 在 syscall 内从实际 metadata.size 取起点，整个向量过程不调度；不把 seek 值当追加位置，不宣称 SMP 原子追加。
+普通文件 `write(64)` 使用单页内核缓冲循环写入，单次调用按 `MAX_RW_COUNT` 和后端配额限制。按用户页边界拷贝，后续访问故障或后端错误返回已提交的前缀，成功前缀推进共享打开描述符的偏移。首个错误无写入，零长度忽略数据地址。追加起点取本次调用入口的实际 EOF，整个传输在现有单核、非抢占的内核根页表边界内完成。向量及定位写入保留原 4 KiB 短传输边界。向量请求先校验最多 1024 个描述符和总长度，随后逐向量处理。用户态暂停且后端不写用户内存，iovec 表在两遍读取之间保持稳定。
+
+普通磁盘文件和 RAMFS 文件的 `read(63)` 以一页大小的内核缓冲循环传输，按 `MAX_RW_COUNT` 和 EOF 限制总长度。每段拷贝在用户页边界内，先校验目标页再读取后端。首段故障返回错误，后续故障返回已交付前缀并推进共享偏移。较长传输在每段检查组看门狗，保留单核非抢占边界。虚拟文件、字符设备、管道、socket、定位及向量读取沿用原语义。 [Phase 3g 阶段记录](../stages/2026-11-27-large-read-lmbench.md)
+
+`sendfile(71)` 从普通文件分块读入同样大小的缓冲，支持可写普通文件、管道、已连接流套接字、控制台及 `/dev/null`、`/dev/zero` 输出。输入偏移由打开描述符或 LP64 `off_t *` 提供，显式偏移在首笔输出前验证可读写。偏移只按输出实际接收字节推进，普通文件输出通过 VFS 更新自己的游标，`O_APPEND` 返回 `EINVAL`。流背压有进度时返回前缀，零进度时由 `O_NONBLOCK` 或已有 `FileWaiting` 续体决定返回 `EAGAIN` 或等待，断开复用 `SIGPIPE` 交付。RV64 与 LA64 共用分发和后端，使用有界内核拷贝。 [Phase 3f 阶段记录](../stages/2026-11-27-large-write-sendfile.md)
 
 ftruncate 校验可写 FD 与非负长度，后端负责真实缩短/补零、配额与可失败扩容；不修改共享 offset。新 size 在 read、SEEK_END、fstat、私有 mmap 等操作边界重新读取。新旧文件句柄不能仅靠名称相同被混用：unlink 后老 FD 保留原节点，新建同名有新 inode，最后引用释放才退还配额。
 

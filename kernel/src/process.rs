@@ -897,6 +897,10 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
                 .as_ref()
                 .and_then(|p| p.files.as_ref())
                 .is_some_and(|f| f.fd_is_proc(request.args[0])),
+            crate::syscall::SYS_SENDFILE => self.processes[proc_idx]
+                .as_ref()
+                .and_then(|p| p.files.as_ref())
+                .is_some_and(|f| f.fd_is_proc(request.args[1] as i32 as usize)),
             // Path syscalls: skip refresh when an absolute path is clearly not under /proc.
             34 | 35 | 43 | 45 | 48 | 56 | 78 | 79 | 88 | 291 => {
                 let path_ptr = if matches!(request.number, 43 | 45) {

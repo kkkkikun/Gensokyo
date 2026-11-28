@@ -143,6 +143,37 @@ impl Socket {
         .map_err(|_| -12)
     }
 
+    /// Fill and enqueue at most the current peer capacity. On error neither
+    /// the peer queue nor the caller's transfer position advances.
+    pub(super) fn send_stream(
+        &self,
+        buffer: &mut [u8],
+        fill: impl FnOnce(&mut [u8]) -> Result<usize, i64>,
+    ) -> Result<usize, i64> {
+        if self.datagram {
+            return Err(-89);
+        }
+        let State::Connected { peer, .. } = &self.state else {
+            return Err(-107);
+        };
+        let peer = peer.upgrade().ok_or(-32i64)?;
+        let mut peer = peer.borrow_mut();
+        let State::Connected { rx, .. } = &mut peer.state else {
+            return Err(-32);
+        };
+        let count = buffer.len().min(STREAM_CAP - rx.len());
+        if count == 0 {
+            return if buffer.is_empty() { Ok(0) } else { Err(-11) };
+        }
+        let filled = fill(&mut buffer[..count])?;
+        if filled > count {
+            return Err(-5);
+        }
+        rx.try_reserve(filled).map_err(|_| -12)?;
+        rx.extend(buffer[..filled].iter().copied());
+        Ok(filled)
+    }
+
     pub(super) fn events(&self) -> u16 {
         use crate::poll::{HUP, IN, OUT, RDNORM, WRNORM};
         let (read, write, hup) = match &self.state {
