@@ -64,10 +64,27 @@ impl RootState {
 pub struct RootOverlay<'a> {
     lower: &'a mut dyn FileSystem,
     state: &'a mut RootState,
+    /// Cached read-only lower root node and `(device, inode)` key for this borrow.
+    /// Avoids re-reading the lower root inode on every lookup into RAMFS subtrees.
+    lower_root: Option<(Node, (u64, u64))>,
 }
 impl<'a> RootOverlay<'a> {
     pub fn new(lower: &'a mut dyn FileSystem, state: &'a mut RootState) -> Self {
-        Self { lower, state }
+        Self {
+            lower,
+            state,
+            lower_root: None,
+        }
+    }
+    fn lower_root(&mut self) -> Result<(Node, (u64, u64)), FsError> {
+        if let Some((node, key)) = &self.lower_root {
+            return Ok((node.clone(), *key));
+        }
+        let root = self.lower.lookup(b"/")?;
+        let (dev, meta) = self.lower.metadata(&root)?;
+        let key = (dev, meta.inode);
+        self.lower_root = Some((root.clone(), key));
+        Ok((root, key))
     }
     fn own(&self, node: &Node) -> bool {
         matches!(node, Node::Memory(n) if self.state.memory.fs.owns(n))
@@ -77,14 +94,19 @@ impl<'a> RootOverlay<'a> {
             .map(|(device, meta)| (device, meta.inode))
     }
 
-    fn shadow(&mut self, node: &Node) -> Result<Option<Handle>, FsError> {
-        let (dev, meta) = self.lower.metadata(node)?;
-        Ok(self
-            .state
+    fn shadow_for_key(&self, key: (u64, u64)) -> Option<Handle> {
+        self.state
             .shadows
             .iter()
-            .find(|s| s.key == (dev, meta.inode))
-            .map(|s| s.directory.clone()))
+            .find(|s| s.key == key)
+            .map(|s| s.directory.clone())
+    }
+    fn shadow(&mut self, node: &Node) -> Result<Option<Handle>, FsError> {
+        if self.state.shadows.is_empty() {
+            return Ok(None);
+        }
+        let (dev, meta) = self.lower.metadata(node)?;
+        Ok(self.shadow_for_key((dev, meta.inode)))
     }
     fn parent_handle(&mut self, node: &Node) -> Result<Handle, FsError> {
         if let Node::Memory(n) = node {
@@ -253,9 +275,10 @@ impl FileSystem for RootOverlay<'_> {
             .try_reserve_exact(path.len())
             .map_err(|_| FsError::NoMemory)?;
         logical.push(b'/');
+        let (root, root_key) = self.lower_root()?;
         let mut stack = Vec::new();
         stack.try_reserve_exact(33).map_err(|_| FsError::NoMemory)?;
-        stack.push((self.lower.lookup(b"/")?, 1));
+        stack.push((root, 1));
         let mut count = 0;
         for part in path.split(|&b| b == b'/').skip(1) {
             let current = &stack.last().expect("root entry").0;
@@ -300,7 +323,11 @@ impl FileSystem for RootOverlay<'_> {
                     .lookup(handle, part)
                     .map(Node::Memory)
                     .map_err(super::vfs::ram_error)?
-            } else if let Some(shadow) = self.shadow(current)? {
+            } else if let Some(shadow) = if stack.len() == 1 {
+                self.shadow_for_key(root_key)
+            } else {
+                self.shadow(current)?
+            } {
                 match self.state.memory.fs.lookup(&shadow, part) {
                     Ok(node) => Node::Memory(node),
                     Err(super::ramfs::Error::NotFound) => self.lower.lookup(&logical)?,
@@ -626,5 +653,55 @@ mod tests {
         );
         fs.remove(b"/base/new", Kind::File).unwrap();
         assert_eq!(fs.lookup(b"/alias/new").err(), Some(FsError::NotFound));
+    }
+
+    struct CountingLower {
+        inner: MemoryVolume,
+        lookups: usize,
+        metadatas: usize,
+    }
+    impl FileSystem for CountingLower {
+        fn lookup(&mut self, path: &[u8]) -> Result<Node, FsError> {
+            self.lookups += 1;
+            self.inner.lookup(path)
+        }
+        fn read_at(&mut self, n: &Node, o: u64, b: &mut [u8]) -> Result<usize, FsError> {
+            self.inner.read_at(n, o, b)
+        }
+        fn metadata(&mut self, n: &Node) -> Result<(u64, Metadata), FsError> {
+            self.metadatas += 1;
+            self.inner.metadata(n)
+        }
+        fn read_dir(&mut self, n: &Node, p: &[u8]) -> Result<Vec<Entry>, FsError> {
+            self.inner.read_dir(n, p)
+        }
+    }
+
+    #[test]
+    fn ramfs_paths_under_root_do_not_re_read_lower_root() {
+        let mut lower = CountingLower {
+            inner: lower(),
+            lookups: 0,
+            metadatas: 0,
+        };
+        let mut state = RootState::new(PageSource::Heap).unwrap();
+        {
+            let mut fs = RootOverlay::new(&mut lower, &mut state);
+            fs.create(b"/var", Kind::Directory, 0o755).unwrap();
+            fs.create(b"/var/tmp", Kind::Directory, 0o755).unwrap();
+            fs.create(b"/var/tmp/lmbench", Kind::File, 0o644).unwrap();
+        }
+        lower.lookups = 0;
+        lower.metadatas = 0;
+        {
+            let mut fs = RootOverlay::new(&mut lower, &mut state);
+            for _ in 0..10 {
+                let node = fs.lookup(b"/var/tmp/lmbench").unwrap();
+                let (_, meta) = fs.metadata(&node).unwrap();
+                assert_eq!(meta.size, 0);
+            }
+        }
+        assert_eq!(lower.lookups, 1);
+        assert_eq!(lower.metadatas, 1);
     }
 }
