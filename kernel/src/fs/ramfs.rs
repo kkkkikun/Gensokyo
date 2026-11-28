@@ -306,10 +306,15 @@ impl RamFs {
     }
 
     pub fn with_backing(limits: Limits, now: Timestamp, source: PageSource) -> Result<Self> {
+        let max_bytes = if matches!(source, PageSource::Frames(..)) {
+            128 * 1024 * 1024
+        } else {
+            16 * 1024 * 1024
+        };
         if limits.nodes == 0
             || limits.nodes > 256
-            || limits.data_capacity > 16 * 1024 * 1024
-            || limits.file_bytes > 16 * 1024 * 1024
+            || limits.data_capacity > max_bytes
+            || limits.file_bytes > max_bytes
             || now.nanoseconds >= 1_000_000_000
         {
             return Err(Error::Invalid);

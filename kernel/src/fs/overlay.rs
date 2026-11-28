@@ -42,10 +42,11 @@ impl RootState {
             ..Limits::default()
         };
         if matches!(source, PageSource::Frames(..)) {
-            // Charge benchmark-sized payloads to the frame pool. Heap-only
-            // fixtures keep the smaller defaults and never reserve this budget.
-            limits.data_capacity = 8 * 1024 * 1024;
-            limits.file_bytes = 4 * 1024 * 1024;
+            // Charge benchmark-sized payloads (e.g. iozone 4 MiB and UnixBench
+            // fstime 32 MiB copy pairs) to the frame pool. Heap-only fixtures
+            // keep the smaller defaults and never reserve this budget.
+            limits.data_capacity = 96 * 1024 * 1024;
+            limits.file_bytes = 48 * 1024 * 1024;
         }
         Ok(Self {
             memory: MemoryVolume::with_backing(limits, Timestamp::default(), source)?,
