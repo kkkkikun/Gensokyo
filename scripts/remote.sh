@@ -117,6 +117,13 @@ case "${1:-smoke}" in
         }
         task='bash scripts/net-probe.sh dual'
         ;;
+    aux-disk-check)
+        dual_asset_run=${2:-}
+        [[ "$dual_asset_run" =~ ^run\.[a-zA-Z0-9]{8}$ ]] || {
+            echo 'Expected a previous run.XXXXXXXX with both official compressed disks' >&2; exit 2;
+        }
+        task='make check && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target riscv64imac-unknown-none-elf --features contest -- -D warnings && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target loongarch64-unknown-none-softfloat --features contest -- -D warnings && bash scripts/aux-disk-probe.sh'
+        ;;
     unixbench-baseline)
         dual_asset_run=${2:-}
         [[ "$dual_asset_run" =~ ^run\.[a-zA-Z0-9]{8}$ ]] || {

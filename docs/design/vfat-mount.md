@@ -4,7 +4,12 @@
 
 ## 设备与发布边界
 
-默认根盘仍支持整盘 ext4。带 MBR 的兼容布局从类型 0x83 的第一主分区读取 ext4，独立保留经验证的主分区表。`/dev/vda1` 至 `/dev/vda4` 是挂载源的内核设备命名，槽号对应真实 MBR 位置。分区读取走同一个 VirtIO 设备所有者，ext4 和 FAT32 使用各自的范围检查，未添加写请求或额外 DMA 队列。缺分区返回 ENOENT，重叠和越盘的 MBR 被拒绝。GPT、扩展分区和其他盘号留待后续。
+默认根盘仍支持整盘 ext4。带 MBR 的兼容布局从类型 0x83 的第一主分区读取 ext4，独立保留经验证的主分区表。`/dev/vda1` 至 `/dev/vda4` 是挂载源的内核设备命名，槽号对应真实 MBR 位置。单盘环境下缺分区仍返回 ENOENT，重叠和越盘的 MBR 被拒绝。
+
+双架构块设备探测现支持 **1 或 2 块** VirtIO 块设备（RV64 MMIO 槽位按地址去重认领、LA64 PCIe Bus 0 按单调递增 BAR 空间顺序分配，超过 2 块仍返回 `MoreThanOneBlock`）：
+- 双盘启动时，内核不依赖总线枚举顺序（例如 RV64 QEMU `virt` DTB 会将 `virtio-mmio-bus.1` 列在 `virtio-mmio-bus.0` 之前），而是通过 ext4 超级块魔数（`0x53 0xef`）或主分区 1 类型 `0x83` 识别根盘，另一块作为可选辅助盘。
+- 若根盘已有真实 MBR 分区 2，仍优先使用根盘分区 2；若根盘为裸 ext4 且存在第二块含合法 FAT32（整盘 FAT32 或 MBR FAT32 分区）的真实 VirtIO 块设备，`SectorDevice` 通过 `PartitionDisk` 将第二块盘映射到 `/dev/vda2`，`fat32::Volume::open` 仍对其执行完整 BPB、FAT 链与根目录校验。
+- `make all` 调用纯 Python 离线脚本 [make-aux-fat32.py](../../scripts/make-aux-fat32.py) 生成 33 MiB（67584 扇区、稀疏）的标准 FAT32 镜像 `disk.img` 与 `disk-la.img`，供支持条件挂载第二块盘的评测环境使用；单盘环境完全兼容且不退化。GPT、扩展分区和其他盘号留待后续。
 
 ## 命名空间与寿命
 

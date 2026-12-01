@@ -22,7 +22,7 @@ use gensokyo::mm::owned::FramePool;
 use gensokyo::mm::phys::IdentityRam;
 use gensokyo::task::TaskTable;
 
-use crate::block_device::{open_block_device, DeviceFailure, SectorDevice};
+use crate::block_device::{open_block_devices, DeviceFailure, SectorDevice};
 use crate::paging::KernelPaging;
 use crate::user_elf::{self, LoadOutcome, RunOptions};
 
@@ -88,8 +88,8 @@ pub fn open_volume(
     kernel: &mut KernelPaging<'_, '_>,
     boot: &BootInfo,
 ) -> Result<ReadOnlyVolume<SectorDevice>, &'static str> {
-    let device = match open_block_device(kernel, boot, "disk elf") {
-        Ok(device) => device,
+    let (device, aux_device) = match open_block_devices(kernel, boot, "disk elf") {
+        Ok(devices) => devices,
         Err(failure @ DeviceFailure::OpenFailed { .. }) => {
             crate::println!(
                 "Gensokyo: disk elf: the device could not be taken over: {}",
@@ -114,10 +114,21 @@ pub fn open_volume(
             "writable"
         }
     );
+    if let Some(aux) = &aux_device {
+        crate::println!(
+            "Gensokyo: disk elf: auxiliary capacity is {} sector(s), the device is {}",
+            aux.capacity(),
+            if aux.readonly() {
+                "read only"
+            } else {
+                "writable"
+            }
+        );
+    }
 
     // The volume owns the device and the superblock that it checked, so that
     // every byte of the program comes from the file system of this device.
-    match SectorDevice::new(device).and_then(ReadOnlyVolume::open) {
+    match SectorDevice::new_with_aux(device, aux_device).and_then(ReadOnlyVolume::open) {
         Ok(volume) => Ok(volume),
         Err(error) => {
             let failure = DeviceFailure::Format(error);

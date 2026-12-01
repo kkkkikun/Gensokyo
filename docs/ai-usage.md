@@ -1,5 +1,7 @@
 # AI 使用记录
 
+2026-12-01（Antigravity）：按用户授权将上轮改动拆分为两笔本地提交（`aa47e7d`、`999b045`）；核对赛事提交说明后实现双架构 1–2 块 VirtIO 块设备探测（RV64 MMIO 槽位去重认领、LA64 PCI 单调 BAR 分配）、顺序无关 ext4 根盘识别与 `PartitionDisk` `/dev/vda2` 辅助 FAT32 路由，新增离线纯 Python 脚本 `scripts/make-aux-fat32.py` 并接入 `Makefile` `all` 目标生成 `disk.img`/`disk-la.img`；新增 `scripts/aux-disk-probe.sh` 与 `scripts/run.sh` `AUX_DISK` 支持，通过本地全检及服务器 `run.7IWrpgXv`（双架构真实双盘 `basic` `mount`/`umount` 全过 + 单盘回归），同步更新设计、阶段与换手文档；本阶段改动留在未提交工作树，未擅自提交或推送。[阶段记录](stages/2026-12-01-aux-fat32-disk.md)
+
 2026-11-30（Antigravity）：定位 `lmbench` 900 s 超时根因为 QEMU TCG 宿主抖动导致 `init_timing()` 回退至 `1,000,000 µs`；经用户选定方案后，实现 `ActiveRoots` 活动页表根缓存、修复空路径 `*at` 误触 `refresh_proc` 并将 `lmbench` 组预算扩至 `1200 s`；根据首轮服务器全量回归 `run.xynGOdBU` 捕获的 LA64 `tgkill01` `SIGSEGV`，定位并补齐 `install_signal_restorer` 首次映射跳板页时的 TLB 刷新；完成本地全检与服务器串行三连验收（`run.RqTugZfN`、`run.zrX3rMQD`、`run.87gMh8ir`，三轮内核逐字节一致、双架构 24/24 全过），同步维护阶段文档与换手记录；未擅自执行 Git 暂存、提交或推送。[阶段记录](stages/2026-11-30-lmbench-active-roots.md)
 
 2026-11-29（Codex）：将四组实测通过的 14 个候选追加到两份默认启动计划，同步逐例检查器；在服务器验证双架构各 24 组，取回首轮和复跑证据，复核原 LTP 逐例结果、各套件功能判定和四列增量。[阶段记录](stages/2026-11-29-default-ltp-178.md)

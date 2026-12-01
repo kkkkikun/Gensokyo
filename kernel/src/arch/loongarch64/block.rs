@@ -296,14 +296,167 @@ fn collect_needed_bars(
     Ok(needed)
 }
 
+struct PreparedPciBlock {
+    dev_fn: DeviceFunction,
+    primary_bar: (u8, usize, usize),
+    transport: PciTransport,
+}
+
+fn prepare_pci_block(
+    kernel: &mut KernelPaging<'_, '_>,
+    ecam_va: usize,
+    root: &mut PciRoot,
+    dev_fn: DeviceFunction,
+    next_pa: &mut usize,
+    mmio_end: usize,
+) -> Result<PreparedPciBlock, BlockError> {
+    let needed_bars = collect_needed_bars(ecam_va, root, dev_fn)?;
+
+    // Disable MEM/IO/BM decoding before probing/sizing and programming BARs.
+    root.set_command(dev_fn, Command::empty());
+    fence_device();
+
+    let bars = root
+        .bars(dev_fn)
+        .map_err(|_| BlockError::BarAllocationFailed)?;
+
+    let mut primary_bar = None;
+    for bar_index in 0..6u8 {
+        if !needed_bars[usize::from(bar_index)] {
+            continue;
+        }
+        let Some(BarInfo::Memory {
+            address_type, size, ..
+        }) = bars[usize::from(bar_index)]
+        else {
+            return Err(BlockError::BarAllocationFailed);
+        };
+        if size == 0 {
+            return Err(BlockError::BarAllocationFailed);
+        }
+        let size_usize = usize::try_from(size).map_err(|_| BlockError::BarAllocationFailed)?;
+        if !size_usize.is_power_of_two() {
+            return Err(BlockError::BarAllocationFailed);
+        }
+
+        let align = size_usize.max(PAGE_SIZE);
+        let map_size = size_usize.next_multiple_of(PAGE_SIZE);
+        let bar_pa = next_pa
+            .checked_add(align - 1)
+            .map(|v| v & !(align - 1))
+            .ok_or(BlockError::BarAllocationFailed)?;
+        let bar_end = bar_pa
+            .checked_add(map_size)
+            .ok_or(BlockError::BarAllocationFailed)?;
+        if bar_end > mmio_end {
+            return Err(BlockError::BarAllocationFailed);
+        }
+
+        match address_type {
+            MemoryBarType::Width32 => {
+                let pa32 = u32::try_from(bar_pa).map_err(|_| BlockError::BarAllocationFailed)?;
+                root.set_bar_32(dev_fn, bar_index, pa32);
+            }
+            MemoryBarType::Width64 => {
+                root.set_bar_64(dev_fn, bar_index, bar_pa as u64);
+            }
+            MemoryBarType::Below1MiB => return Err(BlockError::BarAllocationFailed),
+        }
+        fence_device();
+
+        let readback = root
+            .bar_info(dev_fn, bar_index)
+            .map_err(|_| BlockError::BarAllocationFailed)?;
+        match readback {
+            BarInfo::Memory { address, .. } if address == bar_pa as u64 => {}
+            _ => return Err(BlockError::BarAllocationFailed),
+        }
+
+        let bar_va = la64_pci_mmio_va(bar_pa, map_size).ok_or(BlockError::MappingFailed)?;
+        kernel
+            .map_pci_window(bar_va, bar_pa, map_size)
+            .map_err(|_| BlockError::MappingFailed)?;
+        dma::register_mmio_window(bar_pa, bar_va, map_size)
+            .map_err(|_| BlockError::MappingFailed)?;
+
+        if primary_bar.is_none() {
+            primary_bar = Some((bar_index, bar_pa, map_size));
+        }
+        *next_pa = bar_end;
+    }
+
+    let primary_bar = primary_bar.ok_or(BlockError::BarAllocationFailed)?;
+
+    // Build transport while Command == 0 because `PciTransport::new` calls
+    // `root.bar_info` (which temporarily writes 0xffffffff for BAR sizing).
+    let transport =
+        PciTransport::new::<GensokyoHal>(root, dev_fn).map_err(|_| BlockError::DeviceError)?;
+
+    Ok(PreparedPciBlock {
+        dev_fn,
+        primary_bar,
+        transport,
+    })
+}
+
+fn enable_pci_block(
+    root: &mut PciRoot,
+    prepared: PreparedPciBlock,
+) -> Result<BlockDevice, BlockError> {
+    root.set_command(
+        prepared.dev_fn,
+        Command::MEMORY_SPACE | Command::BUS_MASTER | Command::INTERRUPT_DISABLE,
+    );
+    fence_device();
+
+    let Ok(device) = VirtIOBlk::new(FencedTransport::new(prepared.transport)) else {
+        root.set_command(prepared.dev_fn, Command::empty());
+        fence_device();
+        return Err(BlockError::DeviceError);
+    };
+    let capacity = device.capacity();
+    Ok(BlockDevice {
+        device: Some(Box::new(device)),
+        dev_fn: prepared.dev_fn,
+        primary_bar: prepared.primary_bar,
+        capacity,
+        state: State::Idle,
+        submitted: 0,
+    })
+}
+
 impl BlockDevice {
     /// Discover, allocate BARs for, map, and claim the unique Bus 0 VirtIO-PCI
-    /// block device.
+    /// block device (used by single-disk diagnostic probes).
     ///
     /// Returns [`BlockError::NoDevice`] if Bus 0 has no VirtIO block device,
     /// [`BlockError::MoreThanOneBlock`] if multiple exist, or
     /// [`BlockError::AlreadyClaimed`] if already claimed in this boot.
+    #[allow(dead_code)]
     pub fn open(kernel: &mut KernelPaging<'_, '_>, info: &BootInfo) -> Result<Self, BlockError> {
+        let (first, second) = Self::open_bounded(kernel, info, 1)?;
+        debug_assert!(second.is_none());
+        Ok(first)
+    }
+
+    /// Discover, allocate non-overlapping BARs for, map, and claim one or two
+    /// Bus 0 VirtIO-PCI block devices (root disk and optional auxiliary disk).
+    ///
+    /// Returns [`BlockError::NoDevice`] if Bus 0 has no VirtIO block device,
+    /// [`BlockError::MoreThanOneBlock`] if more than two exist, or
+    /// [`BlockError::AlreadyClaimed`] if already claimed in this boot.
+    pub fn open_all(
+        kernel: &mut KernelPaging<'_, '_>,
+        info: &BootInfo,
+    ) -> Result<(Self, Option<Self>), BlockError> {
+        Self::open_bounded(kernel, info, 2)
+    }
+
+    fn open_bounded(
+        kernel: &mut KernelPaging<'_, '_>,
+        info: &BootInfo,
+        max_devices: usize,
+    ) -> Result<(Self, Option<Self>), BlockError> {
         if CLAIMED.load(Ordering::Acquire) {
             return Err(BlockError::AlreadyClaimed);
         }
@@ -326,26 +479,18 @@ impl BlockDevice {
         // Rust references aliasing ECAM MMIO.
         let mut root = unsafe { PciRoot::new(host.ecam_va as *mut u8, Cam::Ecam) };
 
-        let mut target = None;
+        let mut targets: [Option<DeviceFunction>; 2] = [None, None];
+        let mut count = 0usize;
         for (dev_fn, dev_info) in root.enumerate_bus(0) {
             if virtio_device_type(&dev_info) == Some(DeviceType::Block) {
-                if target.is_some() {
+                if count >= max_devices {
                     return Err(BlockError::MoreThanOneBlock);
                 }
-                target = Some(dev_fn);
+                targets[count] = Some(dev_fn);
+                count += 1;
             }
         }
-        let dev_fn = target.ok_or(BlockError::NoDevice)?;
-
-        let needed_bars = collect_needed_bars(host.ecam_va, &root, dev_fn)?;
-
-        // Disable MEM/IO/BM decoding before probing/sizing and programming BARs.
-        root.set_command(dev_fn, Command::empty());
-        fence_device();
-
-        let bars = root
-            .bars(dev_fn)
-            .map_err(|_| BlockError::BarAllocationFailed)?;
+        let first_fn = targets[0].ok_or(BlockError::NoDevice)?;
 
         let mmio_end = host
             .mmio32
@@ -353,104 +498,44 @@ impl BlockDevice {
             .checked_add(host.mmio32.size)
             .ok_or(BlockError::BarAllocationFailed)?;
         let mut next_pa = host.mmio32.cpu_start;
-        let mut primary_bar = None;
 
-        for bar_index in 0..6u8 {
-            if !needed_bars[usize::from(bar_index)] {
-                continue;
-            }
-            let Some(BarInfo::Memory {
-                address_type, size, ..
-            }) = bars[usize::from(bar_index)]
-            else {
-                return Err(BlockError::BarAllocationFailed);
-            };
-            if size == 0 {
-                return Err(BlockError::BarAllocationFailed);
-            }
-            let size_usize = usize::try_from(size).map_err(|_| BlockError::BarAllocationFailed)?;
-            if !size_usize.is_power_of_two() {
-                return Err(BlockError::BarAllocationFailed);
-            }
-
-            let align = size_usize.max(PAGE_SIZE);
-            let map_size = size_usize.next_multiple_of(PAGE_SIZE);
-            let bar_pa = next_pa
-                .checked_add(align - 1)
-                .map(|v| v & !(align - 1))
-                .ok_or(BlockError::BarAllocationFailed)?;
-            let bar_end = bar_pa
-                .checked_add(map_size)
-                .ok_or(BlockError::BarAllocationFailed)?;
-            if bar_end > mmio_end {
-                return Err(BlockError::BarAllocationFailed);
-            }
-
-            match address_type {
-                MemoryBarType::Width32 => {
-                    let pa32 =
-                        u32::try_from(bar_pa).map_err(|_| BlockError::BarAllocationFailed)?;
-                    root.set_bar_32(dev_fn, bar_index, pa32);
-                }
-                MemoryBarType::Width64 => {
-                    root.set_bar_64(dev_fn, bar_index, bar_pa as u64);
-                }
-                MemoryBarType::Below1MiB => return Err(BlockError::BarAllocationFailed),
-            }
-            fence_device();
-
-            let readback = root
-                .bar_info(dev_fn, bar_index)
-                .map_err(|_| BlockError::BarAllocationFailed)?;
-            match readback {
-                BarInfo::Memory { address, .. } if address == bar_pa as u64 => {}
-                _ => return Err(BlockError::BarAllocationFailed),
-            }
-
-            let bar_va = la64_pci_mmio_va(bar_pa, map_size).ok_or(BlockError::MappingFailed)?;
-            kernel
-                .map_pci_window(bar_va, bar_pa, map_size)
-                .map_err(|_| BlockError::MappingFailed)?;
-            dma::register_mmio_window(bar_pa, bar_va, map_size)
-                .map_err(|_| BlockError::MappingFailed)?;
-
-            if primary_bar.is_none() {
-                primary_bar = Some((bar_index, bar_pa, map_size));
-            }
-            next_pa = bar_end;
-        }
-
-        let primary_bar = primary_bar.ok_or(BlockError::BarAllocationFailed)?;
-
-        // Build transport while Command == 0 because `PciTransport::new` calls
-        // `root.bar_info` (which temporarily writes 0xffffffff for BAR sizing).
-        let transport = PciTransport::new::<GensokyoHal>(&mut root, dev_fn)
-            .map_err(|_| BlockError::DeviceError)?;
+        let first_prep = prepare_pci_block(
+            kernel,
+            host.ecam_va,
+            &mut root,
+            first_fn,
+            &mut next_pa,
+            mmio_end,
+        )?;
+        let second_prep = match targets[1] {
+            Some(second_fn) => Some(prepare_pci_block(
+                kernel,
+                host.ecam_va,
+                &mut root,
+                second_fn,
+                &mut next_pa,
+                mmio_end,
+            )?),
+            None => None,
+        };
 
         if CLAIMED.swap(true, Ordering::AcqRel) {
             return Err(BlockError::AlreadyClaimed);
         }
 
-        root.set_command(
-            dev_fn,
-            Command::MEMORY_SPACE | Command::BUS_MASTER | Command::INTERRUPT_DISABLE,
-        );
-        fence_device();
-
-        let Ok(device) = VirtIOBlk::new(FencedTransport::new(transport)) else {
-            root.set_command(dev_fn, Command::empty());
-            fence_device();
-            return Err(BlockError::DeviceError);
+        let first_dev = enable_pci_block(&mut root, first_prep)?;
+        let second_dev = match second_prep {
+            Some(prep) => match enable_pci_block(&mut root, prep) {
+                Ok(dev) => Some(dev),
+                Err(err) => {
+                    root.set_command(first_dev.dev_fn, Command::empty());
+                    fence_device();
+                    return Err(err);
+                }
+            },
+            None => None,
         };
-        let capacity = device.capacity();
-        Ok(Self {
-            device: Some(Box::new(device)),
-            dev_fn,
-            primary_bar,
-            capacity,
-            state: State::Idle,
-            submitted: 0,
-        })
+        Ok((first_dev, second_dev))
     }
 
     /// PCI `(bus, device, function)` tuple of the claimed device.

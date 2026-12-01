@@ -99,46 +99,135 @@ impl fmt::Display for DeviceFailure {
     }
 }
 
+struct AuxDisk {
+    device: BlockDevice,
+    partition: Partition,
+}
+
+type RootLayout = (u64, u64, [Option<Partition>; 4]);
+
+fn probe_root_layout(device: &mut BlockDevice) -> Result<Option<RootLayout>, FsError> {
+    let capacity = device.capacity();
+    if capacity < SECTORS_PER_BLOCK {
+        return Ok(None);
+    }
+    let mut sector = [0; SECTOR_SIZE];
+    device
+        .read_sector(2, &mut sector)
+        .map_err(|_| FsError::IoError)?;
+    if sector[56..58] == [0x53, 0xef] {
+        return Ok(Some((0, capacity, [None; 4])));
+    }
+    device
+        .read_sector(0, &mut sector)
+        .map_err(|_| FsError::IoError)?;
+    let Ok(partitions) = parse_mbr(&sector, capacity) else {
+        return Ok(None);
+    };
+    let Some(root) = partitions[0].filter(|p| p.kind == 0x83) else {
+        return Ok(None);
+    };
+    Ok(Some((root.start, root.len, partitions)))
+}
+
+fn probe_aux_fat(device: &mut BlockDevice) -> Result<Option<Partition>, FsError> {
+    let capacity = device.capacity();
+    if capacity == 0 {
+        return Ok(None);
+    }
+    let mut sector = [0; SECTOR_SIZE];
+    device
+        .read_sector(0, &mut sector)
+        .map_err(|_| FsError::IoError)?;
+    if let Ok(partitions) = parse_mbr(&sector, capacity) {
+        if let Some(fat) = partitions
+            .into_iter()
+            .flatten()
+            .find(|p| matches!(p.kind, 0x0b | 0x0c | 0x1b | 0x1c))
+        {
+            return Ok(Some(fat));
+        }
+    }
+    if sector[510..512] == [0x55, 0xaa] {
+        return Ok(Some(Partition {
+            kind: 0x0c,
+            start: 0,
+            len: capacity,
+        }));
+    }
+    Ok(None)
+}
+
 /// The block device of the platform, seen as a device of blocks.
 ///
 /// A filesystem block occupies eight contiguous sectors in one request.
 /// Partition-sector reads use the same driver and retain sector granularity.
+/// When a second VirtIO block device is attached alongside a whole-disk ext4
+/// root, its FAT32 volume is exposed through slot 2 (`/dev/vda2`) without
+/// affecting primary-disk MBR layouts.
 pub struct SectorDevice {
     device: BlockDevice,
     root_start: u64,
     root_len: u64,
     partitions: [Option<Partition>; 4],
+    aux: Option<AuxDisk>,
 }
 
 impl SectorDevice {
     /// Root convention: whole-disk ext4 or ext4 in primary MBR slot one.
-    /// A whole-disk ext4 has no separately usable partition ranges.
-    pub fn new(mut device: BlockDevice) -> Result<Self, FsError> {
-        let capacity = device.capacity();
-        if capacity < SECTORS_PER_BLOCK {
-            return Err(FsError::OutsideDevice);
-        }
-        let mut sector = [0; SECTOR_SIZE];
-        device
-            .read_sector(2, &mut sector)
-            .map_err(|_| FsError::IoError)?;
-        let (root_start, root_len, partitions) = if sector[56..58] == [0x53, 0xef] {
-            (0, capacity, [None; 4])
-        } else {
-            device
-                .read_sector(0, &mut sector)
-                .map_err(|_| FsError::IoError)?;
-            let partitions = parse_mbr(&sector, capacity)?;
-            let root = partitions[0]
-                .filter(|p| p.kind == 0x83)
-                .ok_or(FsError::NotFound)?;
-            (root.start, root.len, partitions)
+    /// When a second block device is attached, identify the ext4 root by
+    /// on-disk magic/MBR regardless of bus enumeration order and retain the
+    /// peer disk as an optional FAT32 auxiliary mount source.
+    pub fn new_with_aux(
+        mut first: BlockDevice,
+        second: Option<BlockDevice>,
+    ) -> Result<Self, FsError> {
+        let (device, root_start, root_len, partitions, aux) = match second {
+            None => {
+                let capacity = first.capacity();
+                if capacity < SECTORS_PER_BLOCK {
+                    return Err(FsError::OutsideDevice);
+                }
+                let mut sector = [0; SECTOR_SIZE];
+                first
+                    .read_sector(2, &mut sector)
+                    .map_err(|_| FsError::IoError)?;
+                let (root_start, root_len, partitions) = if sector[56..58] == [0x53, 0xef] {
+                    (0, capacity, [None; 4])
+                } else {
+                    first
+                        .read_sector(0, &mut sector)
+                        .map_err(|_| FsError::IoError)?;
+                    let partitions = parse_mbr(&sector, capacity)?;
+                    let root = partitions[0]
+                        .filter(|p| p.kind == 0x83)
+                        .ok_or(FsError::NotFound)?;
+                    (root.start, root.len, partitions)
+                };
+                (first, root_start, root_len, partitions, None)
+            }
+            Some(mut second) => {
+                let (root_dev, (root_start, root_len, partitions), mut aux_dev) =
+                    if let Some(layout) = probe_root_layout(&mut first)? {
+                        (first, layout, second)
+                    } else if let Some(layout) = probe_root_layout(&mut second)? {
+                        (second, layout, first)
+                    } else {
+                        return Err(FsError::NotFound);
+                    };
+                let aux = probe_aux_fat(&mut aux_dev)?.map(|partition| AuxDisk {
+                    device: aux_dev,
+                    partition,
+                });
+                (root_dev, root_start, root_len, partitions, aux)
+            }
         };
         Ok(Self {
             device,
             root_start,
             root_len,
             partitions,
+            aux,
         })
     }
 
@@ -178,26 +267,51 @@ impl BlockRead for SectorDevice {
 
 impl PartitionDisk for SectorDevice {
     fn partition(&self, index: usize) -> Option<Partition> {
-        self.partitions.get(index).copied().flatten()
+        if let Some(part) = self.partitions.get(index).copied().flatten() {
+            return Some(part);
+        }
+        if index == 1 {
+            if let Some(aux) = &self.aux {
+                let start = self.device.capacity().checked_add(aux.partition.start)?;
+                return Some(Partition {
+                    kind: aux.partition.kind,
+                    start,
+                    len: aux.partition.len,
+                });
+            }
+        }
+        None
     }
 
     fn read_sector(&mut self, lba: u64, out: &mut Sector) -> Result<(), FsError> {
-        if lba >= self.device.capacity() {
-            return Err(FsError::OutsideDevice);
+        let primary_cap = self.device.capacity();
+        if lba < primary_cap {
+            return self
+                .device
+                .read_sector(lba, out)
+                .map_err(|_| FsError::IoError);
         }
-        self.device
-            .read_sector(lba, out)
-            .map_err(|_| FsError::IoError)
+        if let Some(aux) = &mut self.aux {
+            let aux_lba = lba - primary_cap;
+            if aux_lba < aux.device.capacity() {
+                return aux
+                    .device
+                    .read_sector(aux_lba, out)
+                    .map_err(|_| FsError::IoError);
+            }
+        }
+        Err(FsError::OutsideDevice)
     }
 }
 
-/// Find the block device behind a slot of the platform.
+/// Find one or two block devices behind platform VirtIO-MMIO slots.
 #[cfg(target_arch = "riscv64")]
-pub fn find_device(
+pub fn find_devices(
     kernel: &mut KernelPaging<'_, '_>,
     info: &BootInfo,
-) -> Result<usize, DeviceFailure> {
-    let mut address = None;
+) -> Result<(usize, Option<usize>), DeviceFailure> {
+    let mut addresses = [None, None];
+    let mut count = 0usize;
     for candidate in info.virtio_mmio.as_slice() {
         if !virtio::is_platform_slot(candidate.address, candidate.size) {
             continue;
@@ -230,41 +344,64 @@ pub fn find_device(
                 version: identity.version,
             });
         }
-        if address.is_some() {
+        if count >= addresses.len() {
             return Err(DeviceFailure::MoreThanOneBlock);
         }
-        address = Some(candidate.address);
+        addresses[count] = Some(candidate.address);
+        count += 1;
     }
-    address.ok_or(DeviceFailure::NoDevice)
+    let first = addresses[0].ok_or(DeviceFailure::NoDevice)?;
+    Ok((first, addresses[1]))
 }
 
-/// Discover and claim the platform block device via MMIO slots (`riscv64`) or
-/// PCIe ECAM modern virtio-blk (`loongarch64`).
-pub fn open_block_device(
+/// Discover and claim one or two platform block devices via MMIO slots
+/// (`riscv64`) or PCIe ECAM modern virtio-blk (`loongarch64`).
+pub fn open_block_devices(
     kernel: &mut KernelPaging<'_, '_>,
     info: &BootInfo,
     label: &str,
-) -> Result<BlockDevice, DeviceFailure> {
+) -> Result<(BlockDevice, Option<BlockDevice>), DeviceFailure> {
     #[cfg(target_arch = "riscv64")]
     {
-        let address = find_device(kernel, info)?;
-        crate::println!("Gensokyo: {label}: the block device is at {address:#x}");
-        // SAFETY: `find_device` mapped the candidate as a device window and
+        let (first_addr, second_addr) = find_devices(kernel, info)?;
+        crate::println!("Gensokyo: {label}: the block device is at {first_addr:#x}");
+        // SAFETY: `find_devices` mapped the candidate as a device window and
         // confirmed the legacy VirtIO block identity.
-        unsafe { BlockDevice::open(address) }.map_err(|error| DeviceFailure::OpenFailed { error })
+        let first = unsafe { BlockDevice::open(first_addr) }
+            .map_err(|error| DeviceFailure::OpenFailed { error })?;
+        let second = match second_addr {
+            Some(addr) => {
+                crate::println!("Gensokyo: {label}: the auxiliary block device is at {addr:#x}");
+                // SAFETY: `find_devices` mapped the candidate as a device
+                // window and confirmed the legacy VirtIO block identity.
+                Some(
+                    unsafe { BlockDevice::open(addr) }
+                        .map_err(|error| DeviceFailure::OpenFailed { error })?,
+                )
+            }
+            None => None,
+        };
+        Ok((first, second))
     }
     #[cfg(target_arch = "loongarch64")]
     {
-        let device = BlockDevice::open(kernel, info).map_err(|error| match error {
+        let (first, second) = BlockDevice::open_all(kernel, info).map_err(|error| match error {
             BlockError::NoDevice => DeviceFailure::NoDevice,
             BlockError::MoreThanOneBlock => DeviceFailure::MoreThanOneBlock,
             other => DeviceFailure::OpenFailed { error: other },
         })?;
-        let (bus, dev, func) = device.bdf();
-        let (bar, pa, size) = device.primary_bar();
+        let (bus, dev, func) = first.bdf();
+        let (bar, pa, size) = first.primary_bar();
         crate::println!(
             "Gensokyo: {label}: the block device is at pci {bus:02x}:{dev:02x}.{func} (bar{bar}={pa:#x} size={size:#x})"
         );
-        Ok(device)
+        if let Some(aux) = &second {
+            let (bus, dev, func) = aux.bdf();
+            let (bar, pa, size) = aux.primary_bar();
+            crate::println!(
+                "Gensokyo: {label}: the auxiliary block device is at pci {bus:02x}:{dev:02x}.{func} (bar{bar}={pa:#x} size={size:#x})"
+            );
+        }
+        Ok((first, second))
     }
 }

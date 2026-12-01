@@ -1,3 +1,13 @@
+# 最新换手（2026-12-01，可选第二块 VirtIO FAT32 辅助盘）
+
+同一 WSL 工作树 `/home/kikun/Competition/core/Gensokyo`，`HEAD = 999b045`（已按授权本地提交 `aa47e7d`、`999b045`，未推送），暂存区为空，本阶段第二块 VirtIO 辅助盘与 `disk.img`/`disk-la.img` 改动留在未提交工作树，无在途任务；预存 `72`、`73`、`vendor/` 与只读原盘保留。
+
+- **实现**：双架构 VirtIO 块驱动支持 1–2 块设备（RV64 按 MMIO 地址去重认领、LA64 PCI 顺序分配不重叠 BAR）；`SectorDevice::new_with_aux` 顺序无关地按 ext4 魔数 / MBR `0x83` 识别根盘，并在根盘无 MBR 分区 2 时通过 `PartitionDisk` 将辅助盘的真实 FAT32 卷映射到 `/dev/vda2`；`make all` 调用纯 Python 离线脚本 `scripts/make-aux-fat32.py` 生成 33 MiB 稀疏 `disk.img` 与 `disk-la.img`。
+- **验证**：本地 `make check`（343 单测 + fmt + 双架构默认 Clippy）、双架构 `contest` Clippy 与 `make all` 全通过；服务器 `run.7IWrpgXv`（`aux-disk-check run.OUXVQt2c`，退出码 0，产物 `kernel-rv` `4713b417...`、`kernel-la` `ec78384c...`、`disk*.img` `b5f8c5d7...`）证实 RV64 与 LA64 在官方只读双盘下 `basic-musl`/`basic-glibc` 的 `mount` 与 `umount` 均返回 0、帧与堆平衡、原盘未改，且单盘 `vfat-mount-probe.sh` 与 `contest-boot.sh` 零回归。[阶段记录](stages/2026-12-01-aux-fat32-disk.md)
+- **待确认**：是否将本阶段提交并推送到远端在官网实测（若 2026 平台未挂载 `disk*.img`，单盘退化与 `999b045` 一致，也可随时回退至 `999b045`）。
+
+---
+
 # 最新换手（2026-11-30，lmbench ActiveRoots 优化、1200s 预算与默认 LTP 178 例）
 
 同一 WSL 工作树 `/home/kikun/Competition/core/Gensokyo`，`HEAD = 95112513fa8dea94e5847bcdfda70b708ff6cf5d`，暂存区为空，本轮（178 例 LTP + `lmbench` `ActiveRoots` 优化与 1200 s 预算）全部代码、配置与文档改动均留在未提交工作树，无在途任务；预存 `72`、`73`、`vendor/` 与只读原盘保留。

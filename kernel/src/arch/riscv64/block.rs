@@ -33,7 +33,7 @@
 
 use alloc::boxed::Box;
 use core::ptr::NonNull;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 use virtio_drivers::device::blk::{BlkReq, BlkResp, VirtIOBlk, SECTOR_SIZE};
 
@@ -49,13 +49,36 @@ use gensokyo::time::{SleepError, Timespec};
 /// up on it.
 const REQUEST_TIMEOUT_SECONDS: u64 = 2;
 
-/// The claim of the block device of the platform.
+/// Claimed VirtIO-MMIO block device slot addresses (up to two devices: root
+/// disk and optional auxiliary disk).
 ///
-/// The device behind a slot of the platform may only be taken over once: a
-/// second takeover would initialize the queue of the device a second time,
-/// and the device would answer with the state of the first queue. The claim
-/// is never given back.
-static CLAIMED: AtomicBool = AtomicBool::new(false);
+/// Each slot address may only be taken over once: a second takeover would
+/// initialize the queue of the device a second time, and the device would
+/// answer with the state of the first queue. Claims are never given back.
+static CLAIMED_SLOTS: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
+
+fn claim_slot(address: usize) -> Result<(), BlockError> {
+    if address == 0 {
+        return Err(BlockError::NoDevice);
+    }
+    for slot in &CLAIMED_SLOTS {
+        let current = slot.load(Ordering::Acquire);
+        if current == address {
+            return Err(BlockError::AlreadyClaimed);
+        }
+        if current == 0
+            && slot
+                .compare_exchange(0, address, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        {
+            return Ok(());
+        }
+        if slot.load(Ordering::Acquire) == address {
+            return Err(BlockError::AlreadyClaimed);
+        }
+    }
+    Err(BlockError::AlreadyClaimed)
+}
 
 /// Why a read did not succeed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -276,10 +299,8 @@ impl BlockDevice {
             return Err(BlockError::NoDevice);
         }
         // The claim is taken before the queue of the device is initialized:
-        // from here on the device is never initialized a second time.
-        if CLAIMED.swap(true, Ordering::AcqRel) {
-            return Err(BlockError::AlreadyClaimed);
-        }
+        // from here on this slot is never initialized a second time.
+        claim_slot(address)?;
         let device =
             VirtIOBlk::new(FencedTransport::new(transport)).map_err(|_| BlockError::NoDevice)?;
         let capacity = device.capacity();

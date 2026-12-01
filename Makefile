@@ -10,6 +10,8 @@ GDB ?= 0
 all:
 	bash scripts/build.sh riscv64 $(PROFILE) '$(FEATURES)'
 	bash scripts/build.sh loongarch64 $(PROFILE) '$(FEATURES)'
+	python3 scripts/make-aux-fat32.py disk.img
+	python3 scripts/make-aux-fat32.py disk-la.img
 
 build:
 	bash scripts/build.sh $(ARCH) $(PROFILE) '$(FEATURES)'

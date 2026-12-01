@@ -65,10 +65,21 @@ if [[ -n "${DISK:-}" ]]; then
                    -device virtio-blk-pci,drive=x0)
     fi
 fi
+aux_disk_args=()
+if [[ -n "${AUX_DISK:-}" ]]; then
+    [[ -f "$AUX_DISK" ]] || { echo "The auxiliary disk does not exist: $AUX_DISK" >&2; exit 2; }
+    if [[ "$arch" == riscv64 ]]; then
+        aux_disk_args=(-drive "file=$AUX_DISK,if=none,format=raw,id=x1,readonly=on"
+                       -device virtio-blk-device,drive=x1,bus=virtio-mmio-bus.1)
+    else
+        aux_disk_args=(-drive "file=$AUX_DISK,if=none,format=raw,id=x1,readonly=on"
+                       -device virtio-blk-pci,drive=x1)
+    fi
+fi
 args=(-machine virt -kernel "$kernel" -m "$memory" -smp "$smp"
       -nographic -no-reboot
       "${firmware[@]}" "${dtb_args[@]}" "${debug_args[@]}" "${initrd_args[@]}" "${trace_args[@]}"
-      "${disk_args[@]}" "${network_args[@]}")
+      "${disk_args[@]}" "${aux_disk_args[@]}" "${network_args[@]}")
 # The command is printed, so that a run can be repeated by hand.
 printf 'QEMU command: %s' "$qemu" >&2
 printf ' %q' "${args[@]}" >&2
