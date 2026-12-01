@@ -301,6 +301,140 @@ enum Entry<'a> {
     Saved(&'a crate::arch::user::UserContext),
 }
 
+/// Tracks the currently activated hardware page-table roots across slices of
+/// one `Family::run` loop on the sole hart with SIE=0, avoiding redundant root
+/// switches and TLB flushes when resuming the same address space.
+///
+/// # Safety invariant
+/// The owner must call [`Self::restore_kernel`] or [`Self::restore_if_active`]
+/// before dropping, replacing, or modifying page tables of the active user
+/// address space. Dropping this guard unconditionally restores `kernel_roots`.
+#[allow(dead_code)]
+pub struct ActiveRoots {
+    kernel_roots: [PhysAddr; 2],
+    active_roots: [PhysAddr; 2],
+}
+
+#[allow(dead_code)]
+impl ActiveRoots {
+    /// Start with the kernel root active.
+    pub fn new(kernel_roots: [PhysAddr; 2]) -> Self {
+        Self {
+            kernel_roots,
+            active_roots: kernel_roots,
+        }
+    }
+
+    /// Restore `kernel_roots` and flush hardware translations if a user root
+    /// is currently installed.
+    ///
+    /// # Safety
+    /// `kernel_roots` must remain a complete, live kernel mapping on the sole
+    /// hart with interrupts disabled.
+    pub unsafe fn restore_kernel(&mut self) {
+        if self.active_roots != self.kernel_roots {
+            // SAFETY: caller upholds live kernel_roots on the sole hart with SIE=0.
+            unsafe { crate::arch::paging::activate(self.kernel_roots) };
+            self.active_roots = self.kernel_roots;
+        }
+    }
+
+    /// Restore `kernel_roots` if `roots` is the currently active hardware root.
+    ///
+    /// # Safety
+    /// Same requirements as [`Self::restore_kernel`].
+    pub unsafe fn restore_if_active(&mut self, roots: [PhysAddr; 2]) {
+        if self.active_roots == roots {
+            // SAFETY: caller upholds live kernel_roots on the sole hart with SIE=0.
+            unsafe { self.restore_kernel() };
+        }
+    }
+
+    /// Enter a fresh user slice while caching its active page-table roots.
+    ///
+    /// # Safety
+    /// Same mapping/lifetime and exclusive-access contract as [`enter_user_slice`],
+    /// plus the caller must restore `kernel_roots` before mutating or dropping
+    /// `space`.
+    pub unsafe fn enter_user_slice(
+        &mut self,
+        space: *mut UserAddressSpace<'_, '_>,
+        entry: usize,
+        stack: usize,
+        argument: usize,
+    ) -> UserEvent {
+        // SAFETY: caller upholds mapping/lifetime and exclusive-access contract.
+        unsafe {
+            self.run_cached(
+                space,
+                Entry::Fresh {
+                    entry,
+                    stack,
+                    argument,
+                },
+            )
+        }
+    }
+
+    /// Resume a saved user context while caching its active page-table roots.
+    ///
+    /// # Safety
+    /// Same mapping/lifetime and exclusive-access contract as [`resume_user`],
+    /// plus the caller must restore `kernel_roots` before mutating or dropping
+    /// `space`.
+    pub unsafe fn resume_user(
+        &mut self,
+        space: *mut UserAddressSpace<'_, '_>,
+        context: &crate::arch::user::UserContext,
+    ) -> UserEvent {
+        // SAFETY: caller upholds mapping/lifetime and exclusive-access contract.
+        unsafe { self.run_cached(space, Entry::Saved(context)) }
+    }
+
+    unsafe fn run_cached(
+        &mut self,
+        space: *mut UserAddressSpace<'_, '_>,
+        entry: Entry<'_>,
+    ) -> UserEvent {
+        let environment_before = kernel_call_environment();
+        // SAFETY: the caller keeps `space` alive for the whole slice.
+        unsafe { set_active_user_space(space) };
+        let space_roots = unsafe { (*space).roots() };
+        if self.active_roots != space_roots {
+            // SAFETY: `space_roots` shares the live kernel half and covers the
+            // user slice; sole hart with interrupts disabled.
+            unsafe { crate::arch::paging::activate(space_roots) };
+            self.active_roots = space_roots;
+        }
+        // SAFETY: caller guarantees the user mappings; assembly returns here
+        // when the slice yields, traps, or stops.
+        let outcome = match entry {
+            Entry::Fresh {
+                entry,
+                stack,
+                argument,
+            } => unsafe { crate::arch::user::enter_user(entry, stack, argument) },
+            Entry::Saved(context) => unsafe { crate::arch::user::resume_user(context) },
+        };
+        let environment_after = kernel_call_environment();
+        assert_eq!(
+            environment_before, environment_after,
+            "user slice changed kernel gp/tp"
+        );
+        // SAFETY: this user slice has stopped; clear the trap-visible pointer
+        // while keeping `space_roots` installed for same-space resumptions.
+        unsafe { clear_active_user_space() };
+        outcome
+    }
+}
+
+impl Drop for ActiveRoots {
+    fn drop(&mut self) {
+        // SAFETY: `kernel_roots` outlives `ActiveRoots` on the sole hart with SIE=0.
+        unsafe { self.restore_kernel() };
+    }
+}
+
 /// Resume a saved user context. No trap-frame reference survives the
 /// previous return; space is published only during this one resumed slice.
 ///

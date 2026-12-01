@@ -49,21 +49,27 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
     }
     /// Install one private RX page at a free VA. VM replacement and
     /// protection operations leave this mapping intact until exec or drop.
+    /// Returns `(address, newly_installed)` so callers can flush translations
+    /// and synchronize instruction fetch when a new mapping was created.
     ///
     /// # Safety
-    /// Call with the user root inactive and translations flushed on the
-    /// only hart. Synchronize instruction fetch before reentry.
-    pub unsafe fn install_signal_restorer(&mut self, code: &[u8; 8]) -> Result<usize, UserError> {
+    /// Sole hart with interrupts disabled. When `newly_installed` is true,
+    /// the caller must flush translations if this space's root is active and
+    /// synchronize instruction fetch before user reentry.
+    pub unsafe fn install_signal_restorer(
+        &mut self,
+        code: &[u8; 8],
+    ) -> Result<(usize, bool), UserError> {
         if let Some(address) = self.signal_restorer {
-            return Ok(address);
+            return Ok((address, false));
         }
         let address = self.find_mapping(0, PAGE_SIZE)?;
         let frame = self.map_user_page(address, Permissions::RX)?;
-        // SAFETY: this is a newly allocated private RAM frame in the inactive
-        // address space. The copy initializes only its first eight bytes.
+        // SAFETY: this is a newly allocated private RAM frame. The copy
+        // initializes only its first eight bytes before any user fetch.
         unsafe { phys::copy_to_identity(self.store.ram, frame, code) };
         self.signal_restorer = Some(address);
-        Ok(address)
+        Ok((address, true))
     }
 
     fn check_restorer_overlap(&self, start: usize, end: usize) -> Result<(), UserError> {

@@ -427,6 +427,7 @@ pub struct FamilyResult {
 }
 
 struct Family<'pool, 'storage, 'table, 'files> {
+    active_roots: user::ActiveRoots,
     table: &'table mut TaskTable,
     pool: &'pool gensokyo::mm::owned::FramePool<'storage>,
     ram: &'pool gensokyo::mm::phys::IdentityRam,
@@ -467,6 +468,9 @@ impl Drop for Family<'_, '_, '_, '_> {
                 }
             }
         }
+        // SAFETY: restore the kernel page-table root before any process space
+        // is dropped so no freed user page or table frame stays active in TLB.
+        unsafe { self.active_roots.restore_kernel() };
         for process in self.processes.iter_mut().filter_map(Option::take) {
             // Every caller reaches this scope with the kernel root restored.
             // Dropping space first cannot invalidate active user translations.
@@ -804,6 +808,9 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
             _ => wait_status(end),
         };
         if let Some(space) = process.space.take() {
+            // SAFETY: deactivate this space's hardware root before dropping
+            // its page-table and user frames on the sole hart with SIE=0.
+            unsafe { self.active_roots.restore_if_active(space.roots()) };
             process
                 .usage
                 .observe_resident_peak(space.peak_resident_pages());
@@ -937,7 +944,15 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
                         .is_some_and(|s| s.copy_from_user(path_ptr, &mut prefix).is_ok());
                 if copied && prefix[0] == b'/' {
                     &prefix == b"/proc"
-                } else if copied && prefix[0] != 0 {
+                } else if copied && prefix[0] == 0 {
+                    // Empty path: AT_EMPTY_PATH *at syscalls inspect dirfd only;
+                    // path-only statfs/truncate cannot resolve to /proc.
+                    !matches!(request.number, 43 | 45)
+                        && process
+                            .files
+                            .as_ref()
+                            .is_none_or(|f| f.fd_is_proc(request.args[0]))
+                } else if copied {
                     process
                         .files
                         .as_ref()
@@ -2063,6 +2078,7 @@ pub fn run<'pool, 'storage>(
         }
     };
     let mut family = Family {
+        active_roots: user::ActiveRoots::new(kernel.kernel_half().0.roots()),
         table,
         pool,
         ram,
@@ -2382,16 +2398,12 @@ pub fn run<'pool, 'storage>(
         crate::cpu::begin();
         let event = if let Some(context) = context {
             family.resumptions = family.resumptions.saturating_add(1);
-            unsafe { user::resume_user(space_pointer, kernel.kernel_half().0.roots(), &context) }
+            unsafe { family.active_roots.resume_user(space_pointer, &context) }
         } else {
             unsafe {
-                user::enter_user_slice(
-                    space_pointer,
-                    kernel.kernel_half().0.roots(),
-                    entry.pc,
-                    entry.stack,
-                    0,
-                )
+                family
+                    .active_roots
+                    .enter_user_slice(space_pointer, entry.pc, entry.stack, 0)
             }
         };
         user_identity_clear();
@@ -2564,6 +2576,9 @@ pub fn run<'pool, 'storage>(
                         process.files.as_mut().expect("exec files").close_exec();
                         process.signals.exec_reset();
                         let old = process.space.replace(image.space).expect("old exec mm");
+                        // SAFETY: restore kernel roots before dropping the replaced
+                        // address space so no retired user/table frames remain active.
+                        unsafe { family.active_roots.restore_if_active(old.roots()) };
                         process
                             .usage
                             .observe_resident_peak(old.peak_resident_pages());
@@ -3038,6 +3053,9 @@ pub fn run<'pool, 'storage>(
                     | crate::syscall::SYS_SHMDT
             ) =>
             {
+                // SAFETY: restore kernel roots before shmat/shmdt mutates PTEs
+                // so stale translations cannot outlive unmapped shared pages.
+                unsafe { family.active_roots.restore_kernel() };
                 let value = family.service_shm(proc_idx, request);
                 context.set_return(value as usize);
                 family.threads[index]
@@ -3049,6 +3067,9 @@ pub fn run<'pool, 'storage>(
                 mut context,
                 request,
             } => {
+                // SAFETY: restore kernel roots before mmap/munmap/mprotect/mremap
+                // mutates or frees user PTEs on the sole hart with SIE=0.
+                unsafe { family.active_roots.restore_kernel() };
                 let mut view = filesystem_view(&mut filesystem);
                 let process = family.processes[proc_idx].as_mut().expect("memory caller");
                 let value = process.files.as_mut().expect("live file state").memory(
@@ -3109,6 +3130,9 @@ pub fn run<'pool, 'storage>(
                     .context = Some(context);
             }
             UserEvent::PageFault { context, fault } => {
+                // SAFETY: restore kernel roots before growing stack mappings or
+                // terminating the faulting process on the sole hart with SIE=0.
+                unsafe { family.active_roots.restore_kernel() };
                 let stack_candidate = fault.fault_address >= gensokyo::mm::user::STACK_GROW_LOW
                     && fault.fault_address < gensokyo::mm::user::USER_VA_END
                     && fault.fault_address >= context.stack_pointer().saturating_sub(4096)

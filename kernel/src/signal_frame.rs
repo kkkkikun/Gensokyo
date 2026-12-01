@@ -162,11 +162,14 @@ pub fn enter(
     put32(&mut bytes, STACK_FLAGS, SS_DISABLE);
     put64(&mut bytes, SIGMASK, saved_mask);
     encode_context(&mut bytes, &context);
-    // SAFETY: the family's active user slice already unwound and flushed
-    // translations. It is the sole owner of this inactive mm. The helper
-    // initializes a private RX page and instruction fetch is synchronized.
-    let restorer = unsafe { space.install_signal_restorer(&RESTORER) }.ok()?;
-    crate::arch::paging::flush_instructions();
+    // SAFETY: sole hart with interrupts disabled. If a new private RX page
+    // is mapped while the user root is cached active, flush translations and
+    // synchronize instruction fetch before reentering user mode.
+    let (restorer, newly_installed) = unsafe { space.install_signal_restorer(&RESTORER) }.ok()?;
+    if newly_installed {
+        crate::arch::paging::flush();
+        crate::arch::paging::flush_instructions();
+    }
     space.copy_to_user(base, &bytes).ok()?;
     context.pc = handler;
     context.set_stack_pointer(base);
