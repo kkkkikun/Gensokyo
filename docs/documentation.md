@@ -1,5 +1,15 @@
 # 文档资产维护指南
 
+2026-11-30 [lmbench 超时根因与 ActiveRoots 优化](stages/2026-11-30-lmbench-active-roots.md)收录 `lmbench` `init_timing` 回退 1 s 的根因证据、`ActiveRoots` 活动页表根缓存、空路径 `*at` 跳过 `refresh_proc`、LA64 `tgkill01` 信号跳板页 TLB 刷新修复、`1200 s` 预算调整，以及同内核串行三连服务器验收（`run.RqTugZfN`/`run.zrX3rMQD`/`run.87gMh8ir`）与前后性能对比。
+
+2026-11-29 [默认 LTP 扩至 178 例](stages/2026-11-29-default-ltp-178.md)收录双架构 24 组完整服务器复跑、四列实测增量 107 / 107 / 101 / 107、原 164 例逐例对账、整盘耗时与保留的 lmbench 超时证据。
+
+2026-11-29 [LTP 小批筛选与四组复测](stages/2026-11-29-ltp-candidate-screen.md)记录 125 个候选和最终 14 例复测，四列增量为 107、107、101、107，附逐例耗时、失败签名和原盘证据。
+
+2026-11-29 [双架构服务器完整基线](stages/2026-11-29-dual-default-baseline.md)收录同一默认内核在 1 GiB 单核、只读原盘下完成各 24 组的串口、耗时及资源审计，并保留 RV64 首轮超时和原产物复跑的证据。
+
+2026-11-29 [官网复盘与下一阶段计划](stages/2026-11-29-official-eval-next.md)收录 1852.47 分的离线对账、双架构 LTP 164 例和 Basic 断言复核、官网串口截断分析，以及下一阶段的基线、挂载、LTP 和性能验收。
+
 2026-11-29 [Phase 4c 阶段记录](stages/2026-11-29-phase4c-ltp-164-expansion.md)收录 `boot_plan.rs` LTP 选例扩容（`MAX_BYTES=32768`/`MAX_SELECTED=256`）、双架构 × 双 libc 四组自动化实盘筛选 297 例锁定 123 例全过（默认 LTP 由每组 41 例扩至 **164 例**、四组 656 ELF），以及 `run.LA61BvzA`/`run.S20BAQek` 服务器验收。
 
 2026-11-28 [Phase 4b 阶段记录](stages/2026-11-28-phase4b-default-cyclictest-lmbench.md)收录 `MAX_LIVE_PROCESSES=512`（`TaskTable::live` 堆预分配）、`MAX_OPEN_FILES=1024`、`Family` 调度热路径 `proc_high`/`thread_high` 高水位优化（`lmbench` 较 `run.tDhOcwUB` 提速 20–40%），以及双架构默认启动计划扩至 **24 组（12/12 官方套件全覆盖）** 的服务器实证（`run.2pj85WvI`/`run.ANBiZZFK` 全过，RV64 24/24 通过 `run.gd7PKGj1`、LA64 24/24 通过 `run.7A2g7TIj`）。

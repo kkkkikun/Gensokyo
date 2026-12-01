@@ -1,5 +1,15 @@
 # AI 使用记录
 
+2026-11-30（Antigravity）：定位 `lmbench` 900 s 超时根因为 QEMU TCG 宿主抖动导致 `init_timing()` 回退至 `1,000,000 µs`；经用户选定方案后，实现 `ActiveRoots` 活动页表根缓存、修复空路径 `*at` 误触 `refresh_proc` 并将 `lmbench` 组预算扩至 `1200 s`；根据首轮服务器全量回归 `run.xynGOdBU` 捕获的 LA64 `tgkill01` `SIGSEGV`，定位并补齐 `install_signal_restorer` 首次映射跳板页时的 TLB 刷新；完成本地全检与服务器串行三连验收（`run.RqTugZfN`、`run.zrX3rMQD`、`run.87gMh8ir`，三轮内核逐字节一致、双架构 24/24 全过），同步维护阶段文档与换手记录；未擅自执行 Git 暂存、提交或推送。[阶段记录](stages/2026-11-30-lmbench-active-roots.md)
+
+2026-11-29（Codex）：将四组实测通过的 14 个候选追加到两份默认启动计划，同步逐例检查器；在服务器验证双架构各 24 组，取回首轮和复跑证据，复核原 LTP 逐例结果、各套件功能判定和四列增量。[阶段记录](stages/2026-11-29-default-ltp-178.md)
+
+2026-11-29（Codex）：基于既有 syscall 和原盘目录交集筛选 LTP，通过独立服务器快照串行运行四组、复算通过数与耗时并记录失败，选出 14 例独立复测。[阶段记录](stages/2026-11-29-ltp-candidate-screen.md)
+
+2026-11-29（Codex）：在用户指定服务器串行验证同一源码的 1 GiB 单核原盘默认入口，取回并复核两份内核、完整串口、耗时和资源审计，定位 RV64 首轮超时组并复用原产物单独复跑。[阶段记录](stages/2026-11-29-dual-default-baseline.md)
+
+2026-11-29（Codex）：复核用户提供的官网截图与两份导出串口，用历史判分器复算 Basic 与 LTP、核对启动计划及两轮总分，并对照已有 cyclictest 远端日志制定后续计划。[阶段记录](stages/2026-11-29-official-eval-next.md)
+
 2026-11-29（Phase 4c，Antigravity）：放宽 `boot_plan.rs` LTP 选例上限（`MAX_BYTES=32768`/`MAX_SELECTED=256`），对双架构 × 双 libc 只读原盘 297 个 LTP 候选执行自动化筛选并锁定 123 例四组全过（默认 LTP 由 41→164 例/组），更新 `config/boot-plan*.conf` 与 `check-default-entry.py`；通过本地 343 单测、双架构 Clippy、29 项脚本回归、`make all` 及服务器 `run.LA61BvzA`/`run.S20BAQek`；按用户明确授权整理 Phase 4a–4c 提交并推送至 `origin/main` 供官网评测。[阶段记录](stages/2026-11-29-phase4c-ltp-164-expansion.md)
 
 2026-11-28（Phase 4b，Antigravity）：将 `MAX_LIVE_PROCESSES` 扩至 512（`TaskTable::live` 改为堆预分配）、`MAX_OPEN_FILES` 扩至 1024 以支持 `cyclictest`/`hackbench` 400 进程；定位并修复扩容引发的 `process.rs` 调度全表扫描退化（新增 `proc_high`/`thread_high` 高水位并修正 `cursor` 轮转顺序）；将 `cyclictest` 与 `lmbench` 纳入双架构默认启动（24 组 / 12 套官方基准全覆盖）与 `check-default-entry.py` 校验，完成服务器验收（`run.2pj85WvI`、`run.ANBiZZFK`、`run.gd7PKGj1` RV64 24/24、`run.7A2g7TIj` LA64 24/24）并更新文档；Phase 4a–4b 改动留在未提交工作树，未执行 Git 暂存、提交或推送。[阶段记录](stages/2026-11-28-phase4b-default-cyclictest-lmbench.md)

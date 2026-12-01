@@ -1,5 +1,13 @@
 # 默认构建与配置化启动组
 
+## 2026-11-30 lmbench 预算扩至 1200 s 与活动页表根缓存
+
+为应对 QEMU TCG 宿主抖动下 `lmbench` 22 次 `init_timing()` 自动校准偶发回退至 `1,000,000 µs` 引发的 900 s 看门狗超时，将 `boot_plan.rs` `MAX_BUDGET_SECONDS` 由 `900` 扩至 `1200`，同步调整双架构 `config/boot-plan*.conf` 中 `lmbench-musl`/`lmbench-glibc` 预算至 `1200 s`（预算总和由 4460 升至 5060），不向基准传入 `ENOUGH` 等环境变量；同时在 `user.rs`/`process.rs` 引入 `ActiveRoots` 消除同进程 `UserEvent` 系统调用的冗余页表切换与 TLB 刷新，并修复空路径 `*at` 误触 `refresh_proc`。[阶段记录](../stages/2026-11-30-lmbench-active-roots.md)
+
+## 2026-11-29 默认 24 组及 LTP 178 例
+
+双架构默认各执行 24 个组。两套 libc 的 LTP 组各选 178 个原盘 ELF，每例预算 15 秒。名单按配置顺序执行，使用现有的 32 KiB 计划大小与每组 256 项上限。原保留的 164 例在前，新增 14 例由默认入口检查器验证有序运行、退出和 Summary。[阶段记录](../stages/2026-11-29-default-ltp-178.md)
+
 ## 2026-11-28 默认 14 组及 libc-bench
 
 两份默认计划在 iperf 后追加两个原盘 libc-bench 组，各组预算 90 秒。计划仍在堆上一次可失败预留组空间，上限增至 14。验收要求每组 27 条正数计时并在 END 后退出 0，记录完整默认 QEMU 运行时间。本轮双架构分别为 181 秒和 176 秒。[阶段记录](../stages/2026-11-28-phase3p-default-libcbench.md)

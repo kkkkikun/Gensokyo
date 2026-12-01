@@ -11,7 +11,7 @@ use crate::fs::namespace::{Binding, MAX_BINDINGS};
 const MAX_BYTES: usize = 32768;
 const MAX_GROUPS: usize = 24;
 const MAX_SELECTED: usize = 256;
-const MAX_BUDGET_SECONDS: u16 = 900;
+const MAX_BUDGET_SECONDS: u16 = 1200;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Bindings<'a> {
@@ -276,7 +276,7 @@ pub fn parse(input: &[u8]) -> Result<Plan<'_>, PlanError> {
         }
         let budget_seconds = seconds.parse::<u16>().map_err(|_| fail("invalid budget"))?;
         if !(1..=MAX_BUDGET_SECONDS).contains(&budget_seconds) {
-            return Err(fail("budget outside 1..900 seconds"));
+            return Err(fail("budget outside 1..1200 seconds"));
         }
         if plan.groups().any(|g| {
             g.label == label
@@ -421,7 +421,7 @@ mod tests {
             assert_eq!(plan.groups().count(), MAX_GROUPS);
             // Directory and LTP groups apply their budget per ELF.
             let budget: u32 = plan.groups().map(|g| u32::from(g.budget_seconds)).sum();
-            assert_eq!(budget, 4460);
+            assert_eq!(budget, 5060);
         }
     }
 
@@ -456,7 +456,7 @@ mod tests {
         for line in [
             "shell /bin/sh",
             "group x /dir 0",
-            "group x /dir 901",
+            "group x /dir 1201",
             "group x /dir -1",
             "group x /dir 1 extra",
             "group x# /dir 1",

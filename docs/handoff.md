@@ -1,3 +1,34 @@
+# 最新换手（2026-11-30，lmbench ActiveRoots 优化、1200s 预算与默认 LTP 178 例）
+
+同一 WSL 工作树 `/home/kikun/Competition/core/Gensokyo`，`HEAD = 95112513fa8dea94e5847bcdfda70b708ff6cf5d`，暂存区为空，本轮（178 例 LTP + `lmbench` `ActiveRoots` 优化与 1200 s 预算）全部代码、配置与文档改动均留在未提交工作树，无在途任务；预存 `72`、`73`、`vendor/` 与只读原盘保留。
+
+- **根因与实现**：定位 `lmbench` 900 s 超时波动源于 QEMU TCG 宿主抖动触发 `init_timing()` 0.25% 校验回退至 `1,000,000 µs`。在保持原盘自动校准不变的前提下，引入 `ActiveRoots` 消除同进程 `UserEvent` 系统调用的冗余页表切换与 TLB 刷新（并在 `finish_process`/`drop`/`execve`/`Memory`/`PageFault` 恢复 `kernel_roots`），补齐 `signal_frame::enter` 首次映射信号跳板页的 `paging::flush()`（修复首轮 `run.xynGOdBU` 捕获的 LA64 `tgkill01` `SIGSEGV`），修复空路径 `*at` 误触 `refresh_proc`，并将 `lmbench` 预算扩至 `1200 s`（`MAX_BUDGET_SECONDS=1200`）。
+- **验证**：本地 343 单测、双架构默认/`contest` Clippy、29 项 Python 回归与 `make all` 全通过；服务器同一源码串行三连验收全退出 0，三轮默认内核逐字节一致（`kernel-rv` `35b4d07e...`、`kernel-la` `6041afd6...`）：
+  - `run.RqTugZfN`（`pthread-check`，0）
+  - `run.zrX3rMQD`（`contest-check`，0）
+  - `run.87gMh8ir`（`default-entry-check run.OUXVQt2c`，0）：RV64 **24/24**（2763 s，LTP musl 836 / glibc 838）、LA64 **24/24**（3092 s，LTP musl 830 / glibc 838），四组 `lmbench` 零超时，glibc `Simple fstat` 提速 **8.9×**、`Simple read/write` 提速 **3.2–3.3×**、`lmdd` 写带宽 **2.0×**、帧与根堆平衡、原盘哈希不变。[阶段记录](stages/2026-11-30-lmbench-active-roots.md)
+
+---
+
+# 最新换手（2026-11-30，官网复盘与默认 LTP 178 例）
+
+Codex 与 Antigravity 接续使用同一个 WSL 工作树 `/home/kikun/Competition/core/Gensokyo`。当前 `HEAD = 95112513fa8dea94e5847bcdfda70b708ff6cf5d`，暂存区为空，本轮配置、检查器与文档改动均未提交，无在途任务。保留预存的 `72`、`73`、`vendor/`、只读原盘和全部通过及失败证据。工作树、产物及证据的 SHA-256 锚点为 `logs/handoff-2026-11-30-default-ltp-178.json`。
+
+- **官网实测基准**：用户提供的 164 例版实测总分为 `1852.4730241862144`。两架构各为 glibc 731、musl 729。官网两份导出串口分别接近 1 MiB，尾部不完整。计分复核与优先级见[官网复盘](stages/2026-11-29-official-eval-next.md)。
+- **服务器基线与筛选**：比赛镜像、只读原盘、1 GiB 单核。原 164 例的完整基线为 RV64 `run.GT73Zp7G`（2394 秒）、LA64 `run.LHpUHP9S`（2784 秒）。冻结基线的独立小批筛出 14 例，最终小批 `run.mgwjTNBa` 达成四列各增至少 100 个 `Summary: passed`。[完整基线](stages/2026-11-29-dual-default-baseline.md) · [候选筛选及失败明细](stages/2026-11-29-ltp-candidate-screen.md)
+- **未提交实现与回归**：两份 `config/boot-plan*.conf` 在两个 LTP 组尾部追加同序 14 例，`scripts/check-default-entry.py` 同步逐例校验。29 项 Python 回归和实测串口的缺失标记、缺失 Summary 负例通过。完整复跑 RV64 `run.Z8B0S7rL`（2745 秒）、LA64 `run.0xHEgduT`（2696 秒）均为 24/24 组、正常关机、每架构 442 次顶层 ELF、零残留任务、页帧与根堆平衡、原盘哈希不变。四列增量按 RV64 musl、RV64 glibc、LA64 musl、LA64 glibc 顺序为 **+107、+107、+101、+107**，总数为 **836、838、830、838**。原 656 次 LTP 执行结果逐例一致。
+- **限制与留存**：首轮 `run.nmdrjrqe` 双架构和复跑 `run.4sBexIkR` 的 LA64 留有 `lmbench` 900 秒超时。完整轮次复用同一冻结归档 `dae37c5664493b9d00fce367bc1a8c04f20768a21ba6bf13bc808edeffdb6248` 的逐字节相同产物，运行时宿主 CPU 放置有调整。仓库根目录现有 `kernel-rv` 和 `kernel-la` 的哈希与服务器受测产物不同，接手验证使用对应 `logs/remote/run.*` 下的产物。178 例版尚未官网复评。[集成、哈希、串口和重放命令](stages/2026-11-29-default-ltp-178.md)
+
+## 给下一接手代理的接续提示词
+
+```text
+请在同一 WSL 工作树 /home/kikun/Competition/core/Gensokyo 接手。先读 AGENTS.md、docs/handoff.md 顶部检查点、其中链接的阶段记录和 logs/handoff-2026-11-30-default-ltp-178.json。核对 HEAD 95112513fa8dea94e5847bcdfda70b708ff6cf5d、空暂存区、工作树 diff、未跟踪文件及受测产物。保留未提交改动、72/73、vendor/、只读原盘和完整证据，避免重新 clone、reset、stash 或 clean。后续按用户实际指令推进，Git 暂存、提交、推送及官网操作各自需要明确授权。
+
+首要待办是审阅当前 178 例改动，并在用户授权后用已验证的默认计划复评，核对四列 LTP 实测得分。若用户要求继续定位，按官网复盘记录独立检查 Basic 的 mount/umount 缺口、LA64 musl cyclictest 零分和 lmbench 超时，保留既有失败。后续服务器回归沿用既有 WSL 入口和只读资产 run.OUXVQt2c，比赛来宾保持 1 GiB 单核；按项目的服务器协作约定在最多 16 个宿主逻辑 CPU 内串行，取回完整串口、耗时、哈希及退出和回收证据。保持阶段记录和交接锚点同步。
+```
+
+---
+
 # 最新换手（2026-11-29，Phase 4c）
 
 Phase 4a–4c 已按用户授权整理为本地 Conventional Commits 并推送至 `origin/main` 供官网评测；预存 `72`、`73`、`vendor/` 与只读原盘保留，无在途后台或远端任务。
