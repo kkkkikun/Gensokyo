@@ -8,9 +8,9 @@ use alloc::vec::Vec;
 
 use crate::fs::namespace::{Binding, MAX_BINDINGS};
 
-const MAX_BYTES: usize = 32768;
+const MAX_BYTES: usize = 65536;
 const MAX_GROUPS: usize = 24;
-const MAX_SELECTED: usize = 256;
+const MAX_SELECTED: usize = 1024;
 const MAX_BUDGET_SECONDS: u16 = 1200;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
