@@ -1,3 +1,18 @@
+# 最新换手（2026-12-01，POSIX/Linux ABI 基座夯实与默认 LTP 460 例）
+
+同一 WSL 工作树 `/home/kikun/Competition/core/Gensokyo`，`HEAD = 713b40b`（已按授权推送，官网实测 `1937.23`，Basic 408 满分），暂存区为空，本阶段全部内核、启动计划、校验脚本与文档改动均留在未提交工作树，无在途任务；预存 `72`、`73`、`vendor/` 与只读原盘保留。
+
+- **阶段 1 结论**：反汇编只读官方盘证实 LA64 musl `cyclictest` 0 分源于 `/musl/lib/libc.so` 的 `sched_getparam`/`sched_getscheduler` 直接返回 `-38 (-ENOSYS)`，非内核缺陷。
+- **阶段 2–3 实现**：补齐凭证（16 个 syscall + `/etc/passwd`/`group` 预置与 `96 MiB + 8 KiB` RAMFS 帧配额）、`eventfd2`/`epoll_*`/`timerfd_*`/`flock`/`mincore`/`sigaltstack`/`faccessat2`/`fchmodat2`、SysV `msg*`/`sem*`、POSIX/OFD 字节区间记录锁、`rt_sigsuspend`/`rt_sigpending`、VFS `symlinkat`/`linkat`/`mknodat`（40 层 `ELOOP`、命名 FIFO 与 UNIX DAC 权限/归属标记）、全量默认致命信号、`ITIMER_VIRTUAL`/`PROF`、`MEMBARRIER_CMD_GLOBAL`、`SCHED_DEADLINE`、`default_timerslack_ns` 与 `personality`；默认 LTP 由 178 例扩至 **460 例**（`config/boot-plan*.conf` + `scripts/check-default-entry.py`）。
+- **验证**：本地 `make check`（348/348 单测 + fmt + 双架构默认 Clippy `-D warnings`）、双架构 `contest` Clippy (`-D warnings`)、29/29 Python 回归与 `make all` 全通过；同一源码四步串行服务器验收全退出 `0`，四轮默认产物逐字节一致（`kernel-rv` `75ce90c5...`、`kernel-la` `7dd673db...`）：
+  - `run.aOqmfuSR`（`pthread-check`，0）
+  - `run.0hET5tJ1`（`contest-check`，0）
+  - `run.eHAvqGNl`（`aux-disk-check run.OUXVQt2c`，0）
+  - `run.wKxNe4xb`（`default-entry-check run.OUXVQt2c`，0）：RV64 **24/24**（`2948 s`，1006 ELF，`ltp-musl` **2554** / `ltp-glibc` **2557**）、LA64 **24/24**（`3428 s`，1006 ELF，`ltp-musl` **2539** / `ltp-glibc` **2557**），四组 LTP 全部 `failed=broken=warnings=0`、`unsupported=0`，帧与根堆均 `balanced=true`，只读双盘前后 SHA-256 不变。[阶段记录](stages/2026-12-01-ltp-abi-expansion.md)
+- **待确认**：由用户审阅未提交改动并决定拆分提交与推送官网评测。
+
+---
+
 # 最新换手（2026-12-01，可选第二块 VirtIO FAT32 辅助盘）
 
 同一 WSL 工作树 `/home/kikun/Competition/core/Gensokyo`，`HEAD = 999b045`（已按授权本地提交 `aa47e7d`、`999b045`，未推送），暂存区为空，本阶段第二块 VirtIO 辅助盘与 `disk.img`/`disk-la.img` 改动留在未提交工作树，无在途任务；预存 `72`、`73`、`vendor/` 与只读原盘保留。

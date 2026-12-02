@@ -1,5 +1,7 @@
 # 文档资产维护指南
 
+2026-12-01 [POSIX/Linux ABI 基座夯实与默认 LTP 扩充至 460 例](stages/2026-12-01-ltp-abi-expansion.md)收录 LA64 musl `cyclictest` 零分反汇编实证、全盘 LTP 摸底与 4 批子系统实现（凭证、`eventfd`/`epoll`/`timerfd`、SysV IPC、POSIX/OFD 记录锁、`rt_sigsuspend`/`rt_sigpending`、VFS 软硬链接/命名 FIFO/UNIX DAC、全量默认致命信号、`ITIMER_VIRTUAL`/`PROF`、`MEMBARRIER_CMD_GLOBAL`、`personality` 等）、默认 LTP 由 178 例扩至 **460 例**，以及同一源码四步串行服务器验收（`run.aOqmfuSR`/`run.0hET5tJ1`/`run.eHAvqGNl`/`run.wKxNe4xb`：四列 `Summary: passed` 达 **2554 / 2557 / 2539 / 2557**、24/24 全过、零回归、帧堆平衡、原盘未改）。
+
 2026-12-01 [可选第二块 VirtIO 辅助盘与 FAT32 镜像生成](stages/2026-12-01-aux-fat32-disk.md)收录双架构 1–2 块 VirtIO 块设备支持、顺序无关的 ext4 根盘识别与 `/dev/vda2` 辅助 FAT32 路由、`make all` 纯 Python 离线生成 `disk.img`/`disk-la.img`，以及服务器 `run.7IWrpgXv`（双架构 `basic-musl`/`basic-glibc` `mount`/`umount` 全过 + 单盘兼容回归）的实证。
 
 2026-11-30 [lmbench 超时根因与 ActiveRoots 优化](stages/2026-11-30-lmbench-active-roots.md)收录 `lmbench` `init_timing` 回退 1 s 的根因证据、`ActiveRoots` 活动页表根缓存、空路径 `*at` 跳过 `refresh_proc`、LA64 `tgkill01` 信号跳板页 TLB 刷新修复、`1200 s` 预算调整，以及同内核串行三连服务器验收（`run.RqTugZfN`/`run.zrX3rMQD`/`run.87gMh8ir`）与前后性能对比。
