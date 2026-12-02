@@ -198,6 +198,8 @@ pub enum FsError {
     FileTooLarge,
     Busy,
     InvalidName,
+    Loop,
+    Permission,
     /// The device could not be read.
     IoError,
     /// A block of the file system lies outside of the device.
@@ -249,6 +251,8 @@ impl core::fmt::Display for FsError {
             Self::FileTooLarge => write!(formatter, "the file exceeds its size bound"),
             Self::Busy => write!(formatter, "the filesystem object is borrowed"),
             Self::InvalidName => write!(formatter, "the entry name is invalid"),
+            Self::Loop => write!(formatter, "too many levels of symbolic links"),
+            Self::Permission => write!(formatter, "the filesystem operation is not permitted"),
             Self::IoError => write!(formatter, "the device could not be read"),
             Self::OutsideDevice => write!(formatter, "a block lies outside of the device"),
             Self::NoMemory => write!(formatter, "the memory of the kernel is not enough"),

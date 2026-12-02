@@ -38,6 +38,7 @@ pub enum Error {
     ForeignNode,
     Busy,
     Overflow,
+    Permission,
 }
 pub type Result<T> = core::result::Result<T, Error>;
 
@@ -45,6 +46,8 @@ pub type Result<T> = core::result::Result<T, Error>;
 pub enum Kind {
     File,
     Directory,
+    Symlink,
+    Fifo,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -84,6 +87,8 @@ struct Quota {
 enum Contents {
     File(FileData),
     Directory(Vec<Entry>),
+    Symlink(Vec<u8>),
+    Fifo,
 }
 #[derive(Default)]
 struct FileData {
@@ -173,7 +178,7 @@ struct Node {
     mode: Cell<u32>,
     uid: Cell<u32>,
     gid: Cell<u32>,
-    linked: Cell<bool>,
+    link_count: Cell<u32>,
     parent: RefCell<Option<Weak<Node>>>,
     parent_inode: Cell<u64>,
     atime: Cell<Timestamp>,
@@ -189,7 +194,7 @@ impl Drop for Node {
     fn drop(&mut self) {
         let capacity = match self.contents.get_mut() {
             Contents::File(v) => v.capacity(),
-            Contents::Directory(_) => 0,
+            Contents::Directory(_) | Contents::Symlink(_) | Contents::Fifo => 0,
         };
         self.quota.bytes.set(
             self.quota
@@ -355,7 +360,7 @@ impl RamFs {
             mode: Cell::new(mode & 0o7777),
             uid: Cell::new(0),
             gid: Cell::new(0),
-            linked: Cell::new(true),
+            link_count: Cell::new(1),
             parent: RefCell::new(parent),
             parent_inode: Cell::new(parent_inode),
             atime: Cell::new(now),
@@ -366,6 +371,8 @@ impl RamFs {
             contents: RefCell::new(match kind {
                 Kind::File => Contents::File(FileData::default()),
                 Kind::Directory => Contents::Directory(Vec::new()),
+                Kind::Symlink => Contents::Symlink(Vec::new()),
+                Kind::Fifo => Contents::Fifo,
             }),
         })
         .map(Handle)
@@ -443,7 +450,7 @@ impl RamFs {
         let Contents::Directory(entries) = &mut *contents else {
             return Err(Error::NotDirectory);
         };
-        if !parent.0.linked.get() {
+        if parent.0.link_count.get() == 0 {
             return Err(Error::NotFound);
         }
         if entries.iter().any(|entry| entry.name == name) {
@@ -466,6 +473,115 @@ impl RamFs {
         parent.0.ctime.set(self.quota.now.get());
         Ok(node)
     }
+
+    pub fn create_symlink(
+        &mut self,
+        parent: &Handle,
+        name: &[u8],
+        target: &[u8],
+    ) -> Result<Handle> {
+        self.validate(parent)?;
+        name_valid(name, false)?;
+        if target.is_empty() || target.len() > 4095 || target.contains(&0) {
+            return Err(if target.len() > 4095 {
+                Error::NameTooLong
+            } else {
+                Error::Invalid
+            });
+        }
+        let mut contents = parent
+            .0
+            .contents
+            .try_borrow_mut()
+            .map_err(|_| Error::Busy)?;
+        let Contents::Directory(entries) = &mut *contents else {
+            return Err(Error::NotDirectory);
+        };
+        if parent.0.link_count.get() == 0 {
+            return Err(Error::NotFound);
+        }
+        if entries.iter().any(|entry| entry.name == name) {
+            return Err(Error::Exists);
+        }
+        let name = copy_name(name)?;
+        let mut target_vec = Vec::new();
+        target_vec
+            .try_reserve_exact(target.len())
+            .map_err(|_| Error::NoMemory)?;
+        target_vec.extend_from_slice(target);
+        entries.try_reserve(1).map_err(|_| Error::NoMemory)?;
+        let node = Self::allocate(
+            &self.quota,
+            Some(Rc::downgrade(&parent.0)),
+            parent.0.inode,
+            Kind::Symlink,
+            0o777,
+        )?;
+        *node.0.contents.borrow_mut() = Contents::Symlink(target_vec);
+        entries.push(Entry {
+            name,
+            node: node.clone(),
+        });
+        let now = self.quota.now.get();
+        parent.0.mtime.set(now);
+        parent.0.ctime.set(now);
+        Ok(node)
+    }
+
+    pub fn read_link(&self, node: &Handle) -> Result<Vec<u8>> {
+        self.validate(node)?;
+        let contents = node.0.contents.try_borrow().map_err(|_| Error::Busy)?;
+        let Contents::Symlink(target) = &*contents else {
+            return Err(Error::Invalid);
+        };
+        let mut out = Vec::new();
+        out.try_reserve_exact(target.len())
+            .map_err(|_| Error::NoMemory)?;
+        out.extend_from_slice(target);
+        Ok(out)
+    }
+
+    pub fn link(&mut self, parent: &Handle, name: &[u8], target: &Handle) -> Result<()> {
+        self.validate(parent)?;
+        self.validate(target)?;
+        name_valid(name, false)?;
+        if target.0.kind == Kind::Directory {
+            return Err(Error::Permission);
+        }
+        let mut contents = parent
+            .0
+            .contents
+            .try_borrow_mut()
+            .map_err(|_| Error::Busy)?;
+        let Contents::Directory(entries) = &mut *contents else {
+            return Err(Error::NotDirectory);
+        };
+        if parent.0.link_count.get() == 0 {
+            return Err(Error::NotFound);
+        }
+        if entries.iter().any(|entry| entry.name == name) {
+            return Err(Error::Exists);
+        }
+        let new_links = target
+            .0
+            .link_count
+            .get()
+            .checked_add(1)
+            .ok_or(Error::Overflow)?;
+        let name = copy_name(name)?;
+        entries.try_reserve(1).map_err(|_| Error::NoMemory)?;
+        entries.push(Entry {
+            name,
+            node: target.clone(),
+        });
+        target.0.link_count.set(new_links);
+        let now = self.quota.now.get();
+        target.0.ctime.set(now);
+        parent.0.mtime.set(now);
+        parent.0.ctime.set(now);
+        Ok(())
+    }
+
     pub fn remove(&mut self, parent: &Handle, name: &[u8], expected: Kind) -> Result<()> {
         self.validate(parent)?;
         name_valid(name, false)?;
@@ -483,7 +599,7 @@ impl RamFs {
             .ok_or(Error::NotFound)?;
         let node = &entries[index].node.0;
         Self::check_removal(node, expected)?;
-        node.linked.set(false);
+        node.link_count.set(node.link_count.get().saturating_sub(1));
         let now = self.quota.now.get();
         node.ctime.set(now);
         entries.remove(index);
@@ -493,16 +609,16 @@ impl RamFs {
     }
 
     fn check_removal(node: &Node, expected: Kind) -> Result<()> {
-        if node.kind != expected {
-            return Err(if expected == Kind::Directory {
-                Error::NotDirectory
-            } else {
-                Error::IsDirectory
-            });
-        }
-        let data = node.contents.try_borrow().map_err(|_| Error::Busy)?;
-        if matches!(&*data,Contents::Directory(children) if !children.is_empty()) {
-            return Err(Error::NotEmpty);
+        if expected == Kind::Directory {
+            if node.kind != Kind::Directory {
+                return Err(Error::NotDirectory);
+            }
+            let data = node.contents.try_borrow().map_err(|_| Error::Busy)?;
+            if matches!(&*data, Contents::Directory(children) if !children.is_empty()) {
+                return Err(Error::NotEmpty);
+            }
+        } else if node.kind == Kind::Directory {
+            return Err(Error::IsDirectory);
         }
         Ok(())
     }
@@ -518,7 +634,7 @@ impl RamFs {
         name_valid(old_name, false)?;
         name_valid(new_name, false)?;
         let source = self.lookup(old_parent, old_name)?;
-        if !new_parent.0.linked.get() {
+        if new_parent.0.link_count.get() == 0 {
             return Err(Error::NotFound);
         }
         let target = match self.lookup(new_parent, new_name) {
@@ -588,7 +704,10 @@ impl RamFs {
         }
         let now = self.quota.now.get();
         if let Some(target) = target {
-            target.0.linked.set(false);
+            target
+                .0
+                .link_count
+                .set(target.0.link_count.get().saturating_sub(1));
             target.0.ctime.set(now);
         }
         source.0.ctime.set(now);
@@ -800,13 +919,23 @@ impl RamFs {
         self.validate(node)?;
         let contents = node.0.contents.try_borrow().map_err(|_| Error::Busy)?;
         let (size, links, blocks_512) = match &*contents {
-            Contents::File(data) => (data.len() as u64, 1, (data.capacity() / 512) as u64),
+            Contents::File(data) => (
+                data.len() as u64,
+                node.0.link_count.get(),
+                (data.capacity() / 512) as u64,
+            ),
+            Contents::Symlink(target) => (target.len() as u64, node.0.link_count.get(), 0),
+            Contents::Fifo => (0, node.0.link_count.get(), 0),
             Contents::Directory(entries) => (
                 0,
-                2 + entries
-                    .iter()
-                    .filter(|entry| entry.node.0.kind == Kind::Directory)
-                    .count() as u32,
+                if node.0.link_count.get() > 0 {
+                    2 + entries
+                        .iter()
+                        .filter(|entry| entry.node.0.kind == Kind::Directory)
+                        .count() as u32
+                } else {
+                    0
+                },
                 0,
             ),
         };
@@ -816,9 +945,11 @@ impl RamFs {
                 | match node.0.kind {
                     Kind::File => 0o100000,
                     Kind::Directory => 0o040000,
+                    Kind::Symlink => 0o120000,
+                    Kind::Fifo => 0o010000,
                 },
             rdev: 0,
-            links: if node.0.linked.get() { links } else { 0 },
+            links,
             uid: node.0.uid.get(),
             gid: node.0.gid.get(),
             size,
@@ -1204,5 +1335,30 @@ mod tests {
         );
         fs.write_at(&file, 0, b"a").unwrap();
         assert_eq!(fs.metadata(&file).unwrap().mtime, now);
+    }
+    #[test]
+    fn symlink_hard_link_and_fifo_semantics() {
+        let mut fs = fs();
+        let root = fs.root();
+        let file = fs.create(&root, b"orig", Kind::File, 0o644).unwrap();
+        assert_eq!(fs.metadata(&file).unwrap().links, 1);
+        fs.link(&root, b"hard", &file).unwrap();
+        assert_eq!(fs.metadata(&file).unwrap().links, 2);
+        assert_eq!(fs.link(&root, b"dirlink", &root), Err(Error::Permission));
+        fs.remove(&root, b"orig", Kind::File).unwrap();
+        assert_eq!(fs.metadata(&file).unwrap().links, 1);
+        fs.remove(&root, b"hard", Kind::File).unwrap();
+        assert_eq!(fs.metadata(&file).unwrap().links, 0);
+
+        let link = fs.create_symlink(&root, b"sym", b"target/path").unwrap();
+        assert_eq!(fs.read_link(&link).unwrap(), b"target/path");
+        assert_eq!(fs.metadata(&link).unwrap().mode & 0o170000, 0o120000);
+        assert_eq!(fs.metadata(&link).unwrap().size, 11);
+        fs.remove(&root, b"sym", Kind::File).unwrap();
+        assert_eq!(fs.metadata(&link).unwrap().links, 0);
+
+        let fifo = fs.create(&root, b"pipe", Kind::Fifo, 0o600).unwrap();
+        assert_eq!(fs.metadata(&fifo).unwrap().mode & 0o170000, 0o010000);
+        fs.remove(&root, b"pipe", Kind::File).unwrap();
     }
 }

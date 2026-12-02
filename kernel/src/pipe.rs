@@ -37,7 +37,52 @@ struct Shared {
 }
 pub struct Endpoint {
     shared: Rc<Shared>,
-    reader: bool,
+    readable: bool,
+    writable: bool,
+}
+
+#[derive(Clone)]
+pub struct FifoChannel {
+    shared: Rc<Shared>,
+}
+
+impl FifoChannel {
+    pub fn new(inode: u64) -> Result<Self, Error> {
+        let shared = Rc::try_new(Shared {
+            ring: RefCell::new(Ring {
+                bytes: [0; CAPACITY],
+                head: 0,
+                length: 0,
+            }),
+            readers: Cell::new(0),
+            writers: Cell::new(0),
+            inode,
+        })
+        .map_err(|_| Error::NoMemory)?;
+        Ok(Self { shared })
+    }
+
+    pub fn readers(&self) -> usize {
+        self.shared.readers.get()
+    }
+
+    pub fn writers(&self) -> usize {
+        self.shared.writers.get()
+    }
+
+    pub fn open(&self, readable: bool, writable: bool) -> Endpoint {
+        if readable {
+            self.shared.readers.set(self.shared.readers.get() + 1);
+        }
+        if writable {
+            self.shared.writers.set(self.shared.writers.get() + 1);
+        }
+        Endpoint {
+            shared: self.shared.clone(),
+            readable,
+            writable,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -49,12 +94,24 @@ pub struct Readiness {
 }
 impl Drop for Endpoint {
     fn drop(&mut self) {
-        let peers = if self.reader {
-            &self.shared.readers
-        } else {
-            &self.shared.writers
-        };
-        peers.set(peers.get().checked_sub(1).expect("owned pipe endpoint"));
+        if self.readable {
+            self.shared.readers.set(
+                self.shared
+                    .readers
+                    .get()
+                    .checked_sub(1)
+                    .expect("owned pipe reader"),
+            );
+        }
+        if self.writable {
+            self.shared.writers.set(
+                self.shared
+                    .writers
+                    .get()
+                    .checked_sub(1)
+                    .expect("owned pipe writer"),
+            );
+        }
     }
 }
 
@@ -76,11 +133,13 @@ pub fn pair() -> Result<(Endpoint, Endpoint), Error> {
     Ok((
         Endpoint {
             shared: shared.clone(),
-            reader: true,
+            readable: true,
+            writable: false,
         },
         Endpoint {
             shared,
-            reader: false,
+            readable: false,
+            writable: true,
         },
     ))
 }
@@ -91,10 +150,10 @@ impl Endpoint {
     pub fn readiness(&self) -> Readiness {
         let length = self.shared.ring.borrow().length;
         Readiness {
-            readable: self.reader && length != 0,
-            writable: !self.reader && length < CAPACITY,
-            hangup: self.reader && self.shared.writers.get() == 0,
-            error: !self.reader && self.shared.readers.get() == 0,
+            readable: self.readable && length != 0,
+            writable: self.writable && length < CAPACITY,
+            hangup: self.readable && self.shared.writers.get() == 0,
+            error: self.writable && self.shared.readers.get() == 0,
         }
     }
 
@@ -102,7 +161,7 @@ impl Endpoint {
         self.shared.inode
     }
     pub fn is_reader(&self) -> bool {
-        self.reader
+        self.readable
     }
     /// Fixed byte capacity of this anonymous pipe ring buffer.
     pub fn capacity(&self) -> usize {
@@ -115,7 +174,7 @@ impl Endpoint {
     /// Peek never consumes bytes. Publish to the inactive user's checked
     /// buffer before discard; do not schedule or change the pipe in between.
     pub fn peek(&self, out: &mut [u8]) -> Result<usize, Error> {
-        if !self.reader {
+        if !self.readable {
             return Err(Error::BadEnd);
         }
         if out.is_empty() {
@@ -132,7 +191,7 @@ impl Endpoint {
         Ok(count)
     }
     pub fn discard(&self, count: usize) -> Result<(), Error> {
-        if !self.reader {
+        if !self.readable {
             return Err(Error::BadEnd);
         }
         let mut ring = self.shared.ring.borrow_mut();
@@ -149,7 +208,7 @@ impl Endpoint {
     /// Atomic writes up to PIPE_BUF either commit all input or block. Larger
     /// caller requests may commit a bounded prefix. No partial commit on error.
     pub fn write(&self, input: &[u8], atomic: bool) -> Result<usize, Error> {
-        if self.reader {
+        if !self.writable {
             return Err(Error::BadEnd);
         }
         if input.is_empty() {

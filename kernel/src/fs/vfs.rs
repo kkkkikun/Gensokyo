@@ -89,6 +89,12 @@ impl Node {
             Self::Fat(n) => !n.is_directory(),
         }
     }
+    pub fn is_symlink(&self) -> bool {
+        matches!(self, Self::Memory(n) if n.kind() == Kind::Symlink)
+    }
+    pub fn is_fifo(&self) -> bool {
+        matches!(self, Self::Memory(n) if n.kind() == Kind::Fifo)
+    }
     pub fn mode(&self) -> u16 {
         match self {
             Self::Disk(n) => n.mode(),
@@ -148,6 +154,12 @@ impl Mount<'static> {
 pub trait FileSystem {
     fn visit_mounts(&self, _visit: &mut dyn FnMut(Mount<'_>)) {}
     fn lookup(&mut self, path: &[u8]) -> Result<Node, FsError>;
+    fn lookup_nofollow(&mut self, path: &[u8]) -> Result<Node, FsError> {
+        self.lookup(path)
+    }
+    fn read_link(&mut self, _node: &Node) -> Result<Vec<u8>, FsError> {
+        Err(FsError::InvalidName)
+    }
     fn read_at(&mut self, node: &Node, offset: u64, out: &mut [u8]) -> Result<usize, FsError>;
     fn metadata(&mut self, node: &Node) -> Result<(u64, Metadata), FsError>;
     fn statfs(&self, _node: &Node) -> Result<super::metadata::StatFs, FsError> {
@@ -199,6 +211,12 @@ pub trait FileSystem {
         Err(FsError::ReadOnly)
     }
     fn create(&mut self, _path: &[u8], _kind: Kind, _mode: u32) -> Result<Node, FsError> {
+        Err(FsError::ReadOnly)
+    }
+    fn create_symlink(&mut self, _path: &[u8], _target: &[u8]) -> Result<Node, FsError> {
+        Err(FsError::ReadOnly)
+    }
+    fn hard_link(&mut self, _target: &Node, _linkpath: &[u8]) -> Result<(), FsError> {
         Err(FsError::ReadOnly)
     }
     fn rename(&mut self, _old: &[u8], _new: &[u8], _no_replace: bool) -> Result<(), FsError> {
@@ -297,6 +315,15 @@ pub(super) fn ram_error(error: ramfs::Error) -> FsError {
         ramfs::Error::ForeignNode => FsError::ForeignNode,
         ramfs::Error::Busy => FsError::Busy,
         ramfs::Error::Overflow => FsError::Overflow,
+        ramfs::Error::Permission => FsError::Permission,
+    }
+}
+pub(super) fn ram_file_type(kind: Kind) -> u8 {
+    match kind {
+        Kind::File => 1,
+        Kind::Directory => 2,
+        Kind::Fifo => 5,
+        Kind::Symlink => 7,
     }
 }
 fn valid_path(path: &[u8]) -> Result<(), FsError> {
@@ -459,7 +486,7 @@ impl FileSystem for MemoryVolume {
         for entry in original {
             out.push(Entry {
                 inode: entry.inode,
-                file_type: if entry.kind == Kind::Directory { 2 } else { 1 },
+                file_type: ram_file_type(entry.kind),
                 name: entry.name,
             });
         }
@@ -496,6 +523,27 @@ impl FileSystem for MemoryVolume {
         self.fs
             .create(&handle, name, kind, mode)
             .map(Node::Memory)
+            .map_err(ram_error)
+    }
+    fn read_link(&mut self, node: &Node) -> Result<Vec<u8>, FsError> {
+        self.fs.read_link(self.handle(node)?).map_err(ram_error)
+    }
+    fn create_symlink(&mut self, path: &[u8], target: &[u8]) -> Result<Node, FsError> {
+        let (parent, name) = parent_path(path)?;
+        let parent = self.lookup(parent)?;
+        let handle = self.handle(&parent)?.clone();
+        self.fs
+            .create_symlink(&handle, name, target)
+            .map(Node::Memory)
+            .map_err(ram_error)
+    }
+    fn hard_link(&mut self, target: &Node, linkpath: &[u8]) -> Result<(), FsError> {
+        let target_handle = self.handle(target)?.clone();
+        let (parent, name) = parent_path(linkpath)?;
+        let parent = self.lookup(parent)?;
+        let parent_handle = self.handle(&parent)?.clone();
+        self.fs
+            .link(&parent_handle, name, &target_handle)
             .map_err(ram_error)
     }
     fn rename(&mut self, old: &[u8], new: &[u8], no_replace: bool) -> Result<(), FsError> {

@@ -23,6 +23,7 @@ const MEMINFO_BUF_LEN: usize = 256;
 const CPUINFO_BUF_LEN: usize = 96;
 const PROC_STAT_BUF_LEN: usize = 96;
 const PROC_SMAPS_BUF_LEN: usize = 256;
+const PROC_STATUS_BUF_LEN: usize = 320;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ProcKey {
@@ -60,10 +61,18 @@ impl ProcComm {
             .rsplit(|&b| b == b'/')
             .find(|name| !name.is_empty())
             .unwrap_or_default();
+        Self::from_name(name)
+    }
+
+    pub fn from_name(name: &[u8]) -> Self {
         let mut bytes = [0; 15];
         let len = name.len().min(bytes.len());
         bytes[..len].copy_from_slice(&name[..len]);
         Self { bytes, len }
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.bytes[..self.len]
     }
 }
 
@@ -87,16 +96,23 @@ pub enum ProcKind {
     Sys,
     Kernel,
     PidMax,
+    Tainted,
+    SysFs,
+    PipeMaxSize,
     Cpuinfo,
     Mounts,
     Pid(ProcKey),
     Stat(ProcKey),
     Smaps(ProcKey),
+    Status(ProcKey),
 }
 
 impl ProcKind {
     pub fn is_directory(self) -> bool {
-        matches!(self, Self::Root | Self::Sys | Self::Kernel | Self::Pid(_))
+        matches!(
+            self,
+            Self::Root | Self::Sys | Self::Kernel | Self::SysFs | Self::Pid(_)
+        )
     }
     fn inode(self) -> u64 {
         match self {
@@ -107,9 +123,13 @@ impl ProcKind {
             Self::PidMax => 5,
             Self::Cpuinfo => 6,
             Self::Mounts => 7,
-            Self::Pid(key) => 16 + key.incarnation as u64 * 3,
-            Self::Stat(key) => 17 + key.incarnation as u64 * 3,
-            Self::Smaps(key) => 18 + key.incarnation as u64 * 3,
+            Self::Tainted => 8,
+            Self::SysFs => 9,
+            Self::PipeMaxSize => 10,
+            Self::Pid(key) => 16 + key.incarnation as u64 * 4,
+            Self::Stat(key) => 17 + key.incarnation as u64 * 4,
+            Self::Smaps(key) => 18 + key.incarnation as u64 * 4,
+            Self::Status(key) => 19 + key.incarnation as u64 * 4,
         }
     }
     fn parent(self) -> Option<Self> {
@@ -118,9 +138,10 @@ impl ProcKind {
             Self::Meminfo | Self::Cpuinfo | Self::Mounts | Self::Sys | Self::Pid(_) => {
                 Some(Self::Root)
             }
-            Self::Kernel => Some(Self::Sys),
-            Self::PidMax => Some(Self::Kernel),
-            Self::Stat(key) | Self::Smaps(key) => Some(Self::Pid(key)),
+            Self::Kernel | Self::SysFs => Some(Self::Sys),
+            Self::PidMax | Self::Tainted => Some(Self::Kernel),
+            Self::PipeMaxSize => Some(Self::SysFs),
+            Self::Stat(key) | Self::Smaps(key) | Self::Status(key) => Some(Self::Pid(key)),
         }
     }
     fn children(self) -> &'static [(&'static [u8], Self)] {
@@ -131,8 +152,9 @@ impl ProcKind {
                 (b"mounts", Self::Mounts),
                 (b"sys", Self::Sys),
             ],
-            Self::Sys => &[(b"kernel", Self::Kernel)],
-            Self::Kernel => &[(b"pid_max", Self::PidMax)],
+            Self::Sys => &[(b"fs", Self::SysFs), (b"kernel", Self::Kernel)],
+            Self::Kernel => &[(b"pid_max", Self::PidMax), (b"tainted", Self::Tainted)],
+            Self::SysFs => &[(b"pipe-max-size", Self::PipeMaxSize)],
             _ => &[],
         }
     }
@@ -389,6 +411,10 @@ impl<'a> ReadOnlyProc<'a> {
                 self.task(key)?;
                 return Ok(ProcKind::Smaps(key));
             }
+            if name == b"status" {
+                self.task(key)?;
+                return Ok(ProcKind::Status(key));
+            }
         }
         kind.children()
             .iter()
@@ -444,6 +470,34 @@ impl<'a> ReadOnlyProc<'a> {
         Ok(writer.len)
     }
 
+    fn status_content(
+        &self,
+        key: ProcKey,
+        buffer: &mut [u8; PROC_STATUS_BUF_LEN],
+    ) -> Result<usize, FsError> {
+        let task = self.task(key)?;
+        let mut writer = FixedWriter {
+            buf: buffer,
+            len: 0,
+        };
+        write!(writer, "Name:\t").map_err(|_| FsError::Overflow)?;
+        writer
+            .write_bytes(&task.comm.bytes[..task.comm.len])
+            .map_err(|_| FsError::Overflow)?;
+        writeln!(
+            writer,
+            "\nState:\t{}\nTgid:\t{}\nPid:\t{}\nPPid:\t{}\nThreads:\t1\nVmSize:\t{} kB\nVmRSS:\t{} kB\n",
+            task.state.letter(),
+            key.pid,
+            key.pid,
+            task.parent,
+            task.vm_kib,
+            task.rss_kib
+        )
+        .map_err(|_| FsError::Overflow)?;
+        Ok(writer.len)
+    }
+
     /// Publish rtc0 only when its hardware service initialized.
     pub fn with_rtc(mut self, available: bool) -> Self {
         self.rtc = available;
@@ -480,8 +534,39 @@ impl<'a> ReadOnlyProc<'a> {
         self.lower.lookup(path)
     }
 
+    fn physical_nofollow(&mut self, path: &[u8]) -> Result<Node, FsError> {
+        if path == b"/proc" {
+            return Ok(Node::Proc(ProcKind::Root));
+        }
+        if path == b"/dev" && self.dev_root == DeviceRoot::Synthetic {
+            return Ok(Node::Device(DeviceKind::Root));
+        }
+        if let Some(name) = path.strip_prefix(b"/dev/") {
+            if let Some((_, kind)) = self.device_entries().find(|&(entry, _)| entry == name) {
+                return Ok(Node::Device(kind));
+            }
+        }
+        self.lower.lookup_nofollow(path)
+    }
+
     fn resolve_target(&mut self, path: &[u8]) -> Result<(Node, Vec<u8>), FsError> {
+        self.resolve_target_inner(path, true)
+    }
+
+    fn resolve_target_inner(
+        &mut self,
+        path: &[u8],
+        follow_final: bool,
+    ) -> Result<(Node, Vec<u8>), FsError> {
         valid_path(path)?;
+        let trailing_slash = path.len() > 1 && path.ends_with(b"/");
+        let mut parts: Vec<&[u8]> = Vec::new();
+        for part in path.split(|&b| b == b'/').skip(1) {
+            if !part.is_empty() {
+                parts.try_reserve(1).map_err(|_| FsError::NoMemory)?;
+                parts.push(part);
+            }
+        }
         let mut logical = Vec::new();
         logical
             .try_reserve_exact(path.len())
@@ -489,15 +574,15 @@ impl<'a> ReadOnlyProc<'a> {
         logical.push(b'/');
         let mut current = self.lower.lookup(b"/")?;
         let mut count = 0;
-        for part in path.split(|&b| b == b'/').skip(1) {
+        for (idx, &part) in parts.iter().enumerate() {
             if !current.is_directory() {
                 return Err(FsError::NotDirectory);
             }
-            if part.is_empty() || part == b"." {
+            if part == b"." {
                 continue;
             }
             count += 1;
-            if count > 32 {
+            if count > 64 {
                 return Err(FsError::InvalidPath("component count"));
             }
             if part == b".." {
@@ -518,12 +603,16 @@ impl<'a> ReadOnlyProc<'a> {
                 logical.push(b'/');
             }
             logical.extend_from_slice(part);
+            let is_last = idx + 1 == parts.len();
             current = match current {
                 Node::Proc(kind) => Node::Proc(self.child(kind, part)?),
+                _ if is_last && !follow_final && !trailing_slash => {
+                    self.physical_nofollow(&logical)?
+                }
                 _ => self.physical(&logical)?,
             };
         }
-        if path.ends_with(b"/") && !current.is_directory() {
+        if trailing_slash && !current.is_directory() {
             return Err(FsError::NotDirectory);
         }
         Ok((current, logical))
@@ -545,6 +634,8 @@ impl<'a> ReadOnlyProc<'a> {
             ProcKind::Meminfo => Some(&self.meminfo[..self.meminfo_len]),
             ProcKind::Cpuinfo => Some(&self.cpuinfo[..self.cpuinfo_len]),
             ProcKind::PidMax => Some(&self.pid_max[..self.pid_max_len]),
+            ProcKind::Tainted => Some(b"0\n"),
+            ProcKind::PipeMaxSize => Some(b"1048576\n"),
             _ => None,
         }
     }
@@ -744,6 +835,16 @@ impl FileSystem for ReadOnlyProc<'_> {
     fn lookup(&mut self, path: &[u8]) -> Result<Node, FsError> {
         Ok(self.resolve_target(path)?.0)
     }
+    fn lookup_nofollow(&mut self, path: &[u8]) -> Result<Node, FsError> {
+        Ok(self.resolve_target_inner(path, false)?.0)
+    }
+    fn read_link(&mut self, node: &Node) -> Result<Vec<u8>, FsError> {
+        if matches!(node, Node::Proc(_) | Node::Device(_)) {
+            Err(FsError::InvalidName)
+        } else {
+            self.lower.read_link(node)
+        }
+    }
 
     fn read_at(&mut self, node: &Node, offset: u64, out: &mut [u8]) -> Result<usize, FsError> {
         match node {
@@ -751,6 +852,7 @@ impl FileSystem for ReadOnlyProc<'_> {
             Node::Proc(kind) => {
                 let mut stat_snapshot = [0; PROC_STAT_BUF_LEN];
                 let mut smaps_snapshot = [0; PROC_SMAPS_BUF_LEN];
+                let mut status_snapshot = [0; PROC_STATUS_BUF_LEN];
                 let content = match *kind {
                     ProcKind::Stat(key) => {
                         let len = self.stat_content(key, &mut stat_snapshot)?;
@@ -759,6 +861,10 @@ impl FileSystem for ReadOnlyProc<'_> {
                     ProcKind::Smaps(key) => {
                         let len = self.smaps_content(key, &mut smaps_snapshot)?;
                         &smaps_snapshot[..len]
+                    }
+                    ProcKind::Status(key) => {
+                        let len = self.status_content(key, &mut status_snapshot)?;
+                        &status_snapshot[..len]
                     }
                     ProcKind::Pid(key) => {
                         self.task(key)?;
@@ -798,6 +904,9 @@ impl FileSystem for ReadOnlyProc<'_> {
                     ProcKind::Stat(key) => self.stat_content(key, &mut [0; PROC_STAT_BUF_LEN])?,
                     ProcKind::Smaps(key) => {
                         self.smaps_content(key, &mut [0; PROC_SMAPS_BUF_LEN])?
+                    }
+                    ProcKind::Status(key) => {
+                        self.status_content(key, &mut [0; PROC_STATUS_BUF_LEN])?
                     }
                     ProcKind::Pid(key) => {
                         self.task(key)?;
@@ -898,6 +1007,7 @@ impl FileSystem for ReadOnlyProc<'_> {
                     ProcKind::Pid(key) => {
                         push(ProcKind::Stat(key).inode(), 1, b"stat")?;
                         push(ProcKind::Smaps(key).inode(), 1, b"smaps")?;
+                        push(ProcKind::Status(key).inode(), 1, b"status")?;
                     }
                     _ => {}
                 }
@@ -970,6 +1080,29 @@ impl FileSystem for ReadOnlyProc<'_> {
             return Err(FsError::ReadOnly);
         };
         self.lower.create(&lower_path, kind, mode)
+    }
+
+    fn create_symlink(&mut self, path: &[u8], target: &[u8]) -> Result<Node, FsError> {
+        if path == b"/" {
+            return Err(FsError::AlreadyExists);
+        }
+        let Some(lower_path) = self.is_proc_mutation_path(path)? else {
+            return Err(FsError::ReadOnly);
+        };
+        self.lower.create_symlink(&lower_path, target)
+    }
+
+    fn hard_link(&mut self, target: &Node, linkpath: &[u8]) -> Result<(), FsError> {
+        if matches!(target, Node::Proc(_) | Node::Device(_)) {
+            return Err(FsError::CrossDevice);
+        }
+        if linkpath == b"/" {
+            return Err(FsError::AlreadyExists);
+        }
+        let Some(lower_path) = self.is_proc_mutation_path(linkpath)? else {
+            return Err(FsError::ReadOnly);
+        };
+        self.lower.hard_link(target, &lower_path)
     }
 
     fn rename(&mut self, old: &[u8], new: &[u8], no_replace: bool) -> Result<(), FsError> {
