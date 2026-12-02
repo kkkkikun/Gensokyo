@@ -7,6 +7,7 @@ use core::sync::atomic::{fence, Ordering};
 
 // Linux v6.12 include/uapi/linux/membarrier.h.
 const QUERY: i32 = 0;
+const GLOBAL: i32 = 1 << 0;
 const PRIVATE_EXPEDITED: i32 = 1 << 3;
 const REGISTER_PRIVATE_EXPEDITED: i32 = 1 << 4;
 
@@ -23,7 +24,11 @@ impl Membarrier {
             return -22;
         }
         match command {
-            QUERY => i64::from(PRIVATE_EXPEDITED | REGISTER_PRIVATE_EXPEDITED),
+            QUERY => i64::from(GLOBAL | PRIVATE_EXPEDITED | REGISTER_PRIVATE_EXPEDITED),
+            GLOBAL => {
+                fence(Ordering::SeqCst);
+                0
+            }
             REGISTER_PRIVATE_EXPEDITED => {
                 self.private_expedited = true;
                 fence(Ordering::SeqCst);
@@ -50,7 +55,8 @@ mod tests {
     #[test]
     fn private_expedited_checks_registration_and_advertises_supported_commands() {
         let mut mm = Membarrier::default();
-        assert_eq!(mm.dispatch(QUERY, 0), 24);
+        assert_eq!(mm.dispatch(QUERY, 0), 25);
+        assert_eq!(mm.dispatch(GLOBAL, 0), 0);
         assert_eq!(mm.dispatch(PRIVATE_EXPEDITED, 0), -1);
         assert_eq!(mm.dispatch(REGISTER_PRIVATE_EXPEDITED, 1), -22);
         assert_eq!(mm.dispatch(PRIVATE_EXPEDITED, 0), -1);

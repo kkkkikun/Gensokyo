@@ -143,11 +143,14 @@ pub fn run_plan(
                 {
                     use gensokyo::fs::vfs::FileSystem as _;
                     let mut overlay = gensokyo::fs::overlay::RootOverlay::new(&mut ns, &mut state);
-                    // Provision writable locations in the same boot-owned
-                    // overlay. In particular libc's shm_open expects a real
-                    // shared file directory beneath /dev.
-                    let directories: [(&[u8], u32); 3] =
-                        [(b"/tmp", 0o1777), (b"/dev", 0o755), (b"/dev/shm", 0o1777)];
+                    // Provision writable locations and standard account tables
+                    // in the same boot-owned overlay when absent on lower ext4.
+                    let directories: [(&[u8], u32); 4] = [
+                        (b"/tmp", 0o1777),
+                        (b"/dev", 0o755),
+                        (b"/dev/shm", 0o1777),
+                        (b"/etc", 0o755),
+                    ];
                     for (path, mode) in directories {
                         if matches!(
                             overlay.lookup(path),
@@ -155,6 +158,28 @@ pub fn run_plan(
                         ) {
                             let _ =
                                 overlay.create(path, gensokyo::fs::ramfs::Kind::Directory, mode);
+                        }
+                    }
+                    let etc_files: [(&[u8], &[u8]); 2] = [
+                        (
+                            b"/etc/passwd",
+                            b"root:x:0:0:root:/root:/bin/sh\ndaemon:x:1:1:daemon:/usr/sbin:/usr/sbin/nologin\nbin:x:2:2:bin:/bin:/usr/sbin/nologin\nnobody:x:65534:65534:nobody:/nonexistent:/usr/sbin/nologin\n",
+                        ),
+                        (
+                            b"/etc/group",
+                            b"root:x:0:\ndaemon:x:1:\nbin:x:2:\nnogroup:x:65534:\nnobody:x:65534:\n",
+                        ),
+                    ];
+                    for (path, content) in etc_files {
+                        if matches!(
+                            overlay.lookup(path),
+                            Err(gensokyo::fs::ext4_ro::FsError::NotFound)
+                        ) {
+                            if let Ok(node) =
+                                overlay.create(path, gensokyo::fs::ramfs::Kind::File, 0o644)
+                            {
+                                let _ = overlay.write_at(&node, 0, content);
+                            }
                         }
                     }
                 }

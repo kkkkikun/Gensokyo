@@ -5,8 +5,81 @@
 //! the official ELF loader lands. Only the semantics live here; the register
 //! convention is decoded by the architecture layer, which calls [`dispatch`].
 
+use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicUsize, Ordering};
 use gensokyo::mm::user::{HeapChange, UserAddressSpace};
+
+struct SingleHartUts {
+    nodename: UnsafeCell<[u8; 64]>,
+    nodename_len: AtomicUsize,
+    domainname: UnsafeCell<[u8; 64]>,
+    domainname_len: AtomicUsize,
+}
+
+// SAFETY: The kernel runs on a single hart with interrupts disabled across
+// syscall dispatch and audit reset; no concurrent references ever alias.
+unsafe impl Sync for SingleHartUts {}
+
+static UTS_DYNAMIC: SingleHartUts = SingleHartUts {
+    nodename: UnsafeCell::new([0; 64]),
+    nodename_len: AtomicUsize::new(usize::MAX),
+    domainname: UnsafeCell::new([0; 64]),
+    domainname_len: AtomicUsize::new(0),
+};
+
+#[cfg(any(feature = "user-elf", feature = "disk-elf"))]
+pub fn set_nodename(bytes: &[u8]) -> Result<(), i64> {
+    if bytes.len() > 64 {
+        return Err(ERRNO_EINVAL);
+    }
+    // SAFETY: Single-hart kernel with SIE=0; no alias exists.
+    unsafe {
+        let dst = &mut *UTS_DYNAMIC.nodename.get();
+        dst.fill(0);
+        dst[..bytes.len()].copy_from_slice(bytes);
+    }
+    UTS_DYNAMIC
+        .nodename_len
+        .store(bytes.len(), Ordering::Relaxed);
+    Ok(())
+}
+
+#[cfg(any(feature = "user-elf", feature = "disk-elf"))]
+pub fn set_domainname(bytes: &[u8]) -> Result<(), i64> {
+    if bytes.len() > 64 {
+        return Err(ERRNO_EINVAL);
+    }
+    // SAFETY: Single-hart kernel with SIE=0; no alias exists.
+    unsafe {
+        let dst = &mut *UTS_DYNAMIC.domainname.get();
+        dst.fill(0);
+        dst[..bytes.len()].copy_from_slice(bytes);
+    }
+    UTS_DYNAMIC
+        .domainname_len
+        .store(bytes.len(), Ordering::Relaxed);
+    Ok(())
+}
+
+fn current_nodename() -> ([u8; 64], usize) {
+    let len = UTS_DYNAMIC.nodename_len.load(Ordering::Relaxed);
+    if len == usize::MAX {
+        let mut buf = [0u8; 64];
+        let src = NODENAME.as_bytes();
+        buf[..src.len()].copy_from_slice(src);
+        return (buf, src.len());
+    }
+    // SAFETY: Single-hart kernel with SIE=0; `len <= 64`.
+    let buf = unsafe { *UTS_DYNAMIC.nodename.get() };
+    (buf, len.min(64))
+}
+
+fn current_domainname() -> ([u8; 64], usize) {
+    let len = UTS_DYNAMIC.domainname_len.load(Ordering::Relaxed);
+    // SAFETY: Single-hart kernel with SIE=0; `len <= 64`.
+    let buf = unsafe { *UTS_DYNAMIC.domainname.get() };
+    (buf, len.min(64))
+}
 
 // Diagnostic state only: no syscall return value depends on it. All calls
 // are serialized in S-mode; reset/report surround one real user run. Print
@@ -25,6 +98,10 @@ pub fn reset_audit() {
     UNKNOWN_COUNT.store(0, Ordering::Relaxed);
     UNKNOWN_FIRST.store(0, Ordering::Relaxed);
     UNKNOWN_LAST.store(0, Ordering::Relaxed);
+    UTS_DYNAMIC
+        .nodename_len
+        .store(usize::MAX, Ordering::Relaxed);
+    UTS_DYNAMIC.domainname_len.store(0, Ordering::Relaxed);
     #[cfg(feature = "syscall-audit-detail")]
     for detail in &ITIMER_DETAILS {
         detail[0].store(0, Ordering::Relaxed);
@@ -62,10 +139,16 @@ pub fn report_audit() {
     }
 }
 
+pub const SYS_EVENTFD2: usize = 19;
+pub const SYS_EPOLL_CREATE1: usize = 20;
+pub const SYS_EPOLL_CTL: usize = 21;
+pub const SYS_EPOLL_PWAIT: usize = 22;
+pub const SYS_FLOCK: usize = 32;
 pub const SYS_STATFS: usize = 43;
 pub const SYS_FSTATFS: usize = 44;
 pub const SYS_TRUNCATE: usize = 45;
 pub const SYS_FALLOCATE: usize = 47;
+pub const SYS_FCHDIR: usize = 50;
 /// `write(2)`.
 pub const SYS_WRITE: usize = 64;
 pub const SYS_READV: usize = 65;
@@ -78,7 +161,18 @@ pub const SYS_PPOLL: usize = 73;
 pub const SYS_SYNC: usize = 81;
 pub const SYS_FSYNC: usize = 82;
 pub const SYS_FDATASYNC: usize = 83;
+pub const SYS_TIMERFD_CREATE: usize = 85;
+pub const SYS_TIMERFD_SETTIME: usize = 86;
+pub const SYS_TIMERFD_GETTIME: usize = 87;
 pub const SYS_UTIMENSAT: usize = 88;
+pub const SYS_MSGGET: usize = 186;
+pub const SYS_MSGCTL: usize = 187;
+pub const SYS_MSGRCV: usize = 188;
+pub const SYS_MSGSND: usize = 189;
+pub const SYS_SEMGET: usize = 190;
+pub const SYS_SEMCTL: usize = 191;
+pub const SYS_SEMTIMEDOP: usize = 192;
+pub const SYS_SEMOP: usize = 193;
 pub const SYS_SHMGET: usize = 194;
 pub const SYS_SHMCTL: usize = 195;
 pub const SYS_SHMAT: usize = 196;
@@ -88,9 +182,16 @@ pub const SYS_PREADV2: usize = 286;
 pub const SYS_PWRITEV2: usize = 287;
 pub const SYS_STATX: usize = 291;
 pub const SYS_RENAMEAT2: usize = 276;
+pub const SYS_MKNODAT: usize = 33;
+pub const SYS_SYMLINKAT: usize = 36;
+pub const SYS_LINKAT: usize = 37;
 pub const SYS_READLINKAT: usize = 78;
 pub const SYS_MSYNC: usize = 227;
+pub const SYS_MINCORE: usize = 232;
 pub const SYS_MADVISE: usize = 233;
+pub const SYS_FACCESSAT2: usize = 439;
+pub const SYS_EPOLL_PWAIT2: usize = 441;
+pub const SYS_FCHMODAT2: usize = 452;
 /// `getpid(2)`.
 pub const SYS_GETPID: usize = 172;
 pub const SYS_GETRUSAGE: usize = 165;
@@ -112,14 +213,19 @@ pub const SYS_CLOCK_GETRES: usize = 114;
 /// `clock_nanosleep(2)` on the shared 64-bit asm-generic ABI.
 pub const SYS_CLOCK_NANOSLEEP: usize = 115;
 const SYS_SYSLOG: usize = 116;
+pub const SYS_RT_SIGSUSPEND: usize = 133;
+pub const SYS_RT_SIGPENDING: usize = 136;
 pub const SYS_RT_SIGTIMEDWAIT: usize = 137;
 pub const SYS_RT_SIGRETURN: usize = 139;
+pub const SYS_PERSONALITY: usize = 92;
 /// `exit(2)`; the official basic user library terminates with this number.
 pub const SYS_EXIT: usize = 93;
 /// Terminate all threads in the calling process's thread group.
 pub const SYS_EXIT_GROUP: usize = 94;
+pub const SYS_WAITID: usize = 95;
 pub const SYS_TKILL: usize = 130;
 pub const SYS_TGKILL: usize = 131;
+pub const SYS_SIGALTSTACK: usize = 132;
 pub const SYS_SCHED_SETPARAM: usize = 118;
 pub const SYS_SCHED_SETSCHEDULER: usize = 119;
 pub const SYS_SCHED_GETSCHEDULER: usize = 120;
@@ -130,6 +236,29 @@ pub const SYS_SCHED_GETAFFINITY: usize = 123;
 pub const SYS_SCHED_YIELD: usize = 124;
 pub const SYS_SCHED_GET_PRIORITY_MAX: usize = 125;
 pub const SYS_SCHED_GET_PRIORITY_MIN: usize = 126;
+pub const SYS_SCHED_RR_GET_INTERVAL: usize = 127;
+pub const SYS_SETPRIORITY: usize = 140;
+pub const SYS_GETPRIORITY: usize = 141;
+pub const SYS_SETREGID: usize = 143;
+pub const SYS_SETGID: usize = 144;
+pub const SYS_SETREUID: usize = 145;
+pub const SYS_SETUID: usize = 146;
+pub const SYS_SETRESUID: usize = 147;
+pub const SYS_GETRESUID: usize = 148;
+pub const SYS_SETRESGID: usize = 149;
+pub const SYS_GETRESGID: usize = 150;
+pub const SYS_SETFSUID: usize = 151;
+pub const SYS_SETFSGID: usize = 152;
+pub const SYS_GETGROUPS: usize = 158;
+pub const SYS_SETGROUPS: usize = 159;
+pub const SYS_SETHOSTNAME: usize = 161;
+pub const SYS_SETDOMAINNAME: usize = 162;
+pub const SYS_PRCTL: usize = 167;
+pub const SYS_GETUID: usize = 174;
+pub const SYS_GETEUID: usize = 175;
+pub const SYS_GETGID: usize = 176;
+pub const SYS_GETEGID: usize = 177;
+pub const SYS_POSIX_FADVISE64: usize = 223;
 pub const SYS_MLOCK: usize = 228;
 pub const SYS_MUNLOCK: usize = 229;
 pub const SYS_MLOCKALL: usize = 230;
@@ -387,7 +516,8 @@ pub fn dispatch(request: &SyscallRequest, user: &mut UserAddressSpace<'_, '_>) -
                 request.args[2] as u32 as i32,
             ],
         }),
-        96
+        SYS_WAITID
+        | 96
         | SYS_FUTEX
         | 99
         | 100
@@ -398,11 +528,39 @@ pub fn dispatch(request: &SyscallRequest, user: &mut UserAddressSpace<'_, '_>) -
         | SYS_SCHED_GETPARAM
         | SYS_SCHED_SETAFFINITY
         | SYS_SCHED_GETAFFINITY
+        | SYS_SCHED_RR_GET_INTERVAL
+        | SYS_SIGALTSTACK
+        | SYS_SETPRIORITY
+        | SYS_GETPRIORITY
+        | SYS_SETREGID
+        | SYS_SETGID
+        | SYS_SETREUID
+        | SYS_SETUID
+        | SYS_SETRESUID
+        | SYS_GETRESUID
+        | SYS_SETRESGID
+        | SYS_GETRESGID
+        | SYS_SETFSUID
+        | SYS_SETFSGID
         | 153
+        | SYS_GETGROUPS
+        | SYS_SETGROUPS
+        | SYS_SETHOSTNAME
+        | SYS_SETDOMAINNAME
         | 163
         | 164
         | SYS_GETRUSAGE
+        | SYS_PERSONALITY
+        | SYS_PRCTL
         | SYS_SYSINFO
+        | SYS_MSGGET
+        | SYS_MSGCTL
+        | SYS_MSGRCV
+        | SYS_MSGSND
+        | SYS_SEMGET
+        | SYS_SEMCTL
+        | SYS_SEMTIMEDOP
+        | SYS_SEMOP
         | 221
         | 261
         | 278
@@ -415,7 +573,7 @@ pub fn dispatch(request: &SyscallRequest, user: &mut UserAddressSpace<'_, '_>) -
             let value = match (request.number, policy) {
                 (SYS_SCHED_GET_PRIORITY_MAX, 1 | 2) => 99,
                 (SYS_SCHED_GET_PRIORITY_MIN, 1 | 2) => 1,
-                (_, 0 | 3 | 5) => 0,
+                (_, 0 | 3 | 5 | 6) => 0,
                 _ => ERRNO_EINVAL,
             };
             SyscallOutcome::Return(value)
@@ -446,20 +604,19 @@ pub fn dispatch(request: &SyscallRequest, user: &mut UserAddressSpace<'_, '_>) -
             number: request.number,
             args: [request.args[0], request.args[1], request.args[2], 0, 0, 0],
         }),
-        134 | 135 | SYS_RT_SIGTIMEDWAIT | SYS_RT_SIGRETURN => {
-            SyscallOutcome::Signal(SignalRequest {
-                number: request.number,
-                args: [
-                    request.args[0],
-                    request.args[1],
-                    request.args[2],
-                    request.args[3],
-                ],
-            })
-        }
+        SYS_RT_SIGSUSPEND | 134 | 135 | SYS_RT_SIGPENDING | SYS_RT_SIGTIMEDWAIT
+        | SYS_RT_SIGRETURN => SyscallOutcome::Signal(SignalRequest {
+            number: request.number,
+            args: [
+                request.args[0],
+                request.args[1],
+                request.args[2],
+                request.args[3],
+            ],
+        }),
         178 => SyscallOutcome::Return(gettid()),
-        215 | SYS_MREMAP | 222 | 226 | SYS_MSYNC | SYS_MADVISE | SYS_SHMGET | SYS_SHMCTL
-        | SYS_SHMAT | SYS_SHMDT => SyscallOutcome::Memory(MemoryRequest {
+        215 | SYS_MREMAP | 222 | 226 | SYS_MSYNC | SYS_MINCORE | SYS_MADVISE | SYS_SHMGET
+        | SYS_SHMCTL | SYS_SHMAT | SYS_SHMDT => SyscallOutcome::Memory(MemoryRequest {
             number: request.number,
             args: request.args,
         }),
@@ -469,10 +626,15 @@ pub fn dispatch(request: &SyscallRequest, user: &mut UserAddressSpace<'_, '_>) -
             SyscallOutcome::Return(0)
         }
         17
+        | SYS_EVENTFD2
+        | SYS_EPOLL_CREATE1
+        | SYS_EPOLL_CTL
+        | SYS_EPOLL_PWAIT
         | 23
         | 24
         | 25
         | 29
+        | SYS_FLOCK
         | 34
         | 35
         | 38
@@ -485,6 +647,7 @@ pub fn dispatch(request: &SyscallRequest, user: &mut UserAddressSpace<'_, '_>) -
         | SYS_FALLOCATE
         | 48
         | 49
+        | SYS_FCHDIR
         | 52
         | 53
         | 54
@@ -504,6 +667,9 @@ pub fn dispatch(request: &SyscallRequest, user: &mut UserAddressSpace<'_, '_>) -
         | 80
         | SYS_FSYNC
         | SYS_FDATASYNC
+        | SYS_TIMERFD_CREATE
+        | SYS_TIMERFD_SETTIME
+        | SYS_TIMERFD_GETTIME
         | SYS_UTIMENSAT
         | 166
         | SYS_STATX
@@ -515,17 +681,32 @@ pub fn dispatch(request: &SyscallRequest, user: &mut UserAddressSpace<'_, '_>) -
         | SYS_PREADV2
         | SYS_PWRITEV2
         | SYS_RENAMEAT2
+        | SYS_MKNODAT
+        | SYS_SYMLINKAT
+        | SYS_LINKAT
         | SYS_READLINKAT
         | 198..=210
-        | 242 => SyscallOutcome::File(FileRequest {
+        | SYS_POSIX_FADVISE64
+        | 242
+        | SYS_FACCESSAT2
+        | SYS_EPOLL_PWAIT2
+        | SYS_FCHMODAT2 => SyscallOutcome::File(FileRequest {
             number: request.number,
             args: request.args,
         }),
-        174 | 175 => SyscallOutcome::Return(
+        SYS_GETUID | SYS_GETEUID | SYS_GETGID | SYS_GETEGID
+            if gensokyo::task::current::identity().is_some() =>
+        {
+            SyscallOutcome::Thread(ThreadRequest {
+                number: request.number,
+                args: request.args,
+            })
+        }
+        SYS_GETUID | SYS_GETEUID => SyscallOutcome::Return(
             gensokyo::task::current::identity()
                 .map_or(ERRNO_ESRCH, |_| i64::from(gensokyo::task::ROOT_UID)),
         ),
-        176 | 177 => SyscallOutcome::Return(
+        SYS_GETGID | SYS_GETEGID => SyscallOutcome::Return(
             gensokyo::task::current::identity()
                 .map_or(ERRNO_ESRCH, |_| i64::from(gensokyo::task::ROOT_GID)),
         ),
@@ -942,6 +1123,17 @@ pub fn readiness_timeout(
     ClockSleep::relative(time, write_back).map(Some)
 }
 
+#[cfg(any(feature = "user-elf", feature = "disk-elf"))]
+pub fn readiness_timeout_ms(timeout_ms: i32) -> Result<Option<ClockSleep>, i64> {
+    if timeout_ms < 0 {
+        return Ok(None);
+    }
+    let ms = i64::from(timeout_ms);
+    let time = gensokyo::time::Timespec::new(ms / 1000, (ms % 1000) * 1_000_000)
+        .map_err(|_| ERRNO_EINVAL)?;
+    ClockSleep::relative(time, 0).map(Some)
+}
+
 /// Copy the request on the inactive kernel root and construct a sleep.
 /// Linux v6.12 hrtimer-backed clocks select absolute time with flag bit 0.
 /// Absolute realtime requests use the RTC epoch when available.
@@ -976,7 +1168,7 @@ pub fn sleep_request(
 }
 
 #[cfg(any(feature = "user-elf", feature = "disk-elf"))]
-fn absolute_deadline(time: &gensokyo::time::Timespec, realtime: bool) -> Result<u64, i64> {
+pub fn absolute_deadline(time: &gensokyo::time::Timespec, realtime: bool) -> Result<u64, i64> {
     let clock = crate::arch::time::CLOCK.timebase().map_err(clock_error)?;
     let result = if realtime {
         crate::wall_clock::absolute_deadline(clock, time)
@@ -1021,13 +1213,22 @@ fn uname(request: &SyscallRequest, user: &mut UserAddressSpace<'_, '_>) -> i64 {
     // The values are short enough for their fields, so this cannot fail. If it
     // ever does, the call reports an error instead of writing a truncated
     // field.
+    let (nodename_buf, nodename_len) = current_nodename();
+    let (domainname_buf, domainname_len) = current_domainname();
     let filled = structure
         .set(gensokyo::uname::SYSNAME, SYSNAME)
-        .and_then(|()| structure.set(gensokyo::uname::NODENAME, NODENAME))
+        .and_then(|()| {
+            structure.set_bytes(gensokyo::uname::NODENAME, &nodename_buf[..nodename_len])
+        })
         .and_then(|()| structure.set(gensokyo::uname::RELEASE, RELEASE))
         .and_then(|()| structure.set(gensokyo::uname::VERSION, VERSION))
         .and_then(|()| structure.set(gensokyo::uname::MACHINE, crate::arch::NAME))
-        .and_then(|()| structure.set(gensokyo::uname::DOMAINNAME, ""));
+        .and_then(|()| {
+            structure.set_bytes(
+                gensokyo::uname::DOMAINNAME,
+                &domainname_buf[..domainname_len],
+            )
+        });
     if filled.is_err() {
         crate::println!("Gensokyo: uname could not build the system information");
         return ERRNO_EFAULT;
@@ -1058,7 +1259,7 @@ pub(crate) fn clock_error(error: gensokyo::time::ClockError) -> i64 {
 /// including their coarse aliases, advance on the same hardware counter.
 fn clock_query(request: &SyscallRequest, user: &mut UserAddressSpace<'_, '_>) -> i64 {
     let clock_id = request.args[0] as u32 as i32;
-    if !matches!(clock_id, 0 | 1 | 4 | 5 | 6 | 7) {
+    if !matches!(clock_id, 0..=7) {
         return ERRNO_EINVAL;
     }
     let tp = request.args[1];

@@ -108,7 +108,12 @@ impl Utsname {
     /// is refused, because a field without a terminator would run into the
     /// next one.
     pub fn set(&mut self, field: usize, value: &str) -> Result<(), FieldError> {
-        let bytes = value.as_bytes();
+        self.set_bytes(field, value.as_bytes())
+    }
+
+    /// Fill one field with raw bytes (up to `FIELD_LENGTH - 1`) and zero-pad
+    /// the remainder, matching Linux `sethostname`/`setdomainname` ABI.
+    pub fn set_bytes(&mut self, field: usize, bytes: &[u8]) -> Result<(), FieldError> {
         if bytes.len() >= FIELD_LENGTH {
             return Err(FieldError::ValueTooLong);
         }

@@ -13,7 +13,7 @@ use gensokyo::fs::procfs::{ProcComm, ProcKey, ProcState, ProcTask, ReadOnlyProc}
 use gensokyo::futex::Key as FutexKey;
 use gensokyo::mm::user::{SharedFutexPage, UserAddressSpace};
 use gensokyo::task::{
-    signal::{ChildExit, SIGCHLD, SIGCHLD_MASK, SIGINT, SIGPIPE, SIGSEGV},
+    signal::{ChildExit, SIGCHLD, SIGCHLD_MASK, SIGPIPE, SIGSEGV},
     ProcessId, TaskTable, MAX_LIVE_PROCESSES, MAX_LIVE_THREADS,
 };
 
@@ -36,6 +36,9 @@ struct Wait {
     status: usize,
     rusage: usize,
     nohang: bool,
+    siginfo: usize,
+    nowait: bool,
+    is_waitid: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -69,7 +72,11 @@ enum State<'pool, 'storage> {
     Ready,
     Waiting(Wait),
     SignalWaiting(SignalWait),
+    SignalSuspending {
+        saved_mask: u64,
+    },
     FileWaiting(crate::syscall::FileRequest, Option<u64>),
+    IpcWaiting(crate::syscall::ThreadRequest, Option<u64>),
     RandomWaiting(crate::syscall::ThreadRequest),
     ClockSleeping(crate::syscall::ClockSleep),
     FutexWaiting {
@@ -100,7 +107,18 @@ struct Process<'pool, 'storage, 'files> {
     #[cfg(feature = "disk-suite")]
     real_timer: crate::itimer::RealTimer,
     nofile: gensokyo::task::resource::NoFile,
+    fsize_limit: gensokyo::task::resource::Limit,
+    core_limit: gensokyo::task::resource::Limit,
+    personality: u32,
     usage: gensokyo::task::accounting::Usage,
+    cred: gensokyo::task::cred::Credentials,
+    nice: i8,
+    pdeathsig: i32,
+    dumpable: u8,
+    no_new_privs: bool,
+    child_subreaper: bool,
+    timerslack_ns: u64,
+    default_timerslack_ns: u64,
     live_threads: usize,
     zombie: Option<i32>,
 }
@@ -124,6 +142,9 @@ struct Thread<'pool, 'storage> {
     own_cpu: gensokyo::task::accounting::Cpu,
     sched_policy: i32,
     sched_priority: i32,
+    altstack_sp: usize,
+    altstack_flags: i32,
+    altstack_size: usize,
 }
 
 impl Thread<'_, '_> {
@@ -134,27 +155,51 @@ impl Thread<'_, '_> {
     ) -> Result<(), i64> {
         let args = request.args;
         let space = process.space.as_mut().expect("poll caller space");
-        let select = request.number == crate::syscall::SYS_PSELECT6;
-        let (timeout_address, mask_address, mask_size) = if select {
-            let (pointer, size) = crate::poll::SelectFds::mask_argument(space, args[5])?;
-            (args[4], pointer, size)
-        } else {
-            (args[2], args[3], args[4])
-        };
-        let timeout = crate::syscall::readiness_timeout(timeout_address, space)?;
-        let fds = if select {
-            crate::poll::ReadyFds::Select(crate::poll::SelectFds::capture(
-                space,
-                args[0] as i32,
-                [args[1], args[2], args[3]],
-            )?)
-        } else {
-            crate::poll::ReadyFds::Poll(crate::poll::PollFds::capture(
-                space,
-                args[0],
-                args[1] as u32 as usize,
-                process.nofile.soft(),
-            )?)
+        let (timeout, fds, mask_address, mask_size) = match request.number {
+            crate::syscall::SYS_PSELECT6 => {
+                let (pointer, size) = crate::poll::SelectFds::mask_argument(space, args[5])?;
+                let timeout = crate::syscall::readiness_timeout(args[4], space)?;
+                let fds = crate::poll::ReadyFds::Select(crate::poll::SelectFds::capture(
+                    space,
+                    args[0] as i32,
+                    [args[1], args[2], args[3]],
+                )?);
+                (timeout, fds, pointer, size)
+            }
+            crate::syscall::SYS_EPOLL_PWAIT => {
+                let files = process.files.as_ref().expect("epoll caller files");
+                let fds = crate::poll::ReadyFds::Epoll(crate::poll::EpollWait::capture(
+                    files,
+                    space,
+                    args[0] as u32 as i32,
+                    args[1],
+                    args[2] as u32 as i32,
+                )?);
+                let timeout = crate::syscall::readiness_timeout_ms(args[3] as u32 as i32)?;
+                (timeout, fds, args[4], args[5])
+            }
+            crate::syscall::SYS_EPOLL_PWAIT2 => {
+                let files = process.files.as_ref().expect("epoll caller files");
+                let fds = crate::poll::ReadyFds::Epoll(crate::poll::EpollWait::capture(
+                    files,
+                    space,
+                    args[0] as u32 as i32,
+                    args[1],
+                    args[2] as u32 as i32,
+                )?);
+                let timeout = crate::syscall::readiness_timeout(args[3], space)?;
+                (timeout, fds, args[4], args[5])
+            }
+            _ => {
+                let timeout = crate::syscall::readiness_timeout(args[2], space)?;
+                let fds = crate::poll::ReadyFds::Poll(crate::poll::PollFds::capture(
+                    space,
+                    args[0],
+                    args[1] as u32 as usize,
+                    process.nofile.soft(),
+                )?);
+                (timeout, fds, args[3], args[4])
+            }
         };
         let saved_mask = if mask_address == 0 {
             None
@@ -306,6 +351,12 @@ impl Thread<'_, '_> {
                         .map_or_else(|error| error, |()| -4),
                 )
             }
+            State::SignalSuspending { saved_mask } => {
+                // Enter under the temporary mask, and restore the pre-sigsuspend
+                // mask in the signal frame so rt_sigreturn returns to it with -EINTR.
+                frame_mask = *saved_mask;
+                Some(-4)
+            }
             State::Waiting(_) if action.flags & 0x1000_0000 != 0 => {
                 // Linux SA_RESTART: re-execute the 4-byte ecall/syscall after sigreturn
                 // with original argument registers preserved.
@@ -315,6 +366,7 @@ impl Thread<'_, '_> {
             State::Waiting(_)
             | State::SignalWaiting(_)
             | State::FileWaiting(..)
+            | State::IpcWaiting(..)
             | State::RandomWaiting(_)
             | State::FutexWaiting { .. } => Some(-4),
         };
@@ -432,6 +484,9 @@ struct Family<'pool, 'storage, 'table, 'files> {
     pool: &'pool gensokyo::mm::owned::FramePool<'storage>,
     ram: &'pool gensokyo::mm::phys::IdentityRam,
     shm: gensokyo::shm::ShmTable<'pool, 'storage>,
+    msg: gensokyo::sysv_ipc::MsgTable,
+    sem: gensokyo::sysv_ipc::SemTable,
+    locks: gensokyo::flock::LockTable,
     processes: Vec<Option<Process<'pool, 'storage, 'files>>>,
     threads: Vec<Option<Thread<'pool, 'storage>>>,
     /// Exclusive upper bounds of occupied slots so scheduler/waiter/timer scans
@@ -628,7 +683,9 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
                 State::Ready => "ready",
                 State::Waiting(_) => "waiting",
                 State::SignalWaiting(_) => "sigwait",
+                State::SignalSuspending { .. } => "sigsuspend",
                 State::FileWaiting(..) => "file",
+                State::IpcWaiting(..) => "ipc",
                 State::RandomWaiting(_) => "random",
                 State::ClockSleeping(_) => "sleep",
                 State::FutexWaiting { .. } => "futex",
@@ -793,6 +850,7 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
         if process.zombie.is_some() {
             return;
         }
+        let exiting_pid = process.tgid.get();
         if process.tgid == self.root {
             self.root_end = Some(end);
         }
@@ -824,6 +882,7 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
         process.zombie = Some(status);
         let child = process.tgid;
         let cpu = process.usage.own;
+        self.locks.release_pid(exiting_pid);
         self.shm
             .detach_all(&mut shm_attaches, child.get() as i32, shm_now_secs());
         // Notification carries a value snapshot and leaves reaping to wait4.
@@ -976,6 +1035,14 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
                 .as_mut()
                 .expect("live file process");
             let files = process.files.as_mut().expect("live file state");
+            files.set_cred(crate::file::FsCred {
+                uid: process.cred.ruid,
+                euid: process.cred.euid,
+                fsuid: process.cred.fsuid,
+                gid: process.cred.rgid,
+                egid: process.cred.egid,
+                fsgid: process.cred.fsgid,
+            });
             let space = process.space.as_mut().expect("live space");
             if request.number == crate::syscall::SYS_READLINKAT {
                 crate::file::FileOutcome::Return(
@@ -989,7 +1056,93 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
                         )
                         .unwrap_or_else(|e| e),
                 )
+            } else if request.number == 25
+                && matches!(
+                    request.args[1] as u32 as i32,
+                    gensokyo::flock::F_GETLK
+                        | gensokyo::flock::F_SETLK
+                        | gensokyo::flock::F_SETLKW
+                        | gensokyo::flock::F_OFD_GETLK
+                        | gensokyo::flock::F_OFD_SETLK
+                        | gensokyo::flock::F_OFD_SETLKW
+                )
+            {
+                use gensokyo::flock::{
+                    FlockSpec, LockKind, LockOwner, FLOCK_SIZE, F_GETLK, F_OFD_GETLK, F_OFD_SETLK,
+                    F_OFD_SETLKW, F_RDLCK, F_SETLKW, F_UNLCK, F_WRLCK,
+                };
+                let fd = request.args[0] as u32 as i32;
+                let cmd = request.args[1] as u32 as i32;
+                let arg = request.args[2];
+                let is_ofd = matches!(cmd, F_OFD_GETLK | F_OFD_SETLK | F_OFD_SETLKW);
+                let is_get = matches!(cmd, F_GETLK | F_OFD_GETLK);
+                let is_wait = matches!(cmd, F_SETLKW | F_OFD_SETLKW);
+                let res: Result<crate::file::FileOutcome, i64> = (|| {
+                    if fd < 0 {
+                        return Err(-9);
+                    }
+                    let (dev, ino, offset, size, status_flags, ofd_id) =
+                        files.lock_target_info(fd as usize, &mut view)?;
+                    let mut raw = [0u8; FLOCK_SIZE];
+                    if space.check_readable(arg, FLOCK_SIZE).is_err()
+                        || space.copy_from_user(arg, &mut raw).is_err()
+                    {
+                        return Err(-14);
+                    }
+                    let spec = FlockSpec::from_bytes(&raw);
+                    if is_ofd && spec.l_pid != 0 {
+                        return Err(-22);
+                    }
+                    let (start, end) = spec.resolve_range(offset, size)?;
+                    let owner = if is_ofd {
+                        LockOwner::Ofd(ofd_id)
+                    } else {
+                        LockOwner::PosixPid(process.tgid.get())
+                    };
+                    if is_get {
+                        let kind = match spec.l_type {
+                            F_RDLCK => LockKind::Read,
+                            F_WRLCK => LockKind::Write,
+                            _ => return Err(-22),
+                        };
+                        let out = match self.locks.getlk(dev, ino, owner, kind, start, end) {
+                            Some(conflict) => conflict,
+                            None => FlockSpec {
+                                l_type: F_UNLCK,
+                                ..spec
+                            },
+                        };
+                        if space.check_writable(arg, FLOCK_SIZE).is_err()
+                            || space.copy_to_user(arg, &out.to_bytes()).is_err()
+                        {
+                            return Err(-14);
+                        }
+                        Ok(crate::file::FileOutcome::Return(0))
+                    } else {
+                        let acc = status_flags & 3;
+                        match spec.l_type {
+                            F_RDLCK if acc == 1 => return Err(-9),
+                            F_WRLCK if acc == 0 => return Err(-9),
+                            F_RDLCK | F_WRLCK | F_UNLCK => {}
+                            _ => return Err(-22),
+                        }
+                        match self.locks.setlk(dev, ino, owner, spec.l_type, start, end) {
+                            Ok(()) => Ok(crate::file::FileOutcome::Return(0)),
+                            Err(-11) if is_wait => Ok(crate::file::FileOutcome::Wait(None)),
+                            Err(e) => Err(e),
+                        }
+                    }
+                })();
+                res.unwrap_or_else(crate::file::FileOutcome::Return)
             } else {
+                if request.number == 57 {
+                    let fd = request.args[0] as u32 as i32;
+                    if fd >= 0 {
+                        if let Ok((dev, ino, ..)) = files.lock_target_info(fd as usize, &mut view) {
+                            self.locks.release_pid_inode(process.tgid.get(), dev, ino);
+                        }
+                    }
+                }
                 files.dispatch(pool, &mut view, space, request, process.nofile.soft())
             }
         };
@@ -1007,6 +1160,7 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
                 let thread = self.threads[thread_idx].as_mut().unwrap();
                 let deadline = match thread.state {
                     State::FileWaiting(_, deadline) => deadline,
+                    State::IpcWaiting(_, deadline) => deadline,
                     _ => {
                         self.file_blocks = self.file_blocks.saturating_add(1);
                         new_deadline
@@ -1053,7 +1207,7 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
     /// immediately; accepted SIGINT/SIGTERM use pending dispositions and are
     /// inspected before the next user entry.
     fn kill(&mut self, caller: ProcessId, selector: i32, signal: i32) -> i64 {
-        use gensokyo::task::signal::{SIGKILL, SIGTERM, SIGUSR1, SIGUSR2};
+        use gensokyo::task::signal::SIGKILL;
         if !(0..=64).contains(&signal) {
             return -22;
         }
@@ -1087,10 +1241,7 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
         if !user_found {
             return -1;
         } // A user cannot stop the kernel supervisor.
-        if !matches!(
-            signal,
-            SIGKILL | SIGINT | SIGTERM | SIGPIPE | SIGUSR1 | SIGUSR2
-        ) {
+        if !gensokyo::task::signal::is_default_fatal(signal) {
             return -95;
         }
         let mut accepted = false;
@@ -1138,7 +1289,7 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
         tid: i32,
         signal: i32,
     ) -> i64 {
-        use gensokyo::task::signal::{SIGKILL, SIGRT_32, SIGRT_33, SIGTERM, SIGUSR1, SIGUSR2};
+        use gensokyo::task::signal::SIGKILL;
         if tid <= 0 || tgid_filter.is_some_and(|t| t <= 0) || !(0..=64).contains(&signal) {
             return -22;
         }
@@ -1161,10 +1312,7 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
             return 0;
         }
         let signal = signal as u8;
-        if !matches!(
-            signal,
-            SIGKILL | SIGINT | SIGTERM | SIGPIPE | SIGUSR1 | SIGUSR2 | SIGRT_32 | SIGRT_33
-        ) {
+        if !gensokyo::task::signal::is_default_fatal(signal) {
             return -95;
         }
         let proc_idx = self.threads[target_idx]
@@ -1256,7 +1404,13 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
                 soft: gensokyo::elf::USER_STACK_BYTES,
                 hard: gensokyo::elf::USER_STACK_BYTES,
             },
-            4 | 8 => Limit { soft: 0, hard: 0 },
+            4 => {
+                self.processes[target]
+                    .as_ref()
+                    .expect("rlimit target")
+                    .core_limit
+            }
+            8 => Limit { soft: 0, hard: 0 },
             6 => Limit {
                 soft: MAX_LIVE_PROCESSES as u64,
                 hard: MAX_LIVE_PROCESSES as u64,
@@ -1266,7 +1420,13 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
                     (gensokyo::mm::user::USER_VA_END - gensokyo::mm::user::USER_VA_START) as u64;
                 Limit { soft: n, hard: n }
             }
-            0 | 1 | 5 | 10..=15 => Limit {
+            1 => {
+                self.processes[target]
+                    .as_ref()
+                    .expect("rlimit target")
+                    .fsize_limit
+            }
+            0 | 5 | 10..=15 => Limit {
                 soft: u64::MAX,
                 hard: u64::MAX,
             },
@@ -1274,12 +1434,25 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
         };
         if let Some(next) = next {
             next.validate()?;
+            let caller_root = self.processes[caller_proc_idx]
+                .as_ref()
+                .expect("rlimit caller")
+                .cred
+                .is_root();
             if resource == 7 {
                 self.processes[target]
                     .as_mut()
                     .expect("rlimit target")
                     .nofile
                     .set(next)?;
+            } else if resource == 1 {
+                if !caller_root && next.hard > old.hard {
+                    return Err(-1);
+                }
+                self.processes[target]
+                    .as_mut()
+                    .expect("rlimit target")
+                    .fsize_limit = next;
             } else if next != old {
                 return Err(-1);
             }
@@ -1560,51 +1733,100 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
             }
             has_child = true;
             if let Some(status) = process.zombie {
-                zombie = Some((proc_idx, process.tgid, status));
+                zombie = Some((proc_idx, process.tgid, status, process.cred.ruid));
                 break;
             }
         }
-        let result = if let Some((child_proc_idx, pid, status)) = zombie {
-            // Linux wait4 consumes the zombie in do_wait before put_user can
-            // fail. An EFAULT on status does not make the child waitable again.
+        let result = if let Some((child_proc_idx, pid, status, child_uid)) = zombie {
             let child_usage = self.processes[child_proc_idx]
                 .as_ref()
                 .expect("waited zombie")
                 .usage;
-            self.reap(child_proc_idx);
-            self.processes[waiter_proc_idx]
-                .as_mut()
-                .expect("waiting parent")
-                .usage
-                .waited(child_usage);
+            if !request.nowait {
+                // Linux wait4/waitid consumes the zombie before put_user can
+                // fail. An EFAULT on status/siginfo does not restore the zombie.
+                self.reap(child_proc_idx);
+                self.processes[waiter_proc_idx]
+                    .as_mut()
+                    .expect("waiting parent")
+                    .usage
+                    .waited(child_usage);
+            }
             let parent = self.processes[waiter_proc_idx]
                 .as_ref()
                 .expect("waiting parent");
             let space = parent.space.as_ref().expect("live parent space");
             let result = (|| {
-                // Linux copies status before rusage, after consuming the
-                // zombie and transferring its accounting regardless of EFAULT.
-                if request.status != 0 {
-                    space
-                        .copy_to_user(request.status, &status.to_le_bytes())
-                        .map_err(|_| crate::syscall::ERRNO_EFAULT)?;
+                if request.is_waitid {
+                    if request.siginfo != 0 {
+                        let mut info = [0u8; 128];
+                        // siginfo_t: si_signo(0)=SIGCHLD(17), si_errno(4)=0,
+                        // si_code(8)=CLD_EXITED(1)|CLD_KILLED(2),
+                        // si_pid(16), si_uid(20), si_status(24).
+                        let (si_code, si_status) = if (status & 0x7f) == 0 {
+                            (1i32, (status >> 8) & 0xff)
+                        } else {
+                            (2i32, status & 0x7f)
+                        };
+                        info[0..4].copy_from_slice(&17i32.to_le_bytes());
+                        info[8..12].copy_from_slice(&si_code.to_le_bytes());
+                        info[16..20].copy_from_slice(&(pid.get() as i32).to_le_bytes());
+                        info[20..24].copy_from_slice(&child_uid.to_le_bytes());
+                        info[24..28].copy_from_slice(&si_status.to_le_bytes());
+                        space
+                            .copy_to_user(request.siginfo, &info)
+                            .map_err(|_| crate::syscall::ERRNO_EFAULT)?;
+                    }
+                    if request.rusage != 0 {
+                        let (frequency, _) = crate::arch::time::CLOCK
+                            .accounting_time()
+                            .map_err(|_| -5i64)?;
+                        let bytes = child_usage.wait4_rusage(frequency)?;
+                        space
+                            .copy_to_user(request.rusage, &bytes)
+                            .map_err(|_| crate::syscall::ERRNO_EFAULT)?;
+                    }
+                    Ok(0i64)
+                } else {
+                    // Linux copies status before rusage, after consuming the
+                    // zombie and transferring its accounting regardless of EFAULT.
+                    if request.status != 0 {
+                        space
+                            .copy_to_user(request.status, &status.to_le_bytes())
+                            .map_err(|_| crate::syscall::ERRNO_EFAULT)?;
+                    }
+                    if request.rusage != 0 {
+                        let (frequency, _) = crate::arch::time::CLOCK
+                            .accounting_time()
+                            .map_err(|_| -5i64)?;
+                        let bytes = child_usage.wait4_rusage(frequency)?;
+                        space
+                            .copy_to_user(request.rusage, &bytes)
+                            .map_err(|_| crate::syscall::ERRNO_EFAULT)?;
+                    }
+                    Ok(pid.get() as i64)
                 }
-                if request.rusage != 0 {
-                    let (frequency, _) = crate::arch::time::CLOCK
-                        .accounting_time()
-                        .map_err(|_| -5i64)?;
-                    let bytes = child_usage.wait4_rusage(frequency)?;
-                    space
-                        .copy_to_user(request.rusage, &bytes)
-                        .map_err(|_| crate::syscall::ERRNO_EFAULT)?;
-                }
-                Ok(pid.get() as i64)
             })();
             Some(result.unwrap_or_else(|error| error))
         } else if !has_child {
             Some(-10) // Linux ECHILD; never block without an eligible child.
         } else if request.nohang {
-            Some(0)
+            if request.is_waitid && request.siginfo != 0 {
+                let space = self.processes[waiter_proc_idx]
+                    .as_ref()
+                    .expect("waiting parent")
+                    .space
+                    .as_ref()
+                    .expect("live parent space");
+                let zero = [0u8; 128];
+                if space.copy_to_user(request.siginfo, &zero).is_err() {
+                    Some(crate::syscall::ERRNO_EFAULT)
+                } else {
+                    Some(0)
+                }
+            } else {
+                Some(0)
+            }
         } else {
             None
         };
@@ -1710,6 +1932,9 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
                                 own_cpu: Default::default(),
                                 sched_policy: caller_sched.0,
                                 sched_priority: caller_sched.1,
+                                altstack_sp: 0,
+                                altstack_flags: 2,
+                                altstack_size: 0,
                             });
                             self.thread_high = self.thread_high.max(thread_slot + 1);
                             self.processes[proc_idx]
@@ -1852,6 +2077,15 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
                                                     .extend_from_slice(&parent.shm_attaches);
                                             }
                                             self.shm.record_fork_attaches(&child_shm_attaches);
+                                            let child_cred =
+                                                parent.cred.clone_fallible().unwrap_or_default();
+                                            let child_nice = parent.nice;
+                                            let child_dumpable = parent.dumpable;
+                                            let child_nnp = parent.no_new_privs;
+                                            let child_fsize = parent.fsize_limit;
+                                            let child_core = parent.core_limit;
+                                            let child_personality = parent.personality;
+                                            let child_timerslack = parent.timerslack_ns;
                                             self.processes[proc_slot] = Some(Process {
                                                 tgid: identity.pid(),
                                                 incarnation,
@@ -1867,7 +2101,18 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
                                                 #[cfg(feature = "disk-suite")]
                                                 real_timer: Default::default(),
                                                 nofile: parent_nofile,
+                                                fsize_limit: child_fsize,
+                                                core_limit: child_core,
+                                                personality: child_personality,
                                                 usage: Default::default(),
+                                                cred: child_cred,
+                                                nice: child_nice,
+                                                pdeathsig: 0,
+                                                dumpable: child_dumpable,
+                                                no_new_privs: child_nnp,
+                                                child_subreaper: false,
+                                                timerslack_ns: child_timerslack,
+                                                default_timerslack_ns: child_timerslack,
                                                 live_threads: 1,
                                                 zombie: None,
                                             });
@@ -1886,6 +2131,9 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
                                                 own_cpu: Default::default(),
                                                 sched_policy: caller_sched.0,
                                                 sched_priority: caller_sched.1,
+                                                altstack_sp: 0,
+                                                altstack_flags: 2,
+                                                altstack_size: 0,
                                             });
                                             self.proc_high = self.proc_high.max(proc_slot + 1);
                                             self.thread_high =
@@ -2083,6 +2331,9 @@ pub fn run<'pool, 'storage>(
         pool,
         ram,
         shm: gensokyo::shm::ShmTable::new(),
+        msg: gensokyo::sysv_ipc::MsgTable::new(),
+        sem: gensokyo::sysv_ipc::SemTable::new(),
+        locks: gensokyo::flock::LockTable::new(),
         processes: Vec::new(),
         threads: Vec::new(),
         proc_high: 0,
@@ -2127,7 +2378,21 @@ pub fn run<'pool, 'storage>(
         #[cfg(feature = "disk-suite")]
         real_timer: Default::default(),
         nofile: Default::default(),
+        fsize_limit: gensokyo::task::resource::Limit {
+            soft: u64::MAX,
+            hard: u64::MAX,
+        },
+        core_limit: gensokyo::task::resource::Limit { soft: 0, hard: 0 },
+        personality: 0,
         usage: Default::default(),
+        cred: gensokyo::task::cred::Credentials::root(),
+        nice: 0,
+        pdeathsig: 0,
+        dumpable: 1,
+        no_new_privs: false,
+        child_subreaper: false,
+        timerslack_ns: 50_000,
+        default_timerslack_ns: 50_000,
         live_threads: 1,
         zombie: None,
     });
@@ -2143,6 +2408,9 @@ pub fn run<'pool, 'storage>(
         own_cpu: Default::default(),
         sched_policy: 0,
         sched_priority: 0,
+        altstack_sp: 0,
+        altstack_flags: 2,
+        altstack_size: 0,
     });
     family.proc_high = 1;
     family.thread_high = 1;
@@ -2221,6 +2489,104 @@ pub fn run<'pool, 'storage>(
                     .expect("signaled thread")
                     .proc_idx;
                 family.stop_process(proc_idx, Some(index), UserEnd::Signaled(signal));
+            }
+        }
+        // Retry owned blocking SysV IPC requests on the kernel root.
+        for index in 0..family.thread_high {
+            let pending = family.threads[index]
+                .as_ref()
+                .and_then(|thread| match thread.state {
+                    State::IpcWaiting(request, deadline) => {
+                        Some((thread.proc_idx, request, deadline))
+                    }
+                    _ => None,
+                });
+            if let Some((proc_idx, request, deadline)) = pending {
+                let now_ticks = crate::arch::time::ticks();
+                let timed_out = deadline.is_some_and(|dl| now_ticks >= dl);
+                let result = if timed_out {
+                    Some(-11i64) // EAGAIN on semtimedop timeout
+                } else {
+                    let a = request.args;
+                    let proc = family.processes[proc_idx].as_ref().unwrap();
+                    let pid = proc.tgid.get() as i32;
+                    let uid = proc.cred.euid;
+                    let gid = proc.cred.egid;
+                    let now_sec = crate::wall_clock::now().map_or(0, |(s, _)| s);
+                    let space = proc.space.as_ref().expect("live space");
+                    match request.number {
+                        crate::syscall::SYS_MSGSND => {
+                            if !family.msg.has_id(a[0] as u32 as i32) {
+                                Some(gensokyo::sysv_ipc::removed_errno())
+                            } else {
+                                match family.msg.msgsnd(
+                                    a[0] as u32 as i32,
+                                    a[1],
+                                    a[2],
+                                    a[3] as u32 as i32,
+                                    pid,
+                                    uid,
+                                    gid,
+                                    now_sec,
+                                    space,
+                                ) {
+                                    gensokyo::sysv_ipc::IpcOutcome::Done(v) => Some(v),
+                                    gensokyo::sysv_ipc::IpcOutcome::Block => None,
+                                }
+                            }
+                        }
+                        crate::syscall::SYS_MSGRCV => {
+                            if !family.msg.has_id(a[0] as u32 as i32) {
+                                Some(gensokyo::sysv_ipc::removed_errno())
+                            } else {
+                                match family.msg.msgrcv(
+                                    a[0] as u32 as i32,
+                                    a[1],
+                                    a[2],
+                                    a[3] as i64,
+                                    a[4] as u32 as i32,
+                                    pid,
+                                    uid,
+                                    gid,
+                                    now_sec,
+                                    space,
+                                ) {
+                                    gensokyo::sysv_ipc::IpcOutcome::Done(v) => Some(v),
+                                    gensokyo::sysv_ipc::IpcOutcome::Block => None,
+                                }
+                            }
+                        }
+                        crate::syscall::SYS_SEMOP | crate::syscall::SYS_SEMTIMEDOP => {
+                            if !family.sem.has_id(a[0] as u32 as i32) {
+                                Some(gensokyo::sysv_ipc::removed_errno())
+                            } else {
+                                match family.sem.semop(
+                                    a[0] as u32 as i32,
+                                    a[1],
+                                    a[2],
+                                    pid,
+                                    uid,
+                                    gid,
+                                    now_sec,
+                                    space,
+                                ) {
+                                    gensokyo::sysv_ipc::IpcOutcome::Done(v) => Some(v),
+                                    gensokyo::sysv_ipc::IpcOutcome::Block => None,
+                                }
+                            }
+                        }
+                        _ => Some(-38),
+                    }
+                };
+                if let Some(value) = result {
+                    let thread = family.threads[index].as_mut().expect("ipc retry thread");
+                    thread
+                        .context
+                        .as_mut()
+                        .expect("saved ipc context")
+                        .set_return(value as usize);
+                    thread.state = State::Ready;
+                }
             }
         }
         // Retry owned blocking file requests on the kernel root.
@@ -2328,6 +2694,7 @@ pub fn run<'pool, 'storage>(
                     State::ClockSleeping(sleep) => Some(sleep.deadline),
                     State::SignalWaiting(wait) => wait.deadline,
                     State::FileWaiting(_, deadline) => deadline,
+                    State::IpcWaiting(_, deadline) => deadline,
                     State::FutexWaiting {
                         deadline: Some(deadline),
                         ..
@@ -2888,6 +3255,830 @@ pub fn run<'pool, 'storage>(
                             _ => unreachable!("decoded sched request"),
                         }
                     }
+                    crate::syscall::SYS_WAITID => {
+                        let which = a[0] as u32 as i32;
+                        let upid = a[1] as u32 as i32;
+                        let siginfo = a[2];
+                        let options = a[3] as u32 as i32;
+                        let rusage = a[4];
+                        // Linux waitid requires at least one of WEXITED(4)|WSTOPPED(2)|WCONTINUED(8)
+                        // and rejects unknown option bits outside WNOHANG(1)|WSTOPPED(2)|WEXITED(4)|WCONTINUED(8)|WNOWAIT(0x0100_0000).
+                        let valid_mask = 1 | 2 | 4 | 8 | 0x0100_0000;
+                        let wait_events = 2 | 4 | 8;
+                        let target = match which {
+                            0 => Some(WaitTarget::Any),                            // P_ALL
+                            1 if upid > 0 => Some(WaitTarget::Pid(upid as u32)),   // P_PID
+                            2 if upid > 0 => Some(WaitTarget::Group(upid as u32)), // P_PGID
+                            2 if upid == 0 => Some(WaitTarget::Group(
+                                family
+                                    .table
+                                    .lookup(tgid)
+                                    .expect("waitid identity")
+                                    .group()
+                                    .get(),
+                            )),
+                            _ => None,
+                        };
+                        let Some(wait_target) = target else {
+                            let thread = family.threads[index].as_mut().expect("waitid thread");
+                            context.set_return((-22i64) as usize);
+                            thread.context = Some(context);
+                            thread.state = State::Ready;
+                            let delta = crate::cpu::finish();
+                            thread.own_cpu.add(delta);
+                            if let Some(process) = family.processes[proc_idx].as_mut() {
+                                process.usage.own.add(delta);
+                            }
+                            continue;
+                        };
+                        if (options & !valid_mask) != 0 || (options & wait_events) == 0 {
+                            -22
+                        } else {
+                            let space = family.processes[proc_idx]
+                                .as_ref()
+                                .expect("waitid caller")
+                                .space
+                                .as_ref()
+                                .expect("live space");
+                            if (siginfo != 0 && space.check_writable(siginfo, 128).is_err())
+                                || (rusage != 0 && space.check_writable(rusage, 144).is_err())
+                            {
+                                -14
+                            } else {
+                                let wait_req = Wait {
+                                    target: wait_target,
+                                    status: 0,
+                                    rusage,
+                                    nohang: options & 1 != 0,
+                                    siginfo,
+                                    nowait: options & 0x0100_0000 != 0,
+                                    is_waitid: true,
+                                };
+                                let thread = family.threads[index].as_mut().expect("waitid thread");
+                                thread.context = Some(context);
+                                thread.state = State::Waiting(wait_req);
+                                family.complete_wait(index, wait_req);
+                                let delta = crate::cpu::finish();
+                                if let Some(thread) = family.threads[index].as_mut() {
+                                    thread.own_cpu.add(delta);
+                                }
+                                if let Some(process) = family.processes[proc_idx].as_mut() {
+                                    process.usage.own.add(delta);
+                                }
+                                continue;
+                            }
+                        }
+                    }
+                    crate::syscall::SYS_SIGALTSTACK => {
+                        // stack_t on LP64: { void *ss_sp (0..8), int ss_flags (8..12), pad (12..16), size_t ss_size (16..24) } = 24 bytes.
+                        let ss_ptr = a[0];
+                        let old_ptr = a[1];
+                        let space = family.processes[proc_idx]
+                            .as_ref()
+                            .expect("sigaltstack caller")
+                            .space
+                            .as_ref()
+                            .expect("live space");
+                        let thread = family.threads[index].as_mut().expect("sigaltstack thread");
+                        if old_ptr != 0 {
+                            let mut old = [0u8; 24];
+                            old[0..8].copy_from_slice(&thread.altstack_sp.to_le_bytes());
+                            old[8..12].copy_from_slice(&thread.altstack_flags.to_le_bytes());
+                            old[16..24].copy_from_slice(&thread.altstack_size.to_le_bytes());
+                            if space.check_writable(old_ptr, 24).is_err()
+                                || space.copy_to_user(old_ptr, &old).is_err()
+                            {
+                                -14
+                            } else if ss_ptr == 0 {
+                                0
+                            } else {
+                                let mut raw = [0u8; 24];
+                                if space.check_readable(ss_ptr, 24).is_err()
+                                    || space.copy_from_user(ss_ptr, &mut raw).is_err()
+                                {
+                                    -14
+                                } else {
+                                    let sp = usize::from_le_bytes(raw[0..8].try_into().unwrap());
+                                    let flags = i32::from_le_bytes(raw[8..12].try_into().unwrap());
+                                    let size =
+                                        usize::from_le_bytes(raw[16..24].try_into().unwrap());
+                                    // Strip SS_AUTODISARM (0x8000_0000); allow SS_DISABLE (2) or 0.
+                                    let base_flags = flags & !i32::MIN;
+                                    if base_flags == 2 {
+                                        thread.altstack_sp = 0;
+                                        thread.altstack_flags = 2;
+                                        thread.altstack_size = 0;
+                                        0
+                                    } else if base_flags != 0 {
+                                        -22
+                                    } else if size < 2048 {
+                                        -12 // ENOMEM (MINSIGSTKSZ)
+                                    } else {
+                                        thread.altstack_sp = sp;
+                                        thread.altstack_flags = flags;
+                                        thread.altstack_size = size;
+                                        0
+                                    }
+                                }
+                            }
+                        } else if ss_ptr != 0 {
+                            let mut raw = [0u8; 24];
+                            if space.check_readable(ss_ptr, 24).is_err()
+                                || space.copy_from_user(ss_ptr, &mut raw).is_err()
+                            {
+                                -14
+                            } else {
+                                let sp = usize::from_le_bytes(raw[0..8].try_into().unwrap());
+                                let flags = i32::from_le_bytes(raw[8..12].try_into().unwrap());
+                                let size = usize::from_le_bytes(raw[16..24].try_into().unwrap());
+                                let base_flags = flags & !i32::MIN;
+                                if base_flags == 2 {
+                                    thread.altstack_sp = 0;
+                                    thread.altstack_flags = 2;
+                                    thread.altstack_size = 0;
+                                    0
+                                } else if base_flags != 0 {
+                                    -22
+                                } else if size < 2048 {
+                                    -12
+                                } else {
+                                    thread.altstack_sp = sp;
+                                    thread.altstack_flags = flags;
+                                    thread.altstack_size = size;
+                                    0
+                                }
+                            }
+                        } else {
+                            0
+                        }
+                    }
+                    crate::syscall::SYS_SCHED_RR_GET_INTERVAL => {
+                        let req_id = a[0] as u32 as i32;
+                        let tp = a[1];
+                        let valid_pid = if req_id == 0 {
+                            true
+                        } else if req_id > 0 {
+                            family.threads.iter().any(|slot| {
+                                slot.as_ref().is_some_and(|t| t.tid.get() == req_id as u32)
+                            })
+                        } else {
+                            false
+                        };
+                        if req_id < 0 {
+                            -22
+                        } else if !valid_pid {
+                            -3
+                        } else if tp == 0 {
+                            -14
+                        } else {
+                            let space = family.processes[proc_idx]
+                                .as_ref()
+                                .expect("rr caller")
+                                .space
+                                .as_ref()
+                                .expect("live space");
+                            let mut raw = [0u8; 16];
+                            // Standard Linux DEF_TIMESLICE = 100 ms.
+                            raw[8..16].copy_from_slice(&100_000_000i64.to_le_bytes());
+                            if space.check_writable(tp, 16).is_err()
+                                || space.copy_to_user(tp, &raw).is_err()
+                            {
+                                -14
+                            } else {
+                                0
+                            }
+                        }
+                    }
+                    crate::syscall::SYS_GETUID => {
+                        i64::from(family.processes[proc_idx].as_ref().unwrap().cred.ruid)
+                    }
+                    crate::syscall::SYS_GETEUID => {
+                        i64::from(family.processes[proc_idx].as_ref().unwrap().cred.euid)
+                    }
+                    crate::syscall::SYS_GETGID => {
+                        i64::from(family.processes[proc_idx].as_ref().unwrap().cred.rgid)
+                    }
+                    crate::syscall::SYS_GETEGID => {
+                        i64::from(family.processes[proc_idx].as_ref().unwrap().cred.egid)
+                    }
+                    crate::syscall::SYS_SETUID => {
+                        match family.processes[proc_idx]
+                            .as_mut()
+                            .unwrap()
+                            .cred
+                            .setuid(a[0] as u32)
+                        {
+                            Ok(()) => 0,
+                            Err(e) => e,
+                        }
+                    }
+                    crate::syscall::SYS_SETGID => {
+                        match family.processes[proc_idx]
+                            .as_mut()
+                            .unwrap()
+                            .cred
+                            .setgid(a[0] as u32)
+                        {
+                            Ok(()) => 0,
+                            Err(e) => e,
+                        }
+                    }
+                    crate::syscall::SYS_SETREUID => {
+                        match family.processes[proc_idx]
+                            .as_mut()
+                            .unwrap()
+                            .cred
+                            .setreuid(a[0] as u32, a[1] as u32)
+                        {
+                            Ok(()) => 0,
+                            Err(e) => e,
+                        }
+                    }
+                    crate::syscall::SYS_SETREGID => {
+                        match family.processes[proc_idx]
+                            .as_mut()
+                            .unwrap()
+                            .cred
+                            .setregid(a[0] as u32, a[1] as u32)
+                        {
+                            Ok(()) => 0,
+                            Err(e) => e,
+                        }
+                    }
+                    crate::syscall::SYS_SETRESUID => {
+                        match family.processes[proc_idx].as_mut().unwrap().cred.setresuid(
+                            a[0] as u32,
+                            a[1] as u32,
+                            a[2] as u32,
+                        ) {
+                            Ok(()) => 0,
+                            Err(e) => e,
+                        }
+                    }
+                    crate::syscall::SYS_SETRESGID => {
+                        match family.processes[proc_idx].as_mut().unwrap().cred.setresgid(
+                            a[0] as u32,
+                            a[1] as u32,
+                            a[2] as u32,
+                        ) {
+                            Ok(()) => 0,
+                            Err(e) => e,
+                        }
+                    }
+                    crate::syscall::SYS_GETRESUID | crate::syscall::SYS_GETRESGID => {
+                        let proc = family.processes[proc_idx].as_ref().unwrap();
+                        let (r, e, s) = if request.number == crate::syscall::SYS_GETRESUID {
+                            (proc.cred.ruid, proc.cred.euid, proc.cred.suid)
+                        } else {
+                            (proc.cred.rgid, proc.cred.egid, proc.cred.sgid)
+                        };
+                        let space = proc.space.as_ref().expect("live space");
+                        let ok = space.check_writable(a[0], 4).is_ok()
+                            && space.check_writable(a[1], 4).is_ok()
+                            && space.check_writable(a[2], 4).is_ok()
+                            && space.copy_to_user(a[0], &r.to_le_bytes()).is_ok()
+                            && space.copy_to_user(a[1], &e.to_le_bytes()).is_ok()
+                            && space.copy_to_user(a[2], &s.to_le_bytes()).is_ok();
+                        if ok {
+                            0
+                        } else {
+                            -14
+                        }
+                    }
+                    crate::syscall::SYS_SETFSUID => i64::from(
+                        family.processes[proc_idx]
+                            .as_mut()
+                            .unwrap()
+                            .cred
+                            .setfsuid(a[0] as u32),
+                    ),
+                    crate::syscall::SYS_SETFSGID => i64::from(
+                        family.processes[proc_idx]
+                            .as_mut()
+                            .unwrap()
+                            .cred
+                            .setfsgid(a[0] as u32),
+                    ),
+                    crate::syscall::SYS_GETGROUPS => {
+                        let size = a[0] as u32 as i32;
+                        let proc = family.processes[proc_idx].as_ref().unwrap();
+                        let groups = proc.cred.groups();
+                        if size < 0 {
+                            -22
+                        } else if size == 0 {
+                            groups.len() as i64
+                        } else if (size as usize) < groups.len() {
+                            -22
+                        } else if groups.is_empty() {
+                            0
+                        } else {
+                            let bytes_len = groups.len() * 4;
+                            let space = proc.space.as_ref().expect("live space");
+                            if space.check_writable(a[1], bytes_len).is_err() {
+                                -14
+                            } else {
+                                let mut err = false;
+                                for (i, gid) in groups.iter().enumerate() {
+                                    if space
+                                        .copy_to_user(a[1] + i * 4, &gid.to_le_bytes())
+                                        .is_err()
+                                    {
+                                        err = true;
+                                        break;
+                                    }
+                                }
+                                if err {
+                                    -14
+                                } else {
+                                    groups.len() as i64
+                                }
+                            }
+                        }
+                    }
+                    crate::syscall::SYS_SETGROUPS => {
+                        let size = a[0];
+                        let proc = family.processes[proc_idx].as_mut().unwrap();
+                        if !proc.cred.is_root() {
+                            -1
+                        } else if size > gensokyo::task::cred::MAX_SETGROUPS_ARG
+                            || size > gensokyo::task::cred::NGROUPS_MAX
+                        {
+                            -22
+                        } else if size == 0 {
+                            match proc.cred.setgroups(&[]) {
+                                Ok(()) => 0,
+                                Err(e) => e,
+                            }
+                        } else {
+                            let space = proc.space.as_ref().expect("live space");
+                            let bytes_len = size * 4;
+                            if space.check_readable(a[1], bytes_len).is_err() {
+                                -14
+                            } else {
+                                let mut list = [0u32; gensokyo::task::cred::NGROUPS_MAX];
+                                let mut fault = false;
+                                for (i, slot) in list.iter_mut().take(size).enumerate() {
+                                    let mut raw = [0u8; 4];
+                                    if space.copy_from_user(a[1] + i * 4, &mut raw).is_err() {
+                                        fault = true;
+                                        break;
+                                    }
+                                    *slot = u32::from_le_bytes(raw);
+                                }
+                                if fault {
+                                    -14
+                                } else {
+                                    match proc.cred.setgroups(&list[..size]) {
+                                        Ok(()) => 0,
+                                        Err(e) => e,
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    crate::syscall::SYS_SETHOSTNAME | crate::syscall::SYS_SETDOMAINNAME => {
+                        let proc = family.processes[proc_idx].as_ref().unwrap();
+                        let len = a[1] as isize;
+                        if !proc.cred.is_root() {
+                            -1
+                        } else if !(0..=64).contains(&len) {
+                            -22
+                        } else {
+                            let len = len as usize;
+                            let mut buf = [0u8; 64];
+                            let space = proc.space.as_ref().expect("live space");
+                            if len > 0
+                                && (space.check_readable(a[0], len).is_err()
+                                    || space.copy_from_user(a[0], &mut buf[..len]).is_err())
+                            {
+                                -14
+                            } else if request.number == crate::syscall::SYS_SETHOSTNAME {
+                                crate::syscall::set_nodename(&buf[..len]).map_or_else(|e| e, |()| 0)
+                            } else {
+                                crate::syscall::set_domainname(&buf[..len])
+                                    .map_or_else(|e| e, |()| 0)
+                            }
+                        }
+                    }
+                    crate::syscall::SYS_GETPRIORITY => {
+                        let which = a[0] as u32 as i32;
+                        let who = a[1] as u32 as i32;
+                        if who < 0 {
+                            -3
+                        } else {
+                            match which {
+                                0 => {
+                                    // PRIO_PROCESS
+                                    let target = if who == 0 {
+                                        Some(proc_idx)
+                                    } else {
+                                        family.processes[..family.proc_high].iter().position(|p| {
+                                            p.as_ref().is_some_and(|p| p.tgid.get() == who as u32)
+                                        })
+                                    };
+                                    match target {
+                                        Some(idx) => {
+                                            20 - i64::from(
+                                                family.processes[idx].as_ref().unwrap().nice,
+                                            )
+                                        }
+                                        None => -3,
+                                    }
+                                }
+                                1 => {
+                                    // PRIO_PGRP
+                                    let pgid = if who == 0 {
+                                        family.table.lookup(tgid).unwrap().group().get()
+                                    } else {
+                                        who as u32
+                                    };
+                                    let mut best: Option<i8> = None;
+                                    for p in family.processes[..family.proc_high].iter().flatten() {
+                                        if p.zombie.is_none()
+                                            && family
+                                                .table
+                                                .lookup(p.tgid)
+                                                .is_some_and(|id| id.group().get() == pgid)
+                                        {
+                                            best = Some(best.map_or(p.nice, |b| b.min(p.nice)));
+                                        }
+                                    }
+                                    best.map_or(-3, |n| 20 - i64::from(n))
+                                }
+                                2 => {
+                                    // PRIO_USER
+                                    let uid = if who == 0 {
+                                        family.processes[proc_idx].as_ref().unwrap().cred.euid
+                                    } else {
+                                        who as u32
+                                    };
+                                    let mut best: Option<i8> = None;
+                                    for p in family.processes[..family.proc_high].iter().flatten() {
+                                        if p.zombie.is_none() && p.cred.ruid == uid {
+                                            best = Some(best.map_or(p.nice, |b| b.min(p.nice)));
+                                        }
+                                    }
+                                    best.map_or(-3, |n| 20 - i64::from(n))
+                                }
+                                _ => -22,
+                            }
+                        }
+                    }
+                    crate::syscall::SYS_SETPRIORITY => {
+                        let which = a[0] as u32 as i32;
+                        let who = a[1] as u32 as i32;
+                        let prio = (a[2] as u32 as i32).clamp(-20, 19) as i8;
+                        let caller_root =
+                            family.processes[proc_idx].as_ref().unwrap().cred.is_root();
+                        let caller_euid = family.processes[proc_idx].as_ref().unwrap().cred.euid;
+                        let caller_pgid = family.table.lookup(tgid).unwrap().group().get();
+                        if who < 0 {
+                            -3
+                        } else if !matches!(which, 0..=2) {
+                            -22
+                        } else {
+                            let mut found = false;
+                            let mut err = 0i64;
+                            for idx in 0..family.proc_high {
+                                let matches_target = match &family.processes[idx] {
+                                    Some(p) if p.zombie.is_none() => match which {
+                                        0 => {
+                                            (who == 0 && idx == proc_idx)
+                                                || p.tgid.get() == who as u32
+                                        }
+                                        1 => {
+                                            let pgid =
+                                                if who == 0 { caller_pgid } else { who as u32 };
+                                            family
+                                                .table
+                                                .lookup(p.tgid)
+                                                .is_some_and(|id| id.group().get() == pgid)
+                                        }
+                                        2 => {
+                                            let uid =
+                                                if who == 0 { caller_euid } else { who as u32 };
+                                            p.cred.ruid == uid
+                                        }
+                                        _ => false,
+                                    },
+                                    _ => false,
+                                };
+                                if !matches_target {
+                                    continue;
+                                }
+                                found = true;
+                                let p = family.processes[idx].as_mut().unwrap();
+                                if !caller_root
+                                    && p.cred.euid != caller_euid
+                                    && p.cred.ruid != caller_euid
+                                {
+                                    err = -1; // EPERM
+                                } else if !caller_root && prio < p.nice {
+                                    err = -13; // EACCES
+                                } else {
+                                    p.nice = prio;
+                                }
+                            }
+                            if !found {
+                                -3
+                            } else {
+                                err
+                            }
+                        }
+                    }
+                    crate::syscall::SYS_PERSONALITY => {
+                        let persona = a[0] as u32;
+                        let proc = family.processes[proc_idx]
+                            .as_mut()
+                            .expect("personality process");
+                        let old = proc.personality;
+                        if persona != 0xffff_ffff {
+                            proc.personality = persona;
+                        }
+                        i64::from(old)
+                    }
+                    crate::syscall::SYS_PRCTL => {
+                        let option = a[0] as u32 as i32;
+                        let proc = family.processes[proc_idx].as_mut().unwrap();
+                        match option {
+                            1 => {
+                                // PR_SET_PDEATHSIG
+                                let sig = a[1] as i32;
+                                if !(0..=64).contains(&sig) {
+                                    -22
+                                } else {
+                                    proc.pdeathsig = sig;
+                                    0
+                                }
+                            }
+                            2 => {
+                                // PR_GET_PDEATHSIG
+                                let space = proc.space.as_ref().expect("live space");
+                                if space.check_writable(a[1], 4).is_err()
+                                    || space
+                                        .copy_to_user(a[1], &proc.pdeathsig.to_le_bytes())
+                                        .is_err()
+                                {
+                                    -14
+                                } else {
+                                    0
+                                }
+                            }
+                            3 => i64::from(proc.dumpable), // PR_GET_DUMPABLE
+                            4 => {
+                                // PR_SET_DUMPABLE
+                                match a[1] {
+                                    0 | 1 => {
+                                        proc.dumpable = a[1] as u8;
+                                        0
+                                    }
+                                    _ => -22,
+                                }
+                            }
+                            15 => {
+                                // PR_SET_NAME
+                                let space = proc.space.as_ref().expect("live space");
+                                let mut buf = [0u8; 16];
+                                let mut len = 0usize;
+                                let mut fault = false;
+                                while len < 16 {
+                                    let mut b = [0u8; 1];
+                                    if space.copy_from_user(a[1] + len, &mut b).is_err() {
+                                        fault = true;
+                                        break;
+                                    }
+                                    if b[0] == 0 {
+                                        break;
+                                    }
+                                    buf[len] = b[0];
+                                    len += 1;
+                                }
+                                if fault {
+                                    -14
+                                } else {
+                                    proc.comm = ProcComm::from_name(&buf[..len.min(15)]);
+                                    0
+                                }
+                            }
+                            16 => {
+                                // PR_GET_NAME
+                                let space = proc.space.as_ref().expect("live space");
+                                let mut buf = [0u8; 16];
+                                let name = proc.comm.as_bytes();
+                                buf[..name.len()].copy_from_slice(name);
+                                if space.check_writable(a[1], 16).is_err()
+                                    || space.copy_to_user(a[1], &buf).is_err()
+                                {
+                                    -14
+                                } else {
+                                    0
+                                }
+                            }
+                            29 => {
+                                // PR_SET_TIMERSLACK
+                                proc.timerslack_ns = if a[1] == 0 {
+                                    proc.default_timerslack_ns
+                                } else {
+                                    a[1] as u64
+                                };
+                                0
+                            }
+                            30 => proc.timerslack_ns as i64, // PR_GET_TIMERSLACK
+                            36 => {
+                                // PR_SET_CHILD_SUBREAPER
+                                proc.child_subreaper = a[1] != 0;
+                                0
+                            }
+                            37 => {
+                                // PR_GET_CHILD_SUBREAPER
+                                let space = proc.space.as_ref().expect("live space");
+                                let val: i32 = i32::from(proc.child_subreaper);
+                                if space.check_writable(a[1], 4).is_err()
+                                    || space.copy_to_user(a[1], &val.to_le_bytes()).is_err()
+                                {
+                                    -14
+                                } else {
+                                    0
+                                }
+                            }
+                            38 => {
+                                // PR_SET_NO_NEW_PRIVS
+                                if a[1] != 1 || a[2] != 0 || a[3] != 0 || a[4] != 0 {
+                                    -22
+                                } else {
+                                    proc.no_new_privs = true;
+                                    0
+                                }
+                            }
+                            39 => {
+                                // PR_GET_NO_NEW_PRIVS
+                                if a[1] != 0 || a[2] != 0 || a[3] != 0 || a[4] != 0 {
+                                    -22
+                                } else {
+                                    i64::from(proc.no_new_privs)
+                                }
+                            }
+                            _ => -22,
+                        }
+                    }
+                    crate::syscall::SYS_MSGGET
+                    | crate::syscall::SYS_MSGCTL
+                    | crate::syscall::SYS_MSGRCV
+                    | crate::syscall::SYS_MSGSND
+                    | crate::syscall::SYS_SEMGET
+                    | crate::syscall::SYS_SEMCTL
+                    | crate::syscall::SYS_SEMTIMEDOP
+                    | crate::syscall::SYS_SEMOP => {
+                        let proc = family.processes[proc_idx].as_ref().unwrap();
+                        let pid = proc.tgid.get() as i32;
+                        let uid = proc.cred.euid;
+                        let gid = proc.cred.egid;
+                        let is_root = proc.cred.is_root();
+                        let now_sec = crate::wall_clock::now().map_or(0, |(s, _)| s);
+                        let space = proc.space.as_ref().expect("live space");
+                        match request.number {
+                            crate::syscall::SYS_MSGGET => family.msg.msgget(
+                                a[0] as u32 as i32,
+                                a[1] as u32 as i32,
+                                uid,
+                                gid,
+                                now_sec,
+                            ),
+                            crate::syscall::SYS_MSGCTL => family.msg.msgctl(
+                                a[0] as u32 as i32,
+                                a[1] as u32 as i32,
+                                a[2],
+                                is_root,
+                                uid,
+                                now_sec,
+                                space,
+                            ),
+                            crate::syscall::SYS_MSGSND => {
+                                match family.msg.msgsnd(
+                                    a[0] as u32 as i32,
+                                    a[1],
+                                    a[2],
+                                    a[3] as u32 as i32,
+                                    pid,
+                                    uid,
+                                    gid,
+                                    now_sec,
+                                    space,
+                                ) {
+                                    gensokyo::sysv_ipc::IpcOutcome::Done(v) => v,
+                                    gensokyo::sysv_ipc::IpcOutcome::Block => {
+                                        let thread =
+                                            family.threads[index].as_mut().expect("ipc thread");
+                                        thread.context = Some(context);
+                                        thread.state = State::IpcWaiting(request, None);
+                                        let delta = crate::cpu::finish();
+                                        thread.own_cpu.add(delta);
+                                        if let Some(p) = family.processes[proc_idx].as_mut() {
+                                            p.usage.own.add(delta);
+                                        }
+                                        continue;
+                                    }
+                                }
+                            }
+                            crate::syscall::SYS_MSGRCV => {
+                                match family.msg.msgrcv(
+                                    a[0] as u32 as i32,
+                                    a[1],
+                                    a[2],
+                                    a[3] as i64,
+                                    a[4] as u32 as i32,
+                                    pid,
+                                    uid,
+                                    gid,
+                                    now_sec,
+                                    space,
+                                ) {
+                                    gensokyo::sysv_ipc::IpcOutcome::Done(v) => v,
+                                    gensokyo::sysv_ipc::IpcOutcome::Block => {
+                                        let thread =
+                                            family.threads[index].as_mut().expect("ipc thread");
+                                        thread.context = Some(context);
+                                        thread.state = State::IpcWaiting(request, None);
+                                        let delta = crate::cpu::finish();
+                                        thread.own_cpu.add(delta);
+                                        if let Some(p) = family.processes[proc_idx].as_mut() {
+                                            p.usage.own.add(delta);
+                                        }
+                                        continue;
+                                    }
+                                }
+                            }
+                            crate::syscall::SYS_SEMGET => family.sem.semget(
+                                a[0] as u32 as i32,
+                                a[1] as u32 as i32,
+                                a[2] as u32 as i32,
+                                uid,
+                                gid,
+                                now_sec,
+                            ),
+                            crate::syscall::SYS_SEMCTL => family.sem.semctl(
+                                a[0] as u32 as i32,
+                                a[1] as u32 as i32,
+                                a[2] as u32 as i32,
+                                a[3],
+                                is_root,
+                                uid,
+                                pid,
+                                now_sec,
+                                space,
+                            ),
+                            crate::syscall::SYS_SEMOP | crate::syscall::SYS_SEMTIMEDOP => {
+                                let deadline = if request.number == crate::syscall::SYS_SEMTIMEDOP
+                                    && a[3] != 0
+                                {
+                                    match crate::syscall::readiness_timeout(a[3], space) {
+                                        Ok(Some(sleep)) => Some(sleep.deadline),
+                                        Ok(None) => None,
+                                        Err(e) => {
+                                            let thread =
+                                                family.threads[index].as_mut().expect("ipc thread");
+                                            context.set_return(e as usize);
+                                            thread.context = Some(context);
+                                            thread.state = State::Ready;
+                                            let delta = crate::cpu::finish();
+                                            thread.own_cpu.add(delta);
+                                            if let Some(p) = family.processes[proc_idx].as_mut() {
+                                                p.usage.own.add(delta);
+                                            }
+                                            continue;
+                                        }
+                                    }
+                                } else {
+                                    None
+                                };
+                                match family.sem.semop(
+                                    a[0] as u32 as i32,
+                                    a[1],
+                                    a[2],
+                                    pid,
+                                    uid,
+                                    gid,
+                                    now_sec,
+                                    space,
+                                ) {
+                                    gensokyo::sysv_ipc::IpcOutcome::Done(v) => v,
+                                    gensokyo::sysv_ipc::IpcOutcome::Block => {
+                                        let thread =
+                                            family.threads[index].as_mut().expect("ipc thread");
+                                        thread.context = Some(context);
+                                        thread.state = State::IpcWaiting(request, deadline);
+                                        let delta = crate::cpu::finish();
+                                        thread.own_cpu.add(delta);
+                                        if let Some(p) = family.processes[proc_idx].as_mut() {
+                                            p.usage.own.add(delta);
+                                        }
+                                        continue;
+                                    }
+                                }
+                            }
+                            _ => unreachable!(),
+                        }
+                    }
                     123 => {
                         let req_id = a[0] as u32 as i32;
                         let valid_pid =
@@ -2972,6 +4163,38 @@ pub fn run<'pool, 'storage>(
             UserEvent::Signal {
                 mut context,
                 request,
+            } if request.number == crate::syscall::SYS_RT_SIGSUSPEND => {
+                let a = request.args;
+                let process = family.processes[proc_idx]
+                    .as_mut()
+                    .expect("sigsuspend process");
+                let space = process.space.as_mut().expect("sigsuspend space");
+                let thread = family.threads[index].as_mut().expect("sigsuspend thread");
+                let old = thread.signals.mask();
+                let rc = if a[1] != 8 {
+                    -22
+                } else if a[0] == 0 {
+                    -14
+                } else {
+                    process.signals.rt_sigprocmask_for(
+                        &mut thread.signals,
+                        space,
+                        gensokyo::task::signal::SIG_SETMASK,
+                        a[0],
+                        0,
+                        a[1],
+                    )
+                };
+                if rc == 0 {
+                    thread.state = State::SignalSuspending { saved_mask: old };
+                } else {
+                    context.set_return(rc as usize);
+                }
+                thread.context = Some(context);
+            }
+            UserEvent::Signal {
+                mut context,
+                request,
             } if request.number == crate::syscall::SYS_RT_SIGTIMEDWAIT => {
                 let process = family.processes[proc_idx]
                     .as_ref()
@@ -3034,6 +4257,25 @@ pub fn run<'pool, 'storage>(
                         }
                         value
                     }
+                    crate::syscall::SYS_RT_SIGPENDING => {
+                        let thread = family.threads[index].as_mut().expect("signal thread");
+                        let process = family.processes[proc_idx].as_mut().expect("signal process");
+                        let space = process.space.as_mut().expect("live space");
+                        if a[1] != 8 {
+                            -22
+                        } else {
+                            let pending =
+                                process.signals.pending_mask() | thread.signals.pending_mask();
+                            let bytes = pending.to_le_bytes();
+                            if space.check_writable(a[0], 8).is_err()
+                                || space.copy_to_user(a[0], &bytes).is_err()
+                            {
+                                -14
+                            } else {
+                                0
+                            }
+                        }
+                    }
                     _ => unreachable!("decoded signal request"),
                 };
                 context.set_return(value as usize);
@@ -3088,7 +4330,10 @@ pub fn run<'pool, 'storage>(
                 request,
             } if matches!(
                 request.number,
-                crate::syscall::SYS_PSELECT6 | crate::syscall::SYS_PPOLL
+                crate::syscall::SYS_PSELECT6
+                    | crate::syscall::SYS_PPOLL
+                    | crate::syscall::SYS_EPOLL_PWAIT
+                    | crate::syscall::SYS_EPOLL_PWAIT2
             ) =>
             {
                 let result = {
@@ -3221,6 +4466,9 @@ pub fn run<'pool, 'storage>(
                     status,
                     rusage,
                     nohang,
+                    siginfo: 0,
+                    nowait: false,
+                    is_waitid: false,
                 });
             }
         }

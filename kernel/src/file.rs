@@ -24,6 +24,7 @@ use gensokyo::mm::{
 
 const AT_FDCWD: i32 = -100;
 const AT_SYMLINK_NOFOLLOW: u32 = 0x100;
+const AT_SYMLINK_FOLLOW: u32 = 0x400;
 const AT_NO_AUTOMOUNT: u32 = 0x800;
 const AT_EMPTY_PATH: u32 = 0x1000;
 const AT_STATX_SYNC_TYPE: u32 = 0x6000;
@@ -42,6 +43,9 @@ pub enum Target {
     Node { node: Node, path: Vec<u8> },
     Pipe(gensokyo::pipe::Endpoint),
     Socket(Rc<RefCell<socket_io::Socket>>),
+    EventFd(Rc<RefCell<crate::event_io::EventFd>>),
+    TimerFd(Rc<RefCell<crate::event_io::TimerFd>>),
+    Epoll(Rc<RefCell<crate::event_io::EpollInstance>>),
 }
 
 pub enum FileOutcome {
@@ -50,12 +54,48 @@ pub enum FileOutcome {
     Signal(u8),
 }
 
+#[derive(Clone, Copy, Default)]
+pub struct FsCred {
+    pub uid: u32,
+    pub euid: u32,
+    pub fsuid: u32,
+    pub gid: u32,
+    pub egid: u32,
+    pub fsgid: u32,
+}
+
+fn dac_allows(uid: u32, gid: u32, meta: &Metadata, want: u32) -> bool {
+    if want == 0 {
+        return true;
+    }
+    if uid == 0 {
+        // Root can always read/write (subject to mount writability) and search
+        // directories; executing a regular file still requires an execute bit.
+        if want & 1 != 0 && (meta.mode & 0o170000) == 0o100000 {
+            return meta.mode & 0o111 != 0;
+        }
+        return true;
+    }
+    let perm = if uid == meta.uid {
+        (meta.mode >> 6) & 7
+    } else if gid == meta.gid {
+        (meta.mode >> 3) & 7
+    } else {
+        meta.mode & 7
+    };
+    (perm & want) == want
+}
+
+type FifoTable = Rc<RefCell<Vec<((u64, u64), gensokyo::pipe::FifoChannel)>>>;
+
 pub struct Files<'a> {
     table: fd::Table<'a, Target>,
     cwd: Vec<u8>,
     cwd_node: Option<Node>,
     umask: u32,
+    cred: FsCred,
     network: Rc<RefCell<socket_io::Network>>,
+    fifos: FifoTable,
 }
 
 fn copy_bytes(bytes: &[u8]) -> Result<Vec<u8>, i64> {
@@ -85,6 +125,8 @@ pub(crate) fn fs_error(error: FsError) -> i64 {
         FsError::FileTooLarge => -27,
         FsError::Busy => -16,
         FsError::InvalidName => -22,
+        FsError::Loop => -40,
+        FsError::Permission => -1,
         FsError::NotFound => -2,
         FsError::NotDirectory => -20,
         FsError::IsDirectory => -21,
@@ -126,6 +168,73 @@ impl IovSnapshot {
 }
 
 impl<'a> Files<'a> {
+    pub fn set_cred(&mut self, cred: FsCred) {
+        self.cred = cred;
+    }
+
+    fn stamp_owner(&self, filesystem: &mut dyn FileSystem, node: &Node) {
+        if self.cred.fsuid != 0 || self.cred.fsgid != 0 {
+            let _ = filesystem.chown(node, self.cred.fsuid, self.cred.fsgid);
+        }
+    }
+
+    /// Check UNIX DAC search (`X_OK`) on ancestor directories and optional
+    /// write (`W_OK | X_OK`) on the immediate parent directory when `uid != 0`.
+    fn check_path_access(
+        &self,
+        fs: &mut Option<&mut dyn FileSystem>,
+        path: &[u8],
+        uid: u32,
+        gid: u32,
+        need_parent_write: bool,
+    ) -> Result<(), i64> {
+        if uid == 0 {
+            return Ok(());
+        }
+        let Some(filesystem) = fs.as_deref_mut() else {
+            return Ok(());
+        };
+        let trimmed = {
+            let mut end = path.len();
+            while end > 1 && path[end - 1] == b'/' {
+                end -= 1;
+            }
+            &path[..end]
+        };
+        if trimmed == b"/" {
+            return Ok(());
+        }
+        let Some(last_slash) = trimmed.iter().rposition(|&b| b == b'/') else {
+            return Ok(());
+        };
+        let mut idx = 0;
+        while idx <= last_slash {
+            if idx == 0 || trimmed[idx] == b'/' {
+                let prefix = if idx == 0 {
+                    b"/".as_slice()
+                } else {
+                    &trimmed[..idx]
+                };
+                if let Ok(dir) = filesystem.lookup(prefix) {
+                    if dir.is_directory() {
+                        if let Ok((_, meta)) = filesystem.metadata(&dir) {
+                            let want = if idx == last_slash && need_parent_write {
+                                3
+                            } else {
+                                1
+                            };
+                            if !dac_allows(uid, gid, &meta, want) {
+                                return Err(-13);
+                            }
+                        }
+                    }
+                }
+            }
+            idx += 1;
+        }
+        Ok(())
+    }
+
     /// True when `number` refers to an open `/proc` virtual node whose content
     /// or metadata depends on a fresh `ReadOnlyProc` snapshot.
     pub fn fd_is_proc(&self, number: usize) -> bool {
@@ -174,12 +283,79 @@ impl<'a> Files<'a> {
                 Ok(events)
             }
             Target::Socket(socket) => Ok(socket.borrow().events()),
+            Target::EventFd(efd) => Ok(efd.borrow().poll_events()),
+            Target::TimerFd(tfd) => Ok(tfd.borrow().poll_events()),
+            Target::Epoll(_) => Ok(0),
             // Linux's default for ordinary files with no readiness callback.
             Target::Node { node, .. } if node.is_regular() || node.memory_device().is_some() => {
                 Ok(IN | RDNORM | OUT | WRNORM)
             }
             _ => Err(-95),
         }
+    }
+
+    pub fn check_epoll(&self, epfd: usize) -> Result<(), i64> {
+        let description = self.table.description(epfd).map_err(fd_error)?;
+        match &description.object {
+            Target::Epoll(_) => Ok(()),
+            _ => Err(-22),
+        }
+    }
+
+    /// Return `(dev, ino, cur_offset, file_size, status_flags, ofd_id)` for
+    /// advisory `fcntl` record locking on a regular/node descriptor.
+    pub fn lock_target_info(
+        &self,
+        fd: usize,
+        fs: &mut Option<&mut dyn FileSystem>,
+    ) -> Result<(u64, u64, u64, u64, u32, usize), i64> {
+        let desc = self.table.description(fd).map_err(fd_error)?;
+        let ofd_id = (&*desc as *const _) as usize;
+        let status_flags = desc.status_flags;
+        let offset = desc.offset;
+        let Target::Node { node, .. } = &desc.object else {
+            return Err(-9);
+        };
+        let (dev, meta) = fs
+            .as_deref_mut()
+            .ok_or(-19)?
+            .metadata(node)
+            .map_err(fs_error)?;
+        Ok((dev, meta.inode, offset, meta.size, status_flags, ofd_id))
+    }
+
+    pub fn scan_epoll(
+        &self,
+        epfd: usize,
+        maxevents: usize,
+        out: &mut Vec<(u32, u64)>,
+    ) -> Result<(), i64> {
+        let epoll = {
+            let description = self.table.description(epfd).map_err(fd_error)?;
+            let Target::Epoll(ep) = &description.object else {
+                return Err(-22);
+            };
+            ep.clone()
+        };
+        let ep = epoll.borrow();
+        let always = u32::from(crate::poll::ERR | crate::poll::HUP);
+        for entry in ep.entries() {
+            if out.len() >= maxevents {
+                break;
+            }
+            let Ok(revents) = self.poll_events(entry.fd) else {
+                continue;
+            };
+            if revents == crate::poll::NVAL {
+                continue;
+            }
+            let matched = u32::from(revents) & (entry.events | always);
+            if matched != 0 {
+                out.try_reserve(1).map_err(|_| -12i64)?;
+                out.push((matched, entry.data));
+            }
+        }
+        Ok(())
     }
 
     /// Memory requests arrive only after the family restored kernel roots,
@@ -233,6 +409,40 @@ impl<'a> Files<'a> {
                 return Err(-22);
             }
             space.sync_mapped_range(a[0], a[1]).map_err(error)?;
+            return Ok(0);
+        }
+        if request.number == crate::syscall::SYS_MINCORE {
+            let addr = a[0];
+            let length = a[1];
+            let vec_ptr = a[2];
+            if addr % PAGE_SIZE != 0 {
+                return Err(-22);
+            }
+            if length == 0 {
+                return Ok(0);
+            }
+            let pages = length.div_ceil(PAGE_SIZE);
+            let span = pages.checked_mul(PAGE_SIZE).ok_or(-12i64)?;
+            if addr.checked_add(span).is_none() {
+                return Err(-12);
+            }
+            if space.check_writable(vec_ptr, pages).is_err() {
+                return Err(-14);
+            }
+            for p in 0..pages {
+                if space.check_readable(addr + p * PAGE_SIZE, 1).is_err() {
+                    return Err(-12);
+                }
+            }
+            let ones = [1u8; 64];
+            let mut offset = 0usize;
+            while offset < pages {
+                let chunk = (pages - offset).min(ones.len());
+                space
+                    .copy_to_user(vec_ptr + offset, &ones[..chunk])
+                    .map_err(|_| -14i64)?;
+                offset += chunk;
+            }
             return Ok(0);
         }
         if request.number == crate::syscall::SYS_MADVISE {
@@ -449,7 +659,9 @@ impl<'a> Files<'a> {
             cwd: copy_bytes(cwd)?,
             cwd_node,
             umask: 0o022,
+            cred: FsCred::default(),
             network: Rc::try_new(RefCell::new(Default::default())).map_err(|_| -12i64)?,
+            fifos: Rc::try_new(RefCell::new(Vec::new())).map_err(|_| -12i64)?,
         })
     }
 
@@ -466,7 +678,9 @@ impl<'a> Files<'a> {
             cwd,
             cwd_node: self.cwd_node.clone(),
             umask: self.umask,
+            cred: self.cred,
             network: self.network.clone(),
+            fifos: self.fifos.clone(),
         })
     }
 
@@ -583,10 +797,12 @@ impl<'a> Files<'a> {
             }
         } else {
             let path = self.resolve_path(fs, raw, dirfd)?;
-            fs.as_deref_mut()
-                .ok_or(-19)?
-                .lookup(&path)
-                .map_err(fs_error)?
+            let filesystem = fs.as_deref_mut().ok_or(-19)?;
+            if flags & AT_SYMLINK_NOFOLLOW != 0 {
+                filesystem.lookup_nofollow(&path).map_err(fs_error)?
+            } else {
+                filesystem.lookup(&path).map_err(fs_error)?
+            }
         };
         let (seconds, nanoseconds) =
             crate::wall_clock::now().map_err(crate::syscall::clock_error)?;
@@ -638,6 +854,7 @@ impl<'a> Files<'a> {
         let path = self.path(fs, space, a[1], a[0] as u32 as i32)?;
         let canonical = Self::canonical(&path)?;
         let mut pid_buf = [0u8; 16];
+        let link_buf: Vec<u8>;
         let target: &[u8] = if current_pid != 0 && canonical == b"/proc/self" {
             let len = format_decimal_u32(current_pid, &mut pid_buf);
             &pid_buf[..len]
@@ -647,11 +864,14 @@ impl<'a> Files<'a> {
         {
             exec_path
         } else {
-            fs.as_deref_mut()
-                .ok_or(-19)?
-                .lookup(&canonical)
-                .map_err(fs_error)?;
-            return Err(-22);
+            self.check_path_access(fs, &path, self.cred.fsuid, self.cred.fsgid, false)?;
+            let filesystem = fs.as_deref_mut().ok_or(-19)?;
+            let node = filesystem.lookup_nofollow(&path).map_err(fs_error)?;
+            if !node.is_symlink() {
+                return Err(-22);
+            }
+            link_buf = filesystem.read_link(&node).map_err(fs_error)?;
+            &link_buf
         };
         let count = target.len().min(a[3]);
         space.check_writable(a[2], count).map_err(|_| -14)?;
@@ -685,7 +905,7 @@ impl<'a> Files<'a> {
                     ..Metadata::default()
                 },
             )),
-            Target::Socket(_) => Ok((
+            Target::Socket(_) | Target::EventFd(_) | Target::TimerFd(_) | Target::Epoll(_) => Ok((
                 0,
                 Metadata {
                     mode: 0o140777,
@@ -746,6 +966,7 @@ impl<'a> Files<'a> {
         dirfd: i32,
         path_address: usize,
         empty_path: bool,
+        nofollow: bool,
     ) -> Result<(u64, Metadata), i64> {
         let raw = self.read_user_path(space, path_address)?;
         if raw.is_empty() {
@@ -763,8 +984,13 @@ impl<'a> Files<'a> {
             }
         } else {
             let path = self.resolve_path(fs, raw, dirfd)?;
+            self.check_path_access(fs, &path, self.cred.fsuid, self.cred.fsgid, false)?;
             let filesystem = fs.as_deref_mut().ok_or(-19)?;
-            let node = filesystem.lookup(&path).map_err(fs_error)?;
+            let node = if nofollow {
+                filesystem.lookup_nofollow(&path).map_err(fs_error)?
+            } else {
+                filesystem.lookup(&path).map_err(fs_error)?
+            };
             filesystem.metadata(&node).map_err(fs_error)
         }
     }
@@ -871,6 +1097,9 @@ impl<'a> Files<'a> {
         if let Some(outcome) = self.pipe_io(space, request) {
             return outcome;
         }
+        if let Some(outcome) = self.event_fd_io(space, request) {
+            return outcome;
+        }
         FileOutcome::Return(
             self.dispatch_inner(pool, fs, space, request, nofile)
                 .unwrap_or_else(|error| error),
@@ -915,6 +1144,92 @@ impl<'a> Files<'a> {
             return Err(-14);
         }
         Ok(0)
+    }
+
+    fn event_fd_io(
+        &self,
+        space: &UserAddressSpace<'_, '_>,
+        request: crate::syscall::FileRequest,
+    ) -> Option<FileOutcome> {
+        let a = request.args;
+        if !matches!(request.number, 63 | 64) {
+            return None;
+        }
+        let description = self.table.description(a[0] as u32 as i32 as usize).ok()?;
+        let nonblock = description.status_flags & 0x800 != 0;
+        match &description.object {
+            Target::EventFd(efd) => {
+                if request.number == 63 {
+                    if a[2] < 8 {
+                        return Some(FileOutcome::Return(-22));
+                    }
+                    if space.check_writable(a[1], 8).is_err() {
+                        return Some(FileOutcome::Return(-14));
+                    }
+                    if let Some(val) = efd.borrow_mut().try_read() {
+                        if space.copy_to_user(a[1], &val.to_le_bytes()).is_err() {
+                            return Some(FileOutcome::Return(-14));
+                        }
+                        Some(FileOutcome::Return(8))
+                    } else if nonblock {
+                        Some(FileOutcome::Return(-11))
+                    } else {
+                        Some(FileOutcome::Wait(None))
+                    }
+                } else {
+                    if a[2] < 8 {
+                        return Some(FileOutcome::Return(-22));
+                    }
+                    let mut raw = [0u8; 8];
+                    if space.check_readable(a[1], 8).is_err()
+                        || space.copy_from_user(a[1], &mut raw).is_err()
+                    {
+                        return Some(FileOutcome::Return(-14));
+                    }
+                    let add = u64::from_le_bytes(raw);
+                    match efd.borrow_mut().try_write(add) {
+                        Ok(true) => Some(FileOutcome::Return(8)),
+                        Ok(false) => {
+                            if nonblock {
+                                Some(FileOutcome::Return(-11))
+                            } else {
+                                Some(FileOutcome::Wait(None))
+                            }
+                        }
+                        Err(e) => Some(FileOutcome::Return(e)),
+                    }
+                }
+            }
+            Target::TimerFd(tfd) => {
+                if request.number == 64 {
+                    return Some(FileOutcome::Return(-22));
+                }
+                if a[2] < 8 {
+                    return Some(FileOutcome::Return(-22));
+                }
+                if space.check_writable(a[1], 8).is_err() {
+                    return Some(FileOutcome::Return(-14));
+                }
+                let read_res = tfd.borrow_mut().try_read();
+                match read_res {
+                    Ok(Some(count)) => {
+                        if space.copy_to_user(a[1], &count.to_le_bytes()).is_err() {
+                            return Some(FileOutcome::Return(-14));
+                        }
+                        Some(FileOutcome::Return(8))
+                    }
+                    Ok(None) => {
+                        if nonblock {
+                            Some(FileOutcome::Return(-11))
+                        } else {
+                            Some(FileOutcome::Wait(tfd.borrow().deadline()))
+                        }
+                    }
+                    Err(e) => Some(FileOutcome::Return(e)),
+                }
+            }
+            _ => None,
+        }
     }
 
     fn pipe_io(
@@ -1588,7 +1903,9 @@ impl<'a> Files<'a> {
                 Target::Pipe(_) => unreachable!("pipe IO is intercepted before file dispatch"),
                 Target::Input => return Err(-95),
                 Target::Output => return Err(-9),
-                Target::Socket(_) => return Err(-95),
+                Target::Socket(_) | Target::EventFd(_) | Target::TimerFd(_) | Target::Epoll(_) => {
+                    return Err(-95);
+                }
                 Target::Node { node, .. } => (node.clone(), description.offset),
             }
         };
@@ -1953,10 +2270,12 @@ impl<'a> Files<'a> {
                         }
                     } else {
                         let path = self.resolve_path(fs, raw, dirfd)?;
-                        fs.as_deref_mut()
-                            .ok_or(-19)?
-                            .lookup(&path)
-                            .map_err(fs_error)?
+                        let filesystem = fs.as_deref_mut().ok_or(-19)?;
+                        if a[4] as u32 & AT_SYMLINK_NOFOLLOW != 0 {
+                            filesystem.lookup_nofollow(&path).map_err(fs_error)?
+                        } else {
+                            filesystem.lookup(&path).map_err(fs_error)?
+                        }
                     };
                     (node, a[2] as u32, a[3] as u32)
                 };
@@ -1987,20 +2306,23 @@ impl<'a> Files<'a> {
             }
             34 | 35 => {
                 let mut path = self.path(fs, space, a[1], a[0] as u32 as i32)?;
+                self.check_path_access(fs, &path, self.cred.fsuid, self.cred.fsgid, true)?;
                 let filesystem = fs.as_deref_mut().ok_or(-19)?;
                 if request.number == 34 {
                     while path.len() > 1 && path.ends_with(b"/") {
                         path.pop();
                     }
-                    filesystem
+                    let node = filesystem
                         .create(&path, Kind::Directory, a[2] as u32 & 0o7777 & !self.umask)
                         .map_err(fs_error)?;
+                    self.stamp_owner(filesystem, &node);
                 } else {
                     if a[2] as u32 & !0x200 != 0 {
                         return Err(-22);
                     }
-                    // Resolve before trimming: /file/ must still be ENOTDIR.
-                    filesystem.lookup(&path).map_err(fs_error)?;
+                    // Resolve without following final symlink so dangling symlinks
+                    // can be unlinked while /file/ still returns ENOTDIR.
+                    filesystem.lookup_nofollow(&path).map_err(fs_error)?;
                     while path.len() > 1 && path.ends_with(b"/") {
                         path.pop();
                     }
@@ -2011,6 +2333,87 @@ impl<'a> Files<'a> {
                     };
                     filesystem.remove(&path, kind).map_err(fs_error)?;
                 }
+                Ok(0)
+            }
+            crate::syscall::SYS_MKNODAT => {
+                let mode = a[2] as u32;
+                let file_type = mode & 0o170000;
+                let perm = mode & 0o7777 & !self.umask;
+                let kind = match file_type {
+                    0 | 0o100000 => Kind::File,
+                    0o010000 => Kind::Fifo,
+                    0o020000 | 0o060000 => return Err(-1),
+                    _ => return Err(-22),
+                };
+                let path = self.path(fs, space, a[1], a[0] as u32 as i32)?;
+                if path.len() > 1 && path.ends_with(b"/") {
+                    return Err(-2);
+                }
+                self.check_path_access(fs, &path, self.cred.fsuid, self.cred.fsgid, true)?;
+                let filesystem = fs.as_deref_mut().ok_or(-19)?;
+                let node = filesystem.create(&path, kind, perm).map_err(fs_error)?;
+                self.stamp_owner(filesystem, &node);
+                Ok(0)
+            }
+            crate::syscall::SYS_SYMLINKAT => {
+                let target = self.read_user_path(space, a[0])?;
+                if target.is_empty() {
+                    return Err(-2);
+                }
+                let linkpath = self.path(fs, space, a[2], a[1] as u32 as i32)?;
+                if linkpath.len() > 1 && linkpath.ends_with(b"/") {
+                    return Err(-2);
+                }
+                self.check_path_access(fs, &linkpath, self.cred.fsuid, self.cred.fsgid, true)?;
+                let filesystem = fs.as_deref_mut().ok_or(-19)?;
+                let node = filesystem
+                    .create_symlink(&linkpath, &target)
+                    .map_err(fs_error)?;
+                self.stamp_owner(filesystem, &node);
+                Ok(0)
+            }
+            crate::syscall::SYS_LINKAT => {
+                let flags = a[4] as u32;
+                if flags & !(AT_SYMLINK_FOLLOW | AT_EMPTY_PATH) != 0 {
+                    return Err(-22);
+                }
+                let olddirfd = a[0] as u32 as i32;
+                let raw_old = self.read_user_path(space, a[1])?;
+                let old_node = if raw_old.is_empty() {
+                    if flags & AT_EMPTY_PATH == 0 {
+                        return Err(-2);
+                    }
+                    if olddirfd == AT_FDCWD {
+                        self.cwd_node.clone().ok_or(-19)?
+                    } else {
+                        let desc = self
+                            .table
+                            .description(olddirfd as usize)
+                            .map_err(fd_error)?;
+                        let Target::Node { node, .. } = &desc.object else {
+                            return Err(-2);
+                        };
+                        node.clone()
+                    }
+                } else {
+                    let oldpath = self.resolve_path(fs, raw_old, olddirfd)?;
+                    self.check_path_access(fs, &oldpath, self.cred.fsuid, self.cred.fsgid, false)?;
+                    let filesystem = fs.as_deref_mut().ok_or(-19)?;
+                    if flags & AT_SYMLINK_FOLLOW != 0 {
+                        filesystem.lookup(&oldpath).map_err(fs_error)?
+                    } else {
+                        filesystem.lookup_nofollow(&oldpath).map_err(fs_error)?
+                    }
+                };
+                let newpath = self.path(fs, space, a[3], a[2] as u32 as i32)?;
+                if newpath.len() > 1 && newpath.ends_with(b"/") {
+                    return Err(-2);
+                }
+                self.check_path_access(fs, &newpath, self.cred.fsuid, self.cred.fsgid, true)?;
+                fs.as_deref_mut()
+                    .ok_or(-19)?
+                    .hard_link(&old_node, &newpath)
+                    .map_err(fs_error)?;
                 Ok(0)
             }
             crate::syscall::SYS_STATFS | crate::syscall::SYS_FSTATFS => {
@@ -2119,18 +2522,15 @@ impl<'a> Files<'a> {
                     return Err(-22);
                 }
                 let path = self.path(fs, space, a[1], a[0] as u32 as i32)?;
-                let node = fs
-                    .as_deref_mut()
-                    .ok_or(-19)?
-                    .lookup(&path)
-                    .map_err(fs_error)?;
-                // All current bootstrap tasks have real/effective UID0.
-                // Root can read/search; writable access depends on the mount.
-                // executing a regular file still requires an execute bit.
-                if mode & 2 != 0 && !fs.as_deref_mut().ok_or(-19)?.writable(&node) {
+                let (uid, gid) = (self.cred.uid, self.cred.gid);
+                self.check_path_access(fs, &path, uid, gid, false)?;
+                let filesystem = fs.as_deref_mut().ok_or(-19)?;
+                let node = filesystem.lookup(&path).map_err(fs_error)?;
+                if mode & 2 != 0 && !filesystem.writable(&node) {
                     return Err(-30);
                 }
-                if mode & 1 != 0 && node.is_regular() && node.mode() & 0o111 == 0 {
+                let (_, meta) = filesystem.metadata(&node).map_err(fs_error)?;
+                if !dac_allows(uid, gid, &meta, mode & 7) {
                     return Err(-13);
                 }
                 Ok(0)
@@ -2178,6 +2578,7 @@ impl<'a> Files<'a> {
                     a[0] as u32 as i32,
                     a[1],
                     flags & AT_EMPTY_PATH != 0,
+                    flags & AT_SYMLINK_NOFOLLOW != 0,
                 )?;
                 Self::write_stat(space, a[2], device, &data)
             }
@@ -2198,6 +2599,7 @@ impl<'a> Files<'a> {
                     a[0] as u32 as i32,
                     a[1],
                     flags & AT_EMPTY_PATH != 0,
+                    flags & AT_SYMLINK_NOFOLLOW != 0,
                 )?;
                 Self::write_statx(space, a[4], device, &data)
             }
@@ -2296,6 +2698,262 @@ impl<'a> Files<'a> {
                 self.cwd_node = Some(node);
                 Ok(0)
             }
+            50 => {
+                let description = self.table.description(descriptor).map_err(fd_error)?;
+                let Target::Node { node, path } = &description.object else {
+                    return Err(-20);
+                };
+                if !node.is_directory() {
+                    return Err(-20);
+                }
+                let next_cwd = Self::canonical(path)?;
+                let next_node = node.clone();
+                self.cwd = next_cwd;
+                self.cwd_node = Some(next_node);
+                Ok(0)
+            }
+            223 => {
+                let description = self.table.description(descriptor).map_err(fd_error)?;
+                match &description.object {
+                    Target::Input
+                    | Target::Output
+                    | Target::Pipe(_)
+                    | Target::Socket(_)
+                    | Target::EventFd(_)
+                    | Target::TimerFd(_)
+                    | Target::Epoll(_) => {
+                        return Err(-29);
+                    }
+                    Target::Node { node, .. } if node.memory_device().is_some() => {
+                        return Err(-29);
+                    }
+                    Target::Node { .. } => {}
+                }
+                let len = a[2] as i64;
+                let advice = a[3] as u32 as i32;
+                if len < 0 || !(0..=5).contains(&advice) {
+                    return Err(-22);
+                }
+                Ok(0)
+            }
+            19 => {
+                // eventfd2(initval, flags)
+                use crate::event_io::{EventFd, EFD_CLOEXEC, EFD_NONBLOCK, EFD_SEMAPHORE};
+                let initval = a[0] as u32;
+                let flags = a[1] as u32;
+                if flags & !(EFD_SEMAPHORE | EFD_NONBLOCK | EFD_CLOEXEC) != 0 {
+                    return Err(-22);
+                }
+                let efd = Rc::try_new(RefCell::new(EventFd::new(
+                    initval,
+                    flags & EFD_SEMAPHORE != 0,
+                )))
+                .map_err(|_| -12i64)?;
+                let status_flags = 2 | (flags & EFD_NONBLOCK);
+                self.table
+                    .open_limited(
+                        pool,
+                        Target::EventFd(efd),
+                        status_flags,
+                        flags & EFD_CLOEXEC != 0,
+                        nofile,
+                    )
+                    .map(|fd| fd as i64)
+                    .map_err(fd_error)
+            }
+            20 => {
+                // epoll_create1(flags)
+                use crate::event_io::{EpollInstance, EPOLL_CLOEXEC};
+                let flags = a[0] as u32;
+                if flags & !EPOLL_CLOEXEC != 0 {
+                    return Err(-22);
+                }
+                let ep = Rc::try_new(RefCell::new(EpollInstance::new())).map_err(|_| -12i64)?;
+                self.table
+                    .open_limited(
+                        pool,
+                        Target::Epoll(ep),
+                        2,
+                        flags & EPOLL_CLOEXEC != 0,
+                        nofile,
+                    )
+                    .map(|fd| fd as i64)
+                    .map_err(fd_error)
+            }
+            21 => {
+                // epoll_ctl(epfd, op, fd, event)
+                use crate::event_io::{EPOLL_CTL_ADD, EPOLL_CTL_DEL, EPOLL_CTL_MOD};
+                let epfd_raw = a[0] as u32 as i32;
+                let op = a[1] as u32 as i32;
+                let fd_raw = a[2] as u32 as i32;
+                let event_ptr = a[3];
+                if epfd_raw < 0 || fd_raw < 0 {
+                    return Err(-9);
+                }
+                let epfd = epfd_raw as usize;
+                let fd = fd_raw as usize;
+                let epoll = {
+                    let desc = self.table.description(epfd).map_err(fd_error)?;
+                    let Target::Epoll(ep) = &desc.object else {
+                        return Err(-22);
+                    };
+                    ep.clone()
+                };
+                let target_desc = self.table.description(fd).map_err(fd_error)?;
+                if epfd == fd {
+                    return Err(-22);
+                }
+                if matches!(target_desc.object, Target::Node { .. }) {
+                    // Linux epoll_ctl rejects regular files/directories with EPERM.
+                    return Err(-1);
+                }
+                let (events, data) = if op == EPOLL_CTL_ADD || op == EPOLL_CTL_MOD {
+                    let mut raw = [0u8; 16];
+                    if space.check_readable(event_ptr, 16).is_err()
+                        || space.copy_from_user(event_ptr, &mut raw).is_err()
+                    {
+                        return Err(-14);
+                    }
+                    (
+                        u32::from_le_bytes(raw[0..4].try_into().unwrap()),
+                        u64::from_le_bytes(raw[8..16].try_into().unwrap()),
+                    )
+                } else if op == EPOLL_CTL_DEL {
+                    (0, 0)
+                } else {
+                    return Err(-22);
+                };
+                epoll.borrow_mut().ctl(op, fd_raw, events, data)?;
+                Ok(0)
+            }
+            32 => {
+                // flock(fd, operation)
+                let _ = self.table.description(descriptor).map_err(fd_error)?;
+                let op = a[1] as u32 as i32;
+                let base = op & !4; // strip LOCK_NB(4)
+                if !matches!(base, 1 | 2 | 8) {
+                    return Err(-22);
+                }
+                Ok(0)
+            }
+            85 => {
+                // timerfd_create(clockid, flags)
+                use crate::event_io::{TimerFd, TFD_CLOEXEC, TFD_NONBLOCK};
+                let clockid = a[0] as u32 as i32;
+                let flags = a[1] as u32;
+                if !matches!(clockid, 0 | 1 | 7) {
+                    return Err(-22);
+                }
+                if flags & !(TFD_NONBLOCK | TFD_CLOEXEC) != 0 {
+                    return Err(-22);
+                }
+                let tfd = Rc::try_new(RefCell::new(TimerFd::new(clockid))).map_err(|_| -12i64)?;
+                self.table
+                    .open_limited(
+                        pool,
+                        Target::TimerFd(tfd),
+                        flags & TFD_NONBLOCK,
+                        flags & TFD_CLOEXEC != 0,
+                        nofile,
+                    )
+                    .map(|fd| fd as i64)
+                    .map_err(fd_error)
+            }
+            86 => {
+                // timerfd_settime(fd, flags, new_value, old_value)
+                let flags = a[1] as u32;
+                let new_ptr = a[2];
+                let old_ptr = a[3];
+                let tfd = {
+                    let desc = self.table.description(descriptor).map_err(fd_error)?;
+                    let Target::TimerFd(tfd) = &desc.object else {
+                        return Err(-22);
+                    };
+                    tfd.clone()
+                };
+                let mut raw = [0u8; 32];
+                if space.check_readable(new_ptr, 32).is_err()
+                    || space.copy_from_user(new_ptr, &mut raw).is_err()
+                {
+                    return Err(-14);
+                }
+                if old_ptr != 0 && space.check_writable(old_ptr, 32).is_err() {
+                    return Err(-14);
+                }
+                let old = tfd.borrow_mut().settime(flags, &raw)?;
+                if old_ptr != 0 && space.copy_to_user(old_ptr, &old).is_err() {
+                    return Err(-14);
+                }
+                Ok(0)
+            }
+            87 => {
+                // timerfd_gettime(fd, curr_value)
+                let curr_ptr = a[1];
+                let tfd = {
+                    let desc = self.table.description(descriptor).map_err(fd_error)?;
+                    let Target::TimerFd(tfd) = &desc.object else {
+                        return Err(-22);
+                    };
+                    tfd.clone()
+                };
+                let curr = tfd.borrow().gettime()?;
+                if space.check_writable(curr_ptr, 32).is_err()
+                    || space.copy_to_user(curr_ptr, &curr).is_err()
+                {
+                    return Err(-14);
+                }
+                Ok(0)
+            }
+            439 => {
+                // faccessat2(dirfd, pathname, mode, flags)
+                let mode = a[2] as u32;
+                let flags = a[3] as u32;
+                if mode & !7 != 0 || flags & !(0x100 | 0x200 | 0x1000) != 0 {
+                    return Err(-22);
+                }
+                let (uid, gid) = if flags & 0x200 != 0 {
+                    (self.cred.euid, self.cred.egid)
+                } else {
+                    (self.cred.uid, self.cred.gid)
+                };
+                let path = self.path(fs, space, a[1], a[0] as u32 as i32)?;
+                self.check_path_access(fs, &path, uid, gid, false)?;
+                let filesystem = fs.as_deref_mut().ok_or(-19)?;
+                let node = if flags & AT_SYMLINK_NOFOLLOW != 0 {
+                    filesystem.lookup_nofollow(&path).map_err(fs_error)?
+                } else {
+                    filesystem.lookup(&path).map_err(fs_error)?
+                };
+                if mode & 2 != 0 && !filesystem.writable(&node) {
+                    return Err(-30);
+                }
+                let (_, meta) = filesystem.metadata(&node).map_err(fs_error)?;
+                if !dac_allows(uid, gid, &meta, mode & 7) {
+                    return Err(-13);
+                }
+                Ok(0)
+            }
+            452 => {
+                // fchmodat2(dirfd, pathname, mode, flags)
+                let flags = a[3] as u32;
+                if flags & !0x100 != 0 {
+                    return Err(-22);
+                }
+                if flags & 0x100 != 0 {
+                    return Err(-95);
+                }
+                let path = self.path(fs, space, a[1], a[0] as u32 as i32)?;
+                let node = fs
+                    .as_deref_mut()
+                    .ok_or(-19)?
+                    .lookup(&path)
+                    .map_err(fs_error)?;
+                fs.as_deref_mut()
+                    .ok_or(-19)?
+                    .chmod(&node, a[2] as u32)
+                    .map_err(fs_error)?;
+                Ok(0)
+            }
             56 => {
                 let flags = a[2] as u32;
                 if flags & 3 == 3 {
@@ -2330,28 +2988,112 @@ impl<'a> Files<'a> {
                 // Allocation may precede validation, but the normalized bytes
                 // are used only after lookup/create validates every component.
                 let stored_path = Self::canonical(&path)?;
-                let filesystem = fs.as_deref_mut().ok_or(-19)?;
-                let node = match filesystem.lookup(&path) {
-                    Ok(node) => {
-                        if flags & (0x40 | 0x80) == (0x40 | 0x80) {
-                            return Err(-17);
+                self.check_path_access(fs, &path, self.cred.fsuid, self.cred.fsgid, false)?;
+                let nofollow = flags & 0x20000 != 0;
+                let creat_excl = flags & (0x40 | 0x80) == (0x40 | 0x80);
+                let mut created = false;
+                let node = if nofollow || creat_excl {
+                    let lookup_res = fs.as_deref_mut().ok_or(-19)?.lookup_nofollow(&path);
+                    match lookup_res {
+                        Ok(node) => {
+                            if creat_excl {
+                                return Err(-17);
+                            }
+                            if nofollow && node.is_symlink() {
+                                return Err(-40);
+                            }
+                            node
                         }
-                        node
+                        Err(FsError::NotFound) if flags & 0x40 != 0 => {
+                            self.check_path_access(
+                                fs,
+                                &path,
+                                self.cred.fsuid,
+                                self.cred.fsgid,
+                                true,
+                            )?;
+                            let filesystem = fs.as_deref_mut().ok_or(-19)?;
+                            let node = filesystem
+                                .create(&path, Kind::File, a[3] as u32 & 0o7777 & !self.umask)
+                                .map_err(fs_error)?;
+                            self.stamp_owner(filesystem, &node);
+                            created = true;
+                            node
+                        }
+                        Err(error) => return Err(fs_error(error)),
                     }
-                    Err(FsError::NotFound) if flags & 0x40 != 0 => {
-                        // Allocate the canonical descriptor path before mutation.
-                        // Backend create validates the unnormalized parent first.
-                        filesystem
-                            .create(&path, Kind::File, a[3] as u32 & 0o7777 & !self.umask)
-                            .map_err(fs_error)?
+                } else {
+                    let lookup_res = fs.as_deref_mut().ok_or(-19)?.lookup(&path);
+                    match lookup_res {
+                        Ok(node) => node,
+                        Err(FsError::NotFound) if flags & 0x40 != 0 => {
+                            self.check_path_access(
+                                fs,
+                                &path,
+                                self.cred.fsuid,
+                                self.cred.fsgid,
+                                true,
+                            )?;
+                            let filesystem = fs.as_deref_mut().ok_or(-19)?;
+                            let node = filesystem
+                                .create(&path, Kind::File, a[3] as u32 & 0o7777 & !self.umask)
+                                .map_err(fs_error)?;
+                            self.stamp_owner(filesystem, &node);
+                            created = true;
+                            node
+                        }
+                        Err(error) => return Err(fs_error(error)),
                     }
-                    Err(error) => return Err(fs_error(error)),
                 };
+                let filesystem = fs.as_deref_mut().ok_or(-19)?;
                 if flags & 0x10000 != 0 && !node.is_directory() {
                     return Err(-20);
                 }
                 if flags & 3 != 0 && node.is_directory() {
                     return Err(-21);
+                }
+                if !created && self.cred.fsuid != 0 {
+                    let want = match flags & 3 {
+                        0 => 4,
+                        1 => 2,
+                        _ => 6,
+                    };
+                    let (_, meta) = filesystem.metadata(&node).map_err(fs_error)?;
+                    if !dac_allows(self.cred.fsuid, self.cred.fsgid, &meta, want) {
+                        return Err(-13);
+                    }
+                }
+                if node.is_fifo() {
+                    let (dev, meta) = filesystem.metadata(&node).map_err(fs_error)?;
+                    let acc = flags & 3;
+                    let nonblock = flags & 0x800 != 0;
+                    let channel = {
+                        let mut fifos = self.fifos.borrow_mut();
+                        if let Some((_, ch)) = fifos.iter().find(|(k, _)| *k == (dev, meta.inode)) {
+                            ch.clone()
+                        } else {
+                            let ch =
+                                gensokyo::pipe::FifoChannel::new(meta.inode).map_err(|_| -12i64)?;
+                            fifos.try_reserve(1).map_err(|_| -12i64)?;
+                            fifos.push(((dev, meta.inode), ch.clone()));
+                            ch
+                        }
+                    };
+                    if acc == 1 && nonblock && channel.readers() == 0 {
+                        return Err(-6);
+                    }
+                    let endpoint = channel.open(acc != 1, acc != 0);
+                    return self
+                        .table
+                        .open_limited(
+                            pool,
+                            Target::Pipe(endpoint),
+                            flags & !(0x80000 | 0x40 | 0x80 | 0x200),
+                            flags & 0x80000 != 0,
+                            nofile,
+                        )
+                        .map(|fd| fd as i64)
+                        .map_err(fd_error);
                 }
                 if flags & 3 != 0 && !filesystem.writable(&node) {
                     return Err(-30);
@@ -2441,7 +3183,10 @@ impl<'a> Files<'a> {
                 match &description.object {
                     Target::Pipe(_) => unreachable!("pipe IO is intercepted before file dispatch"),
                     Target::Input => Err(-9),
-                    Target::Socket(_) => Err(-95),
+                    Target::Socket(_)
+                    | Target::EventFd(_)
+                    | Target::TimerFd(_)
+                    | Target::Epoll(_) => Err(-95),
                     Target::Node { .. } => {
                         if description.status_flags & 3 == 0 {
                             return Err(-9);

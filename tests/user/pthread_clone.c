@@ -654,8 +654,10 @@ static long membarrier_worker(long unused)
 static void check_membarrier(void)
 {
     require(call(283, 0, 0, 0, 0, 0, 0) ==
-                (MB_PRIVATE_EXPEDITED | MB_REGISTER_PRIVATE_EXPEDITED),
+                (1 | MB_PRIVATE_EXPEDITED | MB_REGISTER_PRIVATE_EXPEDITED),
             "membarrier query returns supported command bits");
+    require(call(283, 1, 0, 0, 0, 0, 0) == 0,
+            "membarrier global succeeds on single-hart kernel");
     require(call(283, MB_PRIVATE_EXPEDITED, 0, 0, 0, 0, 0) == -1,
             "private expedited requires registration");
     require(call(283, MB_REGISTER_PRIVATE_EXPEDITED, 1, 0, 0, 0, 0) == -22 &&

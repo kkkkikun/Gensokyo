@@ -37,6 +37,12 @@ pub const SIGCHLD_MASK: u64 = 1u64 << (SIGCHLD - 1);
 const DEFAULT_FATAL: [u8; 8] = [
     SIGINT, SIGUSR1, SIGUSR2, SIGPIPE, SIGALRM, SIGTERM, SIGRT_32, SIGRT_33,
 ];
+/// Standard POSIX/Linux signals whose default action terminates the process
+/// (1..=64 excluding SIGCHLD, SIGCONT, SIGSTOP, SIGTSTP, SIGTTIN, SIGTTOU,
+/// SIGURG, and SIGWINCH).
+pub const fn is_default_fatal(signal: u8) -> bool {
+    signal >= 1 && signal <= 64 && !matches!(signal, 17 | 18 | 19 | 20 | 21 | 22 | 23 | 28)
+}
 const CAUGHT_SIGNALS: [u8; 7] = [
     SIGINT, SIGUSR1, SIGUSR2, SIGPIPE, SIGALRM, SIGRT_32, SIGRT_33,
 ];
@@ -219,6 +225,10 @@ impl ThreadSignals {
         self.mask
     }
 
+    pub fn pending_mask(&self) -> u64 {
+        self.pending
+    }
+
     pub fn restore_mask(&mut self, mask: u64) {
         self.mask = mask & !UNMASKABLE_MASK;
     }
@@ -395,6 +405,10 @@ impl SignalState {
         self.mask
     }
 
+    pub fn pending_mask(&self) -> u64 {
+        self.pending
+    }
+
     /// Queue a synchronous pipe signal unless ignored. Returns true when an
     /// unblocked user handler will execute on return to user space.
     pub fn raise_pipe(&mut self) -> bool {
@@ -434,11 +448,11 @@ impl SignalState {
         sender: u32,
         blocked: bool,
     ) -> Result<(), i64> {
-        if !matches!(signal, SIGINT | SIGTERM | SIGPIPE | SIGUSR1 | SIGUSR2) {
+        if !is_default_fatal(signal) {
             return Err(-95);
         }
         let action = self.action(signal).handler;
-        if !matches!(signal, SIGINT | SIGPIPE | SIGUSR1 | SIGUSR2)
+        if !matches!(signal, SIGINT | SIGPIPE | SIGUSR1 | SIGUSR2 | SIGALRM)
             && action != SIG_DFL
             && action != SIG_IGN
         {
@@ -710,14 +724,16 @@ impl SignalState {
         signal: u8,
         sender: u32,
     ) -> Result<(), i64> {
-        if !matches!(
-            signal,
-            SIGINT | SIGTERM | SIGPIPE | SIGUSR1 | SIGUSR2 | SIGRT_32 | SIGRT_33
-        ) {
+        if !is_default_fatal(signal) {
             return Err(-95);
         }
         let action = self.action(signal).handler;
-        if signal == SIGTERM && action != SIG_DFL && action != SIG_IGN {
+        if !matches!(
+            signal,
+            SIGINT | SIGPIPE | SIGUSR1 | SIGUSR2 | SIGALRM | SIGRT_32 | SIGRT_33
+        ) && action != SIG_DFL
+            && action != SIG_IGN
+        {
             return Err(-95);
         }
         if action != SIG_IGN || thread.is_blocked(signal) {
@@ -736,8 +752,7 @@ impl SignalState {
                     SIGUSR1 => thread.usr1_sender = sender,
                     SIGUSR2 => thread.usr2_sender = sender,
                     SIGPIPE => thread.pipe_sender = sender,
-                    SIGTERM => thread.term_sender = sender,
-                    _ => unreachable!("checked directed signal"),
+                    _ => thread.term_sender = sender,
                 }
             }
             thread.pending |= bit;
@@ -854,9 +869,19 @@ impl SignalState {
     }
 
     pub fn take_default_fatal_for(&mut self, thread: &mut ThreadSignals) -> Option<u8> {
-        DEFAULT_FATAL
+        let pending = self.pending | thread.pending;
+        if pending == 0 {
+            return None;
+        }
+        if let Some(sig) = DEFAULT_FATAL
             .into_iter()
             .find_map(|signal| self.take_default_for(thread, signal))
+        {
+            return Some(sig);
+        }
+        (1u8..=64)
+            .filter(|&sig| is_default_fatal(sig) && (pending & (1u64 << (sig - 1))) != 0)
+            .find_map(|sig| self.take_default_for(thread, sig))
     }
 
     pub fn alarm_terminates_for(&self, thread: &ThreadSignals) -> bool {

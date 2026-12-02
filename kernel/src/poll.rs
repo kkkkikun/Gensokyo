@@ -19,11 +19,12 @@ const ALWAYS: u16 = ERR | HUP | NVAL;
 const ENTRY_SIZE: usize = 8;
 const RESULT_OFFSET: usize = 6;
 
-/// Both readiness syscalls use the same endpoint scan and scheduler. Their
-/// count, invalid-fd and output rules stay in the corresponding codec.
+/// Readiness syscalls (`ppoll`, `pselect6`, `epoll_pwait`, `epoll_pwait2`)
+/// share the same endpoint scan and scheduler.
 pub enum ReadyFds {
     Poll(PollFds),
     Select(Box<SelectFds>),
+    Epoll(EpollWait),
 }
 
 impl ReadyFds {
@@ -31,6 +32,7 @@ impl ReadyFds {
         match self {
             Self::Poll(poll) => poll.scan(files),
             Self::Select(select) => select.scan(files),
+            Self::Epoll(epoll) => epoll.scan(files),
         }
     }
 
@@ -38,13 +40,14 @@ impl ReadyFds {
         match self {
             Self::Poll(poll) => poll.write_revents(space),
             Self::Select(select) => select.write_sets(space),
+            Self::Epoll(epoll) => epoll.write_events(space),
         }
     }
 
     pub fn write_interrupted(&self, space: &UserAddressSpace<'_, '_>) -> Result<(), i64> {
         match self {
             Self::Poll(poll) => poll.write_revents(space),
-            Self::Select(_) => Ok(()), // core_sys_select leaves the sets untouched on EINTR.
+            Self::Select(_) | Self::Epoll(_) => Ok(()),
         }
     }
 }
@@ -277,6 +280,64 @@ impl PollFds {
             let address = self.address + index * ENTRY_SIZE + RESULT_OFFSET;
             space
                 .copy_to_user(address, &entry.revents.to_le_bytes())
+                .map_err(|_| -14i64)?;
+        }
+        Ok(())
+    }
+}
+
+/// LP64 generic Linux `struct epoll_event`: `{ u32 events; u32 _pad; u64 data; }` (16 bytes).
+const EPOLL_EVENT_SIZE: usize = 16;
+
+pub struct EpollWait {
+    epfd: usize,
+    address: usize,
+    maxevents: usize,
+    ready: Vec<(u32, u64)>,
+}
+
+impl EpollWait {
+    pub fn capture(
+        files: &Files<'_>,
+        space: &UserAddressSpace<'_, '_>,
+        epfd: i32,
+        address: usize,
+        maxevents: i32,
+    ) -> Result<Self, i64> {
+        if maxevents <= 0 {
+            return Err(-22);
+        }
+        if epfd < 0 {
+            return Err(-9);
+        }
+        files.check_epoll(epfd as usize)?;
+        let maxevents = (maxevents as usize).min(256);
+        let bytes = maxevents.checked_mul(EPOLL_EVENT_SIZE).ok_or(-22i64)?;
+        validate_user_range(address, bytes).map_err(|_| -14i64)?;
+        if space.check_writable(address, bytes).is_err() {
+            return Err(-14);
+        }
+        Ok(Self {
+            epfd: epfd as usize,
+            address,
+            maxevents,
+            ready: Vec::new(),
+        })
+    }
+
+    pub fn scan(&mut self, files: &Files<'_>) -> Result<usize, i64> {
+        self.ready.clear();
+        files.scan_epoll(self.epfd, self.maxevents, &mut self.ready)?;
+        Ok(self.ready.len())
+    }
+
+    pub fn write_events(&self, space: &UserAddressSpace<'_, '_>) -> Result<(), i64> {
+        for (i, &(events, data)) in self.ready.iter().enumerate() {
+            let mut raw = [0u8; EPOLL_EVENT_SIZE];
+            raw[0..4].copy_from_slice(&events.to_le_bytes());
+            raw[8..16].copy_from_slice(&data.to_le_bytes());
+            space
+                .copy_to_user(self.address + i * EPOLL_EVENT_SIZE, &raw)
                 .map_err(|_| -14i64)?;
         }
         Ok(())

@@ -23,6 +23,7 @@
 //! be able to end without touching the heap.
 
 pub mod accounting;
+pub mod cred;
 pub mod current;
 pub mod resource;
 pub mod signal;

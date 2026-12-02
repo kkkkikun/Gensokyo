@@ -27,6 +27,8 @@ mod wall_clock;
 // initrd and the entry that reads it from a disk share it, so that there is
 // only one loader in the kernel.
 #[cfg(any(feature = "user-elf", feature = "disk-elf"))]
+mod event_io;
+#[cfg(any(feature = "user-elf", feature = "disk-elf"))]
 mod file;
 #[cfg(any(feature = "user-elf", feature = "disk-elf"))]
 mod poll;
