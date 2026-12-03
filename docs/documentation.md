@@ -1,5 +1,7 @@
 # 文档资产维护指南
 
+2026-12-02 [双架构 COW `fork`、零拷贝 I/O 与管道/环回网络/调度热路径优化](stages/2026-12-02-cow-fork-and-io-hotpaths.md)收录基于 `e03915b` 官网实测（LTP 10204，约 2287 分）的热路径剖析与优化：双架构写时复制（COW）`fork` + `ActiveRoots` `tlb_dirty` 延迟刷新、单页零拷贝文件读写与内核 `copy_to_user` 按需扩栈、64 KiB 惰性增长管道零栈缓冲直传、256 KiB / 128 队列环回 Socket 批量收发与 `FileWaiting` O(1) 就绪预检，以及四步串行服务器验收（`run.CKGu2egG`/`run.rwJdYYt9`/`run.RkGwugIN`/`run.VFrWvvZv`：RV64 `2103 s` / LA64 `2230 s`、`iperf` TCP `1.53 Gbps`、`bw_pipe` `361–409 MB/s`、24/24 与 460/460 LTP 零回归、帧堆平衡、原盘未改）。
+
 2026-12-01 [POSIX/Linux ABI 基座夯实与默认 LTP 扩充至 460 例](stages/2026-12-01-ltp-abi-expansion.md)收录 LA64 musl `cyclictest` 零分反汇编实证、全盘 LTP 摸底与 4 批子系统实现（凭证、`eventfd`/`epoll`/`timerfd`、SysV IPC、POSIX/OFD 记录锁、`rt_sigsuspend`/`rt_sigpending`、VFS 软硬链接/命名 FIFO/UNIX DAC、全量默认致命信号、`ITIMER_VIRTUAL`/`PROF`、`MEMBARRIER_CMD_GLOBAL`、`personality` 等）、默认 LTP 由 178 例扩至 **460 例**，以及同一源码四步串行服务器验收（`run.aOqmfuSR`/`run.0hET5tJ1`/`run.eHAvqGNl`/`run.wKxNe4xb`：四列 `Summary: passed` 达 **2554 / 2557 / 2539 / 2557**、24/24 全过、零回归、帧堆平衡、原盘未改）。
 
 2026-12-01 [可选第二块 VirtIO 辅助盘与 FAT32 镜像生成](stages/2026-12-01-aux-fat32-disk.md)收录双架构 1–2 块 VirtIO 块设备支持、顺序无关的 ext4 根盘识别与 `/dev/vda2` 辅助 FAT32 路由、`make all` 纯 Python 离线生成 `disk.img`/`disk-la.img`，以及服务器 `run.7IWrpgXv`（双架构 `basic-musl`/`basic-glibc` `mount`/`umount` 全过 + 单盘兼容回归）的实证。

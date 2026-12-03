@@ -1,3 +1,17 @@
+# 最新换手（2026-12-02，双架构 COW `fork` 与 I/O/管道/环回网络/调度热路径优化）
+
+同一 WSL 工作树 `/home/kikun/Competition/core/Gensokyo`，`HEAD = e03915b`（已按授权推送并完成官网实测：LTP 四列 `2556/2556/2538/2554 = 10204`，总分约 `2287`，Basic `408` 满分），暂存区为空，本阶段全部内核、探针与文档改动均留在未提交工作树，无在途任务；预存 `72`、`73`、`vendor/` 与只读原盘保留。
+
+- **实现**：双架构写时复制（COW）`fork`（`UserFrame::Cow`、`fork_cow`、`resolve_cow_fault`、唯一持有者零拷贝原地提升、`ActiveRoots` `tlb_dirty` 延迟刷新及全内核 `copy_to_user(&mut self)` 静态约束）；单页零拷贝文件读写（`try_with_private_read/write_slice`）与基于当前 `sp` 的内核 `copy_to_user` 按需扩栈；64 KiB 惰性增长管道零栈缓冲直传（`pipe.rs` + `file.rs`）；256 KiB / 128 队列环回 Socket 批量收发（`socket_io.rs`）；`run_family` `FileWaiting` O(1) 就绪预检（含 `SO_RCVTIMEO` 到期唤醒）；同步更新 `tests/user/pipe.c` 与 `tests/user/proc-stat.c` 管道容量探针断言。
+- **验证**：本地 `make check`（349/349 单测 + fmt + 双架构默认 Clippy `-D warnings`）、双架构 `contest` Clippy (`-D warnings`)、29/29 Python 回归与 `make all` 全通过；同一未提交源码四步串行服务器验收全退出 `0`（`kernel-rv` `31d7651a...`、`kernel-la` `7d8a449c...`）：
+  - `run.CKGu2egG`（`pthread-check`，0）
+  - `run.rwJdYYt9`（`contest-check`，0）
+  - `run.RkGwugIN`（`aux-disk-check run.OUXVQt2c`，0）
+  - `run.VFrWvvZv`（`default-entry-check run.OUXVQt2c`，0）：RV64 **24/24**（**`2103 s`**，较 `2948 s` **-845 s / -28.7%**，1006 ELF，`ltp-musl` **2554** / `ltp-glibc` **2557**）、LA64 **24/24**（**`2230 s`**，较 `3428 s` **-1198 s / -35.0%**，1006 ELF，`ltp-musl` **2539** / `ltp-glibc` **2557**），`iperf` TCP `182 Mbps→1.53 Gbps`（8.4×）、`bw_pipe` `30→361–409 MB/s`（12–13.5×）、`lat_ctx 96` `1069→617 µs`、`fork+exit` `4990→1836 µs`（RV64）/ `3508 µs`（LA64），四组 LTP 零失败、帧堆平衡、只读双盘哈希不变。[阶段记录](stages/2026-12-02-cow-fork-and-io-hotpaths.md)
+- **待确认**：由用户审阅未提交改动，决定是否拆分提交/推送官网评测，或立即衔接第二阶段（利用腾出的 **1370–1497 s** 时间余量继续扩充 LTP 至 `4000+/列`）。
+
+---
+
 # 最新换手（2026-12-01，POSIX/Linux ABI 基座夯实与默认 LTP 460 例）
 
 同一 WSL 工作树 `/home/kikun/Competition/core/Gensokyo`，`HEAD = 713b40b`（已按授权推送，官网实测 `1937.23`，Basic 408 满分），暂存区为空，本阶段全部内核、启动计划、校验脚本与文档改动均留在未提交工作树，无在途任务；预存 `72`、`73`、`vendor/` 与只读原盘保留。
