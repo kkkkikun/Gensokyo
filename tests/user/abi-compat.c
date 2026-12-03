@@ -45,9 +45,9 @@ static void require(int ok, const char *msg) {
     }
 }
 
-static void unsupported_handler(int signal) {
-    (void)signal;
-    require(0,"unexpected handler delivery");
+static volatile int caught_term_sig = 0;
+static void term_handler(int signal) {
+    caught_term_sig = signal;
 }
 
 static int eq_bytes(const unsigned char *a, const unsigned char *b, int n) {
@@ -247,19 +247,17 @@ __attribute__((noreturn)) void _start(void) {
     child=call(220,17,0,0,0);
     require(child>=0,"fork unsupported caught SIGTERM");
     if(child==0){
-        // Caught SIGPIPE is now delivered on real signal frames; SIGTERM still
-        // lacks caught handler delivery and must reject -EOPNOTSUPP explicitly
-        // rather than falling back to default fatal termination.
-        struct kernel_sigaction caught={(word)unsupported_handler,0,0},ign={1,0,0};
+        // Caught SIGTERM is delivered on a real signal frame once unblocked.
+        struct kernel_sigaction caught={(word)term_handler,0,0},ign={1,0,0};
         word blk=1UL<<14;
         long me=call(172,0,0,0,0);
         require(call(135,0,(long)&blk,0,8)==0,"block pending caught signal");
         require(call(129,me,15,0,0)==0,"queue blocked default SIGTERM");
         require(call(134,15,(long)&caught,0,8)==0,"register caught action");
-        require(call(129,me,15,0,0)==-95,"caught delivery explicitly unsupported");
-        require(call(135,1,(long)&blk,0,8)==-95,"unmask cannot pretend caught delivery");
-        require(call(134,15,(long)&ign,0,8)==0,"clear unsupported pending");
-        require(call(135,1,(long)&blk,0,8)==0,"unmask after discard");
+        require(call(129,me,15,0,0)==0,"queue caught SIGTERM");
+        require(call(135,1,(long)&blk,0,8)==0,"unmask delivers caught SIGTERM");
+        require(caught_term_sig==15,"SIGTERM handler executed");
+        require(call(134,15,(long)&ign,0,8)==0,"reset SIGTERM to SIG_IGN");
         end(16);
     }
     require(call(260,child,(long)&status,0,0)==child && status==(16<<8),"caught action not silently fatal");

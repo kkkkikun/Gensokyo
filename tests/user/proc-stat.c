@@ -789,7 +789,10 @@ static void test_pipe_fcntl_ioctl(long me)
     require(cap == 65536 && call(25, fds[1], 1032, 0, 0) == cap
             && call(25, fds[0], 0x100000408L, 0, 0) == cap,
             "F_GETPIPE_SZ on both pipe ends");
-    require(call(25, fds[1], 1031, 8192, 0) == -95, "F_SETPIPE_SZ remains unsupported");
+    require(call(25, fds[1], 1031, 8192, 0) == 8192
+            && call(25, fds[1], 1032, 0, 0) == 8192
+            && call(25, fds[1], 1031, 65536, 0) == 65536,
+            "F_SETPIPE_SZ resizes pipe capacity");
     require(call(25, -1, 1032, 0, 0) == -9 && call(25, -1, 1031, 4096, 0) == -9,
             "pipe fcntl badfd EBADF");
     require(call(25, 1, 1032, 0, 0) == -9, "stdout F_GETPIPE_SZ EBADF");
