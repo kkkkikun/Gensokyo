@@ -269,7 +269,7 @@ impl<'pool, 'storage> ShmTable<'pool, 'storage> {
 
     pub fn shmctl(
         &mut self,
-        space: &UserAddressSpace<'pool, 'storage>,
+        space: &mut UserAddressSpace<'pool, 'storage>,
         shmid: i32,
         cmd: i32,
         buf: usize,

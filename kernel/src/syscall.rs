@@ -1059,7 +1059,7 @@ impl ClockSleep {
 
     /// Write the outstanding duration into the current task's address space.
     /// A null destination or an absolute sleep carries no remainder buffer.
-    pub fn write_remaining(self, now: u64, user: &UserAddressSpace<'_, '_>) -> Result<(), i64> {
+    pub fn write_remaining(self, now: u64, user: &mut UserAddressSpace<'_, '_>) -> Result<(), i64> {
         if self.remaining == 0 {
             return Ok(());
         }
@@ -1078,7 +1078,7 @@ impl ClockSleep {
 
     /// A caught signal ends the call even if the relative remainder copy
     /// fails. An absolute sleep never touches the optional pointer.
-    pub fn interrupt(self, now: u64, user: &UserAddressSpace<'_, '_>) -> i64 {
+    pub fn interrupt(self, now: u64, user: &mut UserAddressSpace<'_, '_>) -> i64 {
         self.write_remaining(now, user)
             .map_or_else(|error| error, |()| -4)
     }

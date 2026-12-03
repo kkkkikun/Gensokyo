@@ -13,8 +13,8 @@ const CLOEXEC: u32 = 0x80000;
 const PEEK: usize = 0x2;
 const DONTWAIT: usize = 0x40;
 const LOOPBACK: u32 = 0x7f000001;
-const STREAM_CAP: usize = 16384;
-const QUEUE_CAP: usize = 16;
+const STREAM_CAP: usize = 262_144;
+const QUEUE_CAP: usize = 128;
 type Endpoint = Rc<RefCell<Socket>>;
 
 #[derive(Clone, Copy, Default)]
@@ -86,7 +86,7 @@ impl AddressOut {
         Ok(Some(Self { ptr, len_ptr, len }))
     }
     fn write(
-        space: &UserAddressSpace<'_, '_>,
+        space: &mut UserAddressSpace<'_, '_>,
         dest: Option<Self>,
         addr: Address,
     ) -> Result<(), i64> {
@@ -320,7 +320,7 @@ impl<'a> Files<'a> {
     pub(super) fn socket_io(
         &mut self,
         pool: &'a fd::OpenFiles<Target>,
-        space: &UserAddressSpace<'_, '_>,
+        space: &mut UserAddressSpace<'_, '_>,
         request: FileRequest,
         nofile: usize,
     ) -> Option<FileOutcome> {
@@ -450,7 +450,7 @@ impl<'a> Files<'a> {
     fn socket_request(
         &mut self,
         pool: &'a fd::OpenFiles<Target>,
-        space: &UserAddressSpace<'_, '_>,
+        space: &mut UserAddressSpace<'_, '_>,
         socket: &Endpoint,
         request: FileRequest,
         nofile: usize,
@@ -710,7 +710,7 @@ impl<'a> Files<'a> {
                 let user_len = usize::try_from(i32::from_le_bytes(len_bytes)).map_err(|_| -22)?;
                 space.check_writable(len_ptr, 4).map_err(|_| -14)?;
                 let s = socket.borrow();
-                let write_i32 = |v: i32| -> Result<i64, i64> {
+                let mut write_i32 = |v: i32| -> Result<i64, i64> {
                     let n = user_len.min(4);
                     if n != 0 {
                         space
@@ -839,18 +839,56 @@ impl<'a> Files<'a> {
             return Ok(a[2] as i64);
         }
         drop(s);
-        let mut buffer = [0; 4096];
-        socket
-            .borrow()
-            .send_stream(&mut buffer[..a[2].min(4096)], |bytes| {
-                space.copy_from_user(a[1], bytes).map_err(|_| -14)?;
-                Ok(bytes.len())
-            })
-            .map(|n| n as i64)
+        let s = socket.borrow();
+        if s.shut_wr {
+            return Err(-32);
+        }
+        let State::Connected { peer, .. } = &s.state else {
+            return Err(-107);
+        };
+        let peer = peer.upgrade().ok_or(-32i64)?;
+        drop(s);
+        let mut peer = peer.borrow_mut();
+        if peer.shut_rd {
+            return Err(-32);
+        }
+        let State::Connected { rx, .. } = &mut peer.state else {
+            return Err(-32);
+        };
+        let want = a[2].min(STREAM_CAP - rx.len());
+        if want == 0 {
+            return if a[2] == 0 { Ok(0) } else { Err(-11) };
+        }
+        space.check_readable(a[1], want).map_err(|_| -14)?;
+        rx.try_reserve(want).map_err(|_| -12)?;
+        let mut copied = 0usize;
+        while copied < want {
+            let cursor = a[1] + copied;
+            let chunk = (gensokyo::mm::paging::PAGE_SIZE
+                - cursor % gensokyo::mm::paging::PAGE_SIZE)
+                .min(want - copied);
+            match space
+                .try_with_private_read_slice(cursor, chunk, |src| {
+                    rx.extend(src);
+                })
+                .map_err(|_| -14)?
+            {
+                Some(()) => {}
+                None => {
+                    let mut tmp = [0u8; gensokyo::mm::paging::PAGE_SIZE];
+                    space
+                        .copy_from_user(cursor, &mut tmp[..chunk])
+                        .map_err(|_| -14)?;
+                    rx.extend(&tmp[..chunk]);
+                }
+            }
+            copied += chunk;
+        }
+        Ok(copied as i64)
     }
 
     fn socket_recv(
-        space: &UserAddressSpace<'_, '_>,
+        space: &mut UserAddressSpace<'_, '_>,
         socket: &Endpoint,
         request: FileRequest,
     ) -> Result<i64, i64> {
@@ -895,12 +933,17 @@ impl<'a> Files<'a> {
                         Err(-11)
                     };
                 }
-                let count = a[2].min(rx.len()).min(4096);
-                let mut bytes = [0; 4096];
-                for (to, from) in bytes[..count].iter_mut().zip(rx.iter()) {
-                    *to = *from;
+                let count = a[2].min(rx.len());
+                space.check_writable(a[1], count).map_err(|_| -14)?;
+                let (s1, s2) = rx.as_slices();
+                let n1 = count.min(s1.len());
+                if n1 != 0 {
+                    space.copy_to_user(a[1], &s1[..n1]).map_err(|_| -14)?;
                 }
-                space.copy_to_user(a[1], &bytes[..count]).map_err(|_| -14)?;
+                if n1 < count {
+                    let n2 = count - n1;
+                    space.copy_to_user(a[1] + n1, &s2[..n2]).map_err(|_| -14)?;
+                }
                 AddressOut::write(space, address, *remote)?;
                 if !peek {
                     rx.drain(..count);

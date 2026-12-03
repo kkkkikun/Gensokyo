@@ -686,7 +686,7 @@ impl<'a> Files<'a> {
 
     fn read_user_path(
         &self,
-        space: &UserAddressSpace<'_, '_>,
+        space: &mut UserAddressSpace<'_, '_>,
         address: usize,
     ) -> Result<Vec<u8>, i64> {
         let mut raw = Vec::new();
@@ -744,7 +744,7 @@ impl<'a> Files<'a> {
     fn utimensat(
         &self,
         fs: &mut Option<&mut dyn FileSystem>,
-        space: &UserAddressSpace<'_, '_>,
+        space: &mut UserAddressSpace<'_, '_>,
         a: [usize; 6],
     ) -> Result<i64, i64> {
         // asm-generic Linux timespec flags and the LP64 syscall layout.
@@ -828,7 +828,7 @@ impl<'a> Files<'a> {
     fn path(
         &self,
         fs: &mut Option<&mut dyn FileSystem>,
-        space: &UserAddressSpace<'_, '_>,
+        space: &mut UserAddressSpace<'_, '_>,
         address: usize,
         dirfd: i32,
     ) -> Result<Vec<u8>, i64> {
@@ -842,7 +842,7 @@ impl<'a> Files<'a> {
     pub fn readlinkat(
         &self,
         fs: &mut Option<&mut dyn FileSystem>,
-        space: &UserAddressSpace<'_, '_>,
+        space: &mut UserAddressSpace<'_, '_>,
         request: crate::syscall::FileRequest,
         current_pid: u32,
         exec_path: &[u8],
@@ -928,7 +928,7 @@ impl<'a> Files<'a> {
     }
 
     fn write_stat_bytes(
-        space: &UserAddressSpace<'_, '_>,
+        space: &mut UserAddressSpace<'_, '_>,
         address: usize,
         bytes: &[u8],
     ) -> Result<i64, i64> {
@@ -940,7 +940,7 @@ impl<'a> Files<'a> {
     }
 
     fn write_stat(
-        space: &UserAddressSpace<'_, '_>,
+        space: &mut UserAddressSpace<'_, '_>,
         address: usize,
         device: u64,
         data: &Metadata,
@@ -950,7 +950,7 @@ impl<'a> Files<'a> {
     }
 
     fn write_statx(
-        space: &UserAddressSpace<'_, '_>,
+        space: &mut UserAddressSpace<'_, '_>,
         address: usize,
         device: u64,
         data: &Metadata,
@@ -962,7 +962,7 @@ impl<'a> Files<'a> {
     fn stat_at_target(
         &self,
         fs: &mut Option<&mut dyn FileSystem>,
-        space: &UserAddressSpace<'_, '_>,
+        space: &mut UserAddressSpace<'_, '_>,
         dirfd: i32,
         path_address: usize,
         empty_path: bool,
@@ -1109,7 +1109,7 @@ impl<'a> Files<'a> {
     fn create_pipe(
         &mut self,
         pool: &'a fd::OpenFiles<Target>,
-        space: &UserAddressSpace<'_, '_>,
+        space: &mut UserAddressSpace<'_, '_>,
         a: [usize; 6],
         nofile: usize,
     ) -> Result<i64, i64> {
@@ -1148,7 +1148,7 @@ impl<'a> Files<'a> {
 
     fn event_fd_io(
         &self,
-        space: &UserAddressSpace<'_, '_>,
+        space: &mut UserAddressSpace<'_, '_>,
         request: crate::syscall::FileRequest,
     ) -> Option<FileOutcome> {
         let a = request.args;
@@ -1232,9 +1232,43 @@ impl<'a> Files<'a> {
         }
     }
 
+    /// Fast O(1) readiness pre-check for `State::FileWaiting` threads so the
+    /// scheduler skips unready pipe/socket/eventfd waiters without walking
+    /// user page tables or running full syscall dispatch.
+    pub fn is_file_wait_ready(&self, request: crate::syscall::FileRequest) -> bool {
+        let fd = request.args[0] as u32 as i32;
+        if fd < 0 {
+            return true;
+        }
+        let Ok(description) = self.table.description(fd as usize) else {
+            return true;
+        };
+        match (&description.object, request.number) {
+            (Target::Pipe(pipe), 63 | 65) => {
+                let r = pipe.readiness();
+                r.readable || r.hangup
+            }
+            (Target::Pipe(pipe), 64 | 66) => {
+                let r = pipe.readiness();
+                r.writable || r.error
+            }
+            (Target::Socket(sock), 63 | 65 | 207) => {
+                let ev = sock.borrow().events();
+                ev & (crate::poll::IN | crate::poll::HUP | crate::poll::ERR) != 0
+            }
+            (Target::Socket(sock), 64 | 66 | 206) => {
+                let ev = sock.borrow().events();
+                ev & (crate::poll::OUT | crate::poll::HUP | crate::poll::ERR) != 0
+            }
+            (Target::EventFd(efd), 63) => efd.borrow().poll_events() & crate::poll::IN != 0,
+            (Target::EventFd(efd), 64) => efd.borrow().poll_events() & crate::poll::OUT != 0,
+            _ => true,
+        }
+    }
+
     fn pipe_io(
         &self,
-        space: &UserAddressSpace<'_, '_>,
+        space: &mut UserAddressSpace<'_, '_>,
         request: crate::syscall::FileRequest,
     ) -> Option<FileOutcome> {
         use gensokyo::pipe::{Error, CAPACITY, PIPE_BUF};
@@ -1254,22 +1288,25 @@ impl<'a> Files<'a> {
                 if a[2] > isize::MAX as usize {
                     return Err(-22);
                 }
-                let mut buffer = [0; CAPACITY];
-                let count = pipe.peek(&mut buffer[..a[2].min(CAPACITY)]).map_err(|e| {
-                    if e == Error::WouldBlock {
-                        -11
-                    } else {
-                        -9
-                    }
-                })?;
-                if count == 0 {
-                    return Ok(0);
+                let count = pipe
+                    .peek_slices(a[2].min(CAPACITY), |s1, s2| -> Result<usize, i64> {
+                        let total = s1.len() + s2.len();
+                        if total == 0 {
+                            return Ok(0);
+                        }
+                        if !s1.is_empty() {
+                            space.copy_to_user(a[1], s1).map_err(|_| -14)?;
+                        }
+                        if !s2.is_empty() {
+                            space.copy_to_user(a[1] + s1.len(), s2).map_err(|_| -14)?;
+                        }
+                        Ok(total)
+                    })
+                    .map_err(|e| if e == Error::WouldBlock { -11 } else { -9 })??;
+                if count != 0 {
+                    pipe.discard(count)
+                        .expect("inactive-root read cannot race pipe");
                 }
-                space
-                    .copy_to_user(a[1], &buffer[..count])
-                    .map_err(|_| -14)?;
-                pipe.discard(count)
-                    .expect("inactive-root read cannot race pipe");
                 return Ok(count);
             }
             if request.number == 65 {
@@ -1282,47 +1319,68 @@ impl<'a> Files<'a> {
                 if total == 0 {
                     return Ok(0);
                 }
-                let mut buffer = [0; CAPACITY];
-                let available = pipe.peek(&mut buffer[..total.min(CAPACITY)]).map_err(|e| {
-                    if e == Error::WouldBlock {
-                        -11
-                    } else {
-                        -9
-                    }
-                })?;
+                let available = pipe
+                    .peek_slices(total.min(CAPACITY), |s1, s2| s1.len() + s2.len())
+                    .map_err(|e| if e == Error::WouldBlock { -11 } else { -9 })?;
                 if available == 0 {
                     return Ok(0);
                 }
                 let (vectors, _) = Self::snapshot_iovecs(space, a[1], a[2])?;
-                let mut copied = 0;
-                for &(address, length) in vectors.as_slice() {
-                    let want = length.min(available - copied);
-                    if want == 0 {
-                        if length == 0 {
-                            continue;
+                let copied = pipe
+                    .peek_slices(available, |s1, s2| -> Result<usize, i64> {
+                        let mut copied = 0usize;
+                        for &(address, length) in vectors.as_slice() {
+                            let want = length.min(available - copied);
+                            if want == 0 {
+                                if length == 0 {
+                                    continue;
+                                }
+                                break;
+                            }
+                            if space.check_writable(address, want).is_err() {
+                                if copied == 0 {
+                                    return Err(-14);
+                                }
+                                break;
+                            }
+                            let mut rem = want;
+                            let mut dst = address;
+                            let mut fault = false;
+                            while rem > 0 {
+                                let src_slice = if copied < s1.len() {
+                                    let take = rem.min(s1.len() - copied);
+                                    &s1[copied..copied + take]
+                                } else {
+                                    let off2 = copied - s1.len();
+                                    let take = rem.min(s2.len() - off2);
+                                    &s2[off2..off2 + take]
+                                };
+                                if space.copy_to_user(dst, src_slice).is_err() {
+                                    fault = true;
+                                    break;
+                                }
+                                let n = src_slice.len();
+                                copied += n;
+                                dst += n;
+                                rem -= n;
+                            }
+                            if fault {
+                                if copied == 0 {
+                                    return Err(-14);
+                                }
+                                break;
+                            }
+                            if copied == available {
+                                break;
+                            }
                         }
-                        break;
-                    }
-                    // Preflight each vector; a first-vector fault discards 0
-                    // bytes so pipe contents stay intact, whereas a later fault
-                    // consumes only the prefix already copied to user memory.
-                    if space.check_writable(address, want).is_err()
-                        || space
-                            .copy_to_user(address, &buffer[copied..copied + want])
-                            .is_err()
-                    {
-                        if copied == 0 {
-                            return Err(-14);
-                        }
-                        break;
-                    }
-                    copied += want;
-                    if copied == available {
-                        break;
-                    }
+                        Ok(copied)
+                    })
+                    .map_err(|e| if e == Error::WouldBlock { -11 } else { -9 })??;
+                if copied != 0 {
+                    pipe.discard(copied)
+                        .expect("inactive-root readv cannot race pipe");
                 }
-                pipe.discard(copied)
-                    .expect("inactive-root readv cannot race pipe");
                 return Ok(copied);
             }
             if pipe.is_reader() {
@@ -1357,46 +1415,68 @@ impl<'a> Files<'a> {
             if !pipe.has_readers() {
                 return Err(-32);
             }
-            let mut buffer = [0; CAPACITY];
-            let mut used = 0;
-            for i in 0..count {
-                if used == CAPACITY {
-                    break;
-                }
-                let (address, length) = if vector {
-                    let mut record = [0; 16];
-                    space
-                        .copy_from_user(a[1] + i * 16, &mut record)
-                        .map_err(|_| -14)?;
-                    (
-                        u64::from_le_bytes(record[..8].try_into().unwrap()) as usize,
-                        u64::from_le_bytes(record[8..].try_into().unwrap()) as usize,
-                    )
-                } else {
-                    (a[1], a[2])
-                };
-                let want = length.min(CAPACITY - used);
-                if want == 0 {
-                    continue;
-                }
-                if space
-                    .copy_from_user(address, &mut buffer[used..used + want])
-                    .is_err()
-                {
-                    if used == 0 {
-                        return Err(-14);
-                    } else {
+            let want_total = total.min(CAPACITY);
+            let atomic = total <= PIPE_BUF;
+            pipe.write_with(want_total, atomic, |s1, s2| -> Result<usize, i64> {
+                let cap = s1.len() + s2.len();
+                let mut used = 0usize;
+                for i in 0..count {
+                    if used == cap {
                         break;
                     }
+                    let (address, length) = if vector {
+                        let mut record = [0; 16];
+                        space
+                            .copy_from_user(a[1] + i * 16, &mut record)
+                            .map_err(|_| -14)?;
+                        (
+                            u64::from_le_bytes(record[..8].try_into().unwrap()) as usize,
+                            u64::from_le_bytes(record[8..].try_into().unwrap()) as usize,
+                        )
+                    } else {
+                        (a[1], a[2])
+                    };
+                    let want = length.min(cap - used);
+                    if want == 0 {
+                        continue;
+                    }
+                    let mut rem = want;
+                    let mut src = address;
+                    let mut fault = false;
+                    while rem > 0 {
+                        let dst_slice = if used < s1.len() {
+                            let take = rem.min(s1.len() - used);
+                            &mut s1[used..used + take]
+                        } else {
+                            let off2 = used - s1.len();
+                            let take = rem.min(s2.len() - off2);
+                            &mut s2[off2..off2 + take]
+                        };
+                        if space.copy_from_user(src, dst_slice).is_err() {
+                            fault = true;
+                            break;
+                        }
+                        let n = dst_slice.len();
+                        used += n;
+                        src += n;
+                        rem -= n;
+                    }
+                    if fault {
+                        if used == 0 {
+                            return Err(-14);
+                        } else {
+                            break;
+                        }
+                    }
                 }
-                used += want;
-            }
-            pipe.write(&buffer[..used], total <= PIPE_BUF)
-                .map_err(|e| match e {
-                    Error::WouldBlock => -11,
-                    Error::BrokenPipe => -32,
-                    _ => -9,
-                })
+                Ok(used)
+            })
+            .map_err(|e| match e {
+                Error::WouldBlock => -11,
+                Error::BrokenPipe => -32,
+                Error::NoMemory => -12,
+                _ => -9,
+            })?
         })();
         Some(Self::stream_outcome(
             result,
@@ -1419,7 +1499,7 @@ impl<'a> Files<'a> {
     fn sendfile(
         &self,
         fs: &mut Option<&mut dyn FileSystem>,
-        space: &UserAddressSpace<'_, '_>,
+        space: &mut UserAddressSpace<'_, '_>,
         [out_fd, in_fd, offset_ptr, count, ..]: [usize; 6],
     ) -> Result<usize, i64> {
         use gensokyo::pipe::Error;
@@ -1543,7 +1623,7 @@ impl<'a> Files<'a> {
     fn positioned_io(
         &mut self,
         fs: &mut Option<&mut dyn FileSystem>,
-        space: &UserAddressSpace<'_, '_>,
+        space: &mut UserAddressSpace<'_, '_>,
         request: crate::syscall::FileRequest,
     ) -> Result<i64, i64> {
         let a = request.args;
@@ -1607,7 +1687,7 @@ impl<'a> Files<'a> {
     }
 
     fn for_each_iov(
-        space: &UserAddressSpace<'_, '_>,
+        space: &mut UserAddressSpace<'_, '_>,
         table: usize,
         count: usize,
         mut on_entry: impl FnMut(usize, usize) -> Result<(), i64>,
@@ -1638,7 +1718,7 @@ impl<'a> Files<'a> {
     }
 
     fn validate_iovecs(
-        space: &UserAddressSpace<'_, '_>,
+        space: &mut UserAddressSpace<'_, '_>,
         table: usize,
         count: usize,
     ) -> Result<usize, i64> {
@@ -1646,7 +1726,7 @@ impl<'a> Files<'a> {
     }
 
     fn snapshot_iovecs(
-        space: &UserAddressSpace<'_, '_>,
+        space: &mut UserAddressSpace<'_, '_>,
         table: usize,
         count: usize,
     ) -> Result<(IovSnapshot, usize), i64> {
@@ -1690,7 +1770,7 @@ impl<'a> Files<'a> {
     /// Read at most one page, as for other descriptor reads. A copy crossing
     /// into a faulting page returns the already cleared prefix.
     fn read_memory_device(
-        space: &UserAddressSpace<'_, '_>,
+        space: &mut UserAddressSpace<'_, '_>,
         kind: DeviceKind,
         vectors: &[(usize, usize)],
     ) -> Result<usize, i64> {
@@ -1762,7 +1842,7 @@ impl<'a> Files<'a> {
 
     fn read_node_chunk(
         filesystem: &mut dyn FileSystem,
-        space: &UserAddressSpace<'_, '_>,
+        space: &mut UserAddressSpace<'_, '_>,
         node: &Node,
         position: u64,
         address: usize,
@@ -1779,12 +1859,32 @@ impl<'a> Files<'a> {
         Ok(got)
     }
 
+    #[cold]
+    fn read_node_chunk_buffered(
+        filesystem: &mut dyn FileSystem,
+        space: &mut UserAddressSpace<'_, '_>,
+        node: &Node,
+        position: u64,
+        address: usize,
+        length: usize,
+    ) -> Result<usize, i64> {
+        let mut buffer = [0u8; PAGE_SIZE];
+        Self::read_node_chunk(
+            filesystem,
+            space,
+            node,
+            position,
+            address,
+            &mut buffer[..length],
+        )
+    }
+
     /// Read into user pages while the sole hart runs on the inactive root.
     /// Only copied bytes consume the shared offset, including on a later
     /// mapping or device failure. The backend cannot reenter the FD pool.
     fn read_file(
         fs: &mut Option<&mut dyn FileSystem>,
-        space: &UserAddressSpace<'_, '_>,
+        space: &mut UserAddressSpace<'_, '_>,
         node: &Node,
         start: u64,
         address: usize,
@@ -1799,7 +1899,6 @@ impl<'a> Files<'a> {
         let limit = if paged { MAX_RW_COUNT } else { PAGE_SIZE };
         let want = (count.min(limit) as u64).min(size.saturating_sub(start)) as usize;
         let mut copied = 0;
-        let mut buffer = [0; PAGE_SIZE];
         let result = (|| {
             while copied < want {
                 #[cfg(feature = "disk-suite")]
@@ -1813,14 +1912,21 @@ impl<'a> Files<'a> {
                     PAGE_SIZE
                 };
                 let length = (want - copied).min(chunk);
-                let got = Self::read_node_chunk(
-                    filesystem,
-                    space,
-                    node,
-                    start + copied as u64,
-                    cursor,
-                    &mut buffer[..length],
-                )?;
+                let position = start + copied as u64;
+                let got = match space
+                    .try_with_private_write_slice(cursor, length, |dst| {
+                        filesystem.read_at(node, position, dst).map_err(fs_error)
+                    })
+                    .map_err(|_| -14)?
+                {
+                    Some(res) => res?,
+                    None => Self::read_node_chunk_buffered(
+                        filesystem, space, node, position, cursor, length,
+                    )?,
+                };
+                if got > length {
+                    return Err(-5);
+                }
                 copied += got;
                 if got < length {
                     break;
@@ -1837,7 +1943,7 @@ impl<'a> Files<'a> {
 
     fn read_node_vectors(
         fs: &mut Option<&mut dyn FileSystem>,
-        space: &UserAddressSpace<'_, '_>,
+        space: &mut UserAddressSpace<'_, '_>,
         node: &Node,
         start_offset: u64,
         vectors: &[(usize, usize)],
@@ -1889,7 +1995,7 @@ impl<'a> Files<'a> {
     fn read_vector_file(
         &mut self,
         fs: &mut Option<&mut dyn FileSystem>,
-        space: &UserAddressSpace<'_, '_>,
+        space: &mut UserAddressSpace<'_, '_>,
         request: crate::syscall::FileRequest,
     ) -> Result<i64, i64> {
         let a = request.args;
@@ -1935,7 +2041,7 @@ impl<'a> Files<'a> {
     fn positioned_vector_io(
         &mut self,
         fs: &mut Option<&mut dyn FileSystem>,
-        space: &UserAddressSpace<'_, '_>,
+        space: &mut UserAddressSpace<'_, '_>,
         request: crate::syscall::FileRequest,
     ) -> Result<i64, i64> {
         let a = request.args;
@@ -1999,7 +2105,7 @@ impl<'a> Files<'a> {
     fn write_file(
         &mut self,
         fs: &mut Option<&mut dyn FileSystem>,
-        space: &UserAddressSpace<'_, '_>,
+        space: &mut UserAddressSpace<'_, '_>,
         request: crate::syscall::FileRequest,
         explicit_offset: Option<u64>,
     ) -> Result<i64, i64> {
@@ -2054,7 +2160,6 @@ impl<'a> Files<'a> {
         } else {
             PAGE_SIZE
         };
-        let mut buffer = [0; PAGE_SIZE];
         let mut written = 0;
         let result = (|| -> Result<(), i64> {
             for index in 0..count {
@@ -2086,12 +2191,23 @@ impl<'a> Files<'a> {
                         .checked_add(want as u64)
                         .filter(|&n| n <= i64::MAX as u64)
                         .ok_or(-27)?;
-                    space
-                        .copy_from_user(address, &mut buffer[..want])
-                        .map_err(|_| -14)?;
-                    let got = filesystem
-                        .write_at(&node, position, &buffer[..want])
-                        .map_err(fs_error)?;
+                    let got = match space
+                        .try_with_private_read_slice(address, want, |src| {
+                            filesystem.write_at(&node, position, src).map_err(fs_error)
+                        })
+                        .map_err(|_| -14)?
+                    {
+                        Some(res) => res?,
+                        None => {
+                            let mut buffer = [0u8; PAGE_SIZE];
+                            space
+                                .copy_from_user(address, &mut buffer[..want])
+                                .map_err(|_| -14)?;
+                            filesystem
+                                .write_at(&node, position, &buffer[..want])
+                                .map_err(fs_error)?
+                        }
+                    };
                     if got > want {
                         return Err(-5);
                     }

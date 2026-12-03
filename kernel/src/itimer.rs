@@ -64,7 +64,7 @@ impl RealTimer {
     pub fn dispatch(
         &mut self,
         request: ThreadRequest,
-        user: &UserAddressSpace<'_, '_>,
+        user: &mut UserAddressSpace<'_, '_>,
     ) -> Result<(), i64> {
         let args = request.args;
         let which = match args[0] as i32 {

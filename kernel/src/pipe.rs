@@ -5,14 +5,15 @@
 //! reference or waiter lives in this object. The process family owns blocked
 //! continuations. Rc/Cell/RefCell require the existing sole-hart SIE=0 boundary.
 
-use alloc::rc::Rc;
+use alloc::{rc::Rc, vec::Vec};
 use core::{
     cell::{Cell, RefCell},
     sync::atomic::{AtomicUsize, Ordering},
 };
 
-pub const CAPACITY: usize = 4096;
+pub const CAPACITY: usize = 65536;
 pub const PIPE_BUF: usize = 4096;
+const MIN_RING_ALLOC: usize = 4096;
 static NEXT_INODE: AtomicUsize = AtomicUsize::new(2); // dev0/inode1 is console.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -25,9 +26,73 @@ pub enum Error {
     Invalid,
 }
 struct Ring {
-    bytes: [u8; CAPACITY],
+    bytes: Vec<u8>,
     head: usize,
     length: usize,
+}
+impl Ring {
+    const fn empty() -> Self {
+        Self {
+            bytes: Vec::new(),
+            head: 0,
+            length: 0,
+        }
+    }
+
+    fn ensure_capacity(&mut self, needed: usize) -> Result<(), Error> {
+        if needed <= self.bytes.len() {
+            return Ok(());
+        }
+        let target = needed.next_power_of_two().clamp(MIN_RING_ALLOC, CAPACITY);
+        let mut next = Vec::new();
+        next.try_reserve_exact(target)
+            .map_err(|_| Error::NoMemory)?;
+        next.resize(target, 0);
+        if self.length > 0 {
+            let cap = self.bytes.len();
+            let first = self.length.min(cap - self.head);
+            next[..first].copy_from_slice(&self.bytes[self.head..self.head + first]);
+            if first < self.length {
+                next[first..self.length].copy_from_slice(&self.bytes[..self.length - first]);
+            }
+        }
+        self.bytes = next;
+        self.head = 0;
+        Ok(())
+    }
+
+    fn readable_slices(&self, max_len: usize) -> (&[u8], &[u8]) {
+        let count = max_len.min(self.length);
+        if count == 0 {
+            return (&[], &[]);
+        }
+        let cap = self.bytes.len();
+        let first = count.min(cap - self.head);
+        let s1 = &self.bytes[self.head..self.head + first];
+        let s2 = if first < count {
+            &self.bytes[..count - first]
+        } else {
+            &[]
+        };
+        (s1, s2)
+    }
+
+    fn writable_slices_mut(&mut self, count: usize) -> (&mut [u8], &mut [u8]) {
+        if count == 0 {
+            return (&mut [], &mut []);
+        }
+        let cap = self.bytes.len();
+        let tail = (self.head + self.length) % cap;
+        let first = count.min(cap - tail);
+        let (left, right) = self.bytes.split_at_mut(tail);
+        let s1 = &mut right[..first];
+        let s2 = if first < count {
+            &mut left[..count - first]
+        } else {
+            &mut []
+        };
+        (s1, s2)
+    }
 }
 struct Shared {
     ring: RefCell<Ring>,
@@ -49,11 +114,7 @@ pub struct FifoChannel {
 impl FifoChannel {
     pub fn new(inode: u64) -> Result<Self, Error> {
         let shared = Rc::try_new(Shared {
-            ring: RefCell::new(Ring {
-                bytes: [0; CAPACITY],
-                head: 0,
-                length: 0,
-            }),
+            ring: RefCell::new(Ring::empty()),
             readers: Cell::new(0),
             writers: Cell::new(0),
             inode,
@@ -120,11 +181,7 @@ pub fn pair() -> Result<(Endpoint, Endpoint), Error> {
         .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
         .map_err(|_| Error::Exhausted)?;
     let shared = Rc::try_new(Shared {
-        ring: RefCell::new(Ring {
-            bytes: [0; CAPACITY],
-            head: 0,
-            length: 0,
-        }),
+        ring: RefCell::new(Ring::empty()),
         readers: Cell::new(1),
         writers: Cell::new(1),
         inode: inode as u64,
@@ -184,12 +241,37 @@ impl Endpoint {
         if ring.length == 0 && self.shared.writers.get() != 0 {
             return Err(Error::WouldBlock);
         }
-        let count = out.len().min(ring.length);
-        for (i, byte) in out[..count].iter_mut().enumerate() {
-            *byte = ring.bytes[(ring.head + i) % CAPACITY];
+        let (s1, s2) = ring.readable_slices(out.len());
+        let n1 = s1.len();
+        let n2 = s2.len();
+        out[..n1].copy_from_slice(s1);
+        if n2 != 0 {
+            out[n1..n1 + n2].copy_from_slice(s2);
         }
-        Ok(count)
+        Ok(n1 + n2)
     }
+
+    /// Borrow up to `max_len` readable bytes as at most two contiguous slices
+    /// without an intermediate stack copy. Caller must still call `discard`.
+    pub fn peek_slices<R>(
+        &self,
+        max_len: usize,
+        f: impl FnOnce(&[u8], &[u8]) -> R,
+    ) -> Result<R, Error> {
+        if !self.readable {
+            return Err(Error::BadEnd);
+        }
+        if max_len == 0 {
+            return Ok(f(&[], &[]));
+        }
+        let ring = self.shared.ring.borrow();
+        if ring.length == 0 && self.shared.writers.get() != 0 {
+            return Err(Error::WouldBlock);
+        }
+        let (s1, s2) = ring.readable_slices(max_len);
+        Ok(f(s1, s2))
+    }
+
     pub fn discard(&self, count: usize) -> Result<(), Error> {
         if !self.readable {
             return Err(Error::BadEnd);
@@ -198,8 +280,14 @@ impl Endpoint {
         if count > ring.length {
             return Err(Error::Invalid);
         }
-        ring.head = (ring.head + count) % CAPACITY;
-        ring.length -= count;
+        if count != 0 {
+            let cap = ring.bytes.len();
+            ring.head = (ring.head + count) % cap;
+            ring.length -= count;
+            if ring.length == 0 {
+                ring.head = 0;
+            }
+        }
         Ok(())
     }
     pub fn has_readers(&self) -> bool {
@@ -223,12 +311,54 @@ impl Endpoint {
             return Err(Error::WouldBlock);
         }
         let count = input.len().min(free);
-        for (i, byte) in input[..count].iter().enumerate() {
-            let at = (ring.head + ring.length + i) % CAPACITY;
-            ring.bytes[at] = *byte;
+        let needed = ring.length + count;
+        ring.ensure_capacity(needed)?;
+        let (s1, s2) = ring.writable_slices_mut(count);
+        let n1 = s1.len();
+        let n2 = s2.len();
+        s1.copy_from_slice(&input[..n1]);
+        if n2 != 0 {
+            s2.copy_from_slice(&input[n1..n1 + n2]);
         }
         ring.length += count;
         Ok(count)
+    }
+
+    /// Reserve up to `want` writable tail bytes as at most two contiguous
+    /// slices and invoke `f(s1, s2)` to populate them directly. Commits the
+    /// byte count returned by `f` on `Ok(n)` without an intermediate copy.
+    pub fn write_with<E>(
+        &self,
+        want: usize,
+        atomic: bool,
+        f: impl FnOnce(&mut [u8], &mut [u8]) -> Result<usize, E>,
+    ) -> Result<Result<usize, E>, Error> {
+        if !self.writable {
+            return Err(Error::BadEnd);
+        }
+        if want == 0 {
+            return Ok(Ok(0));
+        }
+        if !self.has_readers() {
+            return Err(Error::BrokenPipe);
+        }
+        let mut ring = self.shared.ring.borrow_mut();
+        let free = CAPACITY - ring.length;
+        if free == 0 || (atomic && want > free) {
+            return Err(Error::WouldBlock);
+        }
+        let count = want.min(free);
+        let needed = ring.length + count;
+        ring.ensure_capacity(needed)?;
+        let (s1, s2) = ring.writable_slices_mut(count);
+        match f(s1, s2) {
+            Ok(written) => {
+                debug_assert!(written <= count);
+                ring.length += written;
+                Ok(Ok(written))
+            }
+            Err(err) => Ok(Err(err)),
+        }
     }
 }
 
@@ -247,8 +377,8 @@ mod tests {
         assert_eq!(write.write(&[b'b'; 3000], true), Ok(3000));
         drop(write);
         assert_eq!(read.peek(&mut out), Ok(CAPACITY));
-        assert!(out[..1096].iter().all(|&b| b == b'a'));
-        assert!(out[1096..].iter().all(|&b| b == b'b'));
+        assert!(out[..CAPACITY - 3000].iter().all(|&b| b == b'a'));
+        assert!(out[CAPACITY - 3000..].iter().all(|&b| b == b'b'));
         read.discard(CAPACITY).unwrap();
         assert_eq!(read.peek(&mut out), Ok(0));
     }

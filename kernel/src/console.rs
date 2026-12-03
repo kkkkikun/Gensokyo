@@ -46,7 +46,7 @@ pub(crate) fn syslog(
     action: i32,
     addr: usize,
     len: i32,
-    space: &gensokyo::mm::user::UserAddressSpace<'_, '_>,
+    space: &mut gensokyo::mm::user::UserAddressSpace<'_, '_>,
 ) -> Result<usize, i64> {
     // Linux include/linux/syslog.h. The current kernel admits root users only.
     const READ_ALL: i32 = 3;

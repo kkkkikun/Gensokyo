@@ -152,3 +152,41 @@ pub unsafe fn copy_identity(
         )
     };
 }
+
+/// Temporarily view `length` initialized bytes of mapped physical RAM through
+/// the controlled direct-map window without escaping the reference.
+///
+/// # Safety
+/// `ram` must vouch for RAM mapped through `phys_to_virt`, the range must be
+/// initialized, live, and not mutated concurrently during `f`.
+pub unsafe fn with_identity_slice<R>(
+    ram: &IdentityRam,
+    source: PhysAddr,
+    length: usize,
+    f: impl FnOnce(&[u8]) -> R,
+) -> R {
+    let _ = ram;
+    // SAFETY: caller proves live, initialized, non-mutated direct-mapped RAM.
+    let slice = unsafe { core::slice::from_raw_parts(phys_to_virt(source) as *const u8, length) };
+    f(slice)
+}
+
+/// Temporarily view `length` initialized bytes of exclusively owned mapped
+/// physical RAM as mutable without escaping the reference.
+///
+/// # Safety
+/// `ram` must vouch for RAM mapped through `phys_to_virt`, the range must be
+/// initialized, live, exclusively owned, and disjoint from any memory `f`
+/// aliases (e.g., never pass a `UserFrame::Shared` file page into filesystem I/O).
+pub unsafe fn with_identity_slice_mut<R>(
+    ram: &IdentityRam,
+    destination: PhysAddr,
+    length: usize,
+    f: impl FnOnce(&mut [u8]) -> R,
+) -> R {
+    let _ = ram;
+    // SAFETY: caller proves exclusively owned, initialized, non-aliased RAM.
+    let slice =
+        unsafe { core::slice::from_raw_parts_mut(phys_to_virt(destination) as *mut u8, length) };
+    f(slice)
+}

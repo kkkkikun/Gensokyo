@@ -36,7 +36,7 @@ impl ReadyFds {
         }
     }
 
-    pub fn write_result(&self, space: &UserAddressSpace<'_, '_>) -> Result<(), i64> {
+    pub fn write_result(&self, space: &mut UserAddressSpace<'_, '_>) -> Result<(), i64> {
         match self {
             Self::Poll(poll) => poll.write_revents(space),
             Self::Select(select) => select.write_sets(space),
@@ -44,7 +44,7 @@ impl ReadyFds {
         }
     }
 
-    pub fn write_interrupted(&self, space: &UserAddressSpace<'_, '_>) -> Result<(), i64> {
+    pub fn write_interrupted(&self, space: &mut UserAddressSpace<'_, '_>) -> Result<(), i64> {
         match self {
             Self::Poll(poll) => poll.write_revents(space),
             Self::Select(_) | Self::Epoll(_) => Ok(()),
@@ -172,7 +172,7 @@ impl SelectFds {
         }
     }
 
-    fn write_sets(&self, space: &UserAddressSpace<'_, '_>) -> Result<(), i64> {
+    fn write_sets(&self, space: &mut UserAddressSpace<'_, '_>) -> Result<(), i64> {
         if self.width == 0 {
             return Ok(());
         }
@@ -271,7 +271,7 @@ impl PollFds {
         Ok(ready)
     }
 
-    pub fn write_revents(&self, space: &UserAddressSpace<'_, '_>) -> Result<(), i64> {
+    pub fn write_revents(&self, space: &mut UserAddressSpace<'_, '_>) -> Result<(), i64> {
         let entries = match &self.entries {
             Entries::Inline(entry) => entry.as_slice(),
             Entries::Heap(entries) => entries.as_slice(),
@@ -331,7 +331,7 @@ impl EpollWait {
         Ok(self.ready.len())
     }
 
-    pub fn write_events(&self, space: &UserAddressSpace<'_, '_>) -> Result<(), i64> {
+    pub fn write_events(&self, space: &mut UserAddressSpace<'_, '_>) -> Result<(), i64> {
         for (i, &(events, data)) in self.ready.iter().enumerate() {
             let mut raw = [0u8; EPOLL_EVENT_SIZE];
             raw[0..4].copy_from_slice(&events.to_le_bytes());

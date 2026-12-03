@@ -400,11 +400,14 @@ impl ActiveRoots {
         // SAFETY: the caller keeps `space` alive for the whole slice.
         unsafe { set_active_user_space(space) };
         let space_roots = unsafe { (*space).roots() };
+        let tlb_dirty = unsafe { (*space).take_tlb_dirty() };
         if self.active_roots != space_roots {
             // SAFETY: `space_roots` shares the live kernel half and covers the
             // user slice; sole hart with interrupts disabled.
             unsafe { crate::arch::paging::activate(space_roots) };
             self.active_roots = space_roots;
+        } else if tlb_dirty {
+            crate::arch::paging::flush();
         }
         // SAFETY: caller guarantees the user mappings; assembly returns here
         // when the slice yields, traps, or stops.

@@ -207,7 +207,7 @@ impl MsgTable {
         uid: u32,
         gid: u32,
         now: i64,
-        space: &UserAddressSpace<'_, '_>,
+        space: &mut UserAddressSpace<'_, '_>,
     ) -> IpcOutcome {
         if (msgsz as isize) < 0 || msgsz > MAX_MSG_SIZE {
             return IpcOutcome::Done(EINVAL);
@@ -276,7 +276,7 @@ impl MsgTable {
         uid: u32,
         gid: u32,
         now: i64,
-        space: &UserAddressSpace<'_, '_>,
+        space: &mut UserAddressSpace<'_, '_>,
     ) -> IpcOutcome {
         if (msgsz as isize) < 0 {
             return IpcOutcome::Done(EINVAL);
@@ -377,7 +377,7 @@ impl MsgTable {
         is_root: bool,
         euid: u32,
         now: i64,
-        space: &UserAddressSpace<'_, '_>,
+        space: &mut UserAddressSpace<'_, '_>,
     ) -> i64 {
         let base_cmd = cmd & !IPC_64;
         if base_cmd == IPC_INFO || base_cmd == MSG_INFO {
@@ -610,7 +610,7 @@ impl SemTable {
         uid: u32,
         gid: u32,
         now: i64,
-        space: &UserAddressSpace<'_, '_>,
+        space: &mut UserAddressSpace<'_, '_>,
     ) -> IpcOutcome {
         if nsops == 0 {
             return IpcOutcome::Done(EINVAL);
@@ -717,7 +717,7 @@ impl SemTable {
         euid: u32,
         pid: i32,
         now: i64,
-        space: &UserAddressSpace<'_, '_>,
+        space: &mut UserAddressSpace<'_, '_>,
     ) -> i64 {
         let base_cmd = cmd & !IPC_64;
         if base_cmd == IPC_INFO || base_cmd == SEM_INFO {

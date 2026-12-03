@@ -24,6 +24,20 @@ impl UserPage<'_, '_> {
         !self.beyond_eof
             && (self.permissions.read || self.permissions.write || self.permissions.execute)
     }
+
+    /// Hardware PTE permissions for this page: `Cow` frames always keep the
+    /// hardware write bit cleared until a write fault or kernel copy-to-user
+    /// promotes the page back to `UserFrame::Private`.
+    pub(super) fn effective_pte_permissions(&self) -> Permissions {
+        if matches!(self.frame, UserFrame::Cow(_)) {
+            Permissions {
+                write: false,
+                ..self.permissions
+            }
+        } else {
+            self.permissions
+        }
+    }
 }
 
 impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
@@ -40,7 +54,9 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
             virt += 4;
             if page.visible() {
                 rss += 4;
-                if page.permissions.write && matches!(page.frame, UserFrame::Private(_)) {
+                if page.permissions.write
+                    && matches!(page.frame, UserFrame::Private(_) | UserFrame::Cow(_))
+                {
                     dirty += 4;
                 }
             }
@@ -173,6 +189,40 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
                     unsafe {
                         phys::zero_identity(self.store.ram, frame.address(), PAGE_SIZE);
                     }
+                } else if let UserFrame::Cow(rc) = &page.frame {
+                    if Rc::strong_count(rc) == 1 {
+                        // SAFETY: unique owner on the sole hart with user root inactive.
+                        unsafe {
+                            phys::zero_identity(self.store.ram, rc.address(), PAGE_SIZE);
+                        }
+                    } else {
+                        let visible = page.visible();
+                        let perms = page.permissions;
+                        let owned = self.allocate_user_frame()?;
+                        let dst = owned.address();
+                        // SAFETY: freshly allocated private frame of PAGE_SIZE bytes.
+                        unsafe {
+                            phys::zero_identity(self.store.ram, dst, PAGE_SIZE);
+                        }
+                        if visible {
+                            self.tables
+                                .remap_page(&mut self.store, VirtAddr(va), dst, perms)
+                                .map_err(UserError::Page)?;
+                            self.tlb_dirty = true;
+                        }
+                        let page =
+                            if let Ok(idx) = self.pages.binary_search_by_key(&va, |p| p.address) {
+                                &mut self.pages[idx]
+                            } else {
+                                let h = self.heap.as_mut().expect("heap page");
+                                let idx = h
+                                    .pages
+                                    .binary_search_by_key(&va, |p| p.address)
+                                    .expect("validated heap page");
+                                &mut h.pages[idx]
+                            };
+                        page.frame = UserFrame::Private(owned);
+                    }
                 }
             }
         }
@@ -218,7 +268,7 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
                 if page.visible()
                     && m.size == PAGE_SIZE
                     && page.frame.address() == Some(m.physical)
-                    && m.permissions == page.permissions =>
+                    && m.permissions == page.effective_pte_permissions() =>
             {
                 Ok(())
             }
@@ -686,7 +736,7 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
                         VirtAddr(target + index * PAGE_SIZE),
                         physical,
                         PAGE_SIZE,
-                        page.permissions,
+                        page.effective_pte_permissions(),
                     )
                     .map_err(UserError::Page)?;
             }
@@ -1025,8 +1075,16 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
                             .expect("promoted reserved page");
                         promoted[p_idx].1.address()
                     });
+                    let pte_perms = if matches!(page.frame, UserFrame::Cow(_)) {
+                        Permissions {
+                            write: false,
+                            ..permissions
+                        }
+                    } else {
+                        permissions
+                    };
                     tables
-                        .map(&mut store, VirtAddr(a), phys, PAGE_SIZE, permissions)
+                        .map(&mut store, VirtAddr(a), phys, PAGE_SIZE, pte_perms)
                         .map_err(UserError::Page)?;
                 }
             }
@@ -1037,7 +1095,7 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
             let count = (end - address) / PAGE_SIZE;
             for idx in 0..count {
                 let a = address + idx * PAGE_SIZE;
-                let (was_visible, old_perm, phys, beyond_eof) = {
+                let (was_visible, old_pte_perm, new_pte_perm, phys, beyond_eof) = {
                     let page = self.owned_page(a).expect("validated protection page");
                     let phys = if !page.beyond_eof && new_visible {
                         Some(page.frame.address().unwrap_or_else(|| {
@@ -1049,10 +1107,24 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
                     } else {
                         page.frame.address()
                     };
-                    (page.visible(), page.permissions, phys, page.beyond_eof)
+                    let new_pte = if matches!(page.frame, UserFrame::Cow(_)) {
+                        Permissions {
+                            write: false,
+                            ..permissions
+                        }
+                    } else {
+                        permissions
+                    };
+                    (
+                        page.visible(),
+                        page.effective_pte_permissions(),
+                        new_pte,
+                        phys,
+                        page.beyond_eof,
+                    )
                 };
                 let new_vis_page = !beyond_eof && new_visible;
-                if was_visible == new_vis_page && (!was_visible || old_perm == permissions) {
+                if was_visible == new_vis_page && (!was_visible || old_pte_perm == new_pte_perm) {
                     continue;
                 }
                 if was_visible {
@@ -1064,13 +1136,17 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
                     let phys = phys.ok_or(UserError::HeapInvariant)?;
                     if let Err(err) =
                         self.tables
-                            .map(&mut self.store, VirtAddr(a), phys, PAGE_SIZE, permissions)
+                            .map(&mut self.store, VirtAddr(a), phys, PAGE_SIZE, new_pte_perm)
                     {
                         for j in 0..=idx {
                             let ra = address + j * PAGE_SIZE;
                             let (orig_vis, orig_phys, orig_perm) = {
                                 let p = self.owned_page(ra).expect("rollback page");
-                                (p.visible(), p.frame.address(), p.permissions)
+                                (
+                                    p.visible(),
+                                    p.frame.address(),
+                                    p.effective_pte_permissions(),
+                                )
                             };
                             let _ = self.tables.unmap(&mut self.store, VirtAddr(ra));
                             if orig_vis {
@@ -1668,6 +1744,88 @@ mod tests {
                 assert_eq!(pool.free_frames(), remaining);
                 assert_eq!(space.mapping_at(MMAP_BASE + 3 * PAGE_SIZE), None);
                 assert_eq!(space.memory_stats_kib(), (32 * 4, 8, 8));
+            }
+            assert_eq!(pool.free_frames(), baseline);
+        });
+    }
+
+    #[test]
+    fn fork_cow_shares_breaks_on_write_and_reclaims_frames() {
+        let mut bitmap = [0u64; 1];
+        with_test_arena(48, &mut bitmap, |pool, ram, ktables, kstore| {
+            let baseline = pool.free_frames();
+            {
+                let mut parent = UserAddressSpace::new(Format::Sv39, pool, ram).unwrap();
+                parent.share_kernel_half(ktables, kstore).unwrap();
+                let rw_va = MMAP_BASE;
+                let ro_va = MMAP_BASE + PAGE_SIZE;
+                // SAFETY: offline host test.
+                unsafe {
+                    parent
+                        .map_region(rw_va, PAGE_SIZE, Permissions::RW, false, |_, _| {
+                            Ok(MemoryBacking::Anonymous)
+                        })
+                        .unwrap();
+                    parent
+                        .map_region(ro_va, PAGE_SIZE, Permissions::RW, false, |_, _| {
+                            Ok(MemoryBacking::Anonymous)
+                        })
+                        .unwrap();
+                }
+                parent.copy_to_user(rw_va, b"parent1").unwrap();
+                parent.copy_to_user(ro_va, b"readonly").unwrap();
+                // SAFETY: offline host test.
+                unsafe {
+                    parent
+                        .protect_region(
+                            ro_va,
+                            PAGE_SIZE,
+                            Permissions {
+                                write: false,
+                                ..Permissions::RW
+                            },
+                        )
+                        .unwrap();
+                }
+
+                let mut child = parent.fork_cow(ktables, kstore).unwrap();
+                assert!(parent.take_tlb_dirty());
+                // Both RW and RO pages share physical frames right after fork_cow.
+                let p_rw = parent.mapping_at(rw_va).unwrap();
+                let c_rw = child.mapping_at(rw_va).unwrap();
+                assert_eq!(p_rw.physical, c_rw.physical);
+                assert!(!p_rw.permissions.write);
+                assert!(!c_rw.permissions.write);
+                assert!(parent.check_writable(rw_va, 7).is_ok());
+                assert!(child.check_writable(rw_va, 7).is_ok());
+                assert!(child.check_writable(ro_va, 8).is_err());
+
+                // Child write fault breaks COW with a fresh physical frame; parent stays intact.
+                assert_eq!(child.resolve_cow_fault(rw_va), Ok(true));
+                assert!(child.take_tlb_dirty());
+                assert_ne!(
+                    parent.mapping_at(rw_va).unwrap().physical,
+                    child.mapping_at(rw_va).unwrap().physical
+                );
+                child.copy_to_user(rw_va, b"child22").unwrap();
+                let mut p_buf = [0u8; 7];
+                let mut c_buf = [0u8; 7];
+                parent.copy_from_user(rw_va, &mut p_buf).unwrap();
+                child.copy_from_user(rw_va, &mut c_buf).unwrap();
+                assert_eq!(&p_buf, b"parent1");
+                assert_eq!(&c_buf, b"child22");
+
+                // Dropping child makes parent the unique owner; next write promotes in-place (0 extra frames).
+                drop(child);
+                let free_before_promote = pool.free_frames();
+                let p_phys_before = parent.mapping_at(rw_va).unwrap().physical;
+                parent.copy_to_user(rw_va, b"unique!").unwrap();
+                assert_eq!(pool.free_frames(), free_before_promote);
+                assert_eq!(parent.mapping_at(rw_va).unwrap().physical, p_phys_before);
+                assert!(parent.mapping_at(rw_va).unwrap().permissions.write);
+                // Read-only COW page must still reject writes.
+                assert_eq!(parent.resolve_cow_fault(ro_va), Ok(false));
+                assert!(parent.copy_to_user(ro_va, b"nope").is_err());
             }
             assert_eq!(pool.free_frames(), baseline);
         });

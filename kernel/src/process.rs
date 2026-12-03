@@ -229,7 +229,7 @@ impl Thread<'_, '_> {
     fn check_poll_ready(
         &mut self,
         files: &crate::file::Files<'_>,
-        space: &UserAddressSpace<'_, '_>,
+        space: &mut UserAddressSpace<'_, '_>,
         now: u64,
     ) {
         let State::Polling { fds, .. } = &mut self.state else {
@@ -243,7 +243,7 @@ impl Thread<'_, '_> {
 
     fn finish_poll(
         &mut self,
-        space: &UserAddressSpace<'_, '_>,
+        space: &mut UserAddressSpace<'_, '_>,
         result: Result<usize, i64>,
         now: u64,
     ) {
@@ -280,7 +280,7 @@ impl Thread<'_, '_> {
         };
         let result = if let Some(signal) = process.signals.take_waited(&mut self.signals, wait.set)
         {
-            let space = process.space.as_ref().expect("signal waiter space");
+            let space = process.space.as_mut().expect("signal waiter space");
             // Linux dequeues the signal before a possible EFAULT on copyout.
             if wait.info != 0 && space.copy_to_user(wait.info, &signal.to_bytes()).is_err() {
                 crate::syscall::ERRNO_EFAULT
@@ -1044,6 +1044,9 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
                 fsgid: process.cred.fsgid,
             });
             let space = process.space.as_mut().expect("live space");
+            if let Some(sp) = thread.context.as_ref().map(|c| c.stack_pointer()) {
+                space.set_current_sp(sp);
+            }
             if request.number == crate::syscall::SYS_READLINKAT {
                 crate::file::FileOutcome::Return(
                     files
@@ -1459,10 +1462,10 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
         }
         if write_old {
             let space = self.processes[caller_proc_idx]
-                .as_ref()
+                .as_mut()
                 .expect("rlimit caller")
                 .space
-                .as_ref()
+                .as_mut()
                 .expect("live caller");
             space
                 .copy_to_user(old_ptr, &old.bytes())
@@ -1753,9 +1756,9 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
                     .waited(child_usage);
             }
             let parent = self.processes[waiter_proc_idx]
-                .as_ref()
+                .as_mut()
                 .expect("waiting parent");
-            let space = parent.space.as_ref().expect("live parent space");
+            let space = parent.space.as_mut().expect("live parent space");
             let result = (|| {
                 if request.is_waitid {
                     if request.siginfo != 0 {
@@ -1813,10 +1816,10 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
         } else if request.nohang {
             if request.is_waitid && request.siginfo != 0 {
                 let space = self.processes[waiter_proc_idx]
-                    .as_ref()
+                    .as_mut()
                     .expect("waiting parent")
                     .space
-                    .as_ref()
+                    .as_mut()
                     .expect("live parent space");
                 let zero = [0u8; 128];
                 if space.copy_to_user(request.siginfo, &zero).is_err() {
@@ -1887,9 +1890,9 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
         let free_thread = self.threads.iter().position(Option::is_none);
         let result = if let Some(thread_slot) = free_thread {
             let process = self.processes[proc_idx]
-                .as_ref()
+                .as_mut()
                 .expect("cloning caller process");
-            let space = process.space.as_ref().expect("live caller space");
+            let space = process.space.as_mut().expect("live caller space");
             let ptrs_ok = (flags & crate::syscall::CLONE_PARENT_SETTID == 0
                 || space.check_writable(parent_tid, 4).is_ok())
                 && (flags & crate::syscall::CLONE_CHILD_SETTID == 0
@@ -1995,7 +1998,7 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
         let (result, fail) = match (free_proc, free_thread) {
             (Some(proc_slot), Some(thread_slot)) => {
                 let parent = self.processes[parent_proc_idx]
-                    .as_ref()
+                    .as_mut()
                     .expect("forking parent process");
                 if flags & crate::syscall::CLONE_PARENT_SETTID != 0
                     && parent
@@ -2013,110 +2016,118 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
                         Ok(signals) => match parent.files.as_ref().expect("live files").fork_copy()
                         {
                             Err(error) => (error, Some(ForkFailKind::Files)),
-                            Ok(files) => match parent
-                                .space
-                                .as_ref()
-                                .expect("live parent space")
-                                .fork_copy(tables, store)
-                            {
-                                Ok(space) => match self.table.spawn(Some(parent.tgid)) {
-                                    Ok(identity) => {
-                                        let pid_bytes = identity.pid().get().to_le_bytes();
-                                        let child_tid_ok =
-                                            flags & crate::syscall::CLONE_CHILD_SETTID == 0
-                                                || (space.check_writable(child_tid, 4).is_ok()
-                                                    && space
-                                                        .copy_to_user(child_tid, &pid_bytes)
+                            Ok(files) => {
+                                // SAFETY: restore kernel roots before fork_cow downgrades
+                                // parent writable PTEs to read-only on the sole hart (SIE=0).
+                                unsafe { self.active_roots.restore_kernel() };
+                                let forked = parent
+                                    .space
+                                    .as_mut()
+                                    .expect("live parent space")
+                                    .fork_cow(tables, store);
+                                match forked {
+                                    Ok(mut space) => match self.table.spawn(Some(parent.tgid)) {
+                                        Ok(identity) => {
+                                            let pid_bytes = identity.pid().get().to_le_bytes();
+                                            let child_tid_ok =
+                                                flags & crate::syscall::CLONE_CHILD_SETTID == 0
+                                                    || (space.check_writable(child_tid, 4).is_ok()
+                                                        && space
+                                                            .copy_to_user(child_tid, &pid_bytes)
+                                                            .is_ok());
+                                            let parent_tid_ok = child_tid_ok
+                                                && (flags & crate::syscall::CLONE_PARENT_SETTID
+                                                    == 0
+                                                    || parent
+                                                        .space
+                                                        .as_mut()
+                                                        .expect("live parent space")
+                                                        .copy_to_user(parent_tid, &pid_bytes)
                                                         .is_ok());
-                                        let parent_tid_ok = child_tid_ok
-                                            && (flags & crate::syscall::CLONE_PARENT_SETTID == 0
-                                                || parent
-                                                    .space
-                                                    .as_ref()
-                                                    .expect("live parent space")
-                                                    .copy_to_user(parent_tid, &pid_bytes)
-                                                    .is_ok());
-                                        if !parent_tid_ok {
-                                            self.table
-                                                .exit(identity.pid())
-                                                .expect("roll back failed tid spawn");
-                                            drop(space);
-                                            drop(files);
-                                            drop(signals);
-                                            (-14, Some(ForkFailKind::TidFault))
-                                        } else {
-                                            let mut context = caller_ctx;
-                                            context.set_return(0);
-                                            if stack != 0 {
-                                                context.set_stack_pointer(stack);
-                                            }
-                                            let mut thread =
-                                                gensokyo::task::thread::ThreadState::new();
-                                            if flags & crate::syscall::CLONE_CHILD_CLEARTID != 0 {
-                                                thread.set_tid_address(child_tid);
-                                            }
-                                            crate::arch::paging::flush_instructions();
-                                            let free_after = space.pool_free_frames();
-                                            let incarnation = self.children + 1;
-                                            let parent_comm = parent.comm;
-                                            let parent_nofile = parent.nofile;
-                                            let mut child_exec_path = Vec::new();
-                                            if child_exec_path
-                                                .try_reserve_exact(parent.exec_path.len())
-                                                .is_ok()
-                                            {
-                                                child_exec_path
-                                                    .extend_from_slice(&parent.exec_path);
-                                            }
-                                            let mut child_shm_attaches = Vec::new();
-                                            if child_shm_attaches
-                                                .try_reserve_exact(parent.shm_attaches.len())
-                                                .is_ok()
-                                            {
-                                                child_shm_attaches
-                                                    .extend_from_slice(&parent.shm_attaches);
-                                            }
-                                            self.shm.record_fork_attaches(&child_shm_attaches);
-                                            let child_cred =
-                                                parent.cred.clone_fallible().unwrap_or_default();
-                                            let child_nice = parent.nice;
-                                            let child_dumpable = parent.dumpable;
-                                            let child_nnp = parent.no_new_privs;
-                                            let child_fsize = parent.fsize_limit;
-                                            let child_core = parent.core_limit;
-                                            let child_personality = parent.personality;
-                                            let child_timerslack = parent.timerslack_ns;
-                                            self.processes[proc_slot] = Some(Process {
-                                                tgid: identity.pid(),
-                                                incarnation,
-                                                futex_image: 0,
-                                                membarrier: parent.membarrier,
-                                                shm_attaches: child_shm_attaches,
-                                                comm: parent_comm,
-                                                exec_path: child_exec_path,
-                                                space: Some(space),
-                                                files: Some(files),
-                                                signals,
-                                                // Interval timers are not inherited by fork.
-                                                #[cfg(feature = "disk-suite")]
-                                                real_timer: Default::default(),
-                                                nofile: parent_nofile,
-                                                fsize_limit: child_fsize,
-                                                core_limit: child_core,
-                                                personality: child_personality,
-                                                usage: Default::default(),
-                                                cred: child_cred,
-                                                nice: child_nice,
-                                                pdeathsig: 0,
-                                                dumpable: child_dumpable,
-                                                no_new_privs: child_nnp,
-                                                child_subreaper: false,
-                                                timerslack_ns: child_timerslack,
-                                                default_timerslack_ns: child_timerslack,
-                                                live_threads: 1,
-                                                zombie: None,
-                                            });
-                                            self.threads[thread_slot] = Some(Thread {
+                                            if !parent_tid_ok {
+                                                self.table
+                                                    .exit(identity.pid())
+                                                    .expect("roll back failed tid spawn");
+                                                drop(space);
+                                                drop(files);
+                                                drop(signals);
+                                                (-14, Some(ForkFailKind::TidFault))
+                                            } else {
+                                                let mut context = caller_ctx;
+                                                context.set_return(0);
+                                                if stack != 0 {
+                                                    context.set_stack_pointer(stack);
+                                                }
+                                                let mut thread =
+                                                    gensokyo::task::thread::ThreadState::new();
+                                                if flags & crate::syscall::CLONE_CHILD_CLEARTID != 0
+                                                {
+                                                    thread.set_tid_address(child_tid);
+                                                }
+                                                crate::arch::paging::flush_instructions();
+                                                let free_after = space.pool_free_frames();
+                                                let incarnation = self.children + 1;
+                                                let parent_comm = parent.comm;
+                                                let parent_nofile = parent.nofile;
+                                                let mut child_exec_path = Vec::new();
+                                                if child_exec_path
+                                                    .try_reserve_exact(parent.exec_path.len())
+                                                    .is_ok()
+                                                {
+                                                    child_exec_path
+                                                        .extend_from_slice(&parent.exec_path);
+                                                }
+                                                let mut child_shm_attaches = Vec::new();
+                                                if child_shm_attaches
+                                                    .try_reserve_exact(parent.shm_attaches.len())
+                                                    .is_ok()
+                                                {
+                                                    child_shm_attaches
+                                                        .extend_from_slice(&parent.shm_attaches);
+                                                }
+                                                self.shm.record_fork_attaches(&child_shm_attaches);
+                                                let child_cred = parent
+                                                    .cred
+                                                    .clone_fallible()
+                                                    .unwrap_or_default();
+                                                let child_nice = parent.nice;
+                                                let child_dumpable = parent.dumpable;
+                                                let child_nnp = parent.no_new_privs;
+                                                let child_fsize = parent.fsize_limit;
+                                                let child_core = parent.core_limit;
+                                                let child_personality = parent.personality;
+                                                let child_timerslack = parent.timerslack_ns;
+                                                self.processes[proc_slot] = Some(Process {
+                                                    tgid: identity.pid(),
+                                                    incarnation,
+                                                    futex_image: 0,
+                                                    membarrier: parent.membarrier,
+                                                    shm_attaches: child_shm_attaches,
+                                                    comm: parent_comm,
+                                                    exec_path: child_exec_path,
+                                                    space: Some(space),
+                                                    files: Some(files),
+                                                    signals,
+                                                    // Interval timers are not inherited by fork.
+                                                    #[cfg(feature = "disk-suite")]
+                                                    real_timer: Default::default(),
+                                                    nofile: parent_nofile,
+                                                    fsize_limit: child_fsize,
+                                                    core_limit: child_core,
+                                                    personality: child_personality,
+                                                    usage: Default::default(),
+                                                    cred: child_cred,
+                                                    nice: child_nice,
+                                                    pdeathsig: 0,
+                                                    dumpable: child_dumpable,
+                                                    no_new_privs: child_nnp,
+                                                    child_subreaper: false,
+                                                    timerslack_ns: child_timerslack,
+                                                    default_timerslack_ns: child_timerslack,
+                                                    live_threads: 1,
+                                                    zombie: None,
+                                                });
+                                                self.threads[thread_slot] = Some(Thread {
                                                 tid: identity.pid(),
                                                 proc_idx: proc_slot,
                                                 context: Some(context),
@@ -2135,37 +2146,40 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
                                                 altstack_flags: 2,
                                                 altstack_size: 0,
                                             });
-                                            self.proc_high = self.proc_high.max(proc_slot + 1);
-                                            self.thread_high =
-                                                self.thread_high.max(thread_slot + 1);
-                                            self.children += 1;
-                                            self.fork_frames.record(parent_frames, free_after);
-                                            (identity.pid().get() as i64, None)
+                                                self.proc_high = self.proc_high.max(proc_slot + 1);
+                                                self.thread_high =
+                                                    self.thread_high.max(thread_slot + 1);
+                                                self.children += 1;
+                                                self.fork_frames.record(parent_frames, free_after);
+                                                (identity.pid().get() as i64, None)
+                                            }
                                         }
+                                        Err(
+                                            gensokyo::task::SpawnError::TableFull
+                                            | gensokyo::task::SpawnError::NoFreeProcessId,
+                                        ) => (-11, Some(ForkFailKind::Capacity)),
+                                        Err(error) => {
+                                            panic!("fork lost its live parent: {:?}", error)
+                                        }
+                                    },
+                                    Err(gensokyo::mm::user::UserError::NoFrames) => {
+                                        (-12, Some(ForkFailKind::DataFrames))
                                     }
-                                    Err(
-                                        gensokyo::task::SpawnError::TableFull
-                                        | gensokyo::task::SpawnError::NoFreeProcessId,
-                                    ) => (-11, Some(ForkFailKind::Capacity)),
-                                    Err(error) => panic!("fork lost its live parent: {:?}", error),
-                                },
-                                Err(gensokyo::mm::user::UserError::NoFrames) => {
-                                    (-12, Some(ForkFailKind::DataFrames))
+                                    Err(gensokyo::mm::user::UserError::OutOfMemory) => {
+                                        (-12, Some(ForkFailKind::VmMetadata))
+                                    }
+                                    Err(gensokyo::mm::user::UserError::Page(
+                                        gensokyo::mm::paging::PageError::NoFrames,
+                                    )) => (-12, Some(ForkFailKind::TableFrames)),
+                                    Err(gensokyo::mm::user::UserError::Page(
+                                        gensokyo::mm::paging::PageError::OutOfMemory,
+                                    )) => (-12, Some(ForkFailKind::TableMetadata)),
+                                    Err(error) => panic!(
+                                        "fork encountered an address-space invariant failure: {:?}",
+                                        error
+                                    ),
                                 }
-                                Err(gensokyo::mm::user::UserError::OutOfMemory) => {
-                                    (-12, Some(ForkFailKind::VmMetadata))
-                                }
-                                Err(gensokyo::mm::user::UserError::Page(
-                                    gensokyo::mm::paging::PageError::NoFrames,
-                                )) => (-12, Some(ForkFailKind::TableFrames)),
-                                Err(gensokyo::mm::user::UserError::Page(
-                                    gensokyo::mm::paging::PageError::OutOfMemory,
-                                )) => (-12, Some(ForkFailKind::TableMetadata)),
-                                Err(error) => panic!(
-                                    "fork encountered an address-space invariant failure: {:?}",
-                                    error
-                                ),
-                            },
+                            }
                         },
                     }
                 }
@@ -2508,12 +2522,12 @@ pub fn run<'pool, 'storage>(
                     Some(-11i64) // EAGAIN on semtimedop timeout
                 } else {
                     let a = request.args;
-                    let proc = family.processes[proc_idx].as_ref().unwrap();
+                    let proc = family.processes[proc_idx].as_mut().unwrap();
                     let pid = proc.tgid.get() as i32;
                     let uid = proc.cred.euid;
                     let gid = proc.cred.egid;
                     let now_sec = crate::wall_clock::now().map_or(0, |(s, _)| s);
-                    let space = proc.space.as_ref().expect("live space");
+                    let space = proc.space.as_mut().expect("live space");
                     match request.number {
                         crate::syscall::SYS_MSGSND => {
                             if !family.msg.has_id(a[0] as u32 as i32) {
@@ -2590,14 +2604,25 @@ pub fn run<'pool, 'storage>(
             }
         }
         // Retry owned blocking file requests on the kernel root.
+        let retry_now = crate::arch::time::ticks();
         for index in 0..family.thread_high {
             let request = family.threads[index]
                 .as_ref()
                 .and_then(|thread| match thread.state {
-                    State::FileWaiting(request, _) => Some((thread.proc_idx, request)),
+                    State::FileWaiting(request, deadline) => {
+                        Some((thread.proc_idx, request, deadline))
+                    }
                     _ => None,
                 });
-            if let Some((proc_idx, request)) = request {
+            if let Some((proc_idx, request, deadline)) = request {
+                let ready = deadline.is_some_and(|d| retry_now >= d)
+                    || family.processes[proc_idx]
+                        .as_ref()
+                        .and_then(|p| p.files.as_ref())
+                        .is_none_or(|f| f.is_file_wait_ready(request));
+                if !ready {
+                    continue;
+                }
                 let started = crate::arch::time::ticks();
                 family.service_file(index, &open_files, &mut filesystem, request, None);
                 let delta = gensokyo::task::accounting::Cpu {
@@ -2981,7 +3006,7 @@ pub fn run<'pool, 'storage>(
                 let a = request.args;
                 let value = match request.number {
                     153 => {
-                        let process = family.processes[proc_idx].as_ref().expect("times caller");
+                        let process = family.processes[proc_idx].as_mut().expect("times caller");
                         let result = (|| {
                             let (frequency, elapsed) = crate::arch::time::CLOCK
                                 .accounting_time()
@@ -2989,7 +3014,7 @@ pub fn run<'pool, 'storage>(
                             let value = gensokyo::task::accounting::abi_ticks(elapsed, frequency)?;
                             if a[0] != 0 {
                                 let raw = process.usage.tms(crate::cpu::snapshot(), frequency)?;
-                                let space = process.space.as_ref().expect("times space");
+                                let space = process.space.as_mut().expect("times space");
                                 space.check_writable(a[0], raw.len()).map_err(|_| -14i64)?;
                                 space.copy_to_user(a[0], &raw).map_err(|_| -14i64)?;
                             }
@@ -3011,10 +3036,10 @@ pub fn run<'pool, 'storage>(
                             )
                             .ok_or(-75)?;
                             let space = family.processes[proc_idx]
-                                .as_ref()
+                                .as_mut()
                                 .expect("sysinfo process")
                                 .space
-                                .as_ref()
+                                .as_mut()
                                 .expect("sysinfo space");
                             space.check_writable(a[0], raw.len()).map_err(|_| -14)?;
                             space.copy_to_user(a[0], &raw).map_err(|_| -14)?;
@@ -3026,9 +3051,13 @@ pub fn run<'pool, 'storage>(
                         let who = a[0] as u32 as i32;
                         let thread = family.threads[index].as_ref().expect("getrusage thread");
                         let process = family.processes[proc_idx]
-                            .as_ref()
+                            .as_mut()
                             .expect("getrusage process");
-                        let space = process.space.as_ref().expect("getrusage space");
+                        let peak_pages = process
+                            .space
+                            .as_ref()
+                            .expect("getrusage space")
+                            .peak_resident_pages();
                         let result = (|| {
                             let (frequency, _) = crate::arch::time::CLOCK
                                 .accounting_time()
@@ -3039,18 +3068,21 @@ pub fn run<'pool, 'storage>(
                                 thread_usage.getrusage(
                                     who,
                                     crate::cpu::snapshot(),
-                                    space.peak_resident_pages(),
+                                    peak_pages,
                                     frequency,
                                 )?
                             } else {
                                 process.usage.getrusage(
                                     who,
                                     crate::cpu::snapshot(),
-                                    space.peak_resident_pages(),
+                                    peak_pages,
                                     frequency,
                                 )?
                             };
-                            space
+                            process
+                                .space
+                                .as_mut()
+                                .expect("getrusage space")
                                 .copy_to_user(a[1], &bytes)
                                 .map_err(|_| crate::syscall::ERRNO_EFAULT)?;
                             Ok(0)
@@ -3092,10 +3124,10 @@ pub fn run<'pool, 'storage>(
                             None => -3,
                             Some(head) => {
                                 let space = family.processes[proc_idx]
-                                    .as_ref()
+                                    .as_mut()
                                     .expect("thread process")
                                     .space
-                                    .as_ref()
+                                    .as_mut()
                                     .expect("live space");
                                 // Linux writes len first; a later bad head_ptr
                                 // may fail after that successful user store.
@@ -3145,10 +3177,10 @@ pub fn run<'pool, 'storage>(
                                     let prio =
                                         family.threads[tidx].as_ref().unwrap().sched_priority;
                                     let space = family.processes[proc_idx]
-                                        .as_ref()
+                                        .as_mut()
                                         .expect("sched caller")
                                         .space
-                                        .as_ref()
+                                        .as_mut()
                                         .expect("live space");
                                     if space.check_writable(a[1], 4).is_err()
                                         || space.copy_to_user(a[1], &prio.to_le_bytes()).is_err()
@@ -3164,10 +3196,10 @@ pub fn run<'pool, 'storage>(
                                     -22
                                 } else {
                                     let space = family.processes[proc_idx]
-                                        .as_ref()
+                                        .as_mut()
                                         .expect("sched caller")
                                         .space
-                                        .as_ref()
+                                        .as_mut()
                                         .expect("live space");
                                     let mut raw = [0u8; 4];
                                     if space.check_readable(a[1], 4).is_err()
@@ -3200,10 +3232,10 @@ pub fn run<'pool, 'storage>(
                                     -22
                                 } else {
                                     let space = family.processes[proc_idx]
-                                        .as_ref()
+                                        .as_mut()
                                         .expect("sched caller")
                                         .space
-                                        .as_ref()
+                                        .as_mut()
                                         .expect("live space");
                                     let mut raw = [0u8; 4];
                                     if space.check_readable(a[2], 4).is_err()
@@ -3334,10 +3366,10 @@ pub fn run<'pool, 'storage>(
                         let ss_ptr = a[0];
                         let old_ptr = a[1];
                         let space = family.processes[proc_idx]
-                            .as_ref()
+                            .as_mut()
                             .expect("sigaltstack caller")
                             .space
-                            .as_ref()
+                            .as_mut()
                             .expect("live space");
                         let thread = family.threads[index].as_mut().expect("sigaltstack thread");
                         if old_ptr != 0 {
@@ -3432,10 +3464,10 @@ pub fn run<'pool, 'storage>(
                             -14
                         } else {
                             let space = family.processes[proc_idx]
-                                .as_ref()
+                                .as_mut()
                                 .expect("rr caller")
                                 .space
-                                .as_ref()
+                                .as_mut()
                                 .expect("live space");
                             let mut raw = [0u8; 16];
                             // Standard Linux DEF_TIMESLICE = 100 ms.
@@ -3526,13 +3558,13 @@ pub fn run<'pool, 'storage>(
                         }
                     }
                     crate::syscall::SYS_GETRESUID | crate::syscall::SYS_GETRESGID => {
-                        let proc = family.processes[proc_idx].as_ref().unwrap();
+                        let proc = family.processes[proc_idx].as_mut().unwrap();
                         let (r, e, s) = if request.number == crate::syscall::SYS_GETRESUID {
                             (proc.cred.ruid, proc.cred.euid, proc.cred.suid)
                         } else {
                             (proc.cred.rgid, proc.cred.egid, proc.cred.sgid)
                         };
-                        let space = proc.space.as_ref().expect("live space");
+                        let space = proc.space.as_mut().expect("live space");
                         let ok = space.check_writable(a[0], 4).is_ok()
                             && space.check_writable(a[1], 4).is_ok()
                             && space.check_writable(a[2], 4).is_ok()
@@ -3561,7 +3593,7 @@ pub fn run<'pool, 'storage>(
                     ),
                     crate::syscall::SYS_GETGROUPS => {
                         let size = a[0] as u32 as i32;
-                        let proc = family.processes[proc_idx].as_ref().unwrap();
+                        let proc = family.processes[proc_idx].as_mut().unwrap();
                         let groups = proc.cred.groups();
                         if size < 0 {
                             -22
@@ -3573,7 +3605,7 @@ pub fn run<'pool, 'storage>(
                             0
                         } else {
                             let bytes_len = groups.len() * 4;
-                            let space = proc.space.as_ref().expect("live space");
+                            let space = proc.space.as_mut().expect("live space");
                             if space.check_writable(a[1], bytes_len).is_err() {
                                 -14
                             } else {
@@ -3813,11 +3845,10 @@ pub fn run<'pool, 'storage>(
                             }
                             2 => {
                                 // PR_GET_PDEATHSIG
-                                let space = proc.space.as_ref().expect("live space");
+                                let pdeathsig = proc.pdeathsig;
+                                let space = proc.space.as_mut().expect("live space");
                                 if space.check_writable(a[1], 4).is_err()
-                                    || space
-                                        .copy_to_user(a[1], &proc.pdeathsig.to_le_bytes())
-                                        .is_err()
+                                    || space.copy_to_user(a[1], &pdeathsig.to_le_bytes()).is_err()
                                 {
                                     -14
                                 } else {
@@ -3862,10 +3893,10 @@ pub fn run<'pool, 'storage>(
                             }
                             16 => {
                                 // PR_GET_NAME
-                                let space = proc.space.as_ref().expect("live space");
                                 let mut buf = [0u8; 16];
                                 let name = proc.comm.as_bytes();
                                 buf[..name.len()].copy_from_slice(name);
+                                let space = proc.space.as_mut().expect("live space");
                                 if space.check_writable(a[1], 16).is_err()
                                     || space.copy_to_user(a[1], &buf).is_err()
                                 {
@@ -3891,8 +3922,8 @@ pub fn run<'pool, 'storage>(
                             }
                             37 => {
                                 // PR_GET_CHILD_SUBREAPER
-                                let space = proc.space.as_ref().expect("live space");
                                 let val: i32 = i32::from(proc.child_subreaper);
+                                let space = proc.space.as_mut().expect("live space");
                                 if space.check_writable(a[1], 4).is_err()
                                     || space.copy_to_user(a[1], &val.to_le_bytes()).is_err()
                                 {
@@ -3929,13 +3960,13 @@ pub fn run<'pool, 'storage>(
                     | crate::syscall::SYS_SEMCTL
                     | crate::syscall::SYS_SEMTIMEDOP
                     | crate::syscall::SYS_SEMOP => {
-                        let proc = family.processes[proc_idx].as_ref().unwrap();
+                        let proc = family.processes[proc_idx].as_mut().unwrap();
                         let pid = proc.tgid.get() as i32;
                         let uid = proc.cred.euid;
                         let gid = proc.cred.egid;
                         let is_root = proc.cred.is_root();
                         let now_sec = crate::wall_clock::now().map_or(0, |(s, _)| s);
-                        let space = proc.space.as_ref().expect("live space");
+                        let space = proc.space.as_mut().expect("live space");
                         match request.number {
                             crate::syscall::SYS_MSGGET => family.msg.msgget(
                                 a[0] as u32 as i32,
@@ -4105,10 +4136,10 @@ pub fn run<'pool, 'storage>(
                             -22
                         } else {
                             let space = family.processes[proc_idx]
-                                .as_ref()
+                                .as_mut()
                                 .expect("affinity caller")
                                 .space
-                                .as_ref()
+                                .as_mut()
                                 .expect("live space");
                             let mask = 1u64.to_le_bytes();
                             if space.check_writable(a[2], 8).is_err()
@@ -4123,7 +4154,7 @@ pub fn run<'pool, 'storage>(
                     #[cfg(feature = "disk-suite")]
                     102 | 103 => {
                         let process = family.processes[proc_idx].as_mut().expect("timer caller");
-                        let space = process.space.as_ref().expect("live space");
+                        let space = process.space.as_mut().expect("live space");
                         process
                             .real_timer
                             .dispatch(request, space)
@@ -4240,6 +4271,9 @@ pub fn run<'pool, 'storage>(
                         let thread = family.threads[index].as_mut().expect("signal thread");
                         let process = family.processes[proc_idx].as_mut().expect("signal process");
                         let space = process.space.as_mut().expect("live space");
+                        if let Some(sp) = thread.context.as_ref().map(|c| c.stack_pointer()) {
+                            space.set_current_sp(sp);
+                        }
                         let value = process.signals.rt_sigprocmask_for(
                             &mut thread.signals,
                             space,
@@ -4261,6 +4295,9 @@ pub fn run<'pool, 'storage>(
                         let thread = family.threads[index].as_mut().expect("signal thread");
                         let process = family.processes[proc_idx].as_mut().expect("signal process");
                         let space = process.space.as_mut().expect("live space");
+                        if let Some(sp) = thread.context.as_ref().map(|c| c.stack_pointer()) {
+                            space.set_current_sp(sp);
+                        }
                         if a[1] != 8 {
                             -22
                         } else {
@@ -4375,45 +4412,65 @@ pub fn run<'pool, 'storage>(
                     .context = Some(context);
             }
             UserEvent::PageFault { context, fault } => {
-                // SAFETY: restore kernel roots before growing stack mappings or
-                // terminating the faulting process on the sole hart with SIE=0.
+                // SAFETY: restore kernel roots before resolving COW, growing
+                // stack mappings, or terminating the faulting process (SIE=0).
                 unsafe { family.active_roots.restore_kernel() };
-                let stack_candidate = fault.fault_address >= gensokyo::mm::user::STACK_GROW_LOW
-                    && fault.fault_address < gensokyo::mm::user::USER_VA_END
-                    && fault.fault_address >= context.stack_pointer().saturating_sub(4096)
-                    && {
-                        #[cfg(target_arch = "riscv64")]
-                        {
-                            matches!(fault.cause, 13 | 15)
-                        }
-                        #[cfg(target_arch = "loongarch64")]
-                        {
-                            matches!(fault.cause, 1 | 2)
-                        }
-                    };
+                let write_fault = {
+                    #[cfg(target_arch = "riscv64")]
+                    {
+                        fault.cause == 15
+                    }
+                    #[cfg(target_arch = "loongarch64")]
+                    {
+                        matches!(fault.cause, 2 | 4)
+                    }
+                };
                 let process = family.processes[proc_idx].as_mut().expect("fault process");
                 let space = process.space.as_mut().expect("live space");
-                let grew = stack_candidate && space.grow_stack_page(fault.fault_address).is_ok();
-                if grew {
+                let cow_resolved =
+                    write_fault && matches!(space.resolve_cow_fault(fault.fault_address), Ok(true));
+                if cow_resolved {
                     family.threads[index]
                         .as_mut()
                         .expect("fault thread")
                         .context = Some(context);
-                } else if !space.file_eof_fault(fault.fault_address)
-                    && family.threads[index]
-                        .as_mut()
-                        .expect("fault thread")
-                        .deliver_fault_signal(
-                            &mut process.signals,
-                            space,
-                            context,
-                            fault.fault_address,
-                        )
-                        .is_ok()
-                {
-                    // Caught SIGSEGV handler frame installed; resume into handler.
                 } else {
-                    family.stop_process(proc_idx, Some(index), UserEnd::Faulted(fault));
+                    let stack_candidate = fault.fault_address >= gensokyo::mm::user::STACK_GROW_LOW
+                        && fault.fault_address < gensokyo::mm::user::USER_VA_END
+                        && fault.fault_address >= context.stack_pointer().saturating_sub(4096)
+                        && {
+                            #[cfg(target_arch = "riscv64")]
+                            {
+                                matches!(fault.cause, 13 | 15)
+                            }
+                            #[cfg(target_arch = "loongarch64")]
+                            {
+                                matches!(fault.cause, 1 | 2)
+                            }
+                        };
+                    let grew =
+                        stack_candidate && space.grow_stack_page(fault.fault_address).is_ok();
+                    if grew {
+                        family.threads[index]
+                            .as_mut()
+                            .expect("fault thread")
+                            .context = Some(context);
+                    } else if !space.file_eof_fault(fault.fault_address)
+                        && family.threads[index]
+                            .as_mut()
+                            .expect("fault thread")
+                            .deliver_fault_signal(
+                                &mut process.signals,
+                                space,
+                                context,
+                                fault.fault_address,
+                            )
+                            .is_ok()
+                    {
+                        // Caught SIGSEGV handler frame installed; resume into handler.
+                    } else {
+                        family.stop_process(proc_idx, Some(index), UserEnd::Faulted(fault));
+                    }
                 }
             }
             UserEvent::Fork {
