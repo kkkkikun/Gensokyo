@@ -35,6 +35,14 @@ pub fn now() -> Result<(i64, i64), ClockError> {
 }
 
 #[cfg(any(feature = "user-elf", feature = "disk-elf"))]
+pub fn set_realtime(timestamp: Timespec) {
+    let tick = crate::arch::time::ticks();
+    NANOS.store(timestamp.nanoseconds(), Ordering::Relaxed);
+    TICK.store(tick, Ordering::Relaxed);
+    SECONDS.store(timestamp.seconds(), Ordering::Release);
+}
+
+#[cfg(any(feature = "user-elf", feature = "disk-elf"))]
 pub fn absolute_deadline(clock: Timebase, time: &Timespec) -> Result<u64, SleepError> {
     match anchor() {
         Some(anchor) => anchor.absolute_deadline(clock, time),

@@ -23,7 +23,7 @@ const MEMINFO_BUF_LEN: usize = 256;
 const CPUINFO_BUF_LEN: usize = 96;
 const PROC_STAT_BUF_LEN: usize = 96;
 const PROC_SMAPS_BUF_LEN: usize = 256;
-const PROC_STATUS_BUF_LEN: usize = 320;
+const PROC_STATUS_BUF_LEN: usize = 448;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ProcKey {
@@ -87,6 +87,8 @@ pub struct ProcTask {
     pub vm_kib: u64,
     pub rss_kib: u64,
     pub private_dirty_kib: u64,
+    pub uid: [u32; 4],
+    pub gid: [u32; 4],
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -486,11 +488,19 @@ impl<'a> ReadOnlyProc<'a> {
             .map_err(|_| FsError::Overflow)?;
         writeln!(
             writer,
-            "\nState:\t{}\nTgid:\t{}\nPid:\t{}\nPPid:\t{}\nThreads:\t1\nVmSize:\t{} kB\nVmRSS:\t{} kB\n",
+            "\nState:\t{}\nTgid:\t{}\nPid:\t{}\nPPid:\t{}\nUid:\t{}\t{}\t{}\t{}\nGid:\t{}\t{}\t{}\t{}\nThreads:\t1\nVmSize:\t{} kB\nVmLck:\t0 kB\nVmRSS:\t{} kB\n",
             task.state.letter(),
             key.pid,
             key.pid,
             task.parent,
+            task.uid[0],
+            task.uid[1],
+            task.uid[2],
+            task.uid[3],
+            task.gid[0],
+            task.gid[1],
+            task.gid[2],
+            task.gid[3],
             task.vm_kib,
             task.rss_kib
         )
@@ -1300,6 +1310,8 @@ mod tests {
             vm_kib: 0,
             rss_kib: 0,
             private_dirty_kib: 0,
+            uid: [0; 4],
+            gid: [0; 4],
         };
         fs.refresh_tasks([task]);
         let dir = fs.lookup(b"/proc/7").unwrap();
@@ -1477,6 +1489,8 @@ mod tests {
             vm_kib: 8192,
             rss_kib: 4096,
             private_dirty_kib: 2048,
+            uid: [0; 4],
+            gid: [0; 4],
         };
         let t2 = ProcTask {
             key: ProcKey {

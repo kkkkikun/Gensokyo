@@ -313,6 +313,35 @@ impl<'a, T> Table<'a, T> {
         });
         Ok(fd)
     }
+    /// Duplicate descriptor `old` from another process's table (`pidfd_getfd`).
+    pub fn duplicate_from_other_limited(
+        &mut self,
+        other: &Self,
+        old: usize,
+        cloexec: bool,
+        limit: usize,
+    ) -> Result<usize, Error> {
+        let original = other
+            .slots
+            .get(old)
+            .and_then(Option::as_ref)
+            .ok_or(Error::BadFd)?;
+        let limit = limit.min(MAX_FDS);
+        let fd = self
+            .slots
+            .iter()
+            .enumerate()
+            .take(limit)
+            .find(|(_, slot)| slot.is_none())
+            .map(|(fd, _)| fd)
+            .ok_or(Error::TableFull)?;
+        let handle = original.handle.duplicate()?;
+        self.slots[fd] = Some(Descriptor {
+            handle,
+            close_on_exec: cloexec,
+        });
+        Ok(fd)
+    }
 
     pub fn close_on_exec(&self, fd: usize) -> Result<bool, Error> {
         self.slots

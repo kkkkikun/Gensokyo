@@ -29,8 +29,21 @@ const AT_NO_AUTOMOUNT: u32 = 0x800;
 const AT_EMPTY_PATH: u32 = 0x1000;
 const AT_STATX_SYNC_TYPE: u32 = 0x6000;
 const STATX_RESERVED: u32 = 0x8000_0000;
-// Linux uapi <linux/fcntl.h> (F_LINUX_SPECIFIC_BASE + 8).
+// Linux uapi <linux/fcntl.h> (F_LINUX_SPECIFIC_BASE + 7..=10).
+const F_SETPIPE_SZ: i32 = 1031;
 const F_GETPIPE_SZ: i32 = 1032;
+const F_ADD_SEALS: i32 = 1033;
+const F_GET_SEALS: i32 = 1034;
+const F_SEAL_SEAL: u32 = 0x0001;
+const F_SEAL_SHRINK: u32 = 0x0002;
+const F_SEAL_GROW: u32 = 0x0004;
+const F_SEAL_WRITE: u32 = 0x0008;
+const F_SEAL_ALL: u32 = F_SEAL_SEAL | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE;
+const SPLICE_F_MOVE: u32 = 1;
+const SPLICE_F_NONBLOCK: u32 = 2;
+const SPLICE_F_MORE: u32 = 4;
+const SPLICE_F_GIFT: u32 = 8;
+const SPLICE_F_VALID: u32 = SPLICE_F_MOVE | SPLICE_F_NONBLOCK | SPLICE_F_MORE | SPLICE_F_GIFT;
 // Linux uapi <asm-generic/ioctls.h>: FIONREAD / TIOCINQ.
 const FIONREAD: u32 = 0x541B;
 // Linux MAX_RW_COUNT bounds byte transfers on both LP64 targets.
@@ -40,12 +53,21 @@ static ZERO_PAGE: [u8; PAGE_SIZE] = [0; PAGE_SIZE];
 pub enum Target {
     Input,
     Output,
-    Node { node: Node, path: Vec<u8> },
+    Node {
+        node: Node,
+        path: Vec<u8>,
+    },
     Pipe(gensokyo::pipe::Endpoint),
     Socket(Rc<RefCell<socket_io::Socket>>),
     EventFd(Rc<RefCell<crate::event_io::EventFd>>),
     TimerFd(Rc<RefCell<crate::event_io::TimerFd>>),
     Epoll(Rc<RefCell<crate::event_io::EpollInstance>>),
+    PidFd {
+        pid: u32,
+        exited: Rc<core::cell::Cell<bool>>,
+    },
+    Mqueue(Rc<RefCell<gensokyo::mqueue::Mqueue>>),
+    SignalFd(Rc<core::cell::Cell<u64>>),
 }
 
 pub enum FileOutcome {
@@ -62,6 +84,7 @@ pub struct FsCred {
     pub gid: u32,
     pub egid: u32,
     pub fsgid: u32,
+    pub cap_sys_resource: bool,
 }
 
 fn dac_allows(uid: u32, gid: u32, meta: &Metadata, want: u32) -> bool {
@@ -87,6 +110,7 @@ fn dac_allows(uid: u32, gid: u32, meta: &Metadata, want: u32) -> bool {
 }
 
 type FifoTable = Rc<RefCell<Vec<((u64, u64), gensokyo::pipe::FifoChannel)>>>;
+type XattrTable = Rc<RefCell<Vec<((u64, u64), Vec<u8>, Vec<u8>)>>>;
 
 pub struct Files<'a> {
     table: fd::Table<'a, Target>,
@@ -96,6 +120,9 @@ pub struct Files<'a> {
     cred: FsCred,
     network: Rc<RefCell<socket_io::Network>>,
     fifos: FifoTable,
+    memfd_seals: Rc<RefCell<Vec<(u64, u32)>>>,
+    xattrs: XattrTable,
+    mqueues: Rc<RefCell<gensokyo::mqueue::MqueueTable>>,
 }
 
 fn copy_bytes(bytes: &[u8]) -> Result<Vec<u8>, i64> {
@@ -172,9 +199,95 @@ impl<'a> Files<'a> {
         self.cred = cred;
     }
 
-    fn stamp_owner(&self, filesystem: &mut dyn FileSystem, node: &Node) {
-        if self.cred.fsuid != 0 || self.cred.fsgid != 0 {
-            let _ = filesystem.chown(node, self.cred.fsuid, self.cred.fsgid);
+    pub fn open_pidfd(
+        &mut self,
+        pool: &'a fd::OpenFiles<Target>,
+        pid: u32,
+        exited: Rc<core::cell::Cell<bool>>,
+        nonblock: bool,
+        nofile: usize,
+    ) -> Result<i64, i64> {
+        let flags = if nonblock { 0x800 } else { 0 };
+        self.table
+            .open_limited(pool, Target::PidFd { pid, exited }, flags, true, nofile)
+            .map(|fd| fd as i64)
+            .map_err(fd_error)
+    }
+
+    pub fn pidfd_pid(&self, fd: usize) -> Result<u32, i64> {
+        let description = self.table.description(fd).map_err(fd_error)?;
+        match &description.object {
+            Target::PidFd { pid, .. } => Ok(*pid),
+            _ => Err(-9),
+        }
+    }
+
+    pub fn pidfd_info(&self, fd: usize) -> Result<(u32, bool), i64> {
+        let description = self.table.description(fd).map_err(fd_error)?;
+        match &description.object {
+            Target::PidFd { pid, .. } => Ok((*pid, description.status_flags & 0x800 != 0)),
+            _ => Err(-9),
+        }
+    }
+
+    pub fn signalfd_info(&self, fd: usize) -> Option<(u64, bool)> {
+        let description = self.table.description(fd).ok()?;
+        match &description.object {
+            Target::SignalFd(mask) => Some((mask.get(), description.status_flags & 0x800 != 0)),
+            _ => None,
+        }
+    }
+
+    pub fn dup_from_other(
+        &mut self,
+        other: &Self,
+        target_fd: usize,
+        cloexec: bool,
+        nofile: usize,
+    ) -> Result<i64, i64> {
+        self.table
+            .duplicate_from_other_limited(&other.table, target_fd, cloexec, nofile)
+            .map(|fd| fd as i64)
+            .map_err(fd_error)
+    }
+
+    fn stamp_owner(&self, filesystem: &mut dyn FileSystem, path: &[u8], node: &Node, is_dir: bool) {
+        let trimmed = {
+            let mut end = path.len();
+            while end > 1 && path[end - 1] == b'/' {
+                end -= 1;
+            }
+            &path[..end]
+        };
+        let parent_path = match trimmed.iter().rposition(|&b| b == b'/') {
+            Some(0) | None => b"/".as_slice(),
+            Some(pos) => &trimmed[..pos],
+        };
+        let mut gid = self.cred.fsgid;
+        let mut inherit_sgid = false;
+        if let Ok(parent) = filesystem.lookup(parent_path) {
+            if let Ok((_, pmeta)) = filesystem.metadata(&parent) {
+                if pmeta.mode & 0o2000 != 0 {
+                    gid = pmeta.gid;
+                    inherit_sgid = true;
+                }
+            }
+        }
+        let orig_mode = filesystem.metadata(node).ok().map(|(_, m)| m.mode & 0o7777);
+        if self.cred.fsuid != 0 || gid != 0 {
+            let _ = filesystem.chown(node, self.cred.fsuid, gid);
+        }
+        if let Some(mut mode) = orig_mode {
+            if is_dir && inherit_sgid {
+                mode |= 0o2000;
+            } else if !is_dir
+                && mode & 0o2000 != 0
+                && self.cred.fsuid != 0
+                && self.cred.fsgid != gid
+            {
+                mode &= !0o2000;
+            }
+            let _ = filesystem.chmod(node, mode);
         }
     }
 
@@ -286,6 +399,9 @@ impl<'a> Files<'a> {
             Target::EventFd(efd) => Ok(efd.borrow().poll_events()),
             Target::TimerFd(tfd) => Ok(tfd.borrow().poll_events()),
             Target::Epoll(_) => Ok(0),
+            Target::PidFd { exited, .. } => Ok(if exited.get() { IN | RDNORM } else { 0 }),
+            Target::Mqueue(mq) => Ok(mq.borrow().poll_events()),
+            Target::SignalFd(_) => Ok(0),
             // Linux's default for ordinary files with no readiness callback.
             Target::Node { node, .. } if node.is_regular() || node.memory_device().is_some() => {
                 Ok(IN | RDNORM | OUT | WRNORM)
@@ -662,6 +778,9 @@ impl<'a> Files<'a> {
             cred: FsCred::default(),
             network: Rc::try_new(RefCell::new(Default::default())).map_err(|_| -12i64)?,
             fifos: Rc::try_new(RefCell::new(Vec::new())).map_err(|_| -12i64)?,
+            memfd_seals: Rc::try_new(RefCell::new(Vec::new())).map_err(|_| -12i64)?,
+            xattrs: Rc::try_new(RefCell::new(Vec::new())).map_err(|_| -12i64)?,
+            mqueues: Rc::try_new(RefCell::new(Default::default())).map_err(|_| -12i64)?,
         })
     }
 
@@ -681,6 +800,9 @@ impl<'a> Files<'a> {
             cred: self.cred,
             network: self.network.clone(),
             fifos: self.fifos.clone(),
+            memfd_seals: self.memfd_seals.clone(),
+            xattrs: self.xattrs.clone(),
+            mqueues: self.mqueues.clone(),
         })
     }
 
@@ -905,7 +1027,13 @@ impl<'a> Files<'a> {
                     ..Metadata::default()
                 },
             )),
-            Target::Socket(_) | Target::EventFd(_) | Target::TimerFd(_) | Target::Epoll(_) => Ok((
+            Target::Socket(_)
+            | Target::EventFd(_)
+            | Target::TimerFd(_)
+            | Target::Epoll(_)
+            | Target::PidFd { .. }
+            | Target::Mqueue(_)
+            | Target::SignalFd(_) => Ok((
                 0,
                 Metadata {
                     mode: 0o140777,
@@ -1091,6 +1219,86 @@ impl<'a> Files<'a> {
                     .is_ok_and(|description| description.status_flags & 0x800 != 0);
             return Self::stream_outcome(result, nonblock);
         }
+        if request.number == crate::syscall::SYS_SPLICE {
+            let flags = request.args[5] as u32;
+            let result = self.splice(fs, space, request.args);
+            let nonblock = result == Err(-11)
+                && (flags & SPLICE_F_NONBLOCK != 0
+                    || self
+                        .table
+                        .description(request.args[0] as i32 as usize)
+                        .is_ok_and(|d| d.status_flags & 0x800 != 0)
+                    || self
+                        .table
+                        .description(request.args[2] as i32 as usize)
+                        .is_ok_and(|d| d.status_flags & 0x800 != 0));
+            return Self::stream_outcome(result, nonblock);
+        }
+        if request.number == crate::syscall::SYS_TEE {
+            let flags = request.args[3] as u32;
+            let result = self.tee(request.args);
+            let nonblock = result == Err(-11)
+                && (flags & SPLICE_F_NONBLOCK != 0
+                    || self
+                        .table
+                        .description(request.args[0] as i32 as usize)
+                        .is_ok_and(|d| d.status_flags & 0x800 != 0)
+                    || self
+                        .table
+                        .description(request.args[1] as i32 as usize)
+                        .is_ok_and(|d| d.status_flags & 0x800 != 0));
+            return Self::stream_outcome(result, nonblock);
+        }
+        if request.number == crate::syscall::SYS_VMSPLICE {
+            let flags = request.args[3] as u32;
+            let result = self.vmsplice(space, request.args);
+            let nonblock = result == Err(-11)
+                && (flags & SPLICE_F_NONBLOCK != 0
+                    || self
+                        .table
+                        .description(request.args[0] as i32 as usize)
+                        .is_ok_and(|d| d.status_flags & 0x800 != 0));
+            return Self::stream_outcome(result, nonblock);
+        }
+        if request.number == crate::syscall::SYS_COPY_FILE_RANGE {
+            return FileOutcome::Return(
+                self.copy_file_range(fs, space, request.args)
+                    .map_or_else(|e| e, |n| n as i64),
+            );
+        }
+        if request.number == crate::syscall::SYS_MEMFD_CREATE {
+            return FileOutcome::Return(
+                self.memfd_create(pool, fs, space, request.args, nofile)
+                    .unwrap_or_else(|e| e),
+            );
+        }
+        if request.number == crate::syscall::SYS_OPENAT2 {
+            return FileOutcome::Return(
+                self.openat2(pool, fs, space, request.args, nofile)
+                    .unwrap_or_else(|e| e),
+            );
+        }
+        if matches!(
+            request.number,
+            crate::syscall::SYS_SETXATTR..=crate::syscall::SYS_FREMOVEXATTR
+        ) {
+            return FileOutcome::Return(
+                self.xattr_dispatch(fs, space, request)
+                    .unwrap_or_else(|e| e),
+            );
+        }
+        if request.number == crate::syscall::SYS_SIGNALFD4 {
+            return FileOutcome::Return(
+                self.signalfd4(pool, space, request.args, nofile)
+                    .unwrap_or_else(|e| e),
+            );
+        }
+        if matches!(
+            request.number,
+            crate::syscall::SYS_MQ_OPEN..=crate::syscall::SYS_MQ_GETSETATTR
+        ) {
+            return self.mq_dispatch(pool, space, request, nofile);
+        }
         if let Some(outcome) = self.socket_io(pool, space, request, nofile) {
             return outcome;
         }
@@ -1114,7 +1322,7 @@ impl<'a> Files<'a> {
         nofile: usize,
     ) -> Result<i64, i64> {
         let flags = a[1] as u32;
-        if flags & !(0x800 | 0x80000) != 0 {
+        if flags & !(0x800 | 0x4000 | 0x80000) != 0 {
             return Err(-22);
         }
         space.check_writable(a[0], 8).map_err(|_| -14)?;
@@ -1125,12 +1333,13 @@ impl<'a> Files<'a> {
             gensokyo::pipe::Error::Exhausted => -23,
             _ => -12,
         })?;
+        let status = flags & (0x800 | 0x4000);
         let ids = self
             .table
             .open_pair_limited(
                 pool,
                 [Target::Pipe(read), Target::Pipe(write)],
-                [flags & 0x800, (flags & 0x800) | 1],
+                [status, status | 1],
                 flags & 0x80000 != 0,
                 nofile,
             )
@@ -1616,6 +1825,1182 @@ impl<'a> Files<'a> {
         Ok(copied)
     }
 
+    fn splice(
+        &self,
+        fs: &mut Option<&mut dyn FileSystem>,
+        space: &mut UserAddressSpace<'_, '_>,
+        [in_fd, off_in_ptr, out_fd, off_out_ptr, len, flags]: [usize; 6],
+    ) -> Result<usize, i64> {
+        use gensokyo::pipe::Error;
+        let flags = flags as u32;
+        if flags & !SPLICE_F_VALID != 0 {
+            return Err(-22);
+        }
+        let in_fd = in_fd as i32 as usize;
+        let out_fd = out_fd as i32 as usize;
+        let (in_is_pipe, in_node, in_offset, in_nonblock) = {
+            let d = self.table.description(in_fd).map_err(fd_error)?;
+            if d.status_flags & 3 == 1 {
+                return Err(-9);
+            }
+            match &d.object {
+                Target::Pipe(p) => {
+                    if !p.is_reader() {
+                        return Err(-9);
+                    }
+                    if off_in_ptr != 0 {
+                        return Err(-29);
+                    }
+                    (true, None, 0u64, d.status_flags & 0x800 != 0)
+                }
+                Target::Node { node, .. } if node.is_regular() => (
+                    false,
+                    Some(node.clone()),
+                    d.offset,
+                    d.status_flags & 0x800 != 0,
+                ),
+                _ => return Err(-22),
+            }
+        };
+        let (out_is_pipe, out_node, out_offset, out_append) = {
+            let d = self.table.description(out_fd).map_err(fd_error)?;
+            if d.status_flags & 3 == 0 {
+                return Err(-9);
+            }
+            match &d.object {
+                Target::Pipe(p) => {
+                    if !p.is_writer() {
+                        return Err(-9);
+                    }
+                    if off_out_ptr != 0 {
+                        return Err(-29);
+                    }
+                    (true, None, 0u64, false)
+                }
+                Target::Node { node, .. } if node.is_regular() => {
+                    if d.status_flags & 0x400 != 0 {
+                        return Err(-22);
+                    }
+                    (false, Some(node.clone()), d.offset, false)
+                }
+                _ => return Err(-22),
+            }
+        };
+        let _ = (in_nonblock, out_append);
+        if !in_is_pipe && !out_is_pipe {
+            return Err(-22);
+        }
+        let read_off =
+            |ptr: usize, default: u64, space: &mut UserAddressSpace<'_, '_>| -> Result<u64, i64> {
+                if ptr == 0 {
+                    Ok(default)
+                } else {
+                    let mut raw = [0u8; 8];
+                    space.copy_from_user(ptr, &mut raw).map_err(|_| -14)?;
+                    space.check_writable(ptr, 8).map_err(|_| -14)?;
+                    u64::try_from(i64::from_le_bytes(raw)).map_err(|_| -22)
+                }
+            };
+        let in_pos = if in_is_pipe {
+            0
+        } else {
+            read_off(off_in_ptr, in_offset, space)?
+        };
+        let out_pos = if out_is_pipe {
+            0
+        } else {
+            read_off(off_out_ptr, out_offset, space)?
+        };
+        if len == 0 {
+            return Ok(0);
+        }
+        let limit = len.min(MAX_RW_COUNT);
+        let mut buf = [0u8; PAGE_SIZE];
+        let mut copied = 0usize;
+        if in_is_pipe && out_is_pipe {
+            // Pipe -> Pipe: reject same pipe (Linux returns EINVAL) without
+            // holding two RefCell borrows simultaneously when in_fd aliases out_fd.
+            let in_inode = {
+                let d_in = self.table.description(in_fd).map_err(fd_error)?;
+                let Target::Pipe(p_in) = &d_in.object else {
+                    return Err(-22);
+                };
+                p_in.inode()
+            };
+            let out_inode = {
+                let d_out = self.table.description(out_fd).map_err(fd_error)?;
+                let Target::Pipe(p_out) = &d_out.object else {
+                    return Err(-22);
+                };
+                p_out.inode()
+            };
+            if in_inode == out_inode {
+                return Err(-22);
+            }
+            while copied < limit {
+                let want = (limit - copied).min(buf.len());
+                let got = {
+                    let d_in = self.table.description(in_fd).map_err(fd_error)?;
+                    let Target::Pipe(p_in) = &d_in.object else {
+                        return Err(-22);
+                    };
+                    match p_in.peek(&mut buf[..want]) {
+                        Ok(n) => n,
+                        Err(Error::WouldBlock) if copied > 0 => break,
+                        Err(Error::WouldBlock) => return Err(-11),
+                        Err(_) => return Err(-9),
+                    }
+                };
+                if got == 0 {
+                    break;
+                }
+                let wrote = {
+                    let d_out = self.table.description(out_fd).map_err(fd_error)?;
+                    let Target::Pipe(p_out) = &d_out.object else {
+                        return Err(-22);
+                    };
+                    match p_out.write(&buf[..got], false) {
+                        Ok(n) => n,
+                        Err(Error::WouldBlock) if copied > 0 => break,
+                        Err(Error::WouldBlock) => return Err(-11),
+                        Err(Error::BrokenPipe) => return Err(-32),
+                        Err(_) => return Err(-9),
+                    }
+                };
+                {
+                    let d_in = self.table.description(in_fd).map_err(fd_error)?;
+                    if let Target::Pipe(p_in) = &d_in.object {
+                        let _ = p_in.discard(wrote);
+                    }
+                }
+                copied += wrote;
+                if wrote < got {
+                    break;
+                }
+            }
+            return Ok(copied);
+        }
+        let filesystem = fs.as_deref_mut().ok_or(-19)?;
+        if in_is_pipe {
+            let dst = out_node.expect("regular dst");
+            while copied < limit {
+                let want = (limit - copied).min(buf.len());
+                let got = {
+                    let d_in = self.table.description(in_fd).map_err(fd_error)?;
+                    let Target::Pipe(p_in) = &d_in.object else {
+                        return Err(-22);
+                    };
+                    match p_in.peek(&mut buf[..want]) {
+                        Ok(n) => n,
+                        Err(Error::WouldBlock) if copied > 0 => break,
+                        Err(Error::WouldBlock) => return Err(-11),
+                        Err(_) => return Err(-9),
+                    }
+                };
+                if got == 0 {
+                    break;
+                }
+                let wrote = filesystem
+                    .write_at(&dst, out_pos + copied as u64, &buf[..got])
+                    .map_err(fs_error)?;
+                {
+                    let d_in = self.table.description(in_fd).map_err(fd_error)?;
+                    if let Target::Pipe(p_in) = &d_in.object {
+                        let _ = p_in.discard(wrote);
+                    }
+                }
+                copied += wrote;
+                if wrote < got {
+                    break;
+                }
+            }
+            if copied > 0 {
+                let end = out_pos + copied as u64;
+                if off_out_ptr == 0 {
+                    self.table.description(out_fd).map_err(fd_error)?.offset = end;
+                } else {
+                    space
+                        .copy_to_user(off_out_ptr, &end.to_le_bytes())
+                        .map_err(|_| -14)?;
+                }
+            }
+            Ok(copied)
+        } else {
+            let src = in_node.expect("regular src");
+            let size = filesystem.metadata(&src).map_err(fs_error)?.1.size;
+            let avail = (limit as u64).min(size.saturating_sub(in_pos)) as usize;
+            while copied < avail {
+                let want = (avail - copied).min(buf.len());
+                let got = filesystem
+                    .read_at(&src, in_pos + copied as u64, &mut buf[..want])
+                    .map_err(fs_error)?;
+                if got == 0 {
+                    break;
+                }
+                let wrote = {
+                    let d_out = self.table.description(out_fd).map_err(fd_error)?;
+                    let Target::Pipe(p_out) = &d_out.object else {
+                        return Err(-22);
+                    };
+                    match p_out.write(&buf[..got], false) {
+                        Ok(n) => n,
+                        Err(Error::WouldBlock) if copied > 0 => break,
+                        Err(Error::WouldBlock) => return Err(-11),
+                        Err(Error::BrokenPipe) => return Err(-32),
+                        Err(_) => return Err(-9),
+                    }
+                };
+                copied += wrote;
+                if wrote < got {
+                    break;
+                }
+            }
+            if copied > 0 {
+                let end = in_pos + copied as u64;
+                if off_in_ptr == 0 {
+                    self.table.description(in_fd).map_err(fd_error)?.offset = end;
+                } else {
+                    space
+                        .copy_to_user(off_in_ptr, &end.to_le_bytes())
+                        .map_err(|_| -14)?;
+                }
+            }
+            Ok(copied)
+        }
+    }
+
+    fn tee(&self, [in_fd, out_fd, len, flags, ..]: [usize; 6]) -> Result<usize, i64> {
+        use gensokyo::pipe::Error;
+        let flags = flags as u32;
+        if flags & !SPLICE_F_VALID != 0 {
+            return Err(-22);
+        }
+        let in_fd = in_fd as i32 as usize;
+        let out_fd = out_fd as i32 as usize;
+        let in_inode = {
+            let d_in = self.table.description(in_fd).map_err(fd_error)?;
+            let Target::Pipe(p_in) = &d_in.object else {
+                return Err(-22);
+            };
+            if !p_in.is_reader() {
+                return Err(-22);
+            }
+            p_in.inode()
+        };
+        let out_inode = {
+            let d_out = self.table.description(out_fd).map_err(fd_error)?;
+            let Target::Pipe(p_out) = &d_out.object else {
+                return Err(-22);
+            };
+            if !p_out.is_writer() {
+                return Err(-22);
+            }
+            p_out.inode()
+        };
+        if in_inode == out_inode {
+            return Err(-22);
+        }
+        if len == 0 {
+            return Ok(0);
+        }
+        let want = len.min(MAX_RW_COUNT).min(gensokyo::pipe::CAPACITY);
+        let mut temp = Vec::new();
+        temp.try_reserve_exact(want.min(PAGE_SIZE))
+            .map_err(|_| -12)?;
+        temp.resize(want.min(PAGE_SIZE), 0);
+        let got = {
+            let d_in = self.table.description(in_fd).map_err(fd_error)?;
+            let Target::Pipe(p_in) = &d_in.object else {
+                return Err(-22);
+            };
+            match p_in.peek(&mut temp) {
+                Ok(n) => n,
+                Err(Error::WouldBlock) => return Err(-11),
+                Err(_) => return Err(-9),
+            }
+        };
+        if got == 0 {
+            return Ok(0);
+        }
+        let d_out = self.table.description(out_fd).map_err(fd_error)?;
+        let Target::Pipe(p_out) = &d_out.object else {
+            return Err(-22);
+        };
+        match p_out.write(&temp[..got], false) {
+            Ok(n) => Ok(n),
+            Err(Error::WouldBlock) => Err(-11),
+            Err(Error::BrokenPipe) => Err(-32),
+            Err(_) => Err(-9),
+        }
+    }
+
+    fn vmsplice(
+        &self,
+        space: &mut UserAddressSpace<'_, '_>,
+        [fd, iov_ptr, nr_segs, flags, ..]: [usize; 6],
+    ) -> Result<usize, i64> {
+        use gensokyo::pipe::Error;
+        let flags = flags as u32;
+        if flags & !SPLICE_F_VALID != 0 {
+            return Err(-22);
+        }
+        if nr_segs > 1024 {
+            return Err(-22);
+        }
+        let fd = fd as i32 as usize;
+        let (is_reader, is_writer) = {
+            let d = self.table.description(fd).map_err(fd_error)?;
+            let Target::Pipe(p) = &d.object else {
+                return Err(-9);
+            };
+            (p.is_reader(), p.is_writer())
+        };
+        if nr_segs == 0 {
+            return Ok(0);
+        }
+        let (iovs, _) = Self::snapshot_iovecs(space, iov_ptr, nr_segs)?;
+        let mut total = 0usize;
+        let mut buf = [0u8; PAGE_SIZE];
+        if is_writer {
+            for &(base, len) in iovs.as_slice() {
+                if len == 0 {
+                    continue;
+                }
+                let mut done = 0usize;
+                while done < len && total < MAX_RW_COUNT {
+                    let chunk = (len - done).min(buf.len()).min(MAX_RW_COUNT - total);
+                    space
+                        .copy_from_user(base + done, &mut buf[..chunk])
+                        .map_err(|_| if total > 0 { 0i64 } else { -14i64 })
+                        .or_else(|e| if e == 0 { Ok(()) } else { Err(e) })?;
+                    let d = self.table.description(fd).map_err(fd_error)?;
+                    let Target::Pipe(p) = &d.object else {
+                        return Err(-9);
+                    };
+                    match p.write(&buf[..chunk], false) {
+                        Ok(n) => {
+                            done += n;
+                            total += n;
+                            if n < chunk {
+                                return Ok(total);
+                            }
+                        }
+                        Err(Error::WouldBlock) if total > 0 => return Ok(total),
+                        Err(Error::WouldBlock) => return Err(-11),
+                        Err(Error::BrokenPipe) => return Err(-32),
+                        Err(_) => return Err(-9),
+                    }
+                }
+            }
+            Ok(total)
+        } else if is_reader {
+            for &(base, len) in iovs.as_slice() {
+                if len == 0 {
+                    continue;
+                }
+                let mut done = 0usize;
+                while done < len && total < MAX_RW_COUNT {
+                    let chunk = (len - done).min(buf.len()).min(MAX_RW_COUNT - total);
+                    let got = {
+                        let d = self.table.description(fd).map_err(fd_error)?;
+                        let Target::Pipe(p) = &d.object else {
+                            return Err(-9);
+                        };
+                        match p.peek(&mut buf[..chunk]) {
+                            Ok(n) => n,
+                            Err(Error::WouldBlock) if total > 0 => return Ok(total),
+                            Err(Error::WouldBlock) => return Err(-11),
+                            Err(_) => return Err(-9),
+                        }
+                    };
+                    if got == 0 {
+                        return Ok(total);
+                    }
+                    space
+                        .copy_to_user(base + done, &buf[..got])
+                        .map_err(|_| -14)?;
+                    let d = self.table.description(fd).map_err(fd_error)?;
+                    if let Target::Pipe(p) = &d.object {
+                        let _ = p.discard(got);
+                    }
+                    done += got;
+                    total += got;
+                    if got < chunk {
+                        return Ok(total);
+                    }
+                }
+            }
+            Ok(total)
+        } else {
+            Err(-9)
+        }
+    }
+
+    fn copy_file_range(
+        &self,
+        fs: &mut Option<&mut dyn FileSystem>,
+        space: &mut UserAddressSpace<'_, '_>,
+        [in_fd, off_in_ptr, out_fd, off_out_ptr, len, flags]: [usize; 6],
+    ) -> Result<usize, i64> {
+        if flags != 0 {
+            return Err(-22);
+        }
+        let in_fd = in_fd as i32 as usize;
+        let out_fd = out_fd as i32 as usize;
+        let (src, src_default) = {
+            let d = self.table.description(in_fd).map_err(fd_error)?;
+            if d.status_flags & 3 == 1 {
+                return Err(-9);
+            }
+            match &d.object {
+                Target::Node { node, .. } if node.is_directory() => return Err(-21),
+                Target::Node { node, .. } if node.is_regular() => (node.clone(), d.offset),
+                _ => return Err(-22),
+            }
+        };
+        let (dst, dst_default) = {
+            let d = self.table.description(out_fd).map_err(fd_error)?;
+            if d.status_flags & 3 == 0 {
+                return Err(-9);
+            }
+            if d.status_flags & 0x400 != 0 {
+                return Err(-9);
+            }
+            match &d.object {
+                Target::Node { node, .. } if node.is_directory() => return Err(-21),
+                Target::Node { node, .. } if node.is_regular() => (node.clone(), d.offset),
+                _ => return Err(-22),
+            }
+        };
+        let read_off =
+            |ptr: usize, def: u64, space: &mut UserAddressSpace<'_, '_>| -> Result<u64, i64> {
+                if ptr == 0 {
+                    Ok(def)
+                } else {
+                    let mut raw = [0u8; 8];
+                    space.copy_from_user(ptr, &mut raw).map_err(|_| -14)?;
+                    space.check_writable(ptr, 8).map_err(|_| -14)?;
+                    u64::try_from(i64::from_le_bytes(raw)).map_err(|_| -22)
+                }
+            };
+        let in_pos = read_off(off_in_ptr, src_default, space)?;
+        let out_pos = read_off(off_out_ptr, dst_default, space)?;
+        if len == 0 {
+            return Ok(0);
+        }
+        let filesystem = fs.as_deref_mut().ok_or(-19)?;
+        let src_meta = filesystem.metadata(&src).map_err(fs_error)?;
+        let dst_meta = filesystem.metadata(&dst).map_err(fs_error)?;
+        if src_meta.0 == dst_meta.0 && src_meta.1.inode == dst_meta.1.inode {
+            let end_in = in_pos.saturating_add(len as u64);
+            let end_out = out_pos.saturating_add(len as u64);
+            if in_pos < end_out && out_pos < end_in {
+                return Err(-22);
+            }
+        }
+        let limit =
+            (len.min(MAX_RW_COUNT) as u64).min(src_meta.1.size.saturating_sub(in_pos)) as usize;
+        let mut buf = [0u8; PAGE_SIZE];
+        let mut copied = 0usize;
+        while copied < limit {
+            let chunk = (limit - copied).min(buf.len());
+            let got = filesystem
+                .read_at(&src, in_pos + copied as u64, &mut buf[..chunk])
+                .map_err(fs_error)?;
+            if got == 0 {
+                break;
+            }
+            let wrote = filesystem
+                .write_at(&dst, out_pos + copied as u64, &buf[..got])
+                .map_err(fs_error)?;
+            copied += wrote;
+            if wrote < got {
+                break;
+            }
+        }
+        if copied > 0 {
+            let new_in = in_pos + copied as u64;
+            let new_out = out_pos + copied as u64;
+            if off_in_ptr == 0 {
+                self.table.description(in_fd).map_err(fd_error)?.offset = new_in;
+            } else {
+                space
+                    .copy_to_user(off_in_ptr, &new_in.to_le_bytes())
+                    .map_err(|_| -14)?;
+            }
+            if off_out_ptr == 0 {
+                self.table.description(out_fd).map_err(fd_error)?.offset = new_out;
+            } else {
+                space
+                    .copy_to_user(off_out_ptr, &new_out.to_le_bytes())
+                    .map_err(|_| -14)?;
+            }
+        }
+        Ok(copied)
+    }
+
+    fn memfd_create(
+        &mut self,
+        pool: &'a fd::OpenFiles<Target>,
+        fs: &mut Option<&mut dyn FileSystem>,
+        space: &mut UserAddressSpace<'_, '_>,
+        [name_ptr, flags, ..]: [usize; 6],
+        nofile: usize,
+    ) -> Result<i64, i64> {
+        use core::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT_MEMFD: AtomicUsize = AtomicUsize::new(1);
+        const MFD_CLOEXEC: u32 = 1;
+        const MFD_ALLOW_SEALING: u32 = 2;
+        const MFD_NOEXEC_SEAL: u32 = 8;
+        const MFD_EXEC: u32 = 16;
+        let flags = flags as u32;
+        if flags & !(MFD_CLOEXEC | MFD_ALLOW_SEALING | MFD_NOEXEC_SEAL | MFD_EXEC) != 0 {
+            return Err(-22);
+        }
+        if flags & MFD_NOEXEC_SEAL != 0 && flags & MFD_EXEC != 0 {
+            return Err(-22);
+        }
+        if name_ptr == 0 {
+            return Err(-14);
+        }
+        let name = self.read_user_path(space, name_ptr)?;
+        if name.len() > 249 {
+            return Err(-22);
+        }
+        self.table
+            .check_open_capacity_limited(pool, nofile)
+            .map_err(fd_error)?;
+        let filesystem = fs.as_deref_mut().ok_or(-19)?;
+        if filesystem.lookup(b"/tmp").is_err() {
+            let _ = filesystem.create(b"/tmp", Kind::Directory, 0o1777);
+        }
+        let id = NEXT_MEMFD.fetch_add(1, Ordering::Relaxed);
+        let mut tmp_path = Vec::new();
+        tmp_path.try_reserve_exact(32).map_err(|_| -12)?;
+        tmp_path.extend_from_slice(b"/tmp/.memfd-");
+        let mut digits = [0u8; 20];
+        let mut n = id;
+        let mut d = 0;
+        loop {
+            digits[d] = b'0' + (n % 10) as u8;
+            d += 1;
+            n /= 10;
+            if n == 0 {
+                break;
+            }
+        }
+        for b in digits[..d].iter().rev() {
+            tmp_path.push(*b);
+        }
+        let mode = if flags & MFD_NOEXEC_SEAL != 0 {
+            0o666
+        } else {
+            0o777
+        };
+        let node = filesystem
+            .create(&tmp_path, Kind::File, mode)
+            .map_err(fs_error)?;
+        let _ = filesystem.remove(&tmp_path, Kind::File);
+        let (_, meta) = filesystem.metadata(&node).map_err(fs_error)?;
+        let initial_seals = if flags & MFD_ALLOW_SEALING != 0 {
+            0
+        } else {
+            F_SEAL_SEAL
+        };
+        {
+            let mut seals = self.memfd_seals.borrow_mut();
+            seals.try_reserve(1).map_err(|_| -12)?;
+            seals.push((meta.inode, initial_seals));
+        }
+        let mut display = Vec::new();
+        display.try_reserve_exact(8 + name.len()).map_err(|_| -12)?;
+        display.extend_from_slice(b"/memfd:");
+        display.extend_from_slice(&name);
+        let fd = self
+            .table
+            .open_limited(
+                pool,
+                Target::Node {
+                    node,
+                    path: display,
+                },
+                2, // O_RDWR
+                flags & MFD_CLOEXEC != 0,
+                nofile,
+            )
+            .map_err(fd_error)?;
+        Ok(fd as i64)
+    }
+
+    fn openat2(
+        &mut self,
+        pool: &'a fd::OpenFiles<Target>,
+        fs: &mut Option<&mut dyn FileSystem>,
+        space: &mut UserAddressSpace<'_, '_>,
+        [dirfd, pathname, how_ptr, size, ..]: [usize; 6],
+        nofile: usize,
+    ) -> Result<i64, i64> {
+        const OPEN_HOW_SIZE: usize = 24;
+        const RESOLVE_VALID: u64 = 0x01 | 0x02 | 0x04 | 0x08 | 0x10 | 0x20;
+        if size < OPEN_HOW_SIZE {
+            return Err(-22);
+        }
+        if size > PAGE_SIZE {
+            return Err(-7); // E2BIG
+        }
+        if how_ptr == 0 {
+            return Err(-14);
+        }
+        let mut raw = [0u8; OPEN_HOW_SIZE];
+        space.copy_from_user(how_ptr, &mut raw).map_err(|_| -14)?;
+        if size > OPEN_HOW_SIZE {
+            let mut extra = [0u8; 64];
+            let mut off = OPEN_HOW_SIZE;
+            while off < size {
+                let chunk = (size - off).min(extra.len());
+                space
+                    .copy_from_user(how_ptr + off, &mut extra[..chunk])
+                    .map_err(|_| -14)?;
+                if extra[..chunk].iter().any(|&b| b != 0) {
+                    return Err(-7); // E2BIG
+                }
+                off += chunk;
+            }
+        }
+        let flags = u64::from_le_bytes(raw[0..8].try_into().unwrap());
+        let mode = u64::from_le_bytes(raw[8..16].try_into().unwrap());
+        let resolve = u64::from_le_bytes(raw[16..24].try_into().unwrap());
+        if resolve & !RESOLVE_VALID != 0 {
+            return Err(-22);
+        }
+        // Linux openat2: mode must be 0 unless O_CREAT(0x40) or O_TMPFILE(0x410000).
+        if flags & 0x40 == 0 && mode != 0 {
+            return Err(-22);
+        }
+        if mode & !0o7777 != 0 {
+            return Err(-22);
+        }
+        if resolve & 0x02 != 0 {
+            // RESOLVE_NO_SYMLINKS: reject if pathname contains symlink (best effort: check final).
+            let path = self.path(fs, space, pathname, dirfd as u32 as i32)?;
+            if let Some(filesystem) = fs.as_deref_mut() {
+                if let Ok(node) = filesystem.lookup_nofollow(&path) {
+                    if node.is_symlink() {
+                        return Err(-40); // ELOOP
+                    }
+                }
+            }
+        }
+        let req = crate::syscall::FileRequest {
+            number: 56,
+            args: [dirfd, pathname, flags as usize, mode as usize, 0, 0],
+        };
+        self.dispatch_inner(pool, fs, space, req, nofile)
+    }
+
+    fn xattr_dispatch(
+        &self,
+        fs: &mut Option<&mut dyn FileSystem>,
+        space: &mut UserAddressSpace<'_, '_>,
+        request: crate::syscall::FileRequest,
+    ) -> Result<i64, i64> {
+        use crate::syscall::{
+            SYS_FGETXATTR, SYS_FLISTXATTR, SYS_FREMOVEXATTR, SYS_FSETXATTR, SYS_GETXATTR,
+            SYS_LGETXATTR, SYS_LISTXATTR, SYS_LLISTXATTR, SYS_LREMOVEXATTR, SYS_LSETXATTR,
+            SYS_REMOVEXATTR, SYS_SETXATTR,
+        };
+        const XATTR_CREATE: u32 = 1;
+        const XATTR_REPLACE: u32 = 2;
+        const XATTR_NAME_MAX: usize = 255;
+        const XATTR_SIZE_MAX: usize = 65536;
+        let a = request.args;
+        let (dev, ino, is_symlink) = match request.number {
+            SYS_FSETXATTR | SYS_FGETXATTR | SYS_FLISTXATTR | SYS_FREMOVEXATTR => {
+                let fd = a[0] as u32 as i32;
+                if fd < 0 {
+                    return Err(-9);
+                }
+                let desc = self.table.description(fd as usize).map_err(fd_error)?;
+                let Target::Node { node, .. } = &desc.object else {
+                    return Err(-95);
+                };
+                let filesystem = fs.as_deref_mut().ok_or(-19)?;
+                let (dev, meta) = filesystem.metadata(node).map_err(fs_error)?;
+                (dev, meta.inode, node.is_symlink())
+            }
+            SYS_LSETXATTR | SYS_LGETXATTR | SYS_LLISTXATTR | SYS_LREMOVEXATTR => {
+                let path = self.path(fs, space, a[0], AT_FDCWD)?;
+                let filesystem = fs.as_deref_mut().ok_or(-19)?;
+                let node = filesystem.lookup_nofollow(&path).map_err(fs_error)?;
+                let (dev, meta) = filesystem.metadata(&node).map_err(fs_error)?;
+                (dev, meta.inode, node.is_symlink())
+            }
+            _ => {
+                let path = self.path(fs, space, a[0], AT_FDCWD)?;
+                let filesystem = fs.as_deref_mut().ok_or(-19)?;
+                let node = filesystem.lookup(&path).map_err(fs_error)?;
+                let (dev, meta) = filesystem.metadata(&node).map_err(fs_error)?;
+                (dev, meta.inode, node.is_symlink())
+            }
+        };
+        let key = (dev, ino);
+        let read_xattr_name =
+            |space: &mut UserAddressSpace<'_, '_>, ptr: usize| -> Result<Vec<u8>, i64> {
+                if ptr == 0 {
+                    return Err(-14);
+                }
+                let name = self.read_user_path(space, ptr)?;
+                if name.is_empty() {
+                    return Err(-34); // ERANGE
+                }
+                if name.len() > XATTR_NAME_MAX {
+                    return Err(-34);
+                }
+                if name.starts_with(b"user.") {
+                    if is_symlink {
+                        return Err(-1); // EPERM on symlinks for user.*
+                    }
+                } else if name.starts_with(b"trusted.") {
+                    if self.cred.fsuid != 0 {
+                        return Err(-1);
+                    }
+                } else if !(name.starts_with(b"security.") || name.starts_with(b"system.")) {
+                    return Err(-95); // EOPNOTSUPP
+                }
+                Ok(name)
+            };
+        match request.number {
+            SYS_SETXATTR | SYS_LSETXATTR | SYS_FSETXATTR => {
+                let name = read_xattr_name(space, a[1])?;
+                let val_ptr = a[2];
+                let size = a[3];
+                let flags = a[4] as u32;
+                if flags & !(XATTR_CREATE | XATTR_REPLACE) != 0 {
+                    return Err(-22);
+                }
+                if size > XATTR_SIZE_MAX {
+                    return Err(-7); // E2BIG
+                }
+                let mut val = Vec::new();
+                if size > 0 {
+                    if val_ptr == 0 {
+                        return Err(-14);
+                    }
+                    val.try_reserve_exact(size).map_err(|_| -12)?;
+                    val.resize(size, 0);
+                    space.copy_from_user(val_ptr, &mut val).map_err(|_| -14)?;
+                }
+                let mut table = self.xattrs.borrow_mut();
+                if let Some(slot) = table.iter_mut().find(|(k, n, _)| *k == key && *n == name) {
+                    if flags & XATTR_CREATE != 0 {
+                        return Err(-17); // EEXIST
+                    }
+                    slot.2 = val;
+                } else {
+                    if flags & XATTR_REPLACE != 0 {
+                        return Err(-61); // ENODATA
+                    }
+                    table.try_reserve(1).map_err(|_| -12)?;
+                    table.push((key, name, val));
+                }
+                Ok(0)
+            }
+            SYS_GETXATTR | SYS_LGETXATTR | SYS_FGETXATTR => {
+                let name = read_xattr_name(space, a[1])?;
+                let val_ptr = a[2];
+                let size = a[3];
+                let table = self.xattrs.borrow();
+                let Some((_, _, val)) = table.iter().find(|(k, n, _)| *k == key && *n == name)
+                else {
+                    return Err(-61); // ENODATA
+                };
+                if size == 0 {
+                    return Ok(val.len() as i64);
+                }
+                if size < val.len() {
+                    return Err(-34); // ERANGE
+                }
+                if val_ptr == 0 {
+                    return Err(-14);
+                }
+                if !val.is_empty() {
+                    space.copy_to_user(val_ptr, val).map_err(|_| -14)?;
+                }
+                Ok(val.len() as i64)
+            }
+            SYS_LISTXATTR | SYS_LLISTXATTR | SYS_FLISTXATTR => {
+                let list_ptr = a[1];
+                let size = a[2];
+                let table = self.xattrs.borrow();
+                let mut total = 0usize;
+                for (k, n, _) in table.iter() {
+                    if *k == key {
+                        if n.starts_with(b"trusted.") && self.cred.fsuid != 0 {
+                            continue;
+                        }
+                        total += n.len() + 1;
+                    }
+                }
+                if size == 0 {
+                    return Ok(total as i64);
+                }
+                if size < total {
+                    return Err(-34); // ERANGE
+                }
+                if total > 0 {
+                    if list_ptr == 0 {
+                        return Err(-14);
+                    }
+                    let mut out = Vec::new();
+                    out.try_reserve_exact(total).map_err(|_| -12)?;
+                    for (k, n, _) in table.iter() {
+                        if *k == key {
+                            if n.starts_with(b"trusted.") && self.cred.fsuid != 0 {
+                                continue;
+                            }
+                            out.extend_from_slice(n);
+                            out.push(0);
+                        }
+                    }
+                    space.copy_to_user(list_ptr, &out).map_err(|_| -14)?;
+                }
+                Ok(total as i64)
+            }
+            SYS_REMOVEXATTR | SYS_LREMOVEXATTR | SYS_FREMOVEXATTR => {
+                let name = read_xattr_name(space, a[1])?;
+                let mut table = self.xattrs.borrow_mut();
+                let Some(pos) = table.iter().position(|(k, n, _)| *k == key && *n == name) else {
+                    return Err(-61); // ENODATA
+                };
+                table.swap_remove(pos);
+                Ok(0)
+            }
+            _ => Err(-38),
+        }
+    }
+
+    fn signalfd4(
+        &mut self,
+        pool: &'a fd::OpenFiles<Target>,
+        space: &mut UserAddressSpace<'_, '_>,
+        [fd, mask_ptr, sizemask, flags, ..]: [usize; 6],
+        nofile: usize,
+    ) -> Result<i64, i64> {
+        const SFD_NONBLOCK: u32 = 0x800;
+        const SFD_CLOEXEC: u32 = 0x80000;
+        let flags = flags as u32;
+        if flags & !(SFD_NONBLOCK | SFD_CLOEXEC) != 0 {
+            return Err(-22);
+        }
+        if sizemask != 8 {
+            return Err(-22);
+        }
+        if mask_ptr == 0 {
+            return Err(-14);
+        }
+        let mut raw = [0u8; 8];
+        space.copy_from_user(mask_ptr, &mut raw).map_err(|_| -14)?;
+        let unmaskable = (1u64 << 8) | (1u64 << 18); // SIGKILL | SIGSTOP
+        let mask = u64::from_le_bytes(raw) & !unmaskable;
+        let fd = fd as u32 as i32;
+        if fd == -1 {
+            let cell = Rc::try_new(core::cell::Cell::new(mask)).map_err(|_| -12i64)?;
+            self.table
+                .open_limited(
+                    pool,
+                    Target::SignalFd(cell),
+                    flags & SFD_NONBLOCK,
+                    flags & SFD_CLOEXEC != 0,
+                    nofile,
+                )
+                .map(|id| id as i64)
+                .map_err(fd_error)
+        } else {
+            if fd < 0 {
+                return Err(-9);
+            }
+            let desc = self.table.description(fd as usize).map_err(fd_error)?;
+            let Target::SignalFd(cell) = &desc.object else {
+                return Err(-22);
+            };
+            cell.set(mask);
+            Ok(i64::from(fd))
+        }
+    }
+
+    fn mq_dispatch(
+        &mut self,
+        pool: &'a fd::OpenFiles<Target>,
+        space: &mut UserAddressSpace<'_, '_>,
+        request: crate::syscall::FileRequest,
+        nofile: usize,
+    ) -> FileOutcome {
+        use crate::syscall::{
+            SYS_MQ_GETSETATTR, SYS_MQ_NOTIFY, SYS_MQ_OPEN, SYS_MQ_TIMEDRECEIVE, SYS_MQ_TIMEDSEND,
+            SYS_MQ_UNLINK,
+        };
+        use gensokyo::mqueue::{MqAttr, MQ_ATTR_BYTES};
+        let a = request.args;
+        match request.number {
+            SYS_MQ_OPEN => {
+                let res = (|| -> Result<i64, i64> {
+                    let oflag = a[1] as u32;
+                    if oflag & 3 == 3 {
+                        return Err(-22);
+                    }
+                    let name = self.read_user_path(space, a[0])?;
+                    let attr = if oflag & 0x40 != 0 && a[3] != 0 {
+                        let mut raw = [0u8; MQ_ATTR_BYTES];
+                        space.copy_from_user(a[3], &mut raw).map_err(|_| -14)?;
+                        Some(MqAttr::from_bytes(&raw))
+                    } else {
+                        None
+                    };
+                    self.table
+                        .check_open_capacity_limited(pool, nofile)
+                        .map_err(fd_error)?;
+                    let mq = self.mqueues.borrow_mut().open(&name, oflag, attr)?;
+                    let status = (oflag & 3) | (oflag & 0x800);
+                    self.table
+                        .open_limited(pool, Target::Mqueue(mq), status, true, nofile)
+                        .map(|id| id as i64)
+                        .map_err(fd_error)
+                })();
+                FileOutcome::Return(res.unwrap_or_else(|e| e))
+            }
+            SYS_MQ_UNLINK => {
+                let res = (|| -> Result<i64, i64> {
+                    let name = self.read_user_path(space, a[0])?;
+                    self.mqueues.borrow_mut().unlink(&name)?;
+                    Ok(0)
+                })();
+                FileOutcome::Return(res.unwrap_or_else(|e| e))
+            }
+            SYS_MQ_TIMEDSEND => {
+                let fd = a[0] as u32 as i32;
+                let msg_ptr = a[1];
+                let msg_len = a[2];
+                let prio = a[3] as u32;
+                let ts_ptr = a[4];
+                if fd < 0 {
+                    return FileOutcome::Return(-9);
+                }
+                let (mq, nonblock) = match self.table.description(fd as usize).map_err(fd_error) {
+                    Ok(d) => {
+                        if d.status_flags & 3 == 0 {
+                            return FileOutcome::Return(-9);
+                        }
+                        let Target::Mqueue(mq) = &d.object else {
+                            return FileOutcome::Return(-9);
+                        };
+                        (mq.clone(), d.status_flags & 0x800 != 0)
+                    }
+                    Err(e) => return FileOutcome::Return(e),
+                };
+                if msg_len > gensokyo::mqueue::HARD_MSGSIZE as usize {
+                    return FileOutcome::Return(-90);
+                }
+                let mut data = Vec::new();
+                if msg_len > 0 {
+                    if msg_ptr == 0 {
+                        return FileOutcome::Return(-14);
+                    }
+                    if data.try_reserve_exact(msg_len).is_err() {
+                        return FileOutcome::Return(-12);
+                    }
+                    data.resize(msg_len, 0);
+                    if space.copy_from_user(msg_ptr, &mut data).is_err() {
+                        return FileOutcome::Return(-14);
+                    }
+                }
+                let deadline = if ts_ptr != 0 {
+                    let mut raw = [0u8; 16];
+                    if space.copy_from_user(ts_ptr, &mut raw).is_err() {
+                        return FileOutcome::Return(-14);
+                    }
+                    let sec = i64::from_le_bytes(raw[0..8].try_into().unwrap());
+                    let nsec = i64::from_le_bytes(raw[8..16].try_into().unwrap());
+                    let Ok(ts) = gensokyo::time::Timespec::new(sec, nsec) else {
+                        return FileOutcome::Return(-22);
+                    };
+                    let Ok(clock) = crate::arch::time::CLOCK.timebase() else {
+                        return FileOutcome::Return(-95);
+                    };
+                    match crate::wall_clock::absolute_deadline(clock, &ts) {
+                        Ok(d) => Some(d),
+                        Err(_) => return FileOutcome::Return(-22),
+                    }
+                } else {
+                    None
+                };
+                let send_res = mq.borrow_mut().send(&data, prio);
+                match send_res {
+                    Ok(_) => FileOutcome::Return(0),
+                    Err(-11) if nonblock => FileOutcome::Return(-11),
+                    Err(-11) => {
+                        if let Some(d) = deadline {
+                            if crate::arch::time::ticks() >= d {
+                                return FileOutcome::Return(-110); // ETIMEDOUT
+                            }
+                        }
+                        FileOutcome::Wait(deadline)
+                    }
+                    Err(e) => FileOutcome::Return(e),
+                }
+            }
+            SYS_MQ_TIMEDRECEIVE => {
+                let fd = a[0] as u32 as i32;
+                let msg_ptr = a[1];
+                let msg_len = a[2];
+                let prio_ptr = a[3];
+                let ts_ptr = a[4];
+                if fd < 0 {
+                    return FileOutcome::Return(-9);
+                }
+                let (mq, nonblock) = match self.table.description(fd as usize).map_err(fd_error) {
+                    Ok(d) => {
+                        if d.status_flags & 3 == 1 {
+                            return FileOutcome::Return(-9);
+                        }
+                        let Target::Mqueue(mq) = &d.object else {
+                            return FileOutcome::Return(-9);
+                        };
+                        (mq.clone(), d.status_flags & 0x800 != 0)
+                    }
+                    Err(e) => return FileOutcome::Return(e),
+                };
+                let deadline = if ts_ptr != 0 {
+                    let mut raw = [0u8; 16];
+                    if space.copy_from_user(ts_ptr, &mut raw).is_err() {
+                        return FileOutcome::Return(-14);
+                    }
+                    let sec = i64::from_le_bytes(raw[0..8].try_into().unwrap());
+                    let nsec = i64::from_le_bytes(raw[8..16].try_into().unwrap());
+                    let Ok(ts) = gensokyo::time::Timespec::new(sec, nsec) else {
+                        return FileOutcome::Return(-22);
+                    };
+                    let Ok(clock) = crate::arch::time::CLOCK.timebase() else {
+                        return FileOutcome::Return(-95);
+                    };
+                    match crate::wall_clock::absolute_deadline(clock, &ts) {
+                        Ok(d) => Some(d),
+                        Err(_) => return FileOutcome::Return(-22),
+                    }
+                } else {
+                    None
+                };
+                if msg_len > 0 && space.check_writable(msg_ptr, msg_len).is_err() {
+                    return FileOutcome::Return(-14);
+                }
+                if prio_ptr != 0 && space.check_writable(prio_ptr, 4).is_err() {
+                    return FileOutcome::Return(-14);
+                }
+                let recv_res = mq.borrow_mut().receive(msg_len);
+                match recv_res {
+                    Ok(msg) => {
+                        if !msg.data.is_empty() && space.copy_to_user(msg_ptr, &msg.data).is_err() {
+                            return FileOutcome::Return(-14);
+                        }
+                        if prio_ptr != 0
+                            && space
+                                .copy_to_user(prio_ptr, &msg.prio.to_le_bytes())
+                                .is_err()
+                        {
+                            return FileOutcome::Return(-14);
+                        }
+                        FileOutcome::Return(msg.data.len() as i64)
+                    }
+                    Err(-11) if nonblock => FileOutcome::Return(-11),
+                    Err(-11) => {
+                        if let Some(d) = deadline {
+                            if crate::arch::time::ticks() >= d {
+                                return FileOutcome::Return(-110);
+                            }
+                        }
+                        FileOutcome::Wait(deadline)
+                    }
+                    Err(e) => FileOutcome::Return(e),
+                }
+            }
+            SYS_MQ_NOTIFY => {
+                let res = (|| -> Result<i64, i64> {
+                    let fd = a[0] as u32 as i32;
+                    let sevp = a[1];
+                    if fd < 0 {
+                        return Err(-9);
+                    }
+                    let desc = self.table.description(fd as usize).map_err(fd_error)?;
+                    let Target::Mqueue(mq) = &desc.object else {
+                        return Err(-9);
+                    };
+                    let mut mq = mq.borrow_mut();
+                    if sevp == 0 {
+                        mq.notify_owner = None;
+                        return Ok(0);
+                    }
+                    let mut raw = [0u8; 16];
+                    space.copy_from_user(sevp, &mut raw).map_err(|_| -14)?;
+                    let sig = i32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]);
+                    let notify = i32::from_le_bytes([raw[12], raw[13], raw[14], raw[15]]);
+                    let signo = match notify {
+                        1 => 0u8, // SIGEV_NONE
+                        0 => {
+                            if !(1..=64).contains(&sig) {
+                                return Err(-22);
+                            }
+                            sig as u8
+                        }
+                        _ => return Err(-22),
+                    };
+                    if mq.notify_owner.is_some() {
+                        return Err(-16); // EBUSY
+                    }
+                    mq.notify_owner = Some((1, signo));
+                    Ok(0)
+                })();
+                FileOutcome::Return(res.unwrap_or_else(|e| e))
+            }
+            SYS_MQ_GETSETATTR => {
+                let res = (|| -> Result<i64, i64> {
+                    let fd = a[0] as u32 as i32;
+                    let new_ptr = a[1];
+                    let old_ptr = a[2];
+                    if fd < 0 {
+                        return Err(-9);
+                    }
+                    let new_flags = if new_ptr != 0 {
+                        let mut raw = [0u8; MQ_ATTR_BYTES];
+                        space.copy_from_user(new_ptr, &mut raw).map_err(|_| -14)?;
+                        let attr = MqAttr::from_bytes(&raw);
+                        if attr.flags & !0x800 != 0 {
+                            return Err(-22);
+                        }
+                        Some(attr.flags as u32)
+                    } else {
+                        None
+                    };
+                    let mut desc = self.table.description(fd as usize).map_err(fd_error)?;
+                    let Target::Mqueue(mq) = &desc.object else {
+                        return Err(-9);
+                    };
+                    let old = mq.borrow().attr(desc.status_flags & 0x800 != 0);
+                    if let Some(nf) = new_flags {
+                        desc.status_flags = (desc.status_flags & !0x800) | (nf & 0x800);
+                    }
+                    drop(desc);
+                    if old_ptr != 0 {
+                        space
+                            .copy_to_user(old_ptr, &old.to_bytes())
+                            .map_err(|_| -14)?;
+                    }
+                    Ok(0)
+                })();
+                FileOutcome::Return(res.unwrap_or_else(|e| e))
+            }
+            _ => FileOutcome::Return(-38),
+        }
+    }
+
     /// Explicit-position IO never changes the shared open description offset:
     /// no temporary seek/restore and no new descriptor. The caller is on the
     /// inactive kernel root, sole hart, and releases FD pool borrows before
@@ -2009,7 +3394,13 @@ impl<'a> Files<'a> {
                 Target::Pipe(_) => unreachable!("pipe IO is intercepted before file dispatch"),
                 Target::Input => return Err(-95),
                 Target::Output => return Err(-9),
-                Target::Socket(_) | Target::EventFd(_) | Target::TimerFd(_) | Target::Epoll(_) => {
+                Target::Socket(_)
+                | Target::EventFd(_)
+                | Target::TimerFd(_)
+                | Target::Epoll(_)
+                | Target::PidFd { .. }
+                | Target::Mqueue(_)
+                | Target::SignalFd(_) => {
                     return Err(-95);
                 }
                 Target::Node { node, .. } => (node.clone(), description.offset),
@@ -2343,6 +3734,20 @@ impl<'a> Files<'a> {
                             (description.status_flags & !mask) | (a[2] as u32 & mask);
                         Ok(0)
                     }
+                    F_SETPIPE_SZ => {
+                        let description = self.table.description(descriptor).map_err(fd_error)?;
+                        match &description.object {
+                            Target::Pipe(pipe) => {
+                                let req = a[2] as isize;
+                                if req < 0 {
+                                    return Err(-22);
+                                }
+                                pipe.set_capacity(req as usize, self.cred.cap_sys_resource)
+                                    .map(|cap| cap as i64)
+                            }
+                            _ => Err(-9),
+                        }
+                    }
                     F_GETPIPE_SZ => {
                         let description = self.table.description(descriptor).map_err(fd_error)?;
                         match &description.object {
@@ -2351,9 +3756,47 @@ impl<'a> Files<'a> {
                             _ => Err(-9),
                         }
                     }
+                    F_ADD_SEALS => {
+                        let description = self.table.description(descriptor).map_err(fd_error)?;
+                        let Target::Node { node, .. } = &description.object else {
+                            return Err(-22);
+                        };
+                        if description.status_flags & 3 == 0 {
+                            return Err(-1);
+                        }
+                        let add = a[2] as u32;
+                        if add & !F_SEAL_ALL != 0 {
+                            return Err(-22);
+                        }
+                        let filesystem = fs.as_deref_mut().ok_or(-19)?;
+                        let (_, meta) = filesystem.metadata(node).map_err(fs_error)?;
+                        let mut seals = self.memfd_seals.borrow_mut();
+                        let Some((_, cur)) = seals.iter_mut().find(|(ino, _)| *ino == meta.inode)
+                        else {
+                            return Err(-22);
+                        };
+                        if *cur & F_SEAL_SEAL != 0 {
+                            return Err(-1);
+                        }
+                        *cur |= add;
+                        Ok(0)
+                    }
+                    F_GET_SEALS => {
+                        let description = self.table.description(descriptor).map_err(fd_error)?;
+                        let Target::Node { node, .. } = &description.object else {
+                            return Err(-22);
+                        };
+                        let filesystem = fs.as_deref_mut().ok_or(-19)?;
+                        let (_, meta) = filesystem.metadata(node).map_err(fs_error)?;
+                        let seals = self.memfd_seals.borrow();
+                        match seals.iter().find(|(ino, _)| *ino == meta.inode) {
+                            Some((_, cur)) => Ok(i64::from(*cur)),
+                            None => Err(-22),
+                        }
+                    }
                     _ => {
                         let _fd = self.table.description(descriptor).map_err(fd_error)?;
-                        Err(-95)
+                        Err(-22)
                     }
                 }
             }
@@ -2431,7 +3874,7 @@ impl<'a> Files<'a> {
                     let node = filesystem
                         .create(&path, Kind::Directory, a[2] as u32 & 0o7777 & !self.umask)
                         .map_err(fs_error)?;
-                    self.stamp_owner(filesystem, &node);
+                    self.stamp_owner(filesystem, &path, &node, true);
                 } else {
                     if a[2] as u32 & !0x200 != 0 {
                         return Err(-22);
@@ -2468,7 +3911,7 @@ impl<'a> Files<'a> {
                 self.check_path_access(fs, &path, self.cred.fsuid, self.cred.fsgid, true)?;
                 let filesystem = fs.as_deref_mut().ok_or(-19)?;
                 let node = filesystem.create(&path, kind, perm).map_err(fs_error)?;
-                self.stamp_owner(filesystem, &node);
+                self.stamp_owner(filesystem, &path, &node, false);
                 Ok(0)
             }
             crate::syscall::SYS_SYMLINKAT => {
@@ -2485,7 +3928,7 @@ impl<'a> Files<'a> {
                 let node = filesystem
                     .create_symlink(&linkpath, &target)
                     .map_err(fs_error)?;
-                self.stamp_owner(filesystem, &node);
+                self.stamp_owner(filesystem, &linkpath, &node, false);
                 Ok(0)
             }
             crate::syscall::SYS_LINKAT => {
@@ -2554,6 +3997,7 @@ impl<'a> Files<'a> {
                     return Err(-22);
                 }
                 let path = self.path(fs, space, a[0], AT_FDCWD)?;
+                self.check_path_access(fs, &path, self.cred.fsuid, self.cred.fsgid, false)?;
                 let filesystem = fs.as_deref_mut().ok_or(-19)?;
                 let node = filesystem.lookup(&path).map_err(fs_error)?;
                 if node.is_directory() {
@@ -2562,10 +4006,12 @@ impl<'a> Files<'a> {
                 if !node.is_regular() {
                     return Err(-22);
                 }
-                // Bootstrap credentials are root. The backend checks mount
-                // writability and owns resize, quota and failure atomicity.
-                // Operating on the node avoids allocating a descriptor or
-                // touching any open description's cursor.
+                if self.cred.fsuid != 0 {
+                    let (_, meta) = filesystem.metadata(&node).map_err(fs_error)?;
+                    if !dac_allows(self.cred.fsuid, self.cred.fsgid, &meta, 2) {
+                        return Err(-13);
+                    }
+                }
                 filesystem.truncate(&node, size as u64).map_err(fs_error)?;
                 Ok(0)
             }
@@ -2583,10 +4029,26 @@ impl<'a> Files<'a> {
                 if node.memory_device().is_some() {
                     return Err(-22);
                 }
-                fs.as_deref_mut()
-                    .ok_or(-19)?
-                    .truncate(node, a[1] as u64)
-                    .map_err(fs_error)?;
+                let filesystem = fs.as_deref_mut().ok_or(-19)?;
+                let new_size = a[1] as u64;
+                if !self.memfd_seals.borrow().is_empty() {
+                    if let Ok((_, meta)) = filesystem.metadata(node) {
+                        if let Some(&(_, seals)) = self
+                            .memfd_seals
+                            .borrow()
+                            .iter()
+                            .find(|(ino, _)| *ino == meta.inode)
+                        {
+                            if (new_size < meta.size && seals & F_SEAL_SHRINK != 0)
+                                || (new_size > meta.size && seals & F_SEAL_GROW != 0)
+                                || (seals & F_SEAL_WRITE != 0 && new_size != meta.size)
+                            {
+                                return Err(-1);
+                            }
+                        }
+                    }
+                }
+                filesystem.truncate(node, new_size).map_err(fs_error)?;
                 Ok(0)
             }
             crate::syscall::SYS_FALLOCATE => {
@@ -2837,7 +4299,10 @@ impl<'a> Files<'a> {
                     | Target::Socket(_)
                     | Target::EventFd(_)
                     | Target::TimerFd(_)
-                    | Target::Epoll(_) => {
+                    | Target::Epoll(_)
+                    | Target::PidFd { .. }
+                    | Target::Mqueue(_)
+                    | Target::SignalFd(_) => {
                         return Err(-29);
                     }
                     Target::Node { node, .. } if node.memory_device().is_some() => {
@@ -3132,7 +4597,7 @@ impl<'a> Files<'a> {
                             let node = filesystem
                                 .create(&path, Kind::File, a[3] as u32 & 0o7777 & !self.umask)
                                 .map_err(fs_error)?;
-                            self.stamp_owner(filesystem, &node);
+                            self.stamp_owner(filesystem, &path, &node, false);
                             created = true;
                             node
                         }
@@ -3154,7 +4619,7 @@ impl<'a> Files<'a> {
                             let node = filesystem
                                 .create(&path, Kind::File, a[3] as u32 & 0o7777 & !self.umask)
                                 .map_err(fs_error)?;
-                            self.stamp_owner(filesystem, &node);
+                            self.stamp_owner(filesystem, &path, &node, false);
                             created = true;
                             node
                         }
@@ -3302,7 +4767,10 @@ impl<'a> Files<'a> {
                     Target::Socket(_)
                     | Target::EventFd(_)
                     | Target::TimerFd(_)
-                    | Target::Epoll(_) => Err(-95),
+                    | Target::Epoll(_)
+                    | Target::PidFd { .. }
+                    | Target::Mqueue(_)
+                    | Target::SignalFd(_) => Err(-95),
                     Target::Node { .. } => {
                         if description.status_flags & 3 == 0 {
                             return Err(-9);

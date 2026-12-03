@@ -42,6 +42,7 @@ static LOG: LogCell = LogCell(UnsafeCell::new(Log {
     line_start: true,
 }));
 
+#[cfg(any(feature = "user-elf", feature = "disk-elf"))]
 pub(crate) fn syslog(
     action: i32,
     addr: usize,

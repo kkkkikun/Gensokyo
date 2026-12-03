@@ -12,6 +12,7 @@ use core::{
 };
 
 pub const CAPACITY: usize = 65536;
+pub const MAX_CAPACITY: usize = 1024 * 1024;
 pub const PIPE_BUF: usize = 4096;
 const MIN_RING_ALLOC: usize = 4096;
 static NEXT_INODE: AtomicUsize = AtomicUsize::new(2); // dev0/inode1 is console.
@@ -39,11 +40,13 @@ impl Ring {
         }
     }
 
-    fn ensure_capacity(&mut self, needed: usize) -> Result<(), Error> {
+    fn ensure_capacity(&mut self, needed: usize, limit: usize) -> Result<(), Error> {
         if needed <= self.bytes.len() {
             return Ok(());
         }
-        let target = needed.next_power_of_two().clamp(MIN_RING_ALLOC, CAPACITY);
+        let target = needed
+            .next_power_of_two()
+            .clamp(MIN_RING_ALLOC, limit.max(MIN_RING_ALLOC));
         let mut next = Vec::new();
         next.try_reserve_exact(target)
             .map_err(|_| Error::NoMemory)?;
@@ -96,6 +99,7 @@ impl Ring {
 }
 struct Shared {
     ring: RefCell<Ring>,
+    capacity: Cell<usize>,
     readers: Cell<usize>,
     writers: Cell<usize>,
     inode: u64,
@@ -115,6 +119,7 @@ impl FifoChannel {
     pub fn new(inode: u64) -> Result<Self, Error> {
         let shared = Rc::try_new(Shared {
             ring: RefCell::new(Ring::empty()),
+            capacity: Cell::new(CAPACITY),
             readers: Cell::new(0),
             writers: Cell::new(0),
             inode,
@@ -182,6 +187,7 @@ pub fn pair() -> Result<(Endpoint, Endpoint), Error> {
         .map_err(|_| Error::Exhausted)?;
     let shared = Rc::try_new(Shared {
         ring: RefCell::new(Ring::empty()),
+        capacity: Cell::new(CAPACITY),
         readers: Cell::new(1),
         writers: Cell::new(1),
         inode: inode as u64,
@@ -206,9 +212,10 @@ impl Endpoint {
     /// lease, mutable borrow, or waiter is retained by this snapshot.
     pub fn readiness(&self) -> Readiness {
         let length = self.shared.ring.borrow().length;
+        let cap = self.shared.capacity.get();
         Readiness {
             readable: self.readable && length != 0,
-            writable: self.writable && length < CAPACITY,
+            writable: self.writable && length < cap,
             hangup: self.readable && self.shared.writers.get() == 0,
             error: self.writable && self.shared.readers.get() == 0,
         }
@@ -220,9 +227,34 @@ impl Endpoint {
     pub fn is_reader(&self) -> bool {
         self.readable
     }
-    /// Fixed byte capacity of this anonymous pipe ring buffer.
+    pub fn is_writer(&self) -> bool {
+        self.writable
+    }
+    pub fn same_pipe(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.shared, &other.shared)
+    }
+    /// Current byte capacity of this pipe ring buffer.
     pub fn capacity(&self) -> usize {
-        CAPACITY
+        self.shared.capacity.get()
+    }
+    /// Resize pipe capacity per Linux `F_SETPIPE_SZ` semantics.
+    pub fn set_capacity(&self, requested: usize, privileged: bool) -> Result<usize, i64> {
+        if requested > MAX_CAPACITY {
+            return Err(if privileged { -12 } else { -1 });
+        }
+        let rounded = requested
+            .max(MIN_RING_ALLOC)
+            .checked_next_power_of_two()
+            .ok_or(-12i64)?;
+        if rounded > MAX_CAPACITY {
+            return Err(if privileged { -12 } else { -1 });
+        }
+        let ring = self.shared.ring.borrow();
+        if rounded < ring.length {
+            return Err(-16); // EBUSY
+        }
+        self.shared.capacity.set(rounded);
+        Ok(rounded)
     }
     /// Number of unread bytes currently buffered in this pipe.
     pub fn readable_bytes(&self) -> usize {
@@ -306,13 +338,14 @@ impl Endpoint {
             return Err(Error::BrokenPipe);
         }
         let mut ring = self.shared.ring.borrow_mut();
-        let free = CAPACITY - ring.length;
+        let cap = self.shared.capacity.get();
+        let free = cap.saturating_sub(ring.length);
         if free == 0 || (atomic && input.len() > free) {
             return Err(Error::WouldBlock);
         }
         let count = input.len().min(free);
         let needed = ring.length + count;
-        ring.ensure_capacity(needed)?;
+        ring.ensure_capacity(needed, cap)?;
         let (s1, s2) = ring.writable_slices_mut(count);
         let n1 = s1.len();
         let n2 = s2.len();
@@ -343,13 +376,14 @@ impl Endpoint {
             return Err(Error::BrokenPipe);
         }
         let mut ring = self.shared.ring.borrow_mut();
-        let free = CAPACITY - ring.length;
+        let cap = self.shared.capacity.get();
+        let free = cap.saturating_sub(ring.length);
         if free == 0 || (atomic && want > free) {
             return Err(Error::WouldBlock);
         }
         let count = want.min(free);
         let needed = ring.length + count;
-        ring.ensure_capacity(needed)?;
+        ring.ensure_capacity(needed, cap)?;
         let (s1, s2) = ring.writable_slices_mut(count);
         match f(s1, s2) {
             Ok(written) => {

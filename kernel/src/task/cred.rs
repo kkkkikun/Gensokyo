@@ -14,6 +14,11 @@ pub const NGROUPS_MAX: usize = 64;
 /// Maximum `size` accepted by `setgroups(2)` before returning `EINVAL`.
 pub const MAX_SETGROUPS_ARG: usize = 65536;
 
+/// Linux `CAP_LAST_CAP` = 40; full capability bitmask for root.
+pub const CAP_FULL_SET: u64 = (1u64 << 41) - 1;
+/// `CAP_SETPCAP` (bit 8) allows adding bits from bounding set to inheritable.
+const CAP_SETPCAP: u64 = 1u64 << 8;
+
 /// Per-process Linux credential state.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Credentials {
@@ -25,6 +30,10 @@ pub struct Credentials {
     pub egid: u32,
     pub sgid: u32,
     pub fsgid: u32,
+    pub cap_effective: u64,
+    pub cap_permitted: u64,
+    pub cap_inheritable: u64,
+    pub keepcaps: bool,
     groups: Vec<u32>,
 }
 
@@ -45,6 +54,10 @@ impl Credentials {
             egid: 0,
             sgid: 0,
             fsgid: 0,
+            cap_effective: CAP_FULL_SET,
+            cap_permitted: CAP_FULL_SET,
+            cap_inheritable: 0,
+            keepcaps: false,
             groups: Vec::new(),
         }
     }
@@ -68,8 +81,49 @@ impl Credentials {
             egid: self.egid,
             sgid: self.sgid,
             fsgid: self.fsgid,
+            cap_effective: self.cap_effective,
+            cap_permitted: self.cap_permitted,
+            cap_inheritable: self.cap_inheritable,
+            keepcaps: self.keepcaps,
             groups,
         })
+    }
+
+    /// Update capability sets after a UID transition per `capabilities(7)`.
+    fn sync_caps_after_uid_change(&mut self, old_ruid: u32, old_euid: u32, old_suid: u32) {
+        let had_zero = old_ruid == 0 || old_euid == 0 || old_suid == 0;
+        let has_zero = self.ruid == 0 || self.euid == 0 || self.suid == 0;
+        if had_zero && !has_zero && !self.keepcaps {
+            self.cap_permitted = 0;
+            self.cap_effective = 0;
+        }
+        if old_euid == 0 && self.euid != 0 {
+            self.cap_effective = 0;
+        } else if old_euid != 0 && self.euid == 0 {
+            self.cap_effective = self.cap_permitted;
+        }
+    }
+
+    /// Validate and apply a `capset(2)` update per Linux `kernel/capability.c`.
+    pub fn cap_set(&mut self, effective: u64, permitted: u64, inheritable: u64) -> Result<(), i64> {
+        // Cannot raise permitted bits not already in old permitted set.
+        if (permitted & !self.cap_permitted) != 0 {
+            return Err(-1);
+        }
+        // New effective set must be a subset of new permitted set.
+        if (effective & !permitted) != 0 {
+            return Err(-1);
+        }
+        // Without CAP_SETPCAP, new inheritable bits cannot exceed old (inheritable | permitted).
+        if (self.cap_effective & CAP_SETPCAP) == 0
+            && (inheritable & !(self.cap_inheritable | self.cap_permitted)) != 0
+        {
+            return Err(-1);
+        }
+        self.cap_effective = effective & CAP_FULL_SET;
+        self.cap_permitted = permitted & CAP_FULL_SET;
+        self.cap_inheritable = inheritable & CAP_FULL_SET;
+        Ok(())
     }
 
     pub fn groups(&self) -> &[u32] {
@@ -80,15 +134,18 @@ impl Credentials {
         if uid == UNCHANGED {
             return Err(-22);
         }
+        let (old_ruid, old_euid, old_suid) = (self.ruid, self.euid, self.suid);
         if self.is_root() {
             self.ruid = uid;
             self.euid = uid;
             self.suid = uid;
             self.fsuid = uid;
+            self.sync_caps_after_uid_change(old_ruid, old_euid, old_suid);
             Ok(())
         } else if uid == self.ruid || uid == self.suid {
             self.euid = uid;
             self.fsuid = uid;
+            self.sync_caps_after_uid_change(old_ruid, old_euid, old_suid);
             Ok(())
         } else {
             Err(-1)
@@ -134,6 +191,7 @@ impl Credentials {
         self.ruid = new_ruid;
         self.euid = new_euid;
         self.fsuid = new_euid;
+        self.sync_caps_after_uid_change(old_ruid, old_euid, old_suid);
         Ok(())
     }
 
@@ -168,6 +226,7 @@ impl Credentials {
                 }
             }
         }
+        let (old_ruid, old_euid, old_suid) = (self.ruid, self.euid, self.suid);
         if ruid != UNCHANGED {
             self.ruid = ruid;
         }
@@ -178,6 +237,7 @@ impl Credentials {
             self.suid = suid;
         }
         self.fsuid = self.euid;
+        self.sync_caps_after_uid_change(old_ruid, old_euid, old_suid);
         Ok(())
     }
 
@@ -274,5 +334,21 @@ mod tests {
         assert_eq!(c.groups(), &[10, 20, 30]);
         assert_eq!(c.setuid(65534), Ok(()));
         assert_eq!(c.setgroups(&[1]), Err(-1));
+    }
+
+    #[test]
+    fn capability_set_and_uid_drop_rules() {
+        let mut c = Credentials::root();
+        assert_eq!(c.cap_effective, CAP_FULL_SET);
+        assert_eq!(c.cap_permitted, CAP_FULL_SET);
+        // Drop CAP_SYS_RESOURCE (bit 24) from effective and permitted.
+        let reduced = CAP_FULL_SET & !(1u64 << 24);
+        assert_eq!(c.cap_set(reduced, reduced, 0), Ok(()));
+        // Cannot raise permitted back or set effective outside permitted.
+        assert_eq!(c.cap_set(CAP_FULL_SET, CAP_FULL_SET, 0), Err(-1));
+        assert_eq!(c.cap_set(CAP_FULL_SET, reduced, 0), Err(-1));
+        // Dropping all UIDs to non-zero without keepcaps clears effective and permitted.
+        assert_eq!(c.setuid(1000), Ok(()));
+        assert_eq!((c.cap_effective, c.cap_permitted), (0, 0));
     }
 }

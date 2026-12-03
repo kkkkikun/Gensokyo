@@ -43,6 +43,18 @@ const DEFAULT_FATAL: [u8; 8] = [
 pub const fn is_default_fatal(signal: u8) -> bool {
     signal >= 1 && signal <= 64 && !matches!(signal, 17 | 18 | 19 | 20 | 21 | 22 | 23 | 28)
 }
+
+/// Signals whose default action is to ignore (or continue, which is a no-op
+/// for a running task).
+pub const fn is_default_ignored(signal: u8) -> bool {
+    matches!(signal, 17 | 18 | 23 | 28)
+}
+
+/// Signals whose default termination produces a core dump (`WCOREDUMP = 0x80`
+/// in wait status when `RLIMIT_CORE.soft > 0`).
+pub const fn is_core_dump_signal(signal: u8) -> bool {
+    matches!(signal, 3 | 4 | 5 | 6 | 7 | 8 | 11 | 24 | 25 | 31)
+}
 const CAUGHT_SIGNALS: [u8; 7] = [
     SIGINT, SIGUSR1, SIGUSR2, SIGPIPE, SIGALRM, SIGRT_32, SIGRT_33,
 ];
@@ -448,17 +460,12 @@ impl SignalState {
         sender: u32,
         blocked: bool,
     ) -> Result<(), i64> {
-        if !is_default_fatal(signal) {
+        if !is_default_fatal(signal) && !is_default_ignored(signal) {
             return Err(-95);
         }
         let action = self.action(signal).handler;
-        if !matches!(signal, SIGINT | SIGPIPE | SIGUSR1 | SIGUSR2 | SIGALRM)
-            && action != SIG_DFL
-            && action != SIG_IGN
-        {
-            return Err(-95); // Delivering a caught signal needs a user frame.
-        }
-        if action != SIG_IGN || blocked {
+        let ignored = action == SIG_IGN || (action == SIG_DFL && is_default_ignored(signal));
+        if !ignored || blocked {
             let bit = 1u64 << (signal - 1);
             if self.pending & bit == 0 {
                 match signal {
@@ -477,7 +484,7 @@ impl SignalState {
     /// Snapshot an unmasked caught signal before frame construction. For a
     /// coalesced standard signal, keep the original sender.
     pub fn caught(&self) -> Option<(u8, SigAction, u32)> {
-        CAUGHT_SIGNALS.into_iter().find_map(|signal| {
+        let check = |signal: u8| {
             let bit = 1u64 << (signal - 1);
             if self.pending & bit == 0 || self.is_blocked(signal) {
                 return None;
@@ -491,10 +498,20 @@ impl SignalState {
                 SIGUSR1 => self.usr1_sender,
                 SIGUSR2 => self.usr2_sender,
                 SIGPIPE => self.pipe_sender,
-                _ => 0,
+                _ => self.term_sender,
             };
             Some((signal, action, sender))
-        })
+        };
+        if let Some(found) = CAUGHT_SIGNALS.into_iter().find_map(check) {
+            return Some(found);
+        }
+        let unblocked = self.pending & !self.mask;
+        if unblocked == 0 {
+            return None;
+        }
+        (1u8..=64)
+            .filter(|&sig| unblocked & (1u64 << (sig - 1)) != 0)
+            .find_map(check)
     }
 
     /// Commit the saved action only after writing the complete user frame.
@@ -597,18 +614,6 @@ impl SignalState {
         } else {
             None
         };
-        if let Some(mask) = next_mask {
-            let bit = 1u64 << (SIGTERM - 1);
-            let handler = self.action(SIGTERM).handler;
-            if self.pending & bit != 0
-                && mask & bit == 0
-                && handler != SIG_DFL
-                && handler != SIG_IGN
-            {
-                // Would require a real user signal frame.
-                return -95;
-            }
-        }
         if oldset != 0 && !memory.write_slice(oldset, &self.mask.to_le_bytes()) {
             return -14;
         }
@@ -724,19 +729,12 @@ impl SignalState {
         signal: u8,
         sender: u32,
     ) -> Result<(), i64> {
-        if !is_default_fatal(signal) {
+        if !is_default_fatal(signal) && !is_default_ignored(signal) {
             return Err(-95);
         }
         let action = self.action(signal).handler;
-        if !matches!(
-            signal,
-            SIGINT | SIGPIPE | SIGUSR1 | SIGUSR2 | SIGALRM | SIGRT_32 | SIGRT_33
-        ) && action != SIG_DFL
-            && action != SIG_IGN
-        {
-            return Err(-95);
-        }
-        if action != SIG_IGN || thread.is_blocked(signal) {
+        let ignored = action == SIG_IGN || (action == SIG_DFL && is_default_ignored(signal));
+        if !ignored || thread.is_blocked(signal) {
             let bit = 1u64 << (signal - 1);
             if signal == SIGRT_32 {
                 let slot = thread.rt32_senders.get_mut(thread.rt32_len).ok_or(-11i64)?;
@@ -826,7 +824,7 @@ impl SignalState {
     }
 
     pub fn caught_for(&self, thread: &ThreadSignals) -> Option<(SigAction, SignalInfo)> {
-        CAUGHT_SIGNALS.into_iter().find_map(|signal| {
+        let check = |signal: u8| {
             if thread.is_blocked(signal) {
                 return None;
             }
@@ -840,7 +838,17 @@ impl SignalState {
                 return None;
             }
             Some((action, self.sender_info(thread, signal, directed)))
-        })
+        };
+        if let Some(found) = CAUGHT_SIGNALS.into_iter().find_map(check) {
+            return Some(found);
+        }
+        let unblocked = (self.pending | thread.pending) & !thread.mask;
+        if unblocked == 0 {
+            return None;
+        }
+        (1u8..=64)
+            .filter(|&sig| unblocked & (1u64 << (sig - 1)) != 0)
+            .find_map(check)
     }
 
     pub fn enter_handler_for(&mut self, thread: &mut ThreadSignals, signal: u8, action: SigAction) {
@@ -888,6 +896,40 @@ impl SignalState {
         !thread.is_blocked(SIGALRM) && self.action(SIGALRM).handler == SIG_DFL
     }
 
+    /// Dequeue one pending signal matching `mask` for `signalfd(2)` read.
+    pub fn take_signalfd_for(
+        &mut self,
+        thread: &mut ThreadSignals,
+        mask: u64,
+    ) -> Option<(u8, u32)> {
+        let matched = (self.pending | thread.pending) & mask;
+        if matched == 0 {
+            return None;
+        }
+        let sig = (matched.trailing_zeros() + 1) as u8;
+        let bit = 1u64 << (sig - 1);
+        let sender = if thread.pending & bit != 0 {
+            thread.consume_pending(sig);
+            match sig {
+                SIGINT => thread.int_sender,
+                SIGUSR1 => thread.usr1_sender,
+                SIGUSR2 => thread.usr2_sender,
+                SIGPIPE => thread.pipe_sender,
+                _ => thread.term_sender,
+            }
+        } else {
+            self.pending &= !bit;
+            match sig {
+                SIGINT => self.int_sender,
+                SIGUSR1 => self.usr1_sender,
+                SIGUSR2 => self.usr2_sender,
+                SIGPIPE => self.pipe_sender,
+                _ => self.term_sender,
+            }
+        };
+        Some((sig, sender))
+    }
+
     pub fn rt_sigprocmask_for(
         &self,
         thread: &mut ThreadSignals,
@@ -921,17 +963,6 @@ impl SignalState {
         } else {
             None
         };
-        if let Some(mask) = next_mask {
-            let bit = 1u64 << (SIGTERM - 1);
-            let handler = self.action(SIGTERM).handler;
-            if (self.pending & bit != 0 || thread.pending & bit != 0)
-                && mask & bit == 0
-                && handler != SIG_DFL
-                && handler != SIG_IGN
-            {
-                return -95;
-            }
-        }
         if oldset != 0 && !memory.write_slice(oldset, &thread.mask.to_le_bytes()) {
             return -14;
         }

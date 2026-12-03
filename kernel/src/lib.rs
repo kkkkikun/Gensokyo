@@ -21,6 +21,7 @@ pub mod fs;
 pub mod futex;
 pub mod membarrier;
 pub mod mm;
+pub mod mqueue;
 pub mod pipe;
 pub mod random;
 pub mod random_io;

@@ -139,6 +139,18 @@ pub fn report_audit() {
     }
 }
 
+pub const SYS_SETXATTR: usize = 5;
+pub const SYS_LSETXATTR: usize = 6;
+pub const SYS_FSETXATTR: usize = 7;
+pub const SYS_GETXATTR: usize = 8;
+pub const SYS_LGETXATTR: usize = 9;
+pub const SYS_FGETXATTR: usize = 10;
+pub const SYS_LISTXATTR: usize = 11;
+pub const SYS_LLISTXATTR: usize = 12;
+pub const SYS_FLISTXATTR: usize = 13;
+pub const SYS_REMOVEXATTR: usize = 14;
+pub const SYS_LREMOVEXATTR: usize = 15;
+pub const SYS_FREMOVEXATTR: usize = 16;
 pub const SYS_EVENTFD2: usize = 19;
 pub const SYS_EPOLL_CREATE1: usize = 20;
 pub const SYS_EPOLL_CTL: usize = 21;
@@ -158,6 +170,10 @@ pub const SYS_PWRITEV: usize = 70;
 pub const SYS_SENDFILE: usize = 71;
 pub const SYS_PSELECT6: usize = 72;
 pub const SYS_PPOLL: usize = 73;
+pub const SYS_SIGNALFD4: usize = 74;
+pub const SYS_VMSPLICE: usize = 75;
+pub const SYS_SPLICE: usize = 76;
+pub const SYS_TEE: usize = 77;
 pub const SYS_SYNC: usize = 81;
 pub const SYS_FSYNC: usize = 82;
 pub const SYS_FDATASYNC: usize = 83;
@@ -165,6 +181,25 @@ pub const SYS_TIMERFD_CREATE: usize = 85;
 pub const SYS_TIMERFD_SETTIME: usize = 86;
 pub const SYS_TIMERFD_GETTIME: usize = 87;
 pub const SYS_UTIMENSAT: usize = 88;
+pub const SYS_CAPGET: usize = 90;
+pub const SYS_CAPSET: usize = 91;
+pub const SYS_TIMER_CREATE: usize = 107;
+pub const SYS_TIMER_GETTIME: usize = 108;
+pub const SYS_TIMER_GETOVERRUN: usize = 109;
+pub const SYS_TIMER_SETTIME: usize = 110;
+pub const SYS_TIMER_DELETE: usize = 111;
+pub const SYS_CLOCK_SETTIME: usize = 112;
+pub const SYS_SYSLOG: usize = 116;
+pub const SYS_PIDFD_SEND_SIGNAL: usize = 424;
+pub const SYS_PIDFD_OPEN: usize = 434;
+pub const SYS_OPENAT2: usize = 437;
+pub const SYS_PIDFD_GETFD: usize = 438;
+pub const SYS_MQ_OPEN: usize = 180;
+pub const SYS_MQ_UNLINK: usize = 181;
+pub const SYS_MQ_TIMEDSEND: usize = 182;
+pub const SYS_MQ_TIMEDRECEIVE: usize = 183;
+pub const SYS_MQ_NOTIFY: usize = 184;
+pub const SYS_MQ_GETSETATTR: usize = 185;
 pub const SYS_MSGGET: usize = 186;
 pub const SYS_MSGCTL: usize = 187;
 pub const SYS_MSGRCV: usize = 188;
@@ -181,6 +216,8 @@ pub const SYS_MREMAP: usize = 216;
 pub const SYS_PREADV2: usize = 286;
 pub const SYS_PWRITEV2: usize = 287;
 pub const SYS_STATX: usize = 291;
+pub const SYS_MEMFD_CREATE: usize = 279;
+pub const SYS_COPY_FILE_RANGE: usize = 285;
 pub const SYS_RENAMEAT2: usize = 276;
 pub const SYS_MKNODAT: usize = 33;
 pub const SYS_SYMLINKAT: usize = 36;
@@ -212,7 +249,6 @@ pub const SYS_CLOCK_GETTIME: usize = 113;
 pub const SYS_CLOCK_GETRES: usize = 114;
 /// `clock_nanosleep(2)` on the shared 64-bit asm-generic ABI.
 pub const SYS_CLOCK_NANOSLEEP: usize = 115;
-const SYS_SYSLOG: usize = 116;
 pub const SYS_RT_SIGSUSPEND: usize = 133;
 pub const SYS_RT_SIGPENDING: usize = 136;
 pub const SYS_RT_SIGTIMEDWAIT: usize = 137;
@@ -517,11 +553,23 @@ pub fn dispatch(request: &SyscallRequest, user: &mut UserAddressSpace<'_, '_>) -
             ],
         }),
         SYS_WAITID
+        | SYS_CAPGET
+        | SYS_CAPSET
         | 96
         | SYS_FUTEX
         | 99
         | 100
         | SYS_CLOCK_NANOSLEEP
+        | SYS_TIMER_CREATE
+        | SYS_TIMER_GETTIME
+        | SYS_TIMER_GETOVERRUN
+        | SYS_TIMER_SETTIME
+        | SYS_TIMER_DELETE
+        | SYS_CLOCK_SETTIME
+        | SYS_SYSLOG
+        | SYS_PIDFD_SEND_SIGNAL
+        | SYS_PIDFD_OPEN
+        | SYS_PIDFD_GETFD
         | SYS_SCHED_SETPARAM
         | SYS_SCHED_SETSCHEDULER
         | SYS_SCHED_GETSCHEDULER
@@ -662,7 +710,32 @@ pub fn dispatch(request: &SyscallRequest, user: &mut UserAddressSpace<'_, '_>) -
         | 68
         | SYS_PREADV
         | SYS_PWRITEV
+        | SYS_SETXATTR
+        | SYS_LSETXATTR
+        | SYS_FSETXATTR
+        | SYS_GETXATTR
+        | SYS_LGETXATTR
+        | SYS_FGETXATTR
+        | SYS_LISTXATTR
+        | SYS_LLISTXATTR
+        | SYS_FLISTXATTR
+        | SYS_REMOVEXATTR
+        | SYS_LREMOVEXATTR
+        | SYS_FREMOVEXATTR
+        | SYS_OPENAT2
+        | SYS_SIGNALFD4
+        | SYS_MQ_OPEN
+        | SYS_MQ_UNLINK
+        | SYS_MQ_TIMEDSEND
+        | SYS_MQ_TIMEDRECEIVE
+        | SYS_MQ_NOTIFY
+        | SYS_MQ_GETSETATTR
         | SYS_SENDFILE
+        | SYS_VMSPLICE
+        | SYS_SPLICE
+        | SYS_TEE
+        | SYS_MEMFD_CREATE
+        | SYS_COPY_FILE_RANGE
         | 79
         | 80
         | SYS_FSYNC
@@ -727,15 +800,6 @@ pub fn dispatch(request: &SyscallRequest, user: &mut UserAddressSpace<'_, '_>) -
         }
         SYS_NANOSLEEP => SyscallOutcome::Return(nanosleep(request, user)),
         SYS_CLOCK_GETTIME | SYS_CLOCK_GETRES => SyscallOutcome::Return(clock_query(request, user)),
-        SYS_SYSLOG => SyscallOutcome::Return(
-            crate::console::syslog(
-                request.args[0] as i32,
-                request.args[1],
-                request.args[2] as i32,
-                user,
-            )
-            .map_or_else(|error| error, |count| count as i64),
-        ),
         SYS_EXIT => SyscallOutcome::Exit {
             code: request.args[0] as i32,
             group: false,
