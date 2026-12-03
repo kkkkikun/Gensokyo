@@ -1,3 +1,15 @@
+# 最新换手（2026-12-03，第二阶段 Linux/POSIX ABI 扩充与默认 LTP 528 例）
+
+同一 WSL 工作树 `/home/kikun/Competition/core/Gensokyo`，`HEAD = 66b735e`（第一阶段 `df35f83`/`0f8d2b1`/`66b735e` 已按授权推送至 `origin/main`），暂存区为空，第二阶段全部内核、启动计划、校验脚本、探针与文档改动均留在未提交工作树，无在途任务；预存 `72`、`73`、`vendor/` 与只读原盘保留。
+
+- **实现**：新增 33 个 Linux 系统调用与子系统语义——全信号捕获（`1..=64`）/`WCOREDUMP`/`RLIMIT_CORE`/能力集（`capget`/`capset`/`PR_*_KEEPCAPS`）；动态 `F_SETPIPE_SZ`、`F_ADD/GET_SEALS`、`S_ISGID`、`splice`/`tee`/`vmsplice`/`copy_file_range`、`memfd_create`、`openat2`、12 项 `xattr` 及 `fcntl` 语义修正；惰性装箱 `PosixTimers`（`timer_create`..`timer_delete`）与 `clock_settime`；`pidfd_open`/`pidfd_send_signal`/`pidfd_getfd`/`waitid(P_PIDFD)`、`signalfd4`、POSIX `mqueue`（`kernel/src/mqueue.rs`）、`syslog` DAC 与 `/proc/<pid>/status` 扩展；经四波原盘筛查（`run.bvCulgZg`/`run.vHXOWyD5`/`run.q1JPHZEQ`/`run.zKcQkHc2`）将默认 LTP 由 460 例扩至 **528 例/组**（`config/boot-plan*.conf` + `scripts/check-default-entry.py`）。
+- **验证**：本地 `cargo fmt --all --check`、`make check`（**351/351** 单测 + 双架构默认 Clippy `-D warnings`）、双架构 `contest` Clippy (`-D warnings`)、**29/29** Python 回归与 `make all` 全通过；服务器验收（复用只读 `run.OUXVQt2c`，1 GiB 单核，<=16 宿主逻辑 CPU，串行）全退出 `0`：
+  - `run.WGbkUyMb`（`pthread-check`，0）、`run.eNAj7O4m`（`contest-check`，0）、`run.XAp8mwuB`（`aux-disk-check run.OUXVQt2c`，0）
+  - `run.Kn8CEX0k`（`default-entry-check run.OUXVQt2c`，0，`kernel-rv` `11df48d4...`、`kernel-la` `720ee9c1...`）：RV64 **24/24**（**`1869 s`**，余量 `1731 s`，`1142` ELF，`ltp-musl` **2885** / `ltp-glibc` **2888**）、LA64 **24/24**（**`2303 s`**，余量 `1297 s`，`1142` ELF，`ltp-musl` **2870** / `ltp-glibc` **2888**），四列 LTP 合计 **`11,531`**（**+1,324**），零失败、帧堆平衡、只读双盘哈希不变。[阶段记录](stages/2026-12-03-phase2-abi-and-ltp-528.md)
+- **待确认**：由用户审阅未提交的第二阶段改动，决定是否按模块拆分提交/推送官网评测，或利用剩余 **1297–1731 s** 时间余量继续推进第三阶段。
+
+---
+
 # 最新换手（2026-12-02，双架构 COW `fork` 与 I/O/管道/环回网络/调度热路径优化）
 
 同一 WSL 工作树 `/home/kikun/Competition/core/Gensokyo`，`HEAD = e03915b`（已按授权推送并完成官网实测：LTP 四列 `2556/2556/2538/2554 = 10204`，总分约 `2287`，Basic `408` 满分），暂存区为空，本阶段全部内核、探针与文档改动均留在未提交工作树，无在途任务；预存 `72`、`73`、`vendor/` 与只读原盘保留。
