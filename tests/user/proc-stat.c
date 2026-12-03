@@ -531,7 +531,11 @@ static void test_pipe_poll_states(void)
             "console readiness still unsupported");
 
     static const char full[4096] = {1};
-    require(call(64, fds[1], (long)full, sizeof(full), 0) == sizeof(full), "fill pipe");
+    long poll_cap = call(25, fds[0], 1032, 0, 0);
+    require(poll_cap >= 4096 && (poll_cap % 4096) == 0, "poll pipe capacity");
+    for (long f = 0; f < poll_cap; f += sizeof(full)) {
+        require(call(64, fds[1], (long)full, sizeof(full), 0) == sizeof(full), "fill pipe");
+    }
     test[2] = (struct poll_entry){fds[0], READABLE, 0};
     require(poll_entries(test, 3, &now) == 2 && test[0].revents == READABLE
             && test[1].revents == 0 && test[2].revents == READABLE,
@@ -782,7 +786,7 @@ static void test_pipe_fcntl_ioctl(long me)
     empty_pipe(fds);
 
     long cap = call(25, fds[0], 1032, 0, 0);
-    require(cap == 4096 && call(25, fds[1], 1032, 0, 0) == cap
+    require(cap == 65536 && call(25, fds[1], 1032, 0, 0) == cap
             && call(25, fds[0], 0x100000408L, 0, 0) == cap,
             "F_GETPIPE_SZ on both pipe ends");
     require(call(25, fds[1], 1031, 8192, 0) == -95, "F_SETPIPE_SZ remains unsupported");
@@ -850,12 +854,16 @@ static void test_pipe_fcntl_ioctl(long me)
             "dup pipe FIONREAD");
 
     require(call(25, fds[1], 4, 0x800, 0) == 0, "set O_NONBLOCK on pipe write end");
+    for (long fill = 60; fill + 4096 < cap; fill += 4096) {
+        require(call(64, fds[1], (long)payload, 4096, 0) == 4096, "fill pipe to < PIPE_BUF free");
+    }
+    long occ = cap - 4036;
     require(call(64, fds[1], (long)payload, 4096, 0) == -11,
             "atomic PIPE_BUF write EAGAIN when less free space remains");
     unread = -1;
-    require(call(29, fds[1], 0x541B, (long)&unread, 0) == 0 && unread == 60,
+    require(call(29, fds[1], 0x541B, (long)&unread, 0) == 0 && unread == occ,
             "pipe occupancy unchanged after atomic EAGAIN");
-    require(call(64, fds[1], (long)payload, 4097, 0) == cap - 60,
+    require(call(64, fds[1], (long)payload, 4097, 0) == cap - occ,
             "non-atomic oversized write fills remaining pipe capacity");
     unread = -1;
     require(call(29, dup_w, 0x541B, (long)&unread, 0) == 0 && unread == cap,
@@ -874,9 +882,17 @@ static void test_pipe_fcntl_ioctl(long me)
     for (long i = 60; i < 1000; ++i) {
         require(sink[i] == (char)('a' + ((i - 60) % 23)), "wrapped prefix bytes match");
     }
-    require(call(63, fds[0], (long)sink, cap, 0) == cap - 1000, "drain remaining wrapped bytes");
-    for (long i = 0; i < cap - 1000; ++i) {
-        require(sink[i] == (char)('a' + ((940 + i) % 23)), "wrapped tail bytes match");
+    long drained = 0;
+    while (drained < cap - 1000) {
+        long want = cap - 1000 - drained;
+        if (want > (long)sizeof(sink)) want = (long)sizeof(sink);
+        long n = call(63, fds[0], (long)sink, want, 0);
+        require(n == want, "drain remaining wrapped bytes");
+        for (long j = 0; j < n; ++j) {
+            long off = (940 + drained + j) % 4096;
+            require(sink[j] == (char)('a' + (off % 23)), "wrapped tail bytes match");
+        }
+        drained += n;
     }
     unread = -1;
     require(call(29, fds[0], 0x541B, (long)&unread, 0) == 0 && unread == 0,
@@ -1679,10 +1695,18 @@ static void test_large_write_and_sendfile(long me, long parent)
 
     int pipefd[2];
     require(call(59, (long)pipefd, 0x800, 0, 0) == 0, "sendfile nonblocking pipe");
+    long pcap = call(25, pipefd[0], 1032, 0, 0);
+    require(pcap >= page && (pcap % page) == 0, "sendfile pipe capacity");
+    for (long f = 0; f < pcap - page; f += page) {
+        require(call(64, pipefd[1], map, page, 0) == page, "prefill nonblocking sendfile pipe");
+    }
     require(call(71, pipefd[1], source, (long)&offset, length) == page && offset == page,
             "sendfile commits only pipe capacity");
     require(call(71, pipefd[1], source, (long)&offset, page) == -11 && offset == page,
             "full nonblocking pipe preserves source offset");
+    for (long f = 0; f < pcap - page; f += page) {
+        expect_bytes(pipefd[0], data, page);
+    }
     expect_bytes(pipefd[0], data, page);
     require(call(71, pipefd[1], source, (long)&offset, page) == page && offset == length,
             "sendfile resumes at next byte");
@@ -1690,16 +1714,19 @@ static void test_large_write_and_sendfile(long me, long parent)
     close(pipefd[0]);
     close(pipefd[1]);
 
-    require(call(59, (long)pipefd, 0, 0, 0) == 0
-                && call(64, pipefd[1], map, page, 0) == page,
-            "fill blocking sendfile pipe");
+    require(call(59, (long)pipefd, 0, 0, 0) == 0, "open blocking sendfile pipe");
+    for (long f = 0; f < pcap; f += page) {
+        require(call(64, pipefd[1], map, page, 0) == page, "fill blocking sendfile pipe");
+    }
     require(call(62, source, 0, 0, 0) == 0, "rewind shared input for pipe");
     long child = fork();
     if (child == 0) {
         close(pipefd[1]);
         close(await_state(me, parent, 'S'));
         require(call(62, source, 0, 1, 0) == page, "blocked sendfile has not consumed input");
-        expect_bytes(pipefd[0], data, page);
+        for (long f = 0; f < pcap; f += page) {
+            expect_bytes(pipefd[0], data, page);
+        }
         expect_bytes(pipefd[0], data + page, page);
         close(pipefd[0]);
         end(0);

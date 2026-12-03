@@ -44,23 +44,29 @@ __attribute__((noreturn)) void _start(void){
     struct iov v[2]={{(word)"xy",2},{0x80200000,1}};
     require(call(66,p[1],(long)v,2,0)==2 && call(63,p[0],(long)buffer,2,0)==2 && buffer[0]=='x' && buffer[1]=='y',"vector prefix fault");
     for(int i=0;i<8192;++i)data[i]= i<4096 ? 'F':'W';
-    require(call(64,p[1],(long)data,4096,0)==4096 && call(64,p[1],(long)"x",1,0)==-11,"full nonblock");
+    long cap=call(25,p[0],1032,0,0);require(cap>=4096 && (cap%4096)==0,"F_GETPIPE_SZ");
+    for(long filled=0;filled<cap;filled+=4096)require(call(64,p[1],(long)data,4096,0)==4096,"fill pipe");
+    require(call(64,p[1],(long)"x",1,0)==-11,"full nonblock");
     require(call(63,p[0],(long)buffer,2,0)==2,"free two bytes");
     v[0].base=(word)"ab";v[0].length=2;v[1].base=(word)"c";v[1].length=1;
     require(call(66,p[1],(long)v,2,0)==-11,"PIPE_BUF vector atomicity");
     require(call(64,p[1],(long)data,8192,0)==2,"large write short prefix");
-    require(call(63,p[0],(long)buffer,4096,0)==4096,"drain wrapped ring");
-    for(int i=0;i<4096;++i)require(buffer[i]=='F',"atomic failure modified ring");
+    for(long drained=0;drained<cap;drained+=4096){
+        require(call(63,p[0],(long)buffer,4096,0)==4096,"drain wrapped ring");
+        for(int i=0;i<4096;++i)require(buffer[i]=='F',"atomic failure modified ring");
+    }
     long copy=call(23,p[1],0,0,0);
     require(copy==5 && call(57,p[1],0,0,0)==0 && call(63,p[0],(long)buffer,1,0)==-11,"dup writer still live");
     require(call(57,copy,0,0,0)==0 && call(63,p[0],1,1,0)==0 && call(57,p[0],0,0,0)==0,"last writer EOF");
     out("PIPE flags/bytes/atomicity/rollback/last-close OK\n");
 
-    require(call(59,(long)p,0,0,0)==0 && call(64,p[1],(long)data,4096,0)==4096,"blocking setup");
+    require(call(59,(long)p,0,0,0)==0,"blocking setup pair");
+    for(long filled=0;filled<cap;filled+=4096)require(call(64,p[1],(long)data,4096,0)==4096,"blocking setup");
     long child=call(220,17,0,0,0);require(child>=0,"fork writer test");
     if(child==0){
         call(57,p[1],0,0,0);
-        for(int phase=0;phase<2;++phase){int got=0;while(got<4096){long n=call(63,p[0],(long)buffer,(4096-got)>257?257:4096-got,0);require(n>0,"blocking read progress");for(int i=0;i<n;++i)require(buffer[i]==(phase?'W':'F'),"ordered cross-process bytes");got+=n;}}
+        for(long got=0;got<cap;){long rem=cap-got;long n=call(63,p[0],(long)buffer,rem>257?257:rem,0);require(n>0,"blocking read phase 0");for(int i=0;i<n;++i)require(buffer[i]=='F',"ordered cross-process phase 0");got+=n;}
+        for(long got=0;got<4096;){long rem=4096-got;long n=call(63,p[0],(long)buffer,rem>257?257:rem,0);require(n>0,"blocking read phase 1");for(int i=0;i<n;++i)require(buffer[i]=='W',"ordered cross-process phase 1");got+=n;}
         require(call(63,p[0],(long)buffer,1,0)==0,"child EOF");end(7);
     }
     require(call(57,p[0],0,0,0)==0 && call(64,p[1],(long)(data+4096),4096,0)==4096,"blocked atomic write wakes");
