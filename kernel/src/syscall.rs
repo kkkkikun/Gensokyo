@@ -749,10 +749,6 @@ pub fn dispatch(request: &SyscallRequest, user: &mut UserAddressSpace<'_, '_>) -
         | 57
         | 59
         | 61
-        | 62
-        | 63
-        | 67
-        | 68
         | SYS_PREADV
         | SYS_PWRITEV
         | SYS_SETXATTR
@@ -785,7 +781,6 @@ pub fn dispatch(request: &SyscallRequest, user: &mut UserAddressSpace<'_, '_>) -
         | SYS_MEMFD_CREATE
         | SYS_COPY_FILE_RANGE
         | 79
-        | 80
         | SYS_FSYNC
         | SYS_FDATASYNC
         | SYS_TIMERFD_CREATE
@@ -794,7 +789,6 @@ pub fn dispatch(request: &SyscallRequest, user: &mut UserAddressSpace<'_, '_>) -
         | SYS_UTIMENSAT
         | 166
         | SYS_STATX
-        | SYS_WRITE
         | SYS_READV
         | SYS_WRITEV
         | SYS_PSELECT6
@@ -806,7 +800,8 @@ pub fn dispatch(request: &SyscallRequest, user: &mut UserAddressSpace<'_, '_>) -
         | SYS_SYMLINKAT
         | SYS_LINKAT
         | SYS_READLINKAT
-        | 198..=210
+        | 198..=205
+        | 208..=210
         | SYS_POSIX_FADVISE64
         | 242
         | SYS_FACCESSAT2
@@ -815,6 +810,17 @@ pub fn dispatch(request: &SyscallRequest, user: &mut UserAddressSpace<'_, '_>) -
             number: request.number,
             args: request.args,
         }),
+        62 | 63 | SYS_WRITE | 67 | 68 | 80 | 206 | 207 => {
+            let file_req = FileRequest {
+                number: request.number,
+                args: request.args,
+            };
+            #[cfg(any(feature = "user-elf", feature = "disk-elf"))]
+            if let Some(value) = crate::process::try_fast_file_syscall(file_req) {
+                return SyscallOutcome::Return(value);
+            }
+            SyscallOutcome::File(file_req)
+        }
         SYS_GETUID | SYS_GETEUID | SYS_GETGID | SYS_GETEGID
             if gensokyo::task::current::identity().is_some() =>
         {

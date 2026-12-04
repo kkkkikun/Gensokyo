@@ -13,8 +13,9 @@ const CLOEXEC: u32 = 0x80000;
 const PEEK: usize = 0x2;
 const DONTWAIT: usize = 0x40;
 const LOOPBACK: u32 = 0x7f000001;
-const STREAM_CAP: usize = 262_144;
-const QUEUE_CAP: usize = 128;
+const STREAM_CAP: usize = 1024 * 1024;
+const QUEUE_CAP: usize = 512;
+const DATAGRAM_POOL_CAP: usize = 64;
 type Endpoint = Rc<RefCell<Socket>>;
 
 #[derive(Clone, Copy, Default)]
@@ -112,6 +113,7 @@ enum State {
     Datagram {
         peer: Option<Address>,
         rx: VecDeque<Datagram>,
+        free_bufs: Vec<Vec<u8>>,
     },
     Fresh,
     Listener {
@@ -156,6 +158,7 @@ impl Socket {
                 State::Datagram {
                     peer: None,
                     rx: VecDeque::new(),
+                    free_bufs: Vec::new(),
                 }
             } else {
                 State::Fresh
@@ -818,7 +821,7 @@ impl<'a> Files<'a> {
         }
     }
 
-    fn socket_send(
+    pub(super) fn socket_send(
         &self,
         space: &UserAddressSpace<'_, '_>,
         socket: &Endpoint,
@@ -849,25 +852,36 @@ impl<'a> Files<'a> {
             if a[2] > 65507 {
                 return Err(-90);
             }
-            let mut bytes = Vec::new();
-            bytes.try_reserve_exact(a[2]).map_err(|_| -12)?;
-            bytes.resize(a[2], 0);
-            if !bytes.is_empty() {
-                space.copy_from_user(a[1], &mut bytes).map_err(|_| -14)?;
-            }
             drop(s);
             let mut net = self.network.borrow_mut();
             let from = net.autobind(socket, destination.ip)?;
             if let Some(receiver) = net.find_datagram(destination, from) {
                 let mut receiver = receiver.borrow_mut();
-                let State::Datagram { rx, .. } = &mut receiver.state else {
+                let State::Datagram { rx, free_bufs, .. } = &mut receiver.state else {
                     unreachable!("datagram state");
                 };
                 // UDP drops packets when the receive queue is full.
                 if rx.len() < QUEUE_CAP {
+                    let mut bytes = free_bufs.pop().unwrap_or_default();
+                    if bytes.capacity() < a[2] {
+                        bytes
+                            .try_reserve_exact(a[2] - bytes.len())
+                            .map_err(|_| -12)?;
+                    }
+                    bytes.resize(a[2], 0);
+                    if !bytes.is_empty() && space.copy_from_user(a[1], &mut bytes).is_err() {
+                        if free_bufs.len() < DATAGRAM_POOL_CAP {
+                            free_bufs.push(bytes);
+                        }
+                        return Err(-14);
+                    }
                     rx.try_reserve(1).map_err(|_| -12)?;
                     rx.push_back(Datagram { from, bytes });
+                } else if a[2] != 0 {
+                    space.check_readable(a[1], a[2]).map_err(|_| -14)?;
                 }
+            } else if a[2] != 0 {
+                space.check_readable(a[1], a[2]).map_err(|_| -14)?;
             }
             return Ok(a[2] as i64);
         }
@@ -892,7 +906,10 @@ impl<'a> Files<'a> {
         if want == 0 {
             return if a[2] == 0 { Ok(0) } else { Err(-11) };
         }
-        space.check_readable(a[1], want).map_err(|_| -14)?;
+        let page_rem = gensokyo::mm::paging::PAGE_SIZE - (a[1] % gensokyo::mm::paging::PAGE_SIZE);
+        if want > page_rem {
+            space.check_readable(a[1], want).map_err(|_| -14)?;
+        }
         rx.try_reserve(want).map_err(|_| -12)?;
         let mut copied = 0usize;
         while copied < want {
@@ -920,7 +937,7 @@ impl<'a> Files<'a> {
         Ok(copied as i64)
     }
 
-    fn socket_recv(
+    pub(super) fn socket_recv(
         space: &mut UserAddressSpace<'_, '_>,
         socket: &Endpoint,
         request: FileRequest,
@@ -940,7 +957,7 @@ impl<'a> Files<'a> {
         let peek = request.number == 207 && a[3] & PEEK != 0;
         let mut s = socket.borrow_mut();
         match &mut s.state {
-            State::Datagram { rx, .. } => {
+            State::Datagram { rx, free_bufs, .. } => {
                 let packet = rx.front().ok_or(-11i64)?;
                 let count = a[2].min(packet.bytes.len());
                 if count != 0 {
@@ -950,7 +967,11 @@ impl<'a> Files<'a> {
                 }
                 AddressOut::write(space, address, packet.from)?;
                 if !peek {
-                    rx.pop_front();
+                    if let Some(pkt) = rx.pop_front() {
+                        if free_bufs.len() < DATAGRAM_POOL_CAP && pkt.bytes.capacity() <= 8192 {
+                            free_bufs.push(pkt.bytes);
+                        }
+                    }
                 }
                 Ok(count as i64)
             }
@@ -967,9 +988,13 @@ impl<'a> Files<'a> {
                     };
                 }
                 let count = a[2].min(rx.len());
-                space.check_writable(a[1], count).map_err(|_| -14)?;
                 let (s1, s2) = rx.as_slices();
                 let n1 = count.min(s1.len());
+                let page_rem =
+                    gensokyo::mm::paging::PAGE_SIZE - (a[1] % gensokyo::mm::paging::PAGE_SIZE);
+                if count > page_rem || n1 < count {
+                    space.check_writable(a[1], count).map_err(|_| -14)?;
+                }
                 if n1 != 0 {
                     space.copy_to_user(a[1], &s1[..n1]).map_err(|_| -14)?;
                 }

@@ -48,7 +48,6 @@ global_asm!(
     stval = const offset_of!(TrapFrame, stval),
     fcsr = const offset_of!(TrapFrame, fcsr),
     sstatus_fs_mask = const super::user::SSTATUS_FS_MASK,
-    sstatus_fs_initial = const super::user::SSTATUS_FS_INITIAL,
     trap_stack_size = const super::user::TRAP_STACK_SIZE,
     kernel_gp = const super::user::CONTEXT_GP_OFFSET,
     kernel_tp = const super::user::CONTEXT_TP_OFFSET,

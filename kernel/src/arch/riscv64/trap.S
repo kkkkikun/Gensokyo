@@ -177,54 +177,13 @@ riscv64_trap_entry:
     csrw sepc, t1
     # Ensure FS != Off before fld/csrw fcsr; saved sstatus already carries the
     # fixed U-mode policy (SPP=0, UXL=2, SIE/SPIE/SUM=0).
+    # Kernel S-mode runs with sstatus.FS=Off (integer-only riscv64imac) and
+    # never modifies hardware FP registers or fcsr. On RESUME (without thread
+    # switch), hardware f0..f31 and fcsr still hold the exact interrupted user
+    # values, so restoring sstatus alone preserves FP state and skips 32 fld +
+    # csrw fcsr instructions on every in-trap fast syscall.
     ld t1, {sstatus}(sp)
-    li t2, {sstatus_fs_mask}
-    and t3, t1, t2
-    bnez t3, 1f
-    li t3, {sstatus_fs_initial}
-    or t1, t1, t3
-1:
     csrw sstatus, t1
-    .option push
-    .option arch, +f, +d
-    fld f0, {fregisters}+0*8(sp)
-    fld f1, {fregisters}+1*8(sp)
-    fld f2, {fregisters}+2*8(sp)
-    fld f3, {fregisters}+3*8(sp)
-    fld f4, {fregisters}+4*8(sp)
-    fld f5, {fregisters}+5*8(sp)
-    fld f6, {fregisters}+6*8(sp)
-    fld f7, {fregisters}+7*8(sp)
-    fld f8, {fregisters}+8*8(sp)
-    fld f9, {fregisters}+9*8(sp)
-    fld f10, {fregisters}+10*8(sp)
-    fld f11, {fregisters}+11*8(sp)
-    fld f12, {fregisters}+12*8(sp)
-    fld f13, {fregisters}+13*8(sp)
-    fld f14, {fregisters}+14*8(sp)
-    fld f15, {fregisters}+15*8(sp)
-    fld f16, {fregisters}+16*8(sp)
-    fld f17, {fregisters}+17*8(sp)
-    fld f18, {fregisters}+18*8(sp)
-    fld f19, {fregisters}+19*8(sp)
-    fld f20, {fregisters}+20*8(sp)
-    fld f21, {fregisters}+21*8(sp)
-    fld f22, {fregisters}+22*8(sp)
-    fld f23, {fregisters}+23*8(sp)
-    fld f24, {fregisters}+24*8(sp)
-    fld f25, {fregisters}+25*8(sp)
-    fld f26, {fregisters}+26*8(sp)
-    fld f27, {fregisters}+27*8(sp)
-    fld f28, {fregisters}+28*8(sp)
-    fld f29, {fregisters}+29*8(sp)
-    fld f30, {fregisters}+30*8(sp)
-    fld f31, {fregisters}+31*8(sp)
-    ld t0, {fcsr}(sp)
-    csrw fcsr, t0
-    .option pop
-    # fld/csrw fcsr put hardware FS in Dirty (11); clear bit 13 to return Clean (10).
-    li t3, {sstatus_fs_initial}
-    csrc sstatus, t3
     # Arm the user trap stack again before returning to user mode.
     la t2, RISCV64_TRAP_STACK
     li t3, {trap_stack_size}

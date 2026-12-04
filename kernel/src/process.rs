@@ -558,6 +558,100 @@ fn user_identity_clear() {
     gensokyo::task::current::clear();
 }
 
+/// Scoped single-hart context allowing non-blocking file/socket/pipe I/O
+/// syscalls (`read`/`write`/`pread64`/`pwrite64`/`lseek`/`fstat`/`sendto`/
+/// `recvfrom`) to complete inline inside the trap handler without unwinding
+/// through `UserContext` and the outer scheduler loop.
+struct FastFileCtx {
+    files: *mut crate::file::Files<'static>,
+    fs: *mut Option<&'static mut dyn crate::file::FileSystem>,
+    space: *mut UserAddressSpace<'static, 'static>,
+    budget: usize,
+    allow_ipc_fast: bool,
+}
+
+struct FastFileCell(core::cell::UnsafeCell<FastFileCtx>);
+// SAFETY: accessed solely on the single hart with S-mode interrupts disabled
+// (SIE=0 / CRMD.IE=0) while `FastFileGuard` is live on `run_family`'s stack.
+unsafe impl Sync for FastFileCell {}
+
+static FAST_FILE_CTX: FastFileCell = FastFileCell(core::cell::UnsafeCell::new(FastFileCtx {
+    files: core::ptr::null_mut(),
+    fs: core::ptr::null_mut(),
+    space: core::ptr::null_mut(),
+    budget: 0,
+    allow_ipc_fast: false,
+}));
+
+struct FastFileGuard;
+
+impl FastFileGuard {
+    /// # Safety
+    /// All pointers must remain valid, aligned, and exclusively accessible for
+    /// the lifetime of the returned guard on the sole hart with S-mode IRQs off.
+    unsafe fn arm<'a, 'b, 'c, 'd>(
+        files: *mut crate::file::Files<'a>,
+        fs: *mut Option<&'b mut dyn crate::file::FileSystem>,
+        space: *mut UserAddressSpace<'c, 'd>,
+        budget: usize,
+        allow_ipc_fast: bool,
+    ) -> Self {
+        // SAFETY: sole hart, SIE=0, no nested trap touches FAST_FILE_CTX.
+        unsafe {
+            *FAST_FILE_CTX.0.get() = FastFileCtx {
+                files: files.cast(),
+                fs: fs.cast(),
+                space: space.cast(),
+                budget,
+                allow_ipc_fast,
+            };
+        }
+        Self
+    }
+
+    fn remaining_budget(&self) -> usize {
+        // SAFETY: sole hart, SIE=0, guard is live.
+        unsafe { (*FAST_FILE_CTX.0.get()).budget }
+    }
+}
+
+impl Drop for FastFileGuard {
+    fn drop(&mut self) {
+        // SAFETY: sole hart, SIE=0; clear pointers unconditionally before
+        // `run_family` resumes touching `family` or `filesystem`.
+        unsafe {
+            let ctx = &mut *FAST_FILE_CTX.0.get();
+            ctx.files = core::ptr::null_mut();
+            ctx.fs = core::ptr::null_mut();
+            ctx.space = core::ptr::null_mut();
+            ctx.budget = 0;
+        }
+    }
+}
+
+/// Attempt to service a hot, non-blocking file/socket/pipe I/O syscall inline
+/// inside the trap handler. Returns `Some(retval)` to resume user mode directly
+/// without unwinding, or `None` to fall back to the full `UserEvent::File` path.
+pub fn try_fast_file_syscall(request: crate::syscall::FileRequest) -> Option<i64> {
+    // SAFETY: sole hart, SIE=0; pointers are non-null only while `FastFileGuard`
+    // is live on `run_family`'s suspended stack frame, and user mode is frozen.
+    unsafe {
+        let ctx = &mut *FAST_FILE_CTX.0.get();
+        if ctx.files.is_null() || ctx.budget == 0 {
+            return None;
+        }
+        let files = &mut *ctx.files;
+        let fs = &mut *ctx.fs;
+        let space = &mut *ctx.space;
+        let value = files.dispatch_fast_io(fs, space, request, ctx.allow_ipc_fast)?;
+        ctx.budget -= 1;
+        if space.take_tlb_dirty() {
+            crate::arch::paging::flush();
+        }
+        Some(value)
+    }
+}
+
 #[derive(Clone, Copy)]
 enum ForkFailKind {
     Signal,
@@ -1870,16 +1964,17 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
         let process = self.processes[proc_idx].as_ref().expect("futex caller");
         let space = process.space.as_ref().expect("live futex space");
         space.check_readable(uaddr, 4).map_err(|_| -14)?;
-        let mapping = space.mapping_at(uaddr).ok_or(-14)?;
-        if !mapping.permissions.user || mapping.permissions.device || !mapping.permissions.read {
-            return Err(-14);
-        }
         let lease = if private {
             None
         } else {
             space.shared_futex_page(uaddr)
         };
         let key = if lease.is_some() {
+            let mapping = space.mapping_at(uaddr).ok_or(-14)?;
+            if !mapping.permissions.user || mapping.permissions.device || !mapping.permissions.read
+            {
+                return Err(-14);
+            }
             FutexKey::Shared(mapping.physical)
         } else {
             FutexKey::Private {
@@ -2924,403 +3019,492 @@ pub fn run<'pool, 'storage>(
     // A syscall event is an ownership boundary, not necessarily a voluntary
     // scheduling point. Bound consecutive completed calls to avoid both
     // excessive interleaving/context switches and syscall-loop starvation.
-    const CALL_QUANTUM: usize = 16;
+    const CALL_QUANTUM_SINGLE: usize = 64;
+    const CALL_QUANTUM_SHARED: usize = 8;
     let mut completed_calls = 0usize;
+    let mut fast_resume: Option<usize> = None;
+    let mut cpu_active = false;
+    let mut multi_ready = false;
+    #[cfg(feature = "disk-suite")]
+    let mut active_slice_deadline: Option<u64> = None;
+    #[cfg(feature = "disk-suite")]
+    let mut last_slice_thread: Option<usize> = None;
+    let mut any_timers = false;
+    let mut any_waiters = false;
     loop {
-        #[cfg(feature = "disk-suite")]
-        if let Some(end) = crate::arch::watchdog::expired() {
-            #[cfg(feature = "syscall-audit-detail")]
-            family.report_timeout_threads();
-            // The external case budget bounds the whole family, including
-            // orphan work. Drop all owned spaces/IDs only on the kernel root.
-            return Ok(family.result(end));
-        }
-        family.wake_waiters();
-        family.reap_orphans();
-        // Complete timed sleeps and deliver default signals before the next
-        // U entry. A fatal signal wins over reentry even when a sleep is due.
-        let now = crate::arch::time::ticks();
-        #[cfg(feature = "disk-suite")]
-        for proc_i in 0..family.proc_high {
-            let mut due_sigs = [(0u8, 0i32); 8];
-            let mut due_len = 0usize;
-            if let Some(process) = family.processes[proc_i].as_mut() {
-                if process.zombie.is_none() {
-                    if process.real_timer.take_due(now) {
-                        process.signals.raise_alarm();
+        let index = if let Some(fast_idx) = fast_resume.take() {
+            fast_idx
+        } else {
+            #[cfg(feature = "disk-suite")]
+            if let Some(end) = crate::arch::watchdog::expired() {
+                #[cfg(feature = "syscall-audit-detail")]
+                family.report_timeout_threads();
+                // The external case budget bounds the whole family, including
+                // orphan work. Drop all owned spaces/IDs only on the kernel root.
+                return Ok(family.result(end));
+            }
+            family.wake_waiters();
+            family.reap_orphans();
+            // Complete timed sleeps and deliver default signals before the next
+            // U entry. A fatal signal wins over reentry even when a sleep is due.
+            let now = crate::arch::time::ticks();
+            any_timers = false;
+            #[cfg(feature = "disk-suite")]
+            for proc_i in 0..family.proc_high {
+                let mut due_sigs = [(0u8, 0i32); 8];
+                let mut due_len = 0usize;
+                if let Some(process) = family.processes[proc_i].as_mut() {
+                    if process.zombie.is_none() {
+                        if process.real_timer.deadline().is_some()
+                            || process.posix_timers.next_deadline().is_some()
+                        {
+                            any_timers = true;
+                        }
+                        if process.real_timer.take_due(now) {
+                            process.signals.raise_alarm();
+                        }
+                        while due_len < due_sigs.len() {
+                            if let Some(item) = process.posix_timers.take_due(now) {
+                                due_sigs[due_len] = item;
+                                due_len += 1;
+                            } else {
+                                break;
+                            }
+                        }
                     }
-                    while due_len < due_sigs.len() {
-                        if let Some(item) = process.posix_timers.take_due(now) {
-                            due_sigs[due_len] = item;
-                            due_len += 1;
+                }
+                for &(sig, target_tid) in &due_sigs[..due_len] {
+                    if target_tid > 0 {
+                        if let Some(t) = family.threads.iter_mut().flatten().find(|t| {
+                            t.proc_idx == proc_i && i64::from(t.tid.get()) == i64::from(target_tid)
+                        }) {
+                            let proc = family.processes[proc_i].as_ref().expect("timer proc");
+                            let _ = proc.signals.queue_thread_signal(&mut t.signals, sig, 0);
+                        }
+                    } else {
+                        let blocked = family
+                            .threads
+                            .iter()
+                            .flatten()
+                            .filter(|t| t.proc_idx == proc_i)
+                            .all(|t| t.signals.is_blocked(sig));
+                        if let Some(proc) = family.processes[proc_i].as_mut() {
+                            let _ = proc.signals.queue_termination_with_blocked(sig, 0, blocked);
+                        }
+                    }
+                }
+            }
+            let mut has_ipc_wait = false;
+            let mut has_file_wait = false;
+            let mut has_random_wait = false;
+            any_waiters = false;
+            for index in 0..family.thread_high {
+                let signal = {
+                    let Some(thread) = family.threads[index].as_mut() else {
+                        continue;
+                    };
+                    let process = family.processes[thread.proc_idx]
+                        .as_mut()
+                        .expect("live thread process");
+                    match thread.state {
+                        State::Ready => {}
+                        State::ClockSleeping(sleep) => {
+                            if now >= sleep.deadline {
+                                thread.state = State::Ready;
+                            } else {
+                                any_waiters = true;
+                            }
+                        }
+                        State::FutexWaiting { deadline, .. } => {
+                            if deadline.is_some_and(|d| now >= d) {
+                                thread
+                                    .context
+                                    .as_mut()
+                                    .expect("futex timeout continuation")
+                                    .set_return((-110i64) as usize);
+                                thread.state = State::Ready;
+                            } else {
+                                any_waiters = true;
+                            }
+                        }
+                        State::IpcWaiting(..) => {
+                            has_ipc_wait = true;
+                            any_waiters = true;
+                        }
+                        State::FileWaiting(..) => {
+                            has_file_wait = true;
+                            any_waiters = true;
+                        }
+                        State::RandomWaiting(_) => {
+                            has_random_wait = true;
+                            any_waiters = true;
+                        }
+                        State::Polling { .. }
+                        | State::SignalWaiting(_)
+                        | State::SignalSuspending { .. }
+                        | State::Waiting(_) => {
+                            any_waiters = true;
+                        }
+                    }
+                    if matches!(thread.state, State::SignalWaiting(_)) {
+                        thread.complete_signal_wait(process, now);
+                    }
+                    // Linux poll gives a ready descriptor priority over an
+                    // interrupted result. A signal still runs before U entry.
+                    let space = process.space.as_mut().expect("live poll/signal space");
+                    if matches!(thread.state, State::Polling { .. }) {
+                        let files = process.files.as_ref().expect("polling files");
+                        thread.check_poll_ready(files, space, now);
+                    }
+                    let has_sig =
+                        process.signals.pending_mask() != 0 || thread.signals.pending_mask() != 0;
+                    let sig = if has_sig {
+                        thread.deliver_pending(&mut process.signals, space, now)
+                    } else {
+                        None
+                    };
+                    if has_sig
+                        && sig.is_none()
+                        && process.stopped_signal.is_none()
+                        && process
+                            .signals
+                            .take_default_stop_for(&mut thread.signals)
+                            .is_some_and(|stop_sig| {
+                                process.stopped_signal = Some(stop_sig);
+                                process.stop_unreported = true;
+                                process.continued_unreported = false;
+                                true
+                            })
+                    {
+                        Some(0u8)
+                    } else if sig.is_none()
+                        && matches!(thread.state, State::Polling { timeout: Some(t), .. } if now >= t.deadline)
+                    {
+                        thread.finish_poll(space, Ok(0), now);
+                        // Restoring the old mask can make an earlier signal
+                        // deliverable. Its handler must see the timeout's 0.
+                        thread.deliver_pending(&mut process.signals, space, now)
+                    } else {
+                        sig
+                    }
+                };
+                if let Some(0) = signal {
+                    family.wake_waiters();
+                } else if let Some(signal) = signal {
+                    let proc_idx = family.threads[index]
+                        .as_ref()
+                        .expect("signaled thread")
+                        .proc_idx;
+                    family.stop_process(proc_idx, Some(index), UserEnd::Signaled(signal));
+                }
+            }
+            // Retry owned blocking SysV IPC requests on the kernel root.
+            if has_ipc_wait {
+                for index in 0..family.thread_high {
+                    let pending =
+                        family.threads[index]
+                            .as_ref()
+                            .and_then(|thread| match thread.state {
+                                State::IpcWaiting(request, deadline) => {
+                                    Some((thread.proc_idx, request, deadline))
+                                }
+                                _ => None,
+                            });
+                    if let Some((proc_idx, request, deadline)) = pending {
+                        let timed_out = deadline.is_some_and(|dl| now >= dl);
+                        let result = if timed_out {
+                            Some(-11i64) // EAGAIN on semtimedop timeout
                         } else {
-                            break;
-                        }
-                    }
-                }
-            }
-            for &(sig, target_tid) in &due_sigs[..due_len] {
-                if target_tid > 0 {
-                    if let Some(t) = family.threads.iter_mut().flatten().find(|t| {
-                        t.proc_idx == proc_i && i64::from(t.tid.get()) == i64::from(target_tid)
-                    }) {
-                        let proc = family.processes[proc_i].as_ref().expect("timer proc");
-                        let _ = proc.signals.queue_thread_signal(&mut t.signals, sig, 0);
-                    }
-                } else {
-                    let blocked = family
-                        .threads
-                        .iter()
-                        .flatten()
-                        .filter(|t| t.proc_idx == proc_i)
-                        .all(|t| t.signals.is_blocked(sig));
-                    if let Some(proc) = family.processes[proc_i].as_mut() {
-                        let _ = proc.signals.queue_termination_with_blocked(sig, 0, blocked);
-                    }
-                }
-            }
-        }
-        for index in 0..family.thread_high {
-            let signal = {
-                let Some(thread) = family.threads[index].as_mut() else {
-                    continue;
-                };
-                let process = family.processes[thread.proc_idx]
-                    .as_mut()
-                    .expect("live thread process");
-                if matches!(thread.state, State::ClockSleeping(sleep) if now >= sleep.deadline) {
-                    thread.state = State::Ready;
-                }
-                if matches!(
-                    thread.state,
-                    State::FutexWaiting {
-                        deadline: Some(deadline),
-                        ..
-                    } if now >= deadline
-                ) {
-                    thread
-                        .context
-                        .as_mut()
-                        .expect("futex timeout continuation")
-                        .set_return((-110i64) as usize);
-                    thread.state = State::Ready;
-                }
-                thread.complete_signal_wait(process, now);
-                // Linux poll gives a ready descriptor priority over an
-                // interrupted result. A signal still runs before U entry.
-                let files = process.files.as_ref().expect("polling files");
-                let space = process.space.as_mut().expect("live poll/signal space");
-                thread.check_poll_ready(files, space, now);
-                let sig = thread.deliver_pending(&mut process.signals, space, now);
-                if sig.is_none()
-                    && process.stopped_signal.is_none()
-                    && process
-                        .signals
-                        .take_default_stop_for(&mut thread.signals)
-                        .is_some_and(|stop_sig| {
-                            process.stopped_signal = Some(stop_sig);
-                            process.stop_unreported = true;
-                            process.continued_unreported = false;
-                            true
-                        })
-                {
-                    Some(0u8)
-                } else if sig.is_none()
-                    && matches!(thread.state, State::Polling { timeout: Some(t), .. } if now >= t.deadline)
-                {
-                    thread.finish_poll(space, Ok(0), now);
-                    // Restoring the old mask can make an earlier signal
-                    // deliverable. Its handler must see the timeout's 0.
-                    thread.deliver_pending(&mut process.signals, space, now)
-                } else {
-                    sig
-                }
-            };
-            if let Some(0) = signal {
-                family.wake_waiters();
-            } else if let Some(signal) = signal {
-                let proc_idx = family.threads[index]
-                    .as_ref()
-                    .expect("signaled thread")
-                    .proc_idx;
-                family.stop_process(proc_idx, Some(index), UserEnd::Signaled(signal));
-            }
-        }
-        // Retry owned blocking SysV IPC requests on the kernel root.
-        for index in 0..family.thread_high {
-            let pending = family.threads[index]
-                .as_ref()
-                .and_then(|thread| match thread.state {
-                    State::IpcWaiting(request, deadline) => {
-                        Some((thread.proc_idx, request, deadline))
-                    }
-                    _ => None,
-                });
-            if let Some((proc_idx, request, deadline)) = pending {
-                let now_ticks = crate::arch::time::ticks();
-                let timed_out = deadline.is_some_and(|dl| now_ticks >= dl);
-                let result = if timed_out {
-                    Some(-11i64) // EAGAIN on semtimedop timeout
-                } else {
-                    let a = request.args;
-                    let proc = family.processes[proc_idx].as_mut().unwrap();
-                    let pid = proc.tgid.get() as i32;
-                    let uid = proc.cred.euid;
-                    let gid = proc.cred.egid;
-                    let now_sec = crate::wall_clock::now().map_or(0, |(s, _)| s);
-                    let space = proc.space.as_mut().expect("live space");
-                    match request.number {
-                        crate::syscall::SYS_MSGSND => {
-                            if !family.msg.has_id(a[0] as u32 as i32) {
-                                Some(gensokyo::sysv_ipc::removed_errno())
-                            } else {
-                                match family.msg.msgsnd(
-                                    a[0] as u32 as i32,
-                                    a[1],
-                                    a[2],
-                                    a[3] as u32 as i32,
-                                    pid,
-                                    uid,
-                                    gid,
-                                    now_sec,
-                                    space,
-                                ) {
-                                    gensokyo::sysv_ipc::IpcOutcome::Done(v) => Some(v),
-                                    gensokyo::sysv_ipc::IpcOutcome::Block => None,
+                            let a = request.args;
+                            let proc = family.processes[proc_idx].as_mut().unwrap();
+                            let pid = proc.tgid.get() as i32;
+                            let uid = proc.cred.euid;
+                            let gid = proc.cred.egid;
+                            let now_sec = crate::wall_clock::now().map_or(0, |(s, _)| s);
+                            let space = proc.space.as_mut().expect("live space");
+                            match request.number {
+                                crate::syscall::SYS_MSGSND => {
+                                    if !family.msg.has_id(a[0] as u32 as i32) {
+                                        Some(gensokyo::sysv_ipc::removed_errno())
+                                    } else {
+                                        match family.msg.msgsnd(
+                                            a[0] as u32 as i32,
+                                            a[1],
+                                            a[2],
+                                            a[3] as u32 as i32,
+                                            pid,
+                                            uid,
+                                            gid,
+                                            now_sec,
+                                            space,
+                                        ) {
+                                            gensokyo::sysv_ipc::IpcOutcome::Done(v) => Some(v),
+                                            gensokyo::sysv_ipc::IpcOutcome::Block => None,
+                                        }
+                                    }
                                 }
-                            }
-                        }
-                        crate::syscall::SYS_MSGRCV => {
-                            if !family.msg.has_id(a[0] as u32 as i32) {
-                                Some(gensokyo::sysv_ipc::removed_errno())
-                            } else {
-                                match family.msg.msgrcv(
-                                    a[0] as u32 as i32,
-                                    a[1],
-                                    a[2],
-                                    a[3] as i64,
-                                    a[4] as u32 as i32,
-                                    pid,
-                                    uid,
-                                    gid,
-                                    now_sec,
-                                    space,
-                                ) {
-                                    gensokyo::sysv_ipc::IpcOutcome::Done(v) => Some(v),
-                                    gensokyo::sysv_ipc::IpcOutcome::Block => None,
+                                crate::syscall::SYS_MSGRCV => {
+                                    if !family.msg.has_id(a[0] as u32 as i32) {
+                                        Some(gensokyo::sysv_ipc::removed_errno())
+                                    } else {
+                                        match family.msg.msgrcv(
+                                            a[0] as u32 as i32,
+                                            a[1],
+                                            a[2],
+                                            a[3] as i64,
+                                            a[4] as u32 as i32,
+                                            pid,
+                                            uid,
+                                            gid,
+                                            now_sec,
+                                            space,
+                                        ) {
+                                            gensokyo::sysv_ipc::IpcOutcome::Done(v) => Some(v),
+                                            gensokyo::sysv_ipc::IpcOutcome::Block => None,
+                                        }
+                                    }
                                 }
-                            }
-                        }
-                        crate::syscall::SYS_SEMOP | crate::syscall::SYS_SEMTIMEDOP => {
-                            if !family.sem.has_id(a[0] as u32 as i32) {
-                                Some(gensokyo::sysv_ipc::removed_errno())
-                            } else {
-                                match family.sem.semop(
-                                    a[0] as u32 as i32,
-                                    a[1],
-                                    a[2],
-                                    pid,
-                                    uid,
-                                    gid,
-                                    now_sec,
-                                    space,
-                                ) {
-                                    gensokyo::sysv_ipc::IpcOutcome::Done(v) => Some(v),
-                                    gensokyo::sysv_ipc::IpcOutcome::Block => None,
+                                crate::syscall::SYS_SEMOP | crate::syscall::SYS_SEMTIMEDOP => {
+                                    if !family.sem.has_id(a[0] as u32 as i32) {
+                                        Some(gensokyo::sysv_ipc::removed_errno())
+                                    } else {
+                                        match family.sem.semop(
+                                            a[0] as u32 as i32,
+                                            a[1],
+                                            a[2],
+                                            pid,
+                                            uid,
+                                            gid,
+                                            now_sec,
+                                            space,
+                                        ) {
+                                            gensokyo::sysv_ipc::IpcOutcome::Done(v) => Some(v),
+                                            gensokyo::sysv_ipc::IpcOutcome::Block => None,
+                                        }
+                                    }
                                 }
+                                _ => Some(-38),
                             }
+                        };
+                        if let Some(value) = result {
+                            let thread = family.threads[index].as_mut().expect("ipc retry thread");
+                            thread
+                                .context
+                                .as_mut()
+                                .expect("saved ipc context")
+                                .set_return(value as usize);
+                            thread.state = State::Ready;
                         }
-                        _ => Some(-38),
                     }
-                };
-                if let Some(value) = result {
-                    let thread = family.threads[index].as_mut().expect("ipc retry thread");
-                    thread
-                        .context
-                        .as_mut()
-                        .expect("saved ipc context")
-                        .set_return(value as usize);
-                    thread.state = State::Ready;
                 }
             }
-        }
-        // Retry owned blocking file requests on the kernel root.
-        let retry_now = crate::arch::time::ticks();
-        for index in 0..family.thread_high {
-            let request = family.threads[index]
-                .as_ref()
-                .and_then(|thread| match thread.state {
-                    State::FileWaiting(request, deadline) => {
-                        Some((thread.proc_idx, request, deadline))
-                    }
-                    _ => None,
-                });
-            if let Some((proc_idx, request, deadline)) = request {
-                let ready = deadline.is_some_and(|d| retry_now >= d)
-                    || family.processes[proc_idx]
-                        .as_ref()
-                        .and_then(|p| p.files.as_ref())
-                        .is_none_or(|f| f.is_file_wait_ready(request));
-                if !ready {
-                    continue;
-                }
-                let started = crate::arch::time::ticks();
-                family.service_file(index, &open_files, &mut filesystem, request, None);
-                let delta = gensokyo::task::accounting::Cpu {
-                    user: 0,
-                    system: crate::arch::time::ticks().saturating_sub(started),
-                };
-                if family.threads[index].as_ref().is_some_and(|t| {
-                    !matches!(t.state, State::FileWaiting(..) | State::RandomWaiting(_))
-                }) {
-                    family.threads[index]
-                        .as_mut()
-                        .expect("file retry thread")
-                        .own_cpu
-                        .add(delta);
-                    family.processes[proc_idx]
-                        .as_mut()
-                        .expect("file retry process")
-                        .usage
-                        .own
-                        .add(delta);
-                }
-            }
-        }
-        for index in 0..family.thread_high {
-            let request = family.threads[index]
-                .as_ref()
-                .and_then(|thread| match thread.state {
-                    State::RandomWaiting(r) => Some((thread.proc_idx, r)),
-                    _ => None,
-                });
-            if let Some((proc_idx, request)) = request {
-                let started = crate::arch::time::ticks();
-                family.service_random(index, request, None);
-                let delta = gensokyo::task::accounting::Cpu {
-                    user: 0,
-                    system: crate::arch::time::ticks().saturating_sub(started),
-                };
-                if family.threads[index].as_ref().is_some_and(|t| {
-                    !matches!(t.state, State::FileWaiting(..) | State::RandomWaiting(_))
-                }) {
-                    family.threads[index]
-                        .as_mut()
-                        .expect("random retry thread")
-                        .own_cpu
-                        .add(delta);
-                    family.processes[proc_idx]
-                        .as_mut()
-                        .expect("random retry process")
-                        .usage
-                        .own
-                        .add(delta);
-                }
-            }
-        }
-        if family.proc_high == 0 {
-            break;
-        }
-        let max_prio = family.threads[..family.thread_high]
-            .iter()
-            .flatten()
-            .filter(|thread| {
-                matches!(thread.state, State::Ready)
-                    && family.processes[thread.proc_idx]
-                        .as_ref()
-                        .is_some_and(|p| p.stopped_signal.is_none())
-            })
-            .map(|thread| thread.sched_priority)
-            .max();
-        let index = max_prio.and_then(|prio| {
-            let bound = family.thread_high;
-            let start = cursor % bound;
-            (0..bound)
-                .map(|offset| (start + offset) % bound)
-                .find(|&index| {
-                    family.threads[index].as_ref().is_some_and(|thread| {
-                        matches!(thread.state, State::Ready)
-                            && thread.sched_priority == prio
-                            && family.processes[thread.proc_idx]
+            // Retry owned blocking file requests on the kernel root.
+            if has_file_wait {
+                for index in 0..family.thread_high {
+                    let request =
+                        family.threads[index]
+                            .as_ref()
+                            .and_then(|thread| match thread.state {
+                                State::FileWaiting(request, deadline) => {
+                                    Some((thread.proc_idx, request, deadline))
+                                }
+                                _ => None,
+                            });
+                    if let Some((proc_idx, request, deadline)) = request {
+                        let ready = deadline.is_some_and(|d| now >= d)
+                            || family.processes[proc_idx]
                                 .as_ref()
-                                .is_some_and(|p| p.stopped_signal.is_none())
-                    })
-                })
-        });
-        let Some(index) = index else {
-            // Every thread can be blocked. Kernel IRQs stay disabled, so poll
-            // wait conditions, sleep deadlines and the budget at the loop head.
-            core::hint::spin_loop();
-            continue;
-        };
-        cursor = index + 1;
-        #[cfg(feature = "disk-suite")]
-        {
-            let timer_earliest = family.processes[..family.proc_high]
-                .iter()
-                .flatten()
-                .filter(|process| process.zombie.is_none())
-                .filter_map(|process| {
-                    match (
-                        process.real_timer.deadline(),
-                        process.posix_timers.next_deadline(),
-                    ) {
-                        (Some(a), Some(b)) => Some(a.min(b)),
-                        (a, b) => a.or(b),
+                                .and_then(|p| p.files.as_ref())
+                                .is_none_or(|f| f.is_file_wait_ready(request));
+                        if !ready {
+                            continue;
+                        }
+                        let started = crate::arch::time::ticks();
+                        family.service_file(index, &open_files, &mut filesystem, request, None);
+                        let delta = gensokyo::task::accounting::Cpu {
+                            user: 0,
+                            system: crate::arch::time::ticks().saturating_sub(started),
+                        };
+                        if family.threads[index].as_ref().is_some_and(|t| {
+                            !matches!(t.state, State::FileWaiting(..) | State::RandomWaiting(_))
+                        }) {
+                            family.threads[index]
+                                .as_mut()
+                                .expect("file retry thread")
+                                .own_cpu
+                                .add(delta);
+                            family.processes[proc_idx]
+                                .as_mut()
+                                .expect("file retry process")
+                                .usage
+                                .own
+                                .add(delta);
+                        }
                     }
-                })
-                .min();
-            let waiter_earliest = family.threads[..family.thread_high]
+                }
+            }
+            if has_random_wait {
+                for index in 0..family.thread_high {
+                    let request =
+                        family.threads[index]
+                            .as_ref()
+                            .and_then(|thread| match thread.state {
+                                State::RandomWaiting(r) => Some((thread.proc_idx, r)),
+                                _ => None,
+                            });
+                    if let Some((proc_idx, request)) = request {
+                        let started = crate::arch::time::ticks();
+                        family.service_random(index, request, None);
+                        let delta = gensokyo::task::accounting::Cpu {
+                            user: 0,
+                            system: crate::arch::time::ticks().saturating_sub(started),
+                        };
+                        if family.threads[index].as_ref().is_some_and(|t| {
+                            !matches!(t.state, State::FileWaiting(..) | State::RandomWaiting(_))
+                        }) {
+                            family.threads[index]
+                                .as_mut()
+                                .expect("random retry thread")
+                                .own_cpu
+                                .add(delta);
+                            family.processes[proc_idx]
+                                .as_mut()
+                                .expect("random retry process")
+                                .usage
+                                .own
+                                .add(delta);
+                        }
+                    }
+                }
+            }
+            if family.proc_high == 0 {
+                break;
+            }
+            let max_prio = family.threads[..family.thread_high]
                 .iter()
                 .flatten()
-                .filter_map(|thread| match thread.state {
-                    State::ClockSleeping(sleep) => Some(sleep.deadline),
-                    State::SignalWaiting(wait) => wait.deadline,
-                    State::FileWaiting(_, deadline) => deadline,
-                    State::IpcWaiting(_, deadline) => deadline,
-                    State::FutexWaiting {
-                        deadline: Some(deadline),
-                        ..
-                    } => Some(deadline),
-                    State::Polling {
-                        timeout: Some(timeout),
-                        ..
-                    } => Some(timeout.deadline),
-                    _ => None,
+                .filter(|thread| {
+                    matches!(thread.state, State::Ready)
+                        && family.processes[thread.proc_idx]
+                            .as_ref()
+                            .is_some_and(|p| p.stopped_signal.is_none())
                 })
-                .min();
+                .map(|thread| thread.sched_priority)
+                .max();
+            let selected = max_prio.and_then(|prio| {
+                let bound = family.thread_high;
+                let start = cursor % bound;
+                (0..bound)
+                    .map(|offset| (start + offset) % bound)
+                    .find(|&index| {
+                        family.threads[index].as_ref().is_some_and(|thread| {
+                            matches!(thread.state, State::Ready)
+                                && thread.sched_priority == prio
+                                && family.processes[thread.proc_idx]
+                                    .as_ref()
+                                    .is_some_and(|p| p.stopped_signal.is_none())
+                        })
+                    })
+            });
+            let Some(index) = selected else {
+                // Every thread can be blocked. Kernel IRQs stay disabled, so poll
+                // wait conditions, sleep deadlines and the budget at the loop head.
+                core::hint::spin_loop();
+                continue;
+            };
             let ready_count = family.threads[..family.thread_high]
                 .iter()
                 .flatten()
                 .filter(|thread| matches!(thread.state, State::Ready))
                 .count();
-            let slice_deadline = if ready_count > 1 {
-                crate::arch::time::CLOCK
-                    .accounting_time()
-                    .ok()
-                    .map(|(freq, _)| {
-                        let quantum = (freq / 100).max(1);
-                        crate::arch::time::ticks().saturating_add(quantum)
+            multi_ready = ready_count > 1;
+            #[cfg(feature = "disk-suite")]
+            {
+                let timer_earliest = if any_timers {
+                    family.processes[..family.proc_high]
+                        .iter()
+                        .flatten()
+                        .filter(|process| process.zombie.is_none())
+                        .filter_map(|process| {
+                            match (
+                                process.real_timer.deadline(),
+                                process.posix_timers.next_deadline(),
+                            ) {
+                                (Some(a), Some(b)) => Some(a.min(b)),
+                                (a, b) => a.or(b),
+                            }
+                        })
+                        .min()
+                } else {
+                    None
+                };
+                let waiter_earliest = if any_waiters {
+                    family.threads[..family.thread_high]
+                        .iter()
+                        .flatten()
+                        .filter_map(|thread| match thread.state {
+                            State::ClockSleeping(sleep) => Some(sleep.deadline),
+                            State::SignalWaiting(wait) => wait.deadline,
+                            State::FileWaiting(_, deadline) => deadline,
+                            State::IpcWaiting(_, deadline) => deadline,
+                            State::FutexWaiting {
+                                deadline: Some(deadline),
+                                ..
+                            } => Some(deadline),
+                            State::Polling {
+                                timeout: Some(timeout),
+                                ..
+                            } => Some(timeout.deadline),
+                            _ => None,
+                        })
+                        .min()
+                } else {
+                    None
+                };
+                // Cache the preemption slice deadline per running thread so
+                // multi-process syscalls do not reprogram the hardware timer
+                // (SBI ecall on RV64 / CSR_TCFG on LA64) on every single call.
+                let slice_deadline = if ready_count > 1 {
+                    let need_new = last_slice_thread != Some(index)
+                        || active_slice_deadline.is_none_or(|d| now >= d);
+                    if need_new {
+                        active_slice_deadline = crate::arch::time::CLOCK
+                            .accounting_time()
+                            .ok()
+                            .map(|(freq, _)| {
+                                let quantum = (freq / 100).max(1);
+                                now.saturating_add(quantum)
+                            });
+                        last_slice_thread = Some(index);
+                    }
+                    active_slice_deadline
+                } else {
+                    active_slice_deadline = None;
+                    last_slice_thread = None;
+                    None
+                };
+                let earliest = [timer_earliest, waiter_earliest, slice_deadline]
+                    .into_iter()
+                    .flatten()
+                    .min();
+                let current_thread = family.threads[index].as_ref().expect("ready thread");
+                let current_proc = family.processes[current_thread.proc_idx]
+                    .as_ref()
+                    .expect("ready thread process");
+                let current_fatal = if any_timers {
+                    current_proc.real_timer.deadline().filter(|_| {
+                        current_proc
+                            .signals
+                            .alarm_terminates_for(&current_thread.signals)
                     })
-            } else {
-                None
-            };
-            let earliest = [timer_earliest, waiter_earliest, slice_deadline]
-                .into_iter()
-                .flatten()
-                .min();
-            let current_thread = family.threads[index].as_ref().expect("ready thread");
-            let current_proc = family.processes[current_thread.proc_idx]
-                .as_ref()
-                .expect("ready thread process");
-            let current_fatal = current_proc.real_timer.deadline().filter(|_| {
-                current_proc
-                    .signals
-                    .alarm_terminates_for(&current_thread.signals)
-            });
-            crate::arch::watchdog::publish_alarm(earliest, current_fatal);
-        }
-        let (space_pointer, context, proc_idx, tgid, tid) = {
+                } else {
+                    None
+                };
+                crate::arch::watchdog::publish_alarm(earliest, current_fatal);
+            }
+            index
+        };
+        let (space_pointer, files_pointer, context, proc_idx, tgid, tid) = {
             let thread = family.threads[index].as_mut().expect("ready thread");
             let context = thread.context.take();
             let process = family.processes[thread.proc_idx]
@@ -3330,42 +3514,69 @@ pub fn run<'pool, 'storage>(
             thread.started = true;
             (
                 process.space.as_mut().expect("ready space") as *mut UserAddressSpace<'_, '_>,
+                process.files.as_mut().expect("ready files") as *mut crate::file::Files<'_>,
                 context,
                 thread.proc_idx,
                 process.tgid,
                 thread.tid,
             )
         };
-        let identity = family
-            .table
-            .lookup(tgid)
-            .expect("reserved running identity")
-            .with_tid(tid);
-        gensokyo::task::current::publish(identity);
-        // SAFETY: slots do not mutate while U runs, space/context stay live,
-        // the single hart is in non-interruptible S mode, and the slice APIs
-        // clear all active borrows and restore kernel roots before return.
-        crate::cpu::begin();
-        let event = if let Some(context) = context {
-            family.resumptions = family.resumptions.saturating_add(1);
-            unsafe { family.active_roots.resume_user(space_pointer, &context) }
+        if !cpu_active {
+            let identity = family
+                .table
+                .lookup(tgid)
+                .expect("reserved running identity")
+                .with_tid(tid);
+            gensokyo::task::current::publish(identity);
+            crate::cpu::begin();
+            cpu_active = true;
+        }
+        // SAFETY: slots do not mutate while U runs, space/files/fs/context stay
+        // live, the single hart is in non-interruptible S mode, and both
+        // `FastFileGuard` and `ActiveRoots` clear all active borrows before
+        // `run_family` resumes touching `family` or `filesystem`.
+        let quantum_limit = if multi_ready {
+            CALL_QUANTUM_SHARED
         } else {
-            unsafe {
-                family
-                    .active_roots
-                    .enter_user_slice(space_pointer, entry.pc, entry.stack, 0)
-            }
+            CALL_QUANTUM_SINGLE
         };
-        user_identity_clear();
-        let keep_slice_cursor = matches!(
+        let fast_budget = quantum_limit.saturating_sub(completed_calls);
+        let mut fast_fs_view = filesystem_view(&mut filesystem);
+        let (event, fast_consumed) = {
+            let fast_guard = unsafe {
+                FastFileGuard::arm(
+                    files_pointer,
+                    &mut fast_fs_view as *mut _,
+                    space_pointer,
+                    fast_budget,
+                    !any_waiters,
+                )
+            };
+            let ev = if let Some(context) = context {
+                family.resumptions = family.resumptions.saturating_add(1);
+                unsafe { family.active_roots.resume_user(space_pointer, &context) }
+            } else {
+                unsafe {
+                    family
+                        .active_roots
+                        .enter_user_slice(space_pointer, entry.pc, entry.stack, 0)
+                }
+            };
+            let consumed = fast_budget.saturating_sub(fast_guard.remaining_budget());
+            (ev, consumed)
+        };
+        let fast_continue_event = matches!(
             event,
-            UserEvent::File { .. }
-                | UserEvent::Process { .. }
-                | UserEvent::Thread { .. }
-                | UserEvent::Signal { .. }
-                | UserEvent::Memory { .. }
-                | UserEvent::PageFault { .. }
+            UserEvent::File { .. } | UserEvent::Memory { .. } | UserEvent::PageFault { .. }
         );
+        if !fast_continue_event {
+            user_identity_clear();
+        }
+        let keep_slice_cursor = fast_continue_event
+            || matches!(
+                event,
+                UserEvent::Process { .. } | UserEvent::Thread { .. } | UserEvent::Signal { .. }
+            );
         match event {
             UserEvent::Process {
                 mut context,
@@ -3946,6 +4157,9 @@ pub fn run<'pool, 'storage>(
                                 thread.context = Some(context);
                                 thread.state = State::Ready;
                                 let delta = crate::cpu::finish();
+                                cpu_active = false;
+                                completed_calls = 0;
+                                cursor = index + 1;
                                 thread.own_cpu.add(delta);
                                 if let Some(process) = family.processes[proc_idx].as_mut() {
                                     process.usage.own.add(delta);
@@ -3994,6 +4208,9 @@ pub fn run<'pool, 'storage>(
                                     }
                                 }
                                 let delta = crate::cpu::finish();
+                                cpu_active = false;
+                                completed_calls = 0;
+                                cursor = index + 1;
                                 if let Some(thread) = family.threads[index].as_mut() {
                                     thread.own_cpu.add(delta);
                                 }
@@ -4661,6 +4878,9 @@ pub fn run<'pool, 'storage>(
                                         thread.context = Some(context);
                                         thread.state = State::IpcWaiting(request, None);
                                         let delta = crate::cpu::finish();
+                                        cpu_active = false;
+                                        completed_calls = 0;
+                                        cursor = index + 1;
                                         thread.own_cpu.add(delta);
                                         if let Some(p) = family.processes[proc_idx].as_mut() {
                                             p.usage.own.add(delta);
@@ -4689,6 +4909,9 @@ pub fn run<'pool, 'storage>(
                                         thread.context = Some(context);
                                         thread.state = State::IpcWaiting(request, None);
                                         let delta = crate::cpu::finish();
+                                        cpu_active = false;
+                                        completed_calls = 0;
+                                        cursor = index + 1;
                                         thread.own_cpu.add(delta);
                                         if let Some(p) = family.processes[proc_idx].as_mut() {
                                             p.usage.own.add(delta);
@@ -4730,6 +4953,9 @@ pub fn run<'pool, 'storage>(
                                             thread.context = Some(context);
                                             thread.state = State::Ready;
                                             let delta = crate::cpu::finish();
+                                            cpu_active = false;
+                                            completed_calls = 0;
+                                            cursor = index + 1;
                                             thread.own_cpu.add(delta);
                                             if let Some(p) = family.processes[proc_idx].as_mut() {
                                                 p.usage.own.add(delta);
@@ -4757,6 +4983,9 @@ pub fn run<'pool, 'storage>(
                                         thread.context = Some(context);
                                         thread.state = State::IpcWaiting(request, deadline);
                                         let delta = crate::cpu::finish();
+                                        cpu_active = false;
+                                        completed_calls = 0;
+                                        cursor = index + 1;
                                         thread.own_cpu.add(delta);
                                         if let Some(p) = family.processes[proc_idx].as_mut() {
                                             p.usage.own.add(delta);
@@ -5836,24 +6065,35 @@ pub fn run<'pool, 'storage>(
                     .context = Some(context);
             }
             UserEvent::PageFault { context, fault } => {
-                // SAFETY: restore kernel roots before resolving COW, growing
-                // stack mappings, or terminating the faulting process (SIE=0).
-                unsafe { family.active_roots.restore_kernel() };
-                let write_fault = {
+                let (read_fault, write_fault, exec_fault) = {
                     #[cfg(target_arch = "riscv64")]
                     {
-                        fault.cause == 15
+                        (fault.cause == 13, fault.cause == 15, fault.cause == 12)
                     }
                     #[cfg(target_arch = "loongarch64")]
                     {
-                        matches!(fault.cause, 2 | 4)
+                        (
+                            fault.cause == 1,
+                            matches!(fault.cause, 2 | 4),
+                            fault.cause == 3,
+                        )
                     }
                 };
                 let process = family.processes[proc_idx].as_mut().expect("fault process");
                 let space = process.space.as_mut().expect("live space");
                 let cow_resolved =
                     write_fault && matches!(space.resolve_cow_fault(fault.fault_address), Ok(true));
-                if cow_resolved {
+                let demand_resolved = !cow_resolved
+                    && matches!(
+                        space.resolve_demand_fault(
+                            fault.fault_address,
+                            read_fault,
+                            write_fault,
+                            exec_fault,
+                        ),
+                        Ok(true)
+                    );
+                if cow_resolved || demand_resolved {
                     family.threads[index]
                         .as_mut()
                         .expect("fault thread")
@@ -5879,21 +6119,28 @@ pub fn run<'pool, 'storage>(
                             .as_mut()
                             .expect("fault thread")
                             .context = Some(context);
-                    } else if !space.file_eof_fault(fault.fault_address)
-                        && family.threads[index]
-                            .as_mut()
-                            .expect("fault thread")
-                            .deliver_fault_signal(
-                                &mut process.signals,
-                                space,
-                                context,
-                                fault.fault_address,
-                            )
-                            .is_ok()
-                    {
-                        // Caught SIGSEGV handler frame installed; resume into handler.
                     } else {
-                        family.stop_process(proc_idx, Some(index), UserEnd::Faulted(fault));
+                        // SAFETY: restore kernel roots before delivering a fatal
+                        // fault or dropping the faulting address space (SIE=0).
+                        unsafe { family.active_roots.restore_kernel() };
+                        let process = family.processes[proc_idx].as_mut().expect("fault process");
+                        let space = process.space.as_mut().expect("live space");
+                        if !space.file_eof_fault(fault.fault_address)
+                            && family.threads[index]
+                                .as_mut()
+                                .expect("fault thread")
+                                .deliver_fault_signal(
+                                    &mut process.signals,
+                                    space,
+                                    context,
+                                    fault.fault_address,
+                                )
+                                .is_ok()
+                        {
+                            // Caught SIGSEGV handler frame installed; resume into handler.
+                        } else {
+                            family.stop_process(proc_idx, Some(index), UserEnd::Faulted(fault));
+                        }
                     }
                 }
             }
@@ -5956,26 +6203,48 @@ pub fn run<'pool, 'storage>(
                 });
             }
         }
-        let delta = crate::cpu::finish();
-        if let Some(thread) = family.threads[index].as_mut() {
-            thread.own_cpu.add(delta);
-        }
-        if let Some(process) = family.processes[proc_idx].as_mut() {
-            process.usage.own.add(delta);
-        }
         if keep_slice_cursor
             && family.threads[index]
                 .as_ref()
                 .is_some_and(|thread| matches!(thread.state, State::Ready))
         {
-            completed_calls += 1;
-            if completed_calls < CALL_QUANTUM {
+            completed_calls += 1 + fast_consumed;
+            if completed_calls < quantum_limit {
                 cursor = index;
+                if fast_continue_event
+                    && !any_timers
+                    && !any_waiters
+                    && family.threads[index].as_ref().is_some_and(|t| {
+                        t.signals.pending_mask() == 0
+                            && family.processes[t.proc_idx].as_ref().is_some_and(|p| {
+                                p.stopped_signal.is_none() && p.signals.pending_mask() == 0
+                            })
+                    })
+                {
+                    fast_resume = Some(index);
+                }
             } else {
                 completed_calls = 0;
+                cursor = index + 1;
             }
         } else {
             completed_calls = 0;
+            cursor = index + 1;
+        }
+        if fast_resume.is_none() {
+            if fast_continue_event {
+                user_identity_clear();
+            }
+            if cpu_active {
+                let delta = crate::cpu::finish();
+                cpu_active = false;
+                if let Some(thread) = family.threads[index].as_mut() {
+                    thread.own_cpu.add(delta);
+                }
+                if let Some(process) = family.processes[proc_idx].as_mut() {
+                    process.usage.own.add(delta);
+                }
+            }
         }
     }
     let result = family.result(family.root_end.expect("family root ended"));

@@ -251,6 +251,16 @@ impl InotifyHub {
         Ok(())
     }
 
+    /// Fast O(1) check used on VFS write/open/close hot paths to skip metadata
+    /// and parent-directory lookups when no inotify watches are active.
+    pub fn has_watches(&self) -> bool {
+        !self.instances.is_empty()
+            && self
+                .instances
+                .iter()
+                .any(|w| w.upgrade().is_some_and(|i| !i.borrow().watches.is_empty()))
+    }
+
     pub fn next_cookie(&mut self) -> u32 {
         self.next_cookie = self.next_cookie.wrapping_add(1).max(1);
         self.next_cookie

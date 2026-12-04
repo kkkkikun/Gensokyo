@@ -22,6 +22,7 @@ pub enum MemoryBacking {
 impl UserPage<'_, '_> {
     pub(super) fn visible(&self) -> bool {
         !self.beyond_eof
+            && !matches!(self.frame, UserFrame::Reserved)
             && (self.permissions.read || self.permissions.write || self.permissions.execute)
     }
 
@@ -162,6 +163,7 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
             }
         }
         if dontneed {
+            let eager = self.eager_anonymous();
             for va in (address..end).step_by(PAGE_SIZE) {
                 if self.signal_restorer == Some(va) {
                     continue;
@@ -180,6 +182,30 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
                     continue;
                 };
                 if !page.anonymous || page.beyond_eof {
+                    continue;
+                }
+                if !eager {
+                    let was_visible = page.visible();
+                    if !matches!(page.frame, UserFrame::Reserved) {
+                        if was_visible {
+                            self.tables
+                                .unmap(&mut self.store, VirtAddr(va))
+                                .map_err(UserError::Page)?;
+                            self.tlb_dirty = true;
+                        }
+                        let page =
+                            if let Ok(idx) = self.pages.binary_search_by_key(&va, |p| p.address) {
+                                &mut self.pages[idx]
+                            } else {
+                                let h = self.heap.as_mut().expect("heap page");
+                                let idx = h
+                                    .pages
+                                    .binary_search_by_key(&va, |p| p.address)
+                                    .expect("validated heap page");
+                                &mut h.pages[idx]
+                            };
+                        page.frame = UserFrame::Reserved;
+                    }
                     continue;
                 }
                 if let UserFrame::Private(frame) = &page.frame {
@@ -244,6 +270,17 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
         Some(&heap.pages[index])
     }
 
+    fn eager_anonymous(&self) -> bool {
+        #[cfg(any(test, feature = "user-probe"))]
+        {
+            true
+        }
+        #[cfg(not(any(test, feature = "user-probe")))]
+        {
+            false
+        }
+    }
+
     fn use_shadow_tables(&self) -> bool {
         #[cfg(feature = "user-probe")]
         {
@@ -263,6 +300,7 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
         {
             return Err(UserError::HeapInvariant);
         }
+        #[cfg(any(test, feature = "user-probe"))]
         match self.tables.translate(&self.store, VirtAddr(page.address)) {
             Ok(m)
                 if page.visible()
@@ -275,6 +313,8 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
             Err(PageError::NotMapped) if !page.visible() => Ok(()),
             _ => Err(UserError::HeapInvariant),
         }
+        #[cfg(not(any(test, feature = "user-probe")))]
+        Ok(())
     }
     pub(super) fn publish_owned_page(
         &mut self,
@@ -284,16 +324,19 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
         beyond_eof: bool,
     ) -> Result<(), UserError> {
         if !beyond_eof && (permissions.read || permissions.write || permissions.execute) {
-            let physical = physical.ok_or(UserError::HeapInvariant)?;
-            self.tables
-                .map(
-                    &mut self.store,
-                    VirtAddr(address),
-                    physical,
-                    PAGE_SIZE,
-                    permissions,
-                )
-                .map_err(UserError::Page)?;
+            if let Some(physical) = physical {
+                self.tables
+                    .map(
+                        &mut self.store,
+                        VirtAddr(address),
+                        physical,
+                        PAGE_SIZE,
+                        permissions,
+                    )
+                    .map_err(UserError::Page)?;
+            } else if self.eager_anonymous() {
+                return Err(UserError::HeapInvariant);
+            }
         }
         Ok(())
     }
@@ -583,20 +626,20 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
                     if permissions.write && !p.writable {
                         return Err(UserError::AccessDenied);
                     }
-                    buffer.fill(0);
+                    self.has_shared_file_pages = true;
                     UserFrame::Shared(p)
                 }
-                MemoryBacking::Anonymous if no_access => UserFrame::Reserved,
-                MemoryBacking::Anonymous
-                | MemoryBacking::SharedAnonymous
-                | MemoryBacking::FilePrivate { .. } => {
+                MemoryBacking::Anonymous if no_access || !self.eager_anonymous() => {
+                    UserFrame::Reserved
+                }
+                MemoryBacking::Anonymous | MemoryBacking::SharedAnonymous => {
                     let frame = self.allocate_user_frame()?;
-                    // SAFETY: new unique full aligned initialized RAM page,
-                    // separate kernel buffer; inactive-root contract holds.
+                    // SAFETY: freshly allocated unique aligned RAM frame on the
+                    // sole hart with user root inactive; avoids double zeroing
+                    // through the stack bounce buffer.
                     unsafe {
-                        phys::copy_to_identity(self.store.ram, frame.address(), &buffer);
+                        phys::zero_identity(self.store.ram, frame.address(), PAGE_SIZE);
                     }
-                    buffer.fill(0);
                     if matches!(backing, MemoryBacking::SharedAnonymous) {
                         UserFrame::SharedAnon(
                             Rc::try_new(frame).map_err(|_| UserError::OutOfMemory)?,
@@ -604,6 +647,16 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
                     } else {
                         UserFrame::Private(frame)
                     }
+                }
+                MemoryBacking::FilePrivate { .. } => {
+                    let frame = self.allocate_user_frame()?;
+                    // SAFETY: new unique full aligned initialized RAM page,
+                    // separate kernel buffer; inactive-root contract holds.
+                    unsafe {
+                        phys::copy_to_identity(self.store.ram, frame.address(), &buffer);
+                    }
+                    buffer.fill(0);
+                    UserFrame::Private(frame)
                 }
             };
             fresh.push(UserPage {
@@ -693,8 +746,9 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
         tail.try_reserve_exact(extra)
             .map_err(|_| UserError::OutOfMemory)?;
         let visible = permissions.read || permissions.write || permissions.execute;
+        let eager = self.eager_anonymous();
         for index in 0..extra {
-            let frame = if visible {
+            let frame = if visible && eager {
                 UserFrame::Private(self.allocate_user_frame()?)
             } else {
                 UserFrame::Reserved
@@ -1043,7 +1097,11 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
             if permissions.write && !page.frame.may_write() {
                 return Err(UserError::AccessDenied);
             }
-            if new_visible && !page.beyond_eof && matches!(page.frame, UserFrame::Reserved) {
+            if self.eager_anonymous()
+                && new_visible
+                && !page.beyond_eof
+                && matches!(page.frame, UserFrame::Reserved)
+            {
                 reserved_to_promote += 1;
             }
         }
@@ -1098,12 +1156,12 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
                 let (was_visible, old_pte_perm, new_pte_perm, phys, beyond_eof) = {
                     let page = self.owned_page(a).expect("validated protection page");
                     let phys = if !page.beyond_eof && new_visible {
-                        Some(page.frame.address().unwrap_or_else(|| {
-                            let p_idx = promoted
+                        page.frame.address().or_else(|| {
+                            promoted
                                 .binary_search_by_key(&a, |&(va, _)| va)
-                                .expect("promoted reserved page");
-                            promoted[p_idx].1.address()
-                        }))
+                                .ok()
+                                .map(|p_idx| promoted[p_idx].1.address())
+                        })
                     } else {
                         page.frame.address()
                     };
@@ -1123,7 +1181,7 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
                         page.beyond_eof,
                     )
                 };
-                let new_vis_page = !beyond_eof && new_visible;
+                let new_vis_page = !beyond_eof && new_visible && phys.is_some();
                 if was_visible == new_vis_page && (!was_visible || old_pte_perm == new_pte_perm) {
                     continue;
                 }

@@ -431,6 +431,10 @@ pub struct UserAddressSpace<'pool, 'storage> {
     /// True when a PTE in this space was modified while its roots may remain
     /// cached in `ActiveRoots` (e.g., COW downgrade or write-fault resolution).
     tlb_dirty: bool,
+    /// Monotone flag set when any `MAP_SHARED` file page (`UserFrame::Shared`)
+    /// is mapped in this address space. When false (the common case), direct
+    /// user-slice I/O skips the `owned_page` binary search.
+    pub(super) has_shared_file_pages: bool,
     /// Last observed user stack pointer, used to allow kernel `copy_to_user`
     /// to fault in unmapped stack pages above `current_sp - PAGE_SIZE` (matching
     /// Linux `expand_stack()` when user code passes a fresh stack buffer to I/O).
@@ -475,6 +479,7 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
             heap: None,
             refused_breaks: 0,
             tlb_dirty: false,
+            has_shared_file_pages: false,
             current_sp: 0,
             #[cfg(feature = "user-probe")]
             frame_budget: None,
@@ -631,6 +636,7 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
             return Err(UserError::OutOfMemory);
         }
         self.map_private_zeroed_page(page, Permissions::RW, UserPagePolicy::Strict, true)?;
+        self.tlb_dirty = true;
         Ok(())
     }
 
@@ -681,6 +687,7 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
         }
         #[cfg(not(feature = "user-probe"))]
         let _ = data_budget;
+        child.has_shared_file_pages = self.has_shared_file_pages;
         child
             .pages
             .try_reserve_exact(self.pages.len())
@@ -869,6 +876,7 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
         }
         let mut child = Self::new(self.tables.format(), self.store.pool, self.store.ram)?;
         child.share_kernel_half(kernel_tables, kernel_store)?;
+        child.has_shared_file_pages = self.has_shared_file_pages;
         child
             .pages
             .try_reserve_exact(self.pages.len())
@@ -1031,6 +1039,7 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
         };
         page.frame = UserFrame::Private(owned);
         self.tlb_dirty = true;
+        self.record_resident_peak();
         Ok(true)
     }
 
@@ -1403,6 +1412,85 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
         self.check_access(address, length, true)
     }
 
+    /// Check whether `page_va` is a demand-zero (`UserFrame::Reserved`)
+    /// anonymous page whose logical permissions permit the requested access.
+    pub(super) fn is_demand_accessible(&self, page_va: usize, write: bool) -> bool {
+        self.owned_page(page_va).is_some_and(|p| {
+            p.anonymous
+                && !p.beyond_eof
+                && matches!(p.frame, UserFrame::Reserved)
+                && if write {
+                    p.permissions.write
+                } else {
+                    p.permissions.read
+                }
+        })
+    }
+
+    /// Resolve a demand-zero page fault on a `UserFrame::Reserved` anonymous
+    /// page by allocating and zeroing a fresh physical frame and installing
+    /// its hardware PTE. Returns `Ok(true)` if resolved, `Ok(false)` if the
+    /// address is not a matching demand-zero page (genuine fault).
+    pub fn resolve_demand_fault(
+        &mut self,
+        address: usize,
+        read: bool,
+        write: bool,
+        exec: bool,
+    ) -> Result<bool, UserError> {
+        let page_va = address & !(PAGE_SIZE - 1);
+        let in_pages = self
+            .pages
+            .binary_search_by_key(&page_va, |p| p.address)
+            .ok();
+        let in_heap = if in_pages.is_none() {
+            self.heap
+                .as_ref()
+                .and_then(|h| h.pages.binary_search_by_key(&page_va, |p| p.address).ok())
+        } else {
+            None
+        };
+        let perms = {
+            let page = if let Some(idx) = in_pages {
+                &self.pages[idx]
+            } else if let Some(idx) = in_heap {
+                &self.heap.as_ref().expect("heap").pages[idx]
+            } else {
+                return Ok(false);
+            };
+            if !page.anonymous || page.beyond_eof || !matches!(page.frame, UserFrame::Reserved) {
+                return Ok(false);
+            }
+            if (!page.permissions.read && !page.permissions.write && !page.permissions.execute)
+                || (read && !page.permissions.read)
+                || (write && !page.permissions.write)
+                || (exec && !page.permissions.execute)
+            {
+                return Ok(false);
+            }
+            page.permissions
+        };
+        let owned = self.allocate_user_frame()?;
+        let phys = owned.address();
+        // SAFETY: freshly allocated unique aligned frame of PAGE_SIZE bytes on
+        // the sole hart with user root inactive.
+        unsafe {
+            phys::zero_identity(self.store.ram, phys, PAGE_SIZE);
+        }
+        self.tables
+            .map(&mut self.store, VirtAddr(page_va), phys, PAGE_SIZE, perms)
+            .map_err(UserError::Page)?;
+        let page = if let Some(idx) = in_pages {
+            &mut self.pages[idx]
+        } else {
+            &mut self.heap.as_mut().expect("heap").pages[in_heap.unwrap()]
+        };
+        page.frame = UserFrame::Private(owned);
+        self.tlb_dirty = true;
+        self.record_resident_peak();
+        Ok(true)
+    }
+
     fn check_access(&self, address: usize, length: usize, write: bool) -> Result<(), UserError> {
         validate_user_range(address, length)?;
         let end = address + length;
@@ -1410,7 +1498,10 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
         while cursor < end {
             let mapping = match self.translate_user(cursor) {
                 Ok(m) => m,
-                Err(UserError::NotMapped) if write && self.is_stack_growable(cursor) => {
+                Err(UserError::NotMapped)
+                    if self.is_demand_accessible(cursor & !(PAGE_SIZE - 1), write)
+                        || (write && self.is_stack_growable(cursor)) =>
+                {
                     let next = (cursor / PAGE_SIZE + 1) * PAGE_SIZE;
                     cursor = next.min(end);
                     continue;
@@ -1449,7 +1540,16 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
         }
         // Single-page fast path: one translation validates and locates RAM.
         if (address & (PAGE_SIZE - 1)) + len <= PAGE_SIZE {
-            let mapping = self.translate_user(address)?;
+            let mapping = match self.translate_user(address) {
+                Ok(m) => m,
+                Err(UserError::NotMapped)
+                    if self.is_demand_accessible(address & !(PAGE_SIZE - 1), false) =>
+                {
+                    destination.fill(0);
+                    return Ok(());
+                }
+                Err(e) => return Err(e),
+            };
             if !mapping.permissions.user {
                 return Err(UserError::NotUser);
             }
@@ -1469,7 +1569,19 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
         let mut copied = 0usize;
         while copied < len {
             let cursor = address + copied;
-            let mapping = self.translate_user(cursor)?;
+            let mapping = match self.translate_user(cursor) {
+                Ok(m) => m,
+                Err(UserError::NotMapped)
+                    if self.is_demand_accessible(cursor & !(PAGE_SIZE - 1), false) =>
+                {
+                    let available = PAGE_SIZE - cursor % PAGE_SIZE;
+                    let chunk = available.min(len - copied);
+                    destination[copied..copied + chunk].fill(0);
+                    copied += chunk;
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
             let available = mapping.size - cursor % mapping.size;
             let chunk = available.min(len - copied);
             // SAFETY: the mapping was validated as user readable RAM owned by
@@ -1498,6 +1610,14 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
         if (address & (PAGE_SIZE - 1)) + len <= PAGE_SIZE {
             let mut mapping = match self.translate_user(address) {
                 Ok(m) => m,
+                Err(UserError::NotMapped)
+                    if matches!(
+                        self.resolve_demand_fault(address, false, true, false),
+                        Ok(true)
+                    ) =>
+                {
+                    self.translate_user(address)?
+                }
                 Err(UserError::NotMapped) if self.is_stack_growable(address) => {
                     self.grow_stack_page(address)?;
                     self.tlb_dirty = true;
@@ -1529,6 +1649,14 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
             let cursor = address + copied;
             let mut mapping = match self.translate_user(cursor) {
                 Ok(m) => m,
+                Err(UserError::NotMapped)
+                    if matches!(
+                        self.resolve_demand_fault(cursor, false, true, false),
+                        Ok(true)
+                    ) =>
+                {
+                    self.translate_user(cursor)?
+                }
                 Err(UserError::NotMapped) if self.is_stack_growable(cursor) => {
                     self.grow_stack_page(cursor)?;
                     self.tlb_dirty = true;
@@ -1576,14 +1704,24 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
         if (address & (PAGE_SIZE - 1)) + len > PAGE_SIZE {
             return Ok(None);
         }
-        let page_va = address & !(PAGE_SIZE - 1);
-        if self
-            .owned_page(page_va)
-            .is_some_and(|p| matches!(p.frame, UserFrame::Shared(_)))
-        {
-            return Ok(None);
+        if self.has_shared_file_pages {
+            let page_va = address & !(PAGE_SIZE - 1);
+            if self
+                .owned_page(page_va)
+                .is_some_and(|p| matches!(p.frame, UserFrame::Shared(_)))
+            {
+                return Ok(None);
+            }
         }
-        let mapping = self.translate_user(address)?;
+        let mapping = match self.translate_user(address) {
+            Ok(m) => m,
+            Err(UserError::NotMapped)
+                if self.is_demand_accessible(address & !(PAGE_SIZE - 1), false) =>
+            {
+                return Ok(None);
+            }
+            Err(e) => return Err(e),
+        };
         if !mapping.permissions.user {
             return Err(UserError::NotUser);
         }
@@ -1617,15 +1755,25 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
         if (address & (PAGE_SIZE - 1)) + len > PAGE_SIZE {
             return Ok(None);
         }
-        let page_va = address & !(PAGE_SIZE - 1);
-        if self
-            .owned_page(page_va)
-            .is_some_and(|p| matches!(p.frame, UserFrame::Shared(_)))
-        {
-            return Ok(None);
+        if self.has_shared_file_pages {
+            let page_va = address & !(PAGE_SIZE - 1);
+            if self
+                .owned_page(page_va)
+                .is_some_and(|p| matches!(p.frame, UserFrame::Shared(_)))
+            {
+                return Ok(None);
+            }
         }
         let mut mapping = match self.translate_user(address) {
             Ok(m) => m,
+            Err(UserError::NotMapped)
+                if matches!(
+                    self.resolve_demand_fault(address, false, true, false),
+                    Ok(true)
+                ) =>
+            {
+                self.translate_user(address)?
+            }
             Err(UserError::NotMapped) if self.is_stack_growable(address) => {
                 self.grow_stack_page(address)?;
                 self.tlb_dirty = true;

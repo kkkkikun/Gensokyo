@@ -232,6 +232,9 @@ impl<'a> Files<'a> {
         mask: u32,
         cookie: u32,
     ) {
+        if !self.inotify_hub.borrow().has_watches() {
+            return;
+        }
         let mut hub = self.inotify_hub.borrow_mut();
         if let Some(n) = node {
             let is_dir = if n.is_directory() {
@@ -1258,6 +1261,244 @@ impl<'a> Files<'a> {
             }
         }
         Ok(out)
+    }
+
+    /// Dedicated small-stack fast path for hot, non-blocking I/O syscalls
+    /// (`lseek`, `read`, `write`, `pread64`, `pwrite64`, `fstat`, `sendto`,
+    /// `recvfrom`) executed inline on the trap stack without unwinding through
+    /// `UserContext` or the outer scheduler loop. Returns `None` on any error,
+    /// multi-page/shared fallback, blocking condition, or signal so the normal
+    /// `UserEvent::File` path handles it with identical semantics.
+    #[inline(never)]
+    pub fn dispatch_fast_io(
+        &mut self,
+        fs: &mut Option<&mut dyn FileSystem>,
+        space: &mut UserAddressSpace<'_, '_>,
+        request: crate::syscall::FileRequest,
+        allow_ipc_fast: bool,
+    ) -> Option<i64> {
+        let a = request.args;
+        let fd = a[0] as u32 as i32;
+        if fd < 0 {
+            return None;
+        }
+        let descriptor = fd as usize;
+        match request.number {
+            62 => {
+                let mut description = self.table.description(descriptor).ok()?;
+                let Target::Node { node, .. } = &description.object else {
+                    return None;
+                };
+                if node.memory_device().is_some() || node.is_directory() {
+                    return None;
+                }
+                let base: i128 = match a[2] as u32 {
+                    0 => 0,
+                    1 => description.offset as i128,
+                    2 => fs.as_deref_mut()?.metadata(node).ok()?.1.size as i128,
+                    _ => return None,
+                };
+                let next = base.checked_add(a[1] as i64 as i128)?;
+                if next < 0 || next > i64::MAX as i128 {
+                    return None;
+                }
+                description.offset = next as u64;
+                Some(next as i64)
+            }
+            63 | 67 => {
+                let count = a[2];
+                if count > isize::MAX as usize {
+                    return None;
+                }
+                let mut description = self.table.description(descriptor).ok()?;
+                if description.status_flags & 3 == 1 {
+                    return None; // O_WRONLY
+                }
+                match &description.object {
+                    Target::Node { node, .. } => {
+                        if let Some(kind) = node.memory_device() {
+                            if count == 0 {
+                                return Some(0);
+                            }
+                            return match kind {
+                                DeviceKind::Null => Some(0),
+                                DeviceKind::Zero => {
+                                    let want = count.min(PAGE_SIZE);
+                                    if (a[1] & (PAGE_SIZE - 1)) + want > PAGE_SIZE {
+                                        return None;
+                                    }
+                                    match space.try_with_private_write_slice(a[1], want, |dst| {
+                                        dst.fill(0);
+                                    }) {
+                                        Ok(Some(())) => Some(want as i64),
+                                        _ => None,
+                                    }
+                                }
+                                _ => None,
+                            };
+                        }
+                        if !node.is_regular() || matches!(node, Node::Proc(_)) {
+                            return None;
+                        }
+                        let pos = if request.number == 67 {
+                            let off = a[3] as i64;
+                            if off < 0 {
+                                return None;
+                            }
+                            off as u64
+                        } else {
+                            description.offset
+                        };
+                        if count == 0 {
+                            return Some(0);
+                        }
+                        if (a[1] & (PAGE_SIZE - 1)) + count > PAGE_SIZE {
+                            return None;
+                        }
+                        let filesystem = fs.as_deref_mut()?;
+                        let node_clone = node.clone();
+                        let got = match space.try_with_private_write_slice(a[1], count, |dst| {
+                            filesystem.read_at(&node_clone, pos, dst)
+                        }) {
+                            Ok(Some(Ok(n))) if n <= count => n,
+                            _ => return None,
+                        };
+                        if request.number == 63 {
+                            description.offset = pos + got as u64;
+                        }
+                        Some(got as i64)
+                    }
+                    Target::Pipe(pipe) if request.number == 63 => {
+                        if count == 0 {
+                            return Some(0);
+                        }
+                        if (a[1] & (PAGE_SIZE - 1)) + count > PAGE_SIZE {
+                            return None;
+                        }
+                        let got = match space
+                            .try_with_private_write_slice(a[1], count, |dst| pipe.peek(dst))
+                        {
+                            Ok(Some(Ok(n))) => n,
+                            _ => return None,
+                        };
+                        if got > 0 {
+                            pipe.discard(got).ok()?;
+                        }
+                        Some(got as i64)
+                    }
+                    Target::Socket(socket) if request.number == 63 => {
+                        let sock = socket.clone();
+                        drop(description);
+                        Self::socket_recv(space, &sock, request).ok()
+                    }
+                    _ => None,
+                }
+            }
+            64 | 68 => {
+                let count = a[2];
+                if count > isize::MAX as usize {
+                    return None;
+                }
+                let mut description = self.table.description(descriptor).ok()?;
+                if description.status_flags & 3 == 0 {
+                    return None; // O_RDONLY
+                }
+                match &description.object {
+                    Target::Node { node, .. } => {
+                        if node.memory_device().is_some() {
+                            if Self::device_buffer(a[1], count).is_err() {
+                                return None;
+                            }
+                            return Some(count.min(MAX_RW_COUNT) as i64);
+                        }
+                        if !node.is_regular()
+                            || matches!(node, Node::Proc(_))
+                            || description.status_flags & 0x400 != 0
+                            || !self.memfd_seals.borrow().is_empty()
+                            || self.inotify_hub.borrow().has_watches()
+                        {
+                            return None;
+                        }
+                        let pos = if request.number == 68 {
+                            let off = a[3] as i64;
+                            if off < 0 {
+                                return None;
+                            }
+                            off as u64
+                        } else {
+                            description.offset
+                        };
+                        if count == 0 {
+                            return Some(0);
+                        }
+                        if (a[1] & (PAGE_SIZE - 1)) + count > PAGE_SIZE {
+                            return None;
+                        }
+                        let end = pos.checked_add(count as u64)?;
+                        if end > i64::MAX as u64 {
+                            return None;
+                        }
+                        let filesystem = fs.as_deref_mut()?;
+                        let node_clone = node.clone();
+                        let got = match space.try_with_private_read_slice(a[1], count, |src| {
+                            filesystem.write_at(&node_clone, pos, src)
+                        }) {
+                            Ok(Some(Ok(n))) if n <= count => n,
+                            _ => return None,
+                        };
+                        if request.number == 64 {
+                            description.offset = pos + got as u64;
+                        }
+                        Some(got as i64)
+                    }
+                    Target::Pipe(pipe) if allow_ipc_fast && request.number == 64 => {
+                        if count == 0 {
+                            return Some(0);
+                        }
+                        if (a[1] & (PAGE_SIZE - 1)) + count > PAGE_SIZE {
+                            return None;
+                        }
+                        match space.try_with_private_read_slice(a[1], count, |src| {
+                            pipe.write(src, count <= gensokyo::pipe::PIPE_BUF)
+                        }) {
+                            Ok(Some(Ok(n))) => Some(n as i64),
+                            _ => None,
+                        }
+                    }
+                    Target::Socket(socket) if request.number == 64 => {
+                        let sock = socket.clone();
+                        drop(description);
+                        self.socket_send(space, &sock, request).ok()
+                    }
+                    _ => None,
+                }
+            }
+            80 => {
+                let description = self.table.description(descriptor).ok()?;
+                if let Target::Node { node, .. } = &description.object {
+                    if matches!(node, Node::Proc(_)) {
+                        return None;
+                    }
+                }
+                let (device, data) = self.stat_target(fs, &description.object).ok()?;
+                Self::write_stat(space, a[1], device, &data).ok()
+            }
+            206 | 207 => {
+                let _ = allow_ipc_fast;
+                let description = self.table.description(descriptor).ok()?;
+                let Target::Socket(socket) = &description.object else {
+                    return None;
+                };
+                let sock = socket.clone();
+                drop(description);
+                if request.number == 206 {
+                    self.socket_send(space, &sock, request).ok()
+                } else {
+                    Self::socket_recv(space, &sock, request).ok()
+                }
+            }
+            _ => None,
+        }
     }
 
     pub fn dispatch(

@@ -158,6 +158,29 @@ fn probe_aux_fat(device: &mut BlockDevice) -> Result<Option<Partition>, FsError>
     Ok(None)
 }
 
+/// Direct-mapped read-only block cache capacity (512 × 4 KiB = 2 MiB).
+/// The root ext4 image is strictly read-only, so cached blocks never go stale.
+/// Storage lives in `.bss` (NOBITS) rather than the 16 MiB kernel heap so user
+/// workloads and heap-peak probes retain the full heap budget.
+const BLOCK_CACHE_SLOTS: usize = 512;
+
+struct BlockCacheBody {
+    tags: [u64; BLOCK_CACHE_SLOTS],
+    data: [[u8; BLOCK_SIZE]; BLOCK_CACHE_SLOTS],
+}
+
+struct StaticBlockCache(core::cell::UnsafeCell<BlockCacheBody>);
+// SAFETY: exclusive ownership is gated by `BLOCK_CACHE_IN_USE` on the sole hart.
+unsafe impl Sync for StaticBlockCache {}
+
+static BLOCK_CACHE_IN_USE: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+static BLOCK_CACHE_DATA: StaticBlockCache =
+    StaticBlockCache(core::cell::UnsafeCell::new(BlockCacheBody {
+        tags: [u64::MAX; BLOCK_CACHE_SLOTS],
+        data: [[0u8; BLOCK_SIZE]; BLOCK_CACHE_SLOTS],
+    }));
+
 /// The block device of the platform, seen as a device of blocks.
 ///
 /// A filesystem block occupies eight contiguous sectors in one request.
@@ -171,6 +194,15 @@ pub struct SectorDevice {
     root_len: u64,
     partitions: [Option<Partition>; 4],
     aux: Option<AuxDisk>,
+    cache_owned: bool,
+}
+
+impl Drop for SectorDevice {
+    fn drop(&mut self) {
+        if self.cache_owned {
+            BLOCK_CACHE_IN_USE.store(false, core::sync::atomic::Ordering::Release);
+        }
+    }
 }
 
 impl SectorDevice {
@@ -222,12 +254,27 @@ impl SectorDevice {
                 (root_dev, root_start, root_len, partitions, aux)
             }
         };
+        let cache_owned = BLOCK_CACHE_IN_USE
+            .compare_exchange(
+                false,
+                true,
+                core::sync::atomic::Ordering::AcqRel,
+                core::sync::atomic::Ordering::Acquire,
+            )
+            .is_ok();
+        if cache_owned {
+            // SAFETY: exclusive ownership just acquired on the sole hart.
+            unsafe {
+                (*BLOCK_CACHE_DATA.0.get()).tags.fill(u64::MAX);
+            }
+        }
         Ok(Self {
             device,
             root_start,
             root_len,
             partitions,
             aux,
+            cache_owned,
         })
     }
 
@@ -257,6 +304,23 @@ impl BlockRead for SectorDevice {
     fn read_block(&mut self, block: u64, out: &mut [u8; BLOCK_SIZE]) -> Result<(), FsError> {
         if block >= self.block_count() {
             return Err(FsError::OutsideDevice);
+        }
+        if self.cache_owned {
+            let slot = (block as usize) & (BLOCK_CACHE_SLOTS - 1);
+            // SAFETY: `self.cache_owned` guarantees exclusive ownership of
+            // `BLOCK_CACHE_DATA` on the sole hart with SIE=0.
+            let cache = unsafe { &mut *BLOCK_CACHE_DATA.0.get() };
+            if cache.tags[slot] == block {
+                out.copy_from_slice(&cache.data[slot]);
+                return Ok(());
+            }
+            let first = self.root_start + block * SECTORS_PER_BLOCK;
+            self.device
+                .read_block(first, out)
+                .map_err(|_| FsError::IoError)?;
+            cache.data[slot].copy_from_slice(out);
+            cache.tags[slot] = block;
+            return Ok(());
         }
         let first = self.root_start + block * SECTORS_PER_BLOCK;
         self.device
