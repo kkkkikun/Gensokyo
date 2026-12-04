@@ -1,3 +1,15 @@
+# 最新换手（2026-12-03，第三阶段作业控制信号、`inotify`/跨进程内存/调度 ABI 与默认 LTP 572 例）
+
+同一 WSL 工作树 `/home/kikun/Competition/core/Gensokyo`，`HEAD = 25c54d3`（第二阶段已推送并完成官网实测：**`2339.21`**，LTP `11,530`，全套件无回退），暂存区为空，第三阶段全部内核、启动计划、校验脚本与文档改动均留在未提交工作树，无在途任务；预存 `72`、`73`、`vendor/` 与只读原盘保留。
+
+- **实现**：新增 16 个 Linux 系统调用与子系统语义——作业控制信号（`SIGSTOP`/`SIGTSTP`/`SIGTTIN`/`SIGTTOU`/`SIGCONT`）与 `WUNTRACED`/`WCONTINUED`、`child_subreaper` 孤儿收养、`rt_sigqueueinfo`、`pidfd_getfd` 权限校验；新增 `kernel/src/inotify.rs`（`inotify_init1`/`add_watch`/`rm_watch` + 宿主单测）；`memfd` `write`/`mmap` 写封存、OFD `flock`、`epoll` `EPOLLET`/`EPOLLONESHOT`、`getdents64` 已删目录 `-ENOENT`、`mqueue` DAC 与 `mq_timed*` `-ETIMEDOUT`、`/proc` 扩展；`AF_UNIX` `SOCK_DGRAM` 与 Socket 错误码修正、SysV SHM DAC 与 `SHM_LOCK`/`SHM_UNLOCK`；`mlock2`/`getcpu`/`close_range`/`readahead`/`sync_file_range`/`ioprio_*`/`sched_*attr`/`kcmp`/`process_vm_readv`/`writev` 及调度/凭证边界修正；两波筛查（`run.OzpIBxTR`/`run.nrJVxwsQ`）将默认 LTP 由 528 例扩至 **572 例/组**。
+- **验证**：本地 `cargo fmt --check`、`make check`（**352/352** 单测 + 双架构默认 Clippy `-D warnings`）、双架构 `contest` Clippy (`-D warnings`)、**29/29** Python 回归与 `make all` 全通过；服务器串行验收（只读 `run.OUXVQt2c`，1 GiB 单核，<=16 宿主逻辑 CPU）全退出 `0`：
+  - `run.uGURTrC2`（`pthread-check`，0）、`run.htOcCMUi`（`contest-check`，0）、`run.ID58fMHg`（`aux-disk-check run.OUXVQt2c`，0）
+  - `run.HMX5WZXX`（`default-entry-check run.OUXVQt2c`，0，`kernel-rv` `a1172d24...`、`kernel-la` `75771898...`）：RV64 **24/24**（**`2357 s`**，余量 `1243 s`，`ltp-musl` **3236** / `ltp-glibc` **3233**）、LA64 **24/24**（**`2015 s`**，余量 `1585 s`，`ltp-musl` **3211** / `ltp-glibc` **3233**），四列 LTP 合计 **`12,913`**（**+1,382**），零失败、帧堆平衡、只读双盘哈希不变。[阶段记录](stages/2026-12-03-phase3-abi-and-ltp-572.md)
+- **待确认**：由用户审阅未提交的第三阶段改动，决定是否按模块拆分提交并推送官网评测。
+
+---
+
 # 最新换手（2026-12-03，第二阶段 Linux/POSIX ABI 扩充与默认 LTP 528 例）
 
 同一 WSL 工作树 `/home/kikun/Competition/core/Gensokyo`，`HEAD = 66b735e`（第一阶段 `df35f83`/`0f8d2b1`/`66b735e` 已按授权推送至 `origin/main`），暂存区为空，第二阶段全部内核、启动计划、校验脚本、探针与文档改动均留在未提交工作树，无在途任务；预存 `72`、`73`、`vendor/` 与只读原盘保留。
