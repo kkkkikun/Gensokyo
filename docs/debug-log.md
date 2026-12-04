@@ -645,3 +645,15 @@ glibc wait401 通过后仍记录 4 次 ENOSYS，实参审计确认每次均为 1
 - **`pthread-check` 捕获两处真实回归（`run.5ECkGnEm`、`run.sPYQDJ2s`）**：(1) `tests/user/pthread_clone.c` 仍校验旧 `membarrier(QUERY) == 24`，同步更新为 `25`（含 `MEMBARRIER_CMD_GLOBAL`）；(2) 预置 `/etc/passwd` 与 `/etc/group` 占用 8 KiB（2 页）使 `proc-stat.c` 96 MiB 帧配额测试缺 8 KiB，在 `overlay.rs` 将帧配额增补至 `96 MiB + 8 KiB` 后 `run.ajwqF6Cc` 全过。
 - **`RLIMIT_CORE` 导致 `waitpid01` 失败（`run.M2SHSD7C`）**：Batch 3d 将 `RLIMIT_CORE` 改为可提额但内核不落盘 core 文件，导致 `waitpid01` 启用 20 项 core dump 断言报 `TFAIL`；将 `RLIMIT_CORE` 诚实保持为只读 `{0, 0}` 后 460/460 全过。
 - **LA64 `ltp-glibc` `Exited(127)`（`run.uyR2yyvV`）**：集成脚本重写 `config/boot-plan-la.conf` 时遗漏了 `ltp-glibc` 原有的 `LD_LIBRARY_PATH=/glibc/lib`；补回后最终四步串行验收（`run.aOqmfuSR`/`run.0hET5tJ1`/`run.eHAvqGNl`/`run.wKxNe4xb`）全量通过。[阶段](stages/2026-12-01-ltp-abi-expansion.md)
+
+
+## 2026-12-04 第四阶段性能优化排障
+
+- **`iozone` 写吞吐退化约 35×**：第三阶段 `inotify_emit` 在每次写路径构造路径并扫描监听表；新增 `InotifyHub::has_watches()` O(1) 早退后恢复并超过原吞吐。
+- **`TRAP_STACK` 溢出（`0x80206d0a`）**：陷阱内直接调用完整 `Files::dispatch` 栈帧过大；改为独立 `#[inline(never)]` 小栈 `dispatch_fast_io`。
+- **`futex_wait04` `EFAULT`**：按需零页后 `futex_target` 对未落页地址调用 `mapping_at`；仅在已有租约时查询后双架构 `TPASS`。
+- **LA64 `setsockopt03`/`epoll_wait01`/`vmsplice01`/`process_vm_writev02` 伪 `SIGSEGV`**：去除 `PageFault` 后的 `restore_kernel()` 后，`grow_stack_page` 未置 `tlb_dirty`，STLB 残留 `V=0` 项；补齐后 5/5 通过。
+- **探针回归**：`proc_stat_probe` 调度状态不变（管道快写门控 `allow_ipc_fast` + 游标前移）、EOF 截断（恢复 `metadata` 尺寸裁剪）、`wait-rusage` `ru_maxrss`（`resolve_demand_fault` 记录峰值）、`abi-probe` 堆峰值（块缓存迁入 `.bss`）、`pipe-probe` 公平性（快路径计入 `completed_calls`，`CALL_QUANTUM_SHARED=8`）。
+- **RV64 `lstat02` 启动栈溢出（`0x804fd070`）**：栈上 `SectorDevice` 内 4 KiB 缓存标签在 40 层 `ELOOP` 递归下溢出；迁入 `.bss` `StaticBlockCache`。
+- **`busybox-musl` `sh -c 'sleep 5' & ./busybox kill $!` 偶发失败（`task-3768` RV64）**：组内未绑定 `/bin/sleep`，子 shell 报 `sleep: not found` 立即退出，提速后 `kill $!` 落后于子进程退出；补充 `/bin/sleep` 组绑定。
+- **LA64 glibc `waitid07` 超时（`run.D4rKQDJu`）**：串口 `getpid was raised without a running process`；`waitid`/SysV IPC 阻塞的 6 处早退 `continue` 调用 `cpu::finish()` 却未置 `cpu_active = false`，`fast_resume` 下一线程跳过 `current::publish`。补齐重置后 `run.fBiNt46Q`（`pthread-check`）通过；全盘复测因服务器断连未执行。[阶段](stages/2026-12-04-phase4-perf-and-demand-zero.md)

@@ -1,3 +1,13 @@
+# 最新换手（2026-12-04，第四阶段性能热路径优化与按需零页）
+
+第三阶段已推送（`8f485e6`）。第四阶段内核与启动计划改动按用户授权拆分提交并推送至 `origin/main`，供官网评测；预存 `72`、`73`、`vendor/` 与只读原盘保留。
+
+- **实现**：`inotify` 零监听快路径、`.bss` 2 MiB 只读块缓存、陷阱内小栈快速 I/O、调度器定时器缓存与 `fast_resume`、RV64 `trap.S` 去浮点重载、匿名映射按需零页、环回套接字 1 MiB/512 队列与缓冲池、`busybox` 组 `/bin/sleep` 绑定。
+- **验证**：最终代码本地 `fmt`、`make check`（352/352 + 双架构默认 Clippy）、双架构 `contest` Clippy、`make all` 通过；远端 `run.fBiNt46Q`（`pthread-check`，0）。阶段 4 全盘快照 `run.vr4oWwWx`/`run.zGGN1SuT` LA64 24/24，`run.D4rKQDJu` 暴露的 `busybox-musl` 与 LA64 `waitid07` 已修复。
+- **待办**：最终代码的全盘 `default-entry-check run.OUXVQt2c`（`run.v7teEeyK`）因服务器 SSH 断连中断，待服务器恢复后补跑；对照官网成绩确认无回退。[阶段记录](stages/2026-12-04-phase4-perf-and-demand-zero.md)
+
+---
+
 # 最新换手（2026-12-03，第三阶段作业控制信号、`inotify`/跨进程内存/调度 ABI 与默认 LTP 572 例）
 
 同一 WSL 工作树 `/home/kikun/Competition/core/Gensokyo`，`HEAD = 25c54d3`（第二阶段已推送并完成官网实测：**`2339.21`**，LTP `11,530`，全套件无回退），暂存区为空，第三阶段全部内核、启动计划、校验脚本与文档改动均留在未提交工作树，无在途任务；预存 `72`、`73`、`vendor/` 与只读原盘保留。
