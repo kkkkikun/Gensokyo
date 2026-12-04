@@ -207,6 +207,8 @@ pub struct EpollEntry {
     pub fd: i32,
     pub events: u32,
     pub data: u64,
+    pub last_edge: u32,
+    pub oneshot_disabled: bool,
 }
 
 /// `epoll_create1(2)` instance state.
@@ -221,8 +223,8 @@ impl EpollInstance {
         }
     }
 
-    pub fn entries(&self) -> &[EpollEntry] {
-        &self.entries
+    pub fn entries_mut(&mut self) -> &mut [EpollEntry] {
+        &mut self.entries
     }
 
     pub fn ctl(&mut self, op: i32, fd: i32, events: u32, data: u64) -> Result<(), i64> {
@@ -236,7 +238,13 @@ impl EpollInstance {
                     return Err(-28); // ENOSPC
                 }
                 self.entries.try_reserve(1).map_err(|_| -12i64)?;
-                self.entries.push(EpollEntry { fd, events, data });
+                self.entries.push(EpollEntry {
+                    fd,
+                    events,
+                    data,
+                    last_edge: 0,
+                    oneshot_disabled: false,
+                });
                 Ok(())
             }
             EPOLL_CTL_DEL => {
@@ -248,6 +256,8 @@ impl EpollInstance {
                 let idx = pos.ok_or(-2i64)?; // ENOENT
                 self.entries[idx].events = events;
                 self.entries[idx].data = data;
+                self.entries[idx].last_edge = 0;
+                self.entries[idx].oneshot_disabled = false;
                 Ok(())
             }
             _ => Err(-22), // EINVAL

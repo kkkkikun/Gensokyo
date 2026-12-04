@@ -19,6 +19,7 @@ pub mod fd;
 pub mod flock;
 pub mod fs;
 pub mod futex;
+pub mod inotify;
 pub mod membarrier;
 pub mod mm;
 pub mod mqueue;

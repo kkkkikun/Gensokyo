@@ -328,15 +328,24 @@ impl<'a> Files<'a> {
         let nr = request.number;
         if nr == 198 {
             let result = (|| {
-                if a[0] as i32 != 2 {
-                    return Err(-97);
-                }
+                let domain = a[0] as u32 as i32;
                 let ty = a[1] as u32;
-                let datagram = match ty & !(CLOEXEC | NONBLOCK) {
-                    1 if matches!(a[2] as i32, 0 | 6) => false,
-                    2 if matches!(a[2] as i32, 0 | 17) => true,
-                    1 | 2 => return Err(-93),
-                    _ => return Err(-22),
+                let base_ty = ty & !(CLOEXEC | NONBLOCK);
+                let proto = a[2] as u32 as i32;
+                let datagram = match domain {
+                    1 => match base_ty {
+                        1 if proto == 0 => false,
+                        2 | 5 if proto == 0 => true,
+                        1 | 2 | 5 => return Err(-93),
+                        _ => return Err(-22),
+                    },
+                    2 => match base_ty {
+                        1 if matches!(proto, 0 | 6) => false,
+                        2 if matches!(proto, 0 | 17) => true,
+                        1..=3 => return Err(-93),
+                        _ => return Err(-22),
+                    },
+                    _ => return Err(-97),
                 };
                 self.table
                     .check_open_capacity_limited(pool, nofile)
@@ -356,15 +365,30 @@ impl<'a> Files<'a> {
         }
         if nr == 199 {
             let result = (|| {
-                if a[0] as i32 != 1 {
-                    return Err(-97);
-                }
+                let domain = a[0] as u32 as i32;
                 let ty = a[1] as u32;
-                if ty & !(CLOEXEC | NONBLOCK) != 1 {
+                let base_ty = ty & !(CLOEXEC | NONBLOCK);
+                let proto = a[2] as u32 as i32;
+                if !matches!(base_ty, 1 | 2 | 3 | 5) {
                     return Err(-22);
                 }
-                if a[2] as i32 != 0 {
-                    return Err(-93);
+                match domain {
+                    1 => {
+                        if !matches!(base_ty, 1 | 2 | 5) {
+                            return Err(-94);
+                        }
+                        if proto != 0 {
+                            return Err(-93);
+                        }
+                    }
+                    2 => {
+                        return match (base_ty, proto) {
+                            (1, 0 | 6) | (2, 0 | 17) => Err(-95),
+                            (1..=3, _) => Err(-93),
+                            _ => Err(-94),
+                        };
+                    }
+                    _ => return Err(-97),
                 }
                 space.check_writable(a[3], 8).map_err(|_| -14)?;
                 self.table
@@ -498,11 +522,14 @@ impl<'a> Files<'a> {
                 self.table
                     .check_open_capacity_limited(pool, nofile)
                     .map_err(fd_error)?;
-                let addr = AddressOut::capture(space, a[1], a[2])?;
                 let mut s = socket.borrow_mut();
+                if s.datagram {
+                    return Err(-95);
+                }
                 let State::Listener { pending, .. } = &mut s.state else {
                     return Err(-22);
                 };
+                let addr = AddressOut::capture(space, a[1], a[2])?;
                 let accepted = pending.front().ok_or(-11i64)?;
                 let remote = match accepted.borrow().state {
                     State::Connected { remote, .. } => remote,
@@ -709,6 +736,11 @@ impl<'a> Files<'a> {
                     .map_err(|_| -14)?;
                 let user_len = usize::try_from(i32::from_le_bytes(len_bytes)).map_err(|_| -22)?;
                 space.check_writable(len_ptr, 4).map_err(|_| -14)?;
+                if user_len != 0 {
+                    space
+                        .check_writable(val_ptr, user_len.min(4))
+                        .map_err(|_| -14)?;
+                }
                 let s = socket.borrow();
                 let mut write_i32 = |v: i32| -> Result<i64, i64> {
                     let n = user_len.min(4);
@@ -758,7 +790,8 @@ impl<'a> Files<'a> {
                             .map_err(|_| -14)?;
                         Ok(0)
                     }
-                    _ => Err(-92),
+                    (1 | 6 | 0, _) => Err(-92),
+                    _ => Err(-95),
                 }
             }
             210 => {

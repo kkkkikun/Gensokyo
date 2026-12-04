@@ -155,6 +155,9 @@ pub const SYS_EVENTFD2: usize = 19;
 pub const SYS_EPOLL_CREATE1: usize = 20;
 pub const SYS_EPOLL_CTL: usize = 21;
 pub const SYS_EPOLL_PWAIT: usize = 22;
+pub const SYS_INOTIFY_INIT1: usize = 26;
+pub const SYS_INOTIFY_ADD_WATCH: usize = 27;
+pub const SYS_INOTIFY_RM_WATCH: usize = 28;
 pub const SYS_FLOCK: usize = 32;
 pub const SYS_STATFS: usize = 43;
 pub const SYS_FSTATFS: usize = 44;
@@ -177,6 +180,18 @@ pub const SYS_TEE: usize = 77;
 pub const SYS_SYNC: usize = 81;
 pub const SYS_FSYNC: usize = 82;
 pub const SYS_FDATASYNC: usize = 83;
+pub const SYS_SYNC_FILE_RANGE: usize = 84;
+pub const SYS_IOPRIO_SET: usize = 30;
+pub const SYS_IOPRIO_GET: usize = 31;
+pub const SYS_GETCPU: usize = 168;
+pub const SYS_READAHEAD: usize = 213;
+pub const SYS_PROCESS_VM_READV: usize = 270;
+pub const SYS_PROCESS_VM_WRITEV: usize = 271;
+pub const SYS_KCMP: usize = 272;
+pub const SYS_SCHED_SETATTR: usize = 274;
+pub const SYS_SCHED_GETATTR: usize = 275;
+pub const SYS_MLOCK2: usize = 284;
+pub const SYS_CLOSE_RANGE: usize = 436;
 pub const SYS_TIMERFD_CREATE: usize = 85;
 pub const SYS_TIMERFD_SETTIME: usize = 86;
 pub const SYS_TIMERFD_GETTIME: usize = 87;
@@ -252,6 +267,7 @@ pub const SYS_CLOCK_NANOSLEEP: usize = 115;
 pub const SYS_RT_SIGSUSPEND: usize = 133;
 pub const SYS_RT_SIGPENDING: usize = 136;
 pub const SYS_RT_SIGTIMEDWAIT: usize = 137;
+pub const SYS_RT_SIGQUEUEINFO: usize = 138;
 pub const SYS_RT_SIGRETURN: usize = 139;
 pub const SYS_PERSONALITY: usize = 92;
 /// `exit(2)`; the official basic user library terminates with this number.
@@ -414,7 +430,7 @@ pub enum SyscallOutcome {
         pid: isize,
         status: usize,
         rusage: usize,
-        nohang: bool,
+        options: u32,
     },
 }
 
@@ -567,6 +583,14 @@ pub fn dispatch(request: &SyscallRequest, user: &mut UserAddressSpace<'_, '_>) -
         | SYS_TIMER_DELETE
         | SYS_CLOCK_SETTIME
         | SYS_SYSLOG
+        | SYS_RT_SIGQUEUEINFO
+        | SYS_IOPRIO_SET
+        | SYS_IOPRIO_GET
+        | SYS_PROCESS_VM_READV
+        | SYS_PROCESS_VM_WRITEV
+        | SYS_KCMP
+        | SYS_SCHED_SETATTR
+        | SYS_SCHED_GETATTR
         | SYS_PIDFD_SEND_SIGNAL
         | SYS_PIDFD_OPEN
         | SYS_PIDFD_GETFD
@@ -636,6 +660,24 @@ pub fn dispatch(request: &SyscallRequest, user: &mut UserAddressSpace<'_, '_>) -
                 SyscallOutcome::Return(ERRNO_EINVAL)
             }
         }
+        SYS_MLOCK2 => {
+            let addr = request.args[0];
+            let len = request.args[1];
+            let flags = request.args[2] as u32;
+            if flags & !1 != 0 || (len != 0 && addr.checked_add(len).is_none()) {
+                SyscallOutcome::Return(ERRNO_EINVAL)
+            } else {
+                SyscallOutcome::Return(0)
+            }
+        }
+        SYS_GETCPU => {
+            let cpu_ptr = request.args[0];
+            let node_ptr = request.args[1];
+            let zero = 0u32.to_le_bytes();
+            let fault = (cpu_ptr != 0 && user.copy_to_user(cpu_ptr, &zero).is_err())
+                || (node_ptr != 0 && user.copy_to_user(node_ptr, &zero).is_err());
+            SyscallOutcome::Return(if fault { ERRNO_EFAULT } else { 0 })
+        }
         SYS_MLOCKALL => {
             // All resident pages are already pinned in physical RAM (no swap).
             // MCL_CURRENT=1, MCL_FUTURE=2, MCL_ONFAULT=4.
@@ -678,6 +720,9 @@ pub fn dispatch(request: &SyscallRequest, user: &mut UserAddressSpace<'_, '_>) -
         | SYS_EPOLL_CREATE1
         | SYS_EPOLL_CTL
         | SYS_EPOLL_PWAIT
+        | SYS_INOTIFY_INIT1
+        | SYS_INOTIFY_ADD_WATCH
+        | SYS_INOTIFY_RM_WATCH
         | 23
         | 24
         | 25
@@ -723,6 +768,9 @@ pub fn dispatch(request: &SyscallRequest, user: &mut UserAddressSpace<'_, '_>) -
         | SYS_LREMOVEXATTR
         | SYS_FREMOVEXATTR
         | SYS_OPENAT2
+        | SYS_CLOSE_RANGE
+        | SYS_READAHEAD
+        | SYS_SYNC_FILE_RANGE
         | SYS_SIGNALFD4
         | SYS_MQ_OPEN
         | SYS_MQ_UNLINK
@@ -870,7 +918,7 @@ pub fn dispatch(request: &SyscallRequest, user: &mut UserAddressSpace<'_, '_>) -
                 pid,
                 status: request.args[1],
                 rusage: request.args[3],
-                nohang: options & WNOHANG != 0,
+                options,
             }
         }
         _ => {

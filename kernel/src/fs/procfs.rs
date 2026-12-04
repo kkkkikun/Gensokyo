@@ -95,25 +95,39 @@ pub struct ProcTask {
 pub enum ProcKind {
     Root,
     Meminfo,
+    Version,
     Sys,
     Kernel,
     PidMax,
     Tainted,
     SysFs,
     PipeMaxSize,
+    SysFsMqueue,
+    QueuesMax,
     Cpuinfo,
     Mounts,
     Pid(ProcKey),
     Stat(ProcKey),
     Smaps(ProcKey),
     Status(ProcKey),
+    Comm(ProcKey),
+    TaskDir(ProcKey),
+    TaskTid(ProcKey),
+    TaskComm(ProcKey),
 }
 
 impl ProcKind {
     pub fn is_directory(self) -> bool {
         matches!(
             self,
-            Self::Root | Self::Sys | Self::Kernel | Self::SysFs | Self::Pid(_)
+            Self::Root
+                | Self::Sys
+                | Self::Kernel
+                | Self::SysFs
+                | Self::SysFsMqueue
+                | Self::Pid(_)
+                | Self::TaskDir(_)
+                | Self::TaskTid(_)
         )
     }
     fn inode(self) -> u64 {
@@ -128,22 +142,39 @@ impl ProcKind {
             Self::Tainted => 8,
             Self::SysFs => 9,
             Self::PipeMaxSize => 10,
-            Self::Pid(key) => 16 + key.incarnation as u64 * 4,
-            Self::Stat(key) => 17 + key.incarnation as u64 * 4,
-            Self::Smaps(key) => 18 + key.incarnation as u64 * 4,
-            Self::Status(key) => 19 + key.incarnation as u64 * 4,
+            Self::Version => 11,
+            Self::SysFsMqueue => 12,
+            Self::QueuesMax => 13,
+            Self::Pid(key) => 16 + key.incarnation as u64 * 8,
+            Self::Stat(key) => 17 + key.incarnation as u64 * 8,
+            Self::Smaps(key) => 18 + key.incarnation as u64 * 8,
+            Self::Status(key) => 19 + key.incarnation as u64 * 8,
+            Self::Comm(key) => 20 + key.incarnation as u64 * 8,
+            Self::TaskDir(key) => 21 + key.incarnation as u64 * 8,
+            Self::TaskTid(key) => 22 + key.incarnation as u64 * 8,
+            Self::TaskComm(key) => 23 + key.incarnation as u64 * 8,
         }
     }
     fn parent(self) -> Option<Self> {
         match self {
             Self::Root => None,
-            Self::Meminfo | Self::Cpuinfo | Self::Mounts | Self::Sys | Self::Pid(_) => {
-                Some(Self::Root)
-            }
+            Self::Meminfo
+            | Self::Version
+            | Self::Cpuinfo
+            | Self::Mounts
+            | Self::Sys
+            | Self::Pid(_) => Some(Self::Root),
             Self::Kernel | Self::SysFs => Some(Self::Sys),
             Self::PidMax | Self::Tainted => Some(Self::Kernel),
-            Self::PipeMaxSize => Some(Self::SysFs),
-            Self::Stat(key) | Self::Smaps(key) | Self::Status(key) => Some(Self::Pid(key)),
+            Self::PipeMaxSize | Self::SysFsMqueue => Some(Self::SysFs),
+            Self::QueuesMax => Some(Self::SysFsMqueue),
+            Self::Stat(key)
+            | Self::Smaps(key)
+            | Self::Status(key)
+            | Self::Comm(key)
+            | Self::TaskDir(key) => Some(Self::Pid(key)),
+            Self::TaskTid(key) => Some(Self::TaskDir(key)),
+            Self::TaskComm(key) => Some(Self::TaskTid(key)),
         }
     }
     fn children(self) -> &'static [(&'static [u8], Self)] {
@@ -153,10 +184,15 @@ impl ProcKind {
                 (b"meminfo", Self::Meminfo),
                 (b"mounts", Self::Mounts),
                 (b"sys", Self::Sys),
+                (b"version", Self::Version),
             ],
             Self::Sys => &[(b"fs", Self::SysFs), (b"kernel", Self::Kernel)],
             Self::Kernel => &[(b"pid_max", Self::PidMax), (b"tainted", Self::Tainted)],
-            Self::SysFs => &[(b"pipe-max-size", Self::PipeMaxSize)],
+            Self::SysFs => &[
+                (b"mqueue", Self::SysFsMqueue),
+                (b"pipe-max-size", Self::PipeMaxSize),
+            ],
+            Self::SysFsMqueue => &[(b"queues_max", Self::QueuesMax)],
             _ => &[],
         }
     }
@@ -397,14 +433,24 @@ impl<'a> ReadOnlyProc<'a> {
                 .ok_or(FsError::NotFound);
         }
         if let (ProcKind::Root, Some(pid)) = (kind, parse_pid(name)) {
-            return self
-                .tasks
-                .iter()
-                .find(|task| task.key.pid == pid)
-                .map(|task| ProcKind::Pid(task.key))
-                .ok_or(FsError::NotFound);
+            if let Some(task) = self.tasks.iter().find(|task| task.key.pid == pid) {
+                return Ok(ProcKind::Pid(task.key));
+            }
+            if pid == 1 {
+                return Ok(ProcKind::Pid(ProcKey {
+                    pid: 1,
+                    incarnation: usize::MAX,
+                }));
+            }
+            return Err(FsError::NotFound);
         }
         if let ProcKind::Pid(key) = kind {
+            if key.pid == 1 && key.incarnation == usize::MAX {
+                if name == b"stat" {
+                    return Ok(ProcKind::Stat(key));
+                }
+                return Err(FsError::NotFound);
+            }
             if name == b"stat" {
                 self.task(key)?;
                 return Ok(ProcKind::Stat(key));
@@ -417,6 +463,30 @@ impl<'a> ReadOnlyProc<'a> {
                 self.task(key)?;
                 return Ok(ProcKind::Status(key));
             }
+            if name == b"comm" {
+                self.task(key)?;
+                return Ok(ProcKind::Comm(key));
+            }
+            if name == b"task" {
+                self.task(key)?;
+                return Ok(ProcKind::TaskDir(key));
+            }
+        }
+        if let ProcKind::TaskDir(key) = kind {
+            if let Some(tid) = parse_pid(name) {
+                self.task(key)?;
+                if tid == key.pid {
+                    return Ok(ProcKind::TaskTid(key));
+                }
+            }
+            return Err(FsError::NotFound);
+        }
+        if let ProcKind::TaskTid(key) = kind {
+            if name == b"comm" {
+                self.task(key)?;
+                return Ok(ProcKind::TaskComm(key));
+            }
+            return Err(FsError::NotFound);
         }
         kind.children()
             .iter()
@@ -449,6 +519,11 @@ impl<'a> ReadOnlyProc<'a> {
         key: ProcKey,
         buffer: &mut [u8; PROC_STAT_BUF_LEN],
     ) -> Result<usize, FsError> {
+        if key.pid == 1 && key.incarnation == usize::MAX {
+            let line = b"1 (init) S 0 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 0 0 0\n";
+            buffer[..line.len()].copy_from_slice(line);
+            return Ok(line.len());
+        }
         let task = self.task(key)?;
         let mut writer = FixedWriter {
             buf: buffer,
@@ -642,10 +717,12 @@ impl<'a> ReadOnlyProc<'a> {
     fn content(&self, kind: ProcKind) -> Option<&[u8]> {
         match kind {
             ProcKind::Meminfo => Some(&self.meminfo[..self.meminfo_len]),
+            ProcKind::Version => Some(b"Linux version 6.1.0-gensokyo (gcc) #1 SMP\n"),
             ProcKind::Cpuinfo => Some(&self.cpuinfo[..self.cpuinfo_len]),
             ProcKind::PidMax => Some(&self.pid_max[..self.pid_max_len]),
             ProcKind::Tainted => Some(b"0\n"),
             ProcKind::PipeMaxSize => Some(b"1048576\n"),
+            ProcKind::QueuesMax => Some(b"256\n"),
             _ => None,
         }
     }
@@ -876,8 +953,17 @@ impl FileSystem for ReadOnlyProc<'_> {
                         let len = self.status_content(key, &mut status_snapshot)?;
                         &status_snapshot[..len]
                     }
-                    ProcKind::Pid(key) => {
-                        self.task(key)?;
+                    ProcKind::Comm(key) | ProcKind::TaskComm(key) => {
+                        let task = self.task(key)?;
+                        let bytes = task.comm.as_bytes();
+                        stat_snapshot[..bytes.len()].copy_from_slice(bytes);
+                        stat_snapshot[bytes.len()] = b'\n';
+                        &stat_snapshot[..bytes.len() + 1]
+                    }
+                    ProcKind::Pid(key) | ProcKind::TaskDir(key) | ProcKind::TaskTid(key) => {
+                        if !(key.pid == 1 && key.incarnation == usize::MAX) {
+                            self.task(key)?;
+                        }
                         return Err(FsError::IsDirectory);
                     }
                     _ => self.content(*kind).ok_or(FsError::IsDirectory)?,
@@ -918,8 +1004,13 @@ impl FileSystem for ReadOnlyProc<'_> {
                     ProcKind::Status(key) => {
                         self.status_content(key, &mut [0; PROC_STATUS_BUF_LEN])?
                     }
-                    ProcKind::Pid(key) => {
-                        self.task(key)?;
+                    ProcKind::Comm(key) | ProcKind::TaskComm(key) => {
+                        self.task(key)?.comm.as_bytes().len() + 1
+                    }
+                    ProcKind::Pid(key) | ProcKind::TaskDir(key) | ProcKind::TaskTid(key) => {
+                        if !(key.pid == 1 && key.incarnation == usize::MAX) {
+                            self.task(key)?;
+                        }
                         0
                     }
                     _ => self.content(*kind).map_or(0, |b| b.len()),

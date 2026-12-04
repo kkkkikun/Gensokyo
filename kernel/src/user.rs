@@ -71,7 +71,7 @@ pub enum UserEvent {
         pid: isize,
         status: usize,
         rusage: usize,
-        nohang: bool,
+        options: u32,
     },
 }
 const _: () = assert!(core::mem::size_of::<UserEnd>() <= 32);

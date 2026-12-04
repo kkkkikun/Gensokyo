@@ -25,7 +25,10 @@ pub const IPC_EXCL: i32 = 0o2000;
 pub const IPC_RMID: i32 = 0;
 pub const IPC_SET: i32 = 1;
 pub const IPC_STAT: i32 = 2;
+pub const SHM_LOCK: i32 = 11;
+pub const SHM_UNLOCK: i32 = 12;
 const IPC_64: i32 = 0x100;
+const SHM_LOCKED: u32 = 0o2000;
 
 pub const SHM_RDONLY: i32 = 0o10000;
 pub const SHM_RND: i32 = 0o20000;
@@ -37,8 +40,10 @@ pub const SHMID64_DS_SIZE: usize = 112;
 const MAX_SHM_SEGMENTS: usize = 64;
 const MAX_SHM_BYTES: usize = 16 * 1024 * 1024;
 
+const EPERM: i64 = -1;
 const ENOENT: i64 = -2;
 const ENOMEM: i64 = -12;
+const EACCES: i64 = -13;
 const EFAULT: i64 = -14;
 const EEXIST: i64 = -17;
 const EINVAL: i64 = -22;
@@ -55,6 +60,10 @@ struct Segment<'pool, 'storage> {
     id: i32,
     key: Option<i32>,
     requested_size: usize,
+    uid: u32,
+    gid: u32,
+    cuid: u32,
+    cgid: u32,
     mode: u32,
     cpid: i32,
     lpid: i32,
@@ -71,12 +80,32 @@ impl Segment<'_, '_> {
         self.pages.len() * PAGE_SIZE
     }
 
+    fn dac_allows(&self, euid: u32, egid: u32, want: u32) -> bool {
+        let want = want & 0o666;
+        if want == 0 || euid == 0 {
+            return true;
+        }
+        let granted = if euid == self.uid || euid == self.cuid {
+            (self.mode >> 6) & 7
+        } else if egid == self.gid || egid == self.cgid {
+            (self.mode >> 3) & 7
+        } else {
+            self.mode & 7
+        };
+        let need_r = (want & 0o444) != 0;
+        let need_w = (want & 0o222) != 0;
+        (!need_r || (granted & 4) != 0) && (!need_w || (granted & 2) != 0)
+    }
+
     fn to_shmid64_ds(&self) -> [u8; SHMID64_DS_SIZE] {
         let mut out = [0u8; SHMID64_DS_SIZE];
         let key = self.key.unwrap_or(IPC_PRIVATE);
         out[0..4].copy_from_slice(&key.to_le_bytes());
-        // uid, gid, cuid, cgid remain 0 (single-user root environment).
-        out[20..24].copy_from_slice(&(self.mode & 0o777).to_le_bytes());
+        out[4..8].copy_from_slice(&self.uid.to_le_bytes());
+        out[8..12].copy_from_slice(&self.gid.to_le_bytes());
+        out[12..16].copy_from_slice(&self.cuid.to_le_bytes());
+        out[16..20].copy_from_slice(&self.cgid.to_le_bytes());
+        out[20..24].copy_from_slice(&(self.mode & (0o777 | SHM_LOCKED)).to_le_bytes());
         // seq = id low 16 bits, __pad2 = 0, __unused1/2 = 0.
         out[24..26].copy_from_slice(&(self.id as u16).to_le_bytes());
         out[48..56].copy_from_slice(&(self.requested_size as u64).to_le_bytes());
@@ -121,6 +150,22 @@ impl<'pool, 'storage> ShmTable<'pool, 'storage> {
         cpid: i32,
         now_secs: i64,
     ) -> Result<i32, i64> {
+        self.shmget_with_cred(pool, ram, key, size, shmflg, cpid, now_secs, 0, 0)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn shmget_with_cred(
+        &mut self,
+        pool: &'pool FramePool<'storage>,
+        ram: IdentityRam,
+        key: i32,
+        size: usize,
+        shmflg: i32,
+        cpid: i32,
+        now_secs: i64,
+        euid: u32,
+        egid: u32,
+    ) -> Result<i32, i64> {
         if key != IPC_PRIVATE {
             if let Some(seg) = self
                 .segments
@@ -132,6 +177,9 @@ impl<'pool, 'storage> ShmTable<'pool, 'storage> {
                 }
                 if size > seg.requested_size {
                     return Err(EINVAL);
+                }
+                if !seg.dac_allows(euid, egid, (shmflg as u32) & 0o666) {
+                    return Err(EACCES);
                 }
                 return Ok(seg.id);
             }
@@ -162,6 +210,10 @@ impl<'pool, 'storage> ShmTable<'pool, 'storage> {
             id,
             key: (key != IPC_PRIVATE).then_some(key),
             requested_size: size,
+            uid: euid,
+            gid: egid,
+            cuid: euid,
+            cgid: egid,
             mode: (shmflg as u32) & 0o777,
             cpid,
             lpid: 0,
@@ -191,6 +243,29 @@ impl<'pool, 'storage> ShmTable<'pool, 'storage> {
         pid: i32,
         now_secs: i64,
     ) -> Result<usize, i64> {
+        // SAFETY: forwarded from caller's inactive-root contract.
+        unsafe {
+            self.shmat_with_cred(space, attaches, shmid, shmaddr, shmflg, pid, now_secs, 0, 0)
+        }
+    }
+
+    /// Attach `shmid` into the inactive `space` with DAC enforcement.
+    ///
+    /// # Safety
+    /// Same inactive-root / sole-hart contract as `shmat`.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn shmat_with_cred(
+        &mut self,
+        space: &mut UserAddressSpace<'pool, 'storage>,
+        attaches: &mut Vec<ShmAttach>,
+        shmid: i32,
+        shmaddr: usize,
+        shmflg: i32,
+        pid: i32,
+        now_secs: i64,
+        euid: u32,
+        egid: u32,
+    ) -> Result<usize, i64> {
         if shmflg & !(SHM_RDONLY | SHM_RND | SHM_REMAP | SHM_EXEC) != 0 {
             return Err(EINVAL);
         }
@@ -199,6 +274,14 @@ impl<'pool, 'storage> ShmTable<'pool, 'storage> {
             .iter()
             .position(|s| s.id == shmid)
             .ok_or(EINVAL)?;
+        let want = if shmflg & SHM_RDONLY != 0 {
+            0o444
+        } else {
+            0o666
+        };
+        if !self.segments[seg_idx].dac_allows(euid, egid, want) {
+            return Err(EACCES);
+        }
         let size_bytes = self.segments[seg_idx].rounded_bytes();
         let replace = shmflg & SHM_REMAP != 0;
         if replace && shmaddr == 0 {
@@ -275,6 +358,20 @@ impl<'pool, 'storage> ShmTable<'pool, 'storage> {
         buf: usize,
         now_secs: i64,
     ) -> Result<(), i64> {
+        self.shmctl_with_cred(space, shmid, cmd, buf, now_secs, 0, 0)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn shmctl_with_cred(
+        &mut self,
+        space: &mut UserAddressSpace<'pool, 'storage>,
+        shmid: i32,
+        cmd: i32,
+        buf: usize,
+        now_secs: i64,
+        euid: u32,
+        egid: u32,
+    ) -> Result<(), i64> {
         let seg_idx = self
             .segments
             .iter()
@@ -283,6 +380,9 @@ impl<'pool, 'storage> ShmTable<'pool, 'storage> {
         match cmd & !IPC_64 {
             IPC_RMID => {
                 let seg = &mut self.segments[seg_idx];
+                if euid != 0 && euid != seg.uid && euid != seg.cuid {
+                    return Err(EPERM);
+                }
                 seg.removed = true;
                 seg.key = None;
                 if seg.nattch == 0 {
@@ -291,6 +391,9 @@ impl<'pool, 'storage> ShmTable<'pool, 'storage> {
                 Ok(())
             }
             IPC_STAT => {
+                if !self.segments[seg_idx].dac_allows(euid, egid, 0o444) {
+                    return Err(EACCES);
+                }
                 if buf == 0 {
                     return Err(EFAULT);
                 }
@@ -310,10 +413,29 @@ impl<'pool, 'storage> ShmTable<'pool, 'storage> {
                     .check_readable(buf, SHMID64_DS_SIZE)
                     .map_err(|_| EFAULT)?;
                 space.copy_from_user(buf, &mut raw).map_err(|_| EFAULT)?;
-                let mode = u32::from_le_bytes(raw[20..24].try_into().unwrap());
                 let seg = &mut self.segments[seg_idx];
-                seg.mode = mode & 0o777;
+                if euid != 0 && euid != seg.uid && euid != seg.cuid {
+                    return Err(EPERM);
+                }
+                seg.uid = u32::from_le_bytes(raw[4..8].try_into().unwrap());
+                seg.gid = u32::from_le_bytes(raw[8..12].try_into().unwrap());
+                let mode = u32::from_le_bytes(raw[20..24].try_into().unwrap());
+                seg.mode = (seg.mode & SHM_LOCKED) | (mode & 0o777);
                 seg.ctime = now_secs;
+                Ok(())
+            }
+            SHM_LOCK => {
+                if euid != 0 {
+                    return Err(EPERM);
+                }
+                self.segments[seg_idx].mode |= SHM_LOCKED;
+                Ok(())
+            }
+            SHM_UNLOCK => {
+                if euid != 0 {
+                    return Err(EPERM);
+                }
+                self.segments[seg_idx].mode &= !SHM_LOCKED;
                 Ok(())
             }
             _ => Err(EINVAL),

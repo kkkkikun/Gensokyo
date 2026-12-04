@@ -21,7 +21,11 @@ pub const SIGPIPE: u8 = 13;
 pub const SIGALRM: u8 = 14;
 pub const SIGTERM: u8 = 15;
 pub const SIGCHLD: u8 = 17;
+pub const SIGCONT: u8 = 18;
 pub const SIGSTOP: u8 = 19;
+pub const SIGTSTP: u8 = 20;
+pub const SIGTTIN: u8 = 21;
+pub const SIGTTOU: u8 = 22;
 /// Linux realtime signals used internally for thread cancellation by glibc (32)
 /// and musl (33).
 pub const SIGRT_32: u8 = 32;
@@ -48,6 +52,11 @@ pub const fn is_default_fatal(signal: u8) -> bool {
 /// for a running task).
 pub const fn is_default_ignored(signal: u8) -> bool {
     matches!(signal, 17 | 18 | 23 | 28)
+}
+
+/// Signals whose default action is to stop the process (job control).
+pub const fn is_stop_signal(signal: u8) -> bool {
+    matches!(signal, SIGSTOP | SIGTSTP | SIGTTIN | SIGTTOU)
 }
 
 /// Signals whose default termination produces a core dump (`WCOREDUMP = 0x80`
@@ -460,11 +469,13 @@ impl SignalState {
         sender: u32,
         blocked: bool,
     ) -> Result<(), i64> {
-        if !is_default_fatal(signal) && !is_default_ignored(signal) {
-            return Err(-95);
+        if !(1..=MAX_SIGNALS as u8).contains(&signal) {
+            return Err(-22);
         }
         let action = self.action(signal).handler;
-        let ignored = action == SIG_IGN || (action == SIG_DFL && is_default_ignored(signal));
+        let ignored = signal != SIGKILL
+            && signal != SIGSTOP
+            && (action == SIG_IGN || (action == SIG_DFL && is_default_ignored(signal)));
         if !ignored || blocked {
             let bit = 1u64 << (signal - 1);
             if self.pending & bit == 0 {
@@ -729,11 +740,13 @@ impl SignalState {
         signal: u8,
         sender: u32,
     ) -> Result<(), i64> {
-        if !is_default_fatal(signal) && !is_default_ignored(signal) {
-            return Err(-95);
+        if !(1..=MAX_SIGNALS as u8).contains(&signal) {
+            return Err(-22);
         }
         let action = self.action(signal).handler;
-        let ignored = action == SIG_IGN || (action == SIG_DFL && is_default_ignored(signal));
+        let ignored = signal != SIGKILL
+            && signal != SIGSTOP
+            && (action == SIG_IGN || (action == SIG_DFL && is_default_ignored(signal)));
         if !ignored || thread.is_blocked(signal) {
             let bit = 1u64 << (signal - 1);
             if signal == SIGRT_32 {
@@ -890,6 +903,32 @@ impl SignalState {
         (1u8..=64)
             .filter(|&sig| is_default_fatal(sig) && (pending & (1u64 << (sig - 1))) != 0)
             .find_map(|sig| self.take_default_for(thread, sig))
+    }
+
+    pub fn take_default_stop_for(&mut self, thread: &mut ThreadSignals) -> Option<u8> {
+        const STOP_MASK: u64 = (1u64 << (SIGSTOP - 1))
+            | (1u64 << (SIGTSTP - 1))
+            | (1u64 << (SIGTTIN - 1))
+            | (1u64 << (SIGTTOU - 1));
+        let pending = (self.pending | thread.pending) & STOP_MASK;
+        if pending == 0 {
+            return None;
+        }
+        [SIGSTOP, SIGTSTP, SIGTTIN, SIGTTOU]
+            .into_iter()
+            .find_map(|sig| self.take_default_for(thread, sig))
+    }
+
+    pub fn discard_stop_signals(&mut self) {
+        const STOP_MASK: u64 = (1u64 << (SIGSTOP - 1))
+            | (1u64 << (SIGTSTP - 1))
+            | (1u64 << (SIGTTIN - 1))
+            | (1u64 << (SIGTTOU - 1));
+        self.pending &= !STOP_MASK;
+    }
+
+    pub fn discard_cont_signal(&mut self) {
+        self.pending &= !(1u64 << (SIGCONT - 1));
     }
 
     pub fn alarm_terminates_for(&self, thread: &ThreadSignals) -> bool {

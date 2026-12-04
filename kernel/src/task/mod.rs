@@ -376,9 +376,16 @@ impl TaskTable {
     /// Adopt children into the kernel supervisor, or clear their parent when
     /// no supervisor is installed. Preserve their group/session through exit.
     pub fn orphan_children(&mut self, pid: ProcessId) {
+        let target = self.supervisor.map(|s| s.pid);
+        self.orphan_children_to(pid, target);
+    }
+
+    /// Adopt children into an explicit subreaper (or supervisor fallback).
+    pub fn orphan_children_to(&mut self, pid: ProcessId, new_parent: Option<ProcessId>) {
+        let target = new_parent.or_else(|| self.supervisor.map(|s| s.pid));
         for entry in self.live.iter_mut().flatten() {
             if entry.parent() == Some(pid) {
-                entry.parent = self.supervisor.map(|s| s.pid);
+                entry.parent = target;
             }
         }
     }

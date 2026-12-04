@@ -68,6 +68,7 @@ pub enum Target {
     },
     Mqueue(Rc<RefCell<gensokyo::mqueue::Mqueue>>),
     SignalFd(Rc<core::cell::Cell<u64>>),
+    Inotify(Rc<RefCell<gensokyo::inotify::InotifyInstance>>),
 }
 
 pub enum FileOutcome {
@@ -123,6 +124,7 @@ pub struct Files<'a> {
     memfd_seals: Rc<RefCell<Vec<(u64, u32)>>>,
     xattrs: XattrTable,
     mqueues: Rc<RefCell<gensokyo::mqueue::MqueueTable>>,
+    inotify_hub: Rc<RefCell<gensokyo::inotify::InotifyHub>>,
 }
 
 fn copy_bytes(bytes: &[u8]) -> Result<Vec<u8>, i64> {
@@ -220,6 +222,59 @@ impl<'a> Files<'a> {
             Target::PidFd { pid, .. } => Ok(*pid),
             _ => Err(-9),
         }
+    }
+
+    fn inotify_emit(
+        &self,
+        filesystem: &mut dyn FileSystem,
+        path: &[u8],
+        node: Option<&Node>,
+        mask: u32,
+        cookie: u32,
+    ) {
+        let mut hub = self.inotify_hub.borrow_mut();
+        if let Some(n) = node {
+            let is_dir = if n.is_directory() {
+                gensokyo::inotify::IN_ISDIR
+            } else {
+                0
+            };
+            if let Ok((dev, meta)) = filesystem.metadata(n) {
+                hub.notify(dev, meta.inode, mask | is_dir, cookie, &[]);
+            }
+        }
+        // Also notify parent directory watchers with the basename.
+        let trimmed = if path.len() > 1 && path.ends_with(b"/") {
+            &path[..path.len() - 1]
+        } else {
+            path
+        };
+        if let Some(slash) = trimmed.iter().rposition(|&b| b == b'/') {
+            let parent_path = if slash == 0 {
+                b"/" as &[u8]
+            } else {
+                &trimmed[..slash]
+            };
+            let base = &trimmed[slash + 1..];
+            if !base.is_empty() {
+                if let Ok(parent_node) = filesystem.lookup(parent_path) {
+                    if let Ok((pdev, pmeta)) = filesystem.metadata(&parent_node) {
+                        let is_dir = if node.is_some_and(Node::is_directory) {
+                            gensokyo::inotify::IN_ISDIR
+                        } else {
+                            0
+                        };
+                        hub.notify(pdev, pmeta.inode, mask | is_dir, cookie, base);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Return a stable kernel-object identity for `kcmp(KCMP_FILE)`.
+    pub fn kcmp_file_id(&self, fd: usize) -> Result<usize, i64> {
+        let desc = self.table.description(fd).map_err(fd_error)?;
+        Ok(&*desc as *const _ as usize)
     }
 
     pub fn pidfd_info(&self, fd: usize) -> Result<(u32, bool), i64> {
@@ -402,6 +457,7 @@ impl<'a> Files<'a> {
             Target::PidFd { exited, .. } => Ok(if exited.get() { IN | RDNORM } else { 0 }),
             Target::Mqueue(mq) => Ok(mq.borrow().poll_events()),
             Target::SignalFd(_) => Ok(0),
+            Target::Inotify(inst) => Ok(inst.borrow().poll_events()),
             // Linux's default for ordinary files with no readiness callback.
             Target::Node { node, .. } if node.is_regular() || node.memory_device().is_some() => {
                 Ok(IN | RDNORM | OUT | WRNORM)
@@ -453,11 +509,16 @@ impl<'a> Files<'a> {
             };
             ep.clone()
         };
-        let ep = epoll.borrow();
+        let mut ep = epoll.borrow_mut();
         let always = u32::from(crate::poll::ERR | crate::poll::HUP);
-        for entry in ep.entries() {
+        const EPOLLONESHOT: u32 = 1 << 30;
+        const EPOLLET: u32 = 1 << 31;
+        for entry in ep.entries_mut() {
             if out.len() >= maxevents {
                 break;
+            }
+            if entry.oneshot_disabled {
+                continue;
             }
             let Ok(revents) = self.poll_events(entry.fd) else {
                 continue;
@@ -466,9 +527,23 @@ impl<'a> Files<'a> {
                 continue;
             }
             let matched = u32::from(revents) & (entry.events | always);
-            if matched != 0 {
+            let deliver = if entry.events & EPOLLET != 0 {
+                let rising = matched & !entry.last_edge;
+                entry.last_edge = matched;
+                if rising != 0 {
+                    matched
+                } else {
+                    0
+                }
+            } else {
+                matched
+            };
+            if deliver != 0 {
+                if entry.events & EPOLLONESHOT != 0 {
+                    entry.oneshot_disabled = true;
+                }
                 out.try_reserve(1).map_err(|_| -12i64)?;
-                out.push((matched, entry.data));
+                out.push((deliver, entry.data));
             }
         }
         Ok(())
@@ -690,8 +765,18 @@ impl<'a> Files<'a> {
             }
             let node = node.clone();
             let filesystem = fs.as_deref_mut().ok_or(-19)?;
-            let file_size = filesystem.metadata(&node).map_err(fs_error)?.1.size;
+            let (_, meta) = filesystem.metadata(&node).map_err(fs_error)?;
+            let file_size = meta.size;
             if flags & 3 == 1 {
+                if permissions.write
+                    && self
+                        .memfd_seals
+                        .borrow()
+                        .iter()
+                        .any(|(ino, seals)| *ino == meta.inode && seals & F_SEAL_WRITE != 0)
+                {
+                    return Err(-1);
+                }
                 let writable = description.status_flags & 3 == 2 && filesystem.writable(&node);
                 if permissions.write && !writable {
                     return Err(-13);
@@ -781,6 +866,7 @@ impl<'a> Files<'a> {
             memfd_seals: Rc::try_new(RefCell::new(Vec::new())).map_err(|_| -12i64)?,
             xattrs: Rc::try_new(RefCell::new(Vec::new())).map_err(|_| -12i64)?,
             mqueues: Rc::try_new(RefCell::new(Default::default())).map_err(|_| -12i64)?,
+            inotify_hub: Rc::try_new(RefCell::new(Default::default())).map_err(|_| -12i64)?,
         })
     }
 
@@ -803,6 +889,7 @@ impl<'a> Files<'a> {
             memfd_seals: self.memfd_seals.clone(),
             xattrs: self.xattrs.clone(),
             mqueues: self.mqueues.clone(),
+            inotify_hub: self.inotify_hub.clone(),
         })
     }
 
@@ -1033,7 +1120,8 @@ impl<'a> Files<'a> {
             | Target::Epoll(_)
             | Target::PidFd { .. }
             | Target::Mqueue(_)
-            | Target::SignalFd(_) => Ok((
+            | Target::SignalFd(_)
+            | Target::Inotify(_) => Ok((
                 0,
                 Metadata {
                     mode: 0o140777,
@@ -1437,6 +1525,26 @@ impl<'a> Files<'a> {
                     Err(e) => Some(FileOutcome::Return(e)),
                 }
             }
+            Target::Inotify(inst) => {
+                if request.number != 63 {
+                    return Some(FileOutcome::Return(-22));
+                }
+                let count = a[2].min(4096);
+                let mut buf = [0u8; 4096];
+                match inst.borrow_mut().read_events(&mut buf[..count]) {
+                    Ok(n) => {
+                        if space.check_writable(a[1], n).is_err()
+                            || space.copy_to_user(a[1], &buf[..n]).is_err()
+                        {
+                            Some(FileOutcome::Return(-14))
+                        } else {
+                            Some(FileOutcome::Return(n as i64))
+                        }
+                    }
+                    Err(-11) if !nonblock => Some(FileOutcome::Wait(None)),
+                    Err(e) => Some(FileOutcome::Return(e)),
+                }
+            }
             _ => None,
         }
     }
@@ -1471,6 +1579,7 @@ impl<'a> Files<'a> {
             }
             (Target::EventFd(efd), 63) => efd.borrow().poll_events() & crate::poll::IN != 0,
             (Target::EventFd(efd), 64) => efd.borrow().poll_events() & crate::poll::OUT != 0,
+            (Target::Inotify(inst), 63) => inst.borrow().poll_events() & crate::poll::IN != 0,
             _ => true,
         }
     }
@@ -2759,7 +2868,12 @@ impl<'a> Files<'a> {
                     self.table
                         .check_open_capacity_limited(pool, nofile)
                         .map_err(fd_error)?;
-                    let mq = self.mqueues.borrow_mut().open(&name, oflag, attr)?;
+                    let mq = self.mqueues.borrow_mut().open_with_uid(
+                        &name,
+                        oflag,
+                        attr,
+                        self.cred.euid,
+                    )?;
                     let status = (oflag & 3) | (oflag & 0x800);
                     self.table
                         .open_limited(pool, Target::Mqueue(mq), status, true, nofile)
@@ -2771,7 +2885,9 @@ impl<'a> Files<'a> {
             SYS_MQ_UNLINK => {
                 let res = (|| -> Result<i64, i64> {
                     let name = self.read_user_path(space, a[0])?;
-                    self.mqueues.borrow_mut().unlink(&name)?;
+                    self.mqueues
+                        .borrow_mut()
+                        .unlink_with_uid(&name, self.cred.euid)?;
                     Ok(0)
                 })();
                 FileOutcome::Return(res.unwrap_or_else(|e| e))
@@ -3400,7 +3516,8 @@ impl<'a> Files<'a> {
                 | Target::Epoll(_)
                 | Target::PidFd { .. }
                 | Target::Mqueue(_)
-                | Target::SignalFd(_) => {
+                | Target::SignalFd(_)
+                | Target::Inotify(_) => {
                     return Err(-95);
                 }
                 Target::Node { node, .. } => (node.clone(), description.offset),
@@ -3538,11 +3655,40 @@ impl<'a> Files<'a> {
             return Err(-21);
         }
         let filesystem = fs.as_deref_mut().ok_or(-19)?;
+        let cur_meta_size = if !self.memfd_seals.borrow().is_empty() {
+            if let Ok((_, meta)) = filesystem.metadata(&node) {
+                if let Some(&(_, seals)) = self
+                    .memfd_seals
+                    .borrow()
+                    .iter()
+                    .find(|(ino, _)| *ino == meta.inode)
+                {
+                    if seals & F_SEAL_WRITE != 0 {
+                        return Err(-1);
+                    }
+                    Some((seals, meta.size))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let mut position = if description.status_flags & 0x400 != 0 {
             filesystem.metadata(&node).map_err(fs_error)?.1.size
         } else {
             explicit_offset.unwrap_or(description.offset)
         };
+        if let Some((seals, cur_size)) = cur_meta_size {
+            if seals & F_SEAL_GROW != 0 {
+                let req_len = if !vector { a[2] as u64 } else { 1 };
+                if position.saturating_add(req_len) > cur_size {
+                    return Err(-1);
+                }
+            }
+        }
         // Linux pwrite with O_APPEND appends despite its explicit offset,
         // but still leaves f_pos unchanged (documented Linux/POSIX difference).
         let scalar_write = request.number == crate::syscall::SYS_WRITE;
@@ -3619,6 +3765,17 @@ impl<'a> Files<'a> {
             result?;
         } else if explicit_offset.is_none() {
             description.offset = position;
+        }
+        if written > 0 {
+            if let Target::Node { path, .. } = &description.object {
+                self.inotify_emit(
+                    filesystem,
+                    path,
+                    Some(&node),
+                    gensokyo::inotify::IN_MODIFY,
+                    0,
+                );
+            }
         }
         Ok(written as i64)
     }
@@ -3851,10 +4008,37 @@ impl<'a> Files<'a> {
                 }
                 let old = self.path(fs, space, a[1], a[0] as i32)?;
                 let new = self.path(fs, space, a[3], a[2] as i32)?;
-                fs.as_deref_mut()
-                    .ok_or(-19)?
+                let filesystem = fs.as_deref_mut().ok_or(-19)?;
+                let old_node = filesystem.lookup_nofollow(&old).ok();
+                filesystem
                     .rename(&old, &new, flags == 1)
                     .map_err(fs_error)?;
+                let cookie = self.inotify_hub.borrow_mut().next_cookie();
+                self.inotify_emit(
+                    filesystem,
+                    &old,
+                    old_node.as_ref(),
+                    gensokyo::inotify::IN_MOVED_FROM,
+                    cookie,
+                );
+                self.inotify_emit(
+                    filesystem,
+                    &new,
+                    old_node.as_ref(),
+                    gensokyo::inotify::IN_MOVED_TO,
+                    cookie,
+                );
+                if let Some(ref n) = old_node {
+                    if let Ok((dev, meta)) = filesystem.metadata(n) {
+                        self.inotify_hub.borrow_mut().notify(
+                            dev,
+                            meta.inode,
+                            gensokyo::inotify::IN_MOVE_SELF,
+                            0,
+                            &[],
+                        );
+                    }
+                }
                 Ok(0)
             }
             crate::syscall::SYS_UTIMENSAT => self.utimensat(fs, space, a),
@@ -3875,13 +4059,21 @@ impl<'a> Files<'a> {
                         .create(&path, Kind::Directory, a[2] as u32 & 0o7777 & !self.umask)
                         .map_err(fs_error)?;
                     self.stamp_owner(filesystem, &path, &node, true);
+                    self.inotify_emit(
+                        filesystem,
+                        &path,
+                        Some(&node),
+                        gensokyo::inotify::IN_CREATE,
+                        0,
+                    );
                 } else {
                     if a[2] as u32 & !0x200 != 0 {
                         return Err(-22);
                     }
                     // Resolve without following final symlink so dangling symlinks
                     // can be unlinked while /file/ still returns ENOTDIR.
-                    filesystem.lookup_nofollow(&path).map_err(fs_error)?;
+                    let victim = filesystem.lookup_nofollow(&path).map_err(fs_error)?;
+                    let victim_id = filesystem.metadata(&victim).ok().map(|(d, m)| (d, m.inode));
                     while path.len() > 1 && path.ends_with(b"/") {
                         path.pop();
                     }
@@ -3891,6 +4083,22 @@ impl<'a> Files<'a> {
                         Kind::File
                     };
                     filesystem.remove(&path, kind).map_err(fs_error)?;
+                    self.inotify_emit(
+                        filesystem,
+                        &path,
+                        Some(&victim),
+                        gensokyo::inotify::IN_DELETE,
+                        0,
+                    );
+                    if let Some((dev, ino)) = victim_id {
+                        self.inotify_hub.borrow_mut().notify(
+                            dev,
+                            ino,
+                            gensokyo::inotify::IN_DELETE_SELF,
+                            0,
+                            &[],
+                        );
+                    }
                 }
                 Ok(0)
             }
@@ -3901,6 +4109,7 @@ impl<'a> Files<'a> {
                 let kind = match file_type {
                     0 | 0o100000 => Kind::File,
                     0o010000 => Kind::Fifo,
+                    0o020000 | 0o060000 if self.cred.fsuid == 0 => Kind::File,
                     0o020000 | 0o060000 => return Err(-1),
                     _ => return Err(-22),
                 };
@@ -4124,6 +4333,15 @@ impl<'a> Files<'a> {
                             .map_err(|_| -14)?;
                         Ok(0)
                     }
+                    (FIONREAD, Target::Inotify(inst)) => {
+                        let count =
+                            i32::try_from(inst.borrow().readable_bytes()).unwrap_or(i32::MAX);
+                        space.check_writable(a[2], 4).map_err(|_| -14)?;
+                        space
+                            .copy_to_user(a[2], &count.to_le_bytes())
+                            .map_err(|_| -14)?;
+                        Ok(0)
+                    }
                     (
                         crate::rtc::RTC_RD_TIME,
                         Target::Node {
@@ -4188,6 +4406,9 @@ impl<'a> Files<'a> {
                 };
                 if !node.is_directory() {
                     return Err(-20);
+                }
+                if Self::validate_directory(fs, path, Some(node)).is_err() {
+                    return Err(-2);
                 }
                 let entries = fs
                     .as_deref_mut()
@@ -4302,7 +4523,8 @@ impl<'a> Files<'a> {
                     | Target::Epoll(_)
                     | Target::PidFd { .. }
                     | Target::Mqueue(_)
-                    | Target::SignalFd(_) => {
+                    | Target::SignalFd(_)
+                    | Target::Inotify(_) => {
                         return Err(-29);
                     }
                     Target::Node { node, .. } if node.memory_device().is_some() => {
@@ -4682,6 +4904,22 @@ impl<'a> Files<'a> {
                 if flags & 0x200 != 0 && node.memory_device().is_none() {
                     filesystem.truncate(&node, 0).map_err(fs_error)?;
                 }
+                if created {
+                    self.inotify_emit(
+                        filesystem,
+                        &stored_path,
+                        Some(&node),
+                        gensokyo::inotify::IN_CREATE,
+                        0,
+                    );
+                }
+                self.inotify_emit(
+                    filesystem,
+                    &stored_path,
+                    Some(&node),
+                    gensokyo::inotify::IN_OPEN,
+                    0,
+                );
                 self.table
                     .open_limited(
                         pool,
@@ -4697,6 +4935,21 @@ impl<'a> Files<'a> {
                     .map_err(fd_error)
             }
             57 => {
+                if let Ok(desc) = self.table.description(descriptor) {
+                    if let Target::Node { node, path } = &desc.object {
+                        let mask = if desc.status_flags & 3 != 0 {
+                            gensokyo::inotify::IN_CLOSE_WRITE
+                        } else {
+                            gensokyo::inotify::IN_CLOSE_NOWRITE
+                        };
+                        let node_clone = node.clone();
+                        let path_clone = path.clone();
+                        drop(desc);
+                        if let Some(filesystem) = fs.as_deref_mut() {
+                            self.inotify_emit(filesystem, &path_clone, Some(&node_clone), mask, 0);
+                        }
+                    }
+                }
                 self.table.close(descriptor).map_err(fd_error)?;
                 Ok(0)
             }
@@ -4770,7 +5023,8 @@ impl<'a> Files<'a> {
                     | Target::Epoll(_)
                     | Target::PidFd { .. }
                     | Target::Mqueue(_)
-                    | Target::SignalFd(_) => Err(-95),
+                    | Target::SignalFd(_)
+                    | Target::Inotify(_) => Err(-95),
                     Target::Node { .. } => {
                         if description.status_flags & 3 == 0 {
                             return Err(-9);
@@ -4790,7 +5044,108 @@ impl<'a> Files<'a> {
                     }
                 }
             }
+            crate::syscall::SYS_INOTIFY_INIT1 => {
+                use gensokyo::inotify::{InotifyInstance, IN_CLOEXEC, IN_NONBLOCK};
+                let flags = a[0] as u32;
+                if flags & !(IN_NONBLOCK | IN_CLOEXEC) != 0 {
+                    return Err(-22);
+                }
+                let inst = Rc::try_new(RefCell::new(InotifyInstance::new())).map_err(|_| -12i64)?;
+                self.inotify_hub.borrow_mut().register(&inst)?;
+                self.table
+                    .open_limited(
+                        pool,
+                        Target::Inotify(inst),
+                        flags & IN_NONBLOCK,
+                        flags & IN_CLOEXEC != 0,
+                        nofile,
+                    )
+                    .map(|fd| fd as i64)
+                    .map_err(fd_error)
+            }
+            crate::syscall::SYS_INOTIFY_ADD_WATCH => {
+                use gensokyo::inotify::{IN_DONT_FOLLOW, IN_ONLYDIR};
+                let mask = a[2] as u32;
+                let inst = {
+                    let desc = self.table.description(descriptor).map_err(fd_error)?;
+                    let Target::Inotify(inst) = &desc.object else {
+                        return Err(-22);
+                    };
+                    inst.clone()
+                };
+                let path = self.path(fs, space, a[1], AT_FDCWD)?;
+                let filesystem = fs.as_deref_mut().ok_or(-19)?;
+                let node = if mask & IN_DONT_FOLLOW != 0 {
+                    filesystem.lookup_nofollow(&path).map_err(fs_error)?
+                } else {
+                    filesystem.lookup(&path).map_err(fs_error)?
+                };
+                if mask & IN_ONLYDIR != 0 && !node.is_directory() {
+                    return Err(-20);
+                }
+                let (dev, meta) = filesystem.metadata(&node).map_err(fs_error)?;
+                let wd = inst.borrow_mut().add_watch(dev, meta.inode, mask)?;
+                Ok(i64::from(wd))
+            }
+            crate::syscall::SYS_INOTIFY_RM_WATCH => {
+                let wd = a[1] as u32 as i32;
+                let desc = self.table.description(descriptor).map_err(fd_error)?;
+                let Target::Inotify(inst) = &desc.object else {
+                    return Err(-22);
+                };
+                inst.borrow_mut().rm_watch(wd)?;
+                Ok(0)
+            }
             crate::syscall::SYS_READLINKAT => self.readlinkat(fs, space, request, 0, b""),
+            crate::syscall::SYS_CLOSE_RANGE => {
+                let first = a[0] as u32;
+                let last = a[1] as u32;
+                let flags = a[2] as u32;
+                const CLOSE_RANGE_UNSHARE: u32 = 2;
+                const CLOSE_RANGE_CLOEXEC: u32 = 4;
+                if first > last || flags & !(CLOSE_RANGE_UNSHARE | CLOSE_RANGE_CLOEXEC) != 0 {
+                    return Err(-22);
+                }
+                let hi = (last as usize).min(gensokyo::fd::MAX_FDS - 1);
+                if (first as usize) <= hi {
+                    for fd in (first as usize)..=hi {
+                        if flags & CLOSE_RANGE_CLOEXEC != 0 {
+                            let _ = self.table.set_close_on_exec(fd, true);
+                        } else {
+                            let _ = self.table.close(fd);
+                        }
+                    }
+                }
+                Ok(0)
+            }
+            crate::syscall::SYS_READAHEAD => {
+                let offset = a[1] as i64;
+                let description = self.table.description(descriptor).map_err(fd_error)?;
+                if offset < 0 {
+                    return Err(-22);
+                }
+                if description.status_flags & 3 == 1 {
+                    return Err(-9);
+                }
+                match &description.object {
+                    Target::Node { node, .. } if node.is_regular() => Ok(0),
+                    _ => Err(-22),
+                }
+            }
+            crate::syscall::SYS_SYNC_FILE_RANGE => {
+                let offset = a[1] as i64;
+                let nbytes = a[2] as i64;
+                let flags = a[3] as u32;
+                if offset < 0 || nbytes < 0 || flags & !7 != 0 {
+                    return Err(-22);
+                }
+                let description = self.table.description(descriptor).map_err(fd_error)?;
+                match &description.object {
+                    Target::Node { node, .. } if node.is_regular() => Ok(0),
+                    Target::Pipe(_) | Target::Socket(_) => Err(-29), // ESPIPE
+                    _ => Err(-22),
+                }
+            }
             _ => {
                 crate::syscall::record_unsupported(request.number);
                 Err(-38)

@@ -54,6 +54,7 @@ pub struct Mqueue {
     pub msgsize: usize,
     pub msgs: VecDeque<Message>,
     pub notify_owner: Option<(u32, u8)>, // (pid, signo; 0 = SIGEV_NONE)
+    pub owner_uid: u32,
 }
 
 impl Mqueue {
@@ -66,6 +67,7 @@ impl Mqueue {
             msgsize: msgsize as usize,
             msgs: VecDeque::new(),
             notify_owner: None,
+            owner_uid: 0,
         })
     }
 
@@ -152,6 +154,16 @@ impl MqueueTable {
         oflag: u32,
         attr: Option<MqAttr>,
     ) -> Result<Rc<RefCell<Mqueue>>, i64> {
+        self.open_with_uid(raw_name, oflag, attr, 0)
+    }
+
+    pub fn open_with_uid(
+        &mut self,
+        raw_name: &[u8],
+        oflag: u32,
+        attr: Option<MqAttr>,
+        euid: u32,
+    ) -> Result<Rc<RefCell<Mqueue>>, i64> {
         let name = validate_name(raw_name)?;
         let creat = oflag & 0x40 != 0;
         let excl = oflag & 0x80 != 0;
@@ -171,7 +183,8 @@ impl MqueueTable {
             Some(a) => (a.maxmsg, a.msgsize),
             None => (DEFAULT_MAXMSG, DEFAULT_MSGSIZE),
         };
-        let mq = Mqueue::new(maxmsg, msgsize)?;
+        let mut mq = Mqueue::new(maxmsg, msgsize)?;
+        mq.owner_uid = euid;
         let rc = Rc::try_new(RefCell::new(mq)).map_err(|_| -12i64)?;
         let mut key = Vec::new();
         key.try_reserve_exact(name.len()).map_err(|_| -12i64)?;
@@ -182,12 +195,19 @@ impl MqueueTable {
     }
 
     pub fn unlink(&mut self, raw_name: &[u8]) -> Result<(), i64> {
+        self.unlink_with_uid(raw_name, 0)
+    }
+
+    pub fn unlink_with_uid(&mut self, raw_name: &[u8], euid: u32) -> Result<(), i64> {
         let name = validate_name(raw_name)?;
         let pos = self
             .entries
             .iter()
             .position(|(n, _)| n.as_slice() == name)
             .ok_or(-2i64)?;
+        if euid != 0 && self.entries[pos].1.borrow().owner_uid != euid {
+            return Err(-13); // EACCES
+        }
         self.entries.swap_remove(pos);
         Ok(())
     }
