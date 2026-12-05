@@ -38,8 +38,12 @@ jobs:
             echo "/root/.cargo/bin" >> "$GITHUB_PATH"
           fi
 
-      - name: Verify toolchain versions
+      - name: Verify toolchain versions and ensure targets
         run: |
+          rustup target add --toolchain nightly-2025-05-20 \
+            riscv64imac-unknown-none-elf \
+            loongarch64-unknown-none-softfloat
+          rustup component add --toolchain nightly-2025-05-20 rustfmt clippy
           rustc +nightly-2025-05-20 --version
           cargo +nightly-2025-05-20 --version
           qemu-system-riscv64 --version

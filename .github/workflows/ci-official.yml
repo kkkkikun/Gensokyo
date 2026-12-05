@@ -42,10 +42,38 @@ jobs:
     name: Build Contest Kernels & Aux Disks
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    outputs:
+      matrix: ${{ steps.set-matrix.outputs.matrix }}
     container:
       image: docker.educg.net/cg/os-contest@sha256:8d501be54f4d8391d53037ef4d0dba7463115d1ea796c8f157d5d07a87af8d58
 
     steps:
+      - name: Compute target architecture matrix
+        id: set-matrix
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json
+          arch_input = "${{ inputs.arch }}"
+          all_targets = [
+              {
+                  "arch": "riscv64",
+                  "short": "rv",
+                  "asset": "official-rv.img.xz",
+                  "url": "https://github.com/oscomp/testsuits-for-oskernel/releases/download/pre-20250615/sdcard-rv.img.xz",
+                  "sha256": "2b59aee4d26681b2d78a8faa615ac216f723a8ea157544e7867bbc8c77aac087",
+              },
+              {
+                  "arch": "loongarch64",
+                  "short": "la",
+                  "asset": "official-la.img.xz",
+                  "url": "https://github.com/oscomp/testsuits-for-oskernel/releases/download/pre-20250615/sdcard-la.img.xz",
+                  "sha256": "3cbeae1095d788cd8255e4929bcc6dace96dbe4999b6eaec003ae6fe2cdba42b",
+              },
+          ]
+          selected = all_targets if arch_input == "both" else [t for t in all_targets if t["arch"] == arch_input]
+          print("matrix=" + json.dumps(selected, separators=(",", ":")))
+          PY
+
       - name: Checkout repository
         uses: actions/checkout@v4
 
@@ -60,6 +88,14 @@ jobs:
           if [[ -d /root/.cargo/bin ]]; then
             echo "/root/.cargo/bin" >> "$GITHUB_PATH"
           fi
+
+      - name: Ensure Rust targets and components
+        run: |
+          rustup target add --toolchain nightly-2025-05-20 \
+            riscv64imac-unknown-none-elf \
+            loongarch64-unknown-none-softfloat
+          rustup component add --toolchain nightly-2025-05-20 rustfmt clippy
+          rustc +nightly-2025-05-20 --version
 
       - name: Cache Cargo target directory
         uses: actions/cache@v4
@@ -103,18 +139,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - arch: riscv64
-            short: rv
-            asset: official-rv.img.xz
-            url: https://github.com/oscomp/testsuits-for-oskernel/releases/download/pre-20250615/sdcard-rv.img.xz
-            sha256: 2b59aee4d26681b2d78a8faa615ac216f723a8ea157544e7867bbc8c77aac087
-          - arch: loongarch64
-            short: la
-            asset: official-la.img.xz
-            url: https://github.com/oscomp/testsuits-for-oskernel/releases/download/pre-20250615/sdcard-la.img.xz
-            sha256: 3cbeae1095d788cd8255e4929bcc6dace96dbe4999b6eaec003ae6fe2cdba42b
-    if: inputs.arch == 'both' || inputs.arch == matrix.arch
+        include: ${{ fromJSON(needs.build.outputs.matrix) }}
 
     steps:
       - name: Checkout repository
@@ -131,6 +156,13 @@ jobs:
           if [[ -d /root/.cargo/bin ]]; then
             echo "/root/.cargo/bin" >> "$GITHUB_PATH"
           fi
+
+      - name: Ensure Rust targets when suite rebuilds kernel
+        if: inputs.suite == 'ltp-probe'
+        run: |
+          rustup target add --toolchain nightly-2025-05-20 \
+            riscv64imac-unknown-none-elf \
+            loongarch64-unknown-none-softfloat
 
       - name: Download built contest artifacts
         uses: actions/download-artifact@v4
