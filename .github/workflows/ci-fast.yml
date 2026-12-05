@@ -1,0 +1,117 @@
+name: CI Fast Gate
+
+on:
+  push:
+    branches:
+      - main
+      - "dev/**"
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+concurrency:
+  group: ci-fast-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  fast-gate:
+    name: Build, Unit Tests, Clippy & Lightweight Probes
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    container:
+      image: docker.educg.net/cg/os-contest@sha256:8d501be54f4d8391d53037ef4d0dba7463115d1ea796c8f157d5d07a87af8d58
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure container Rust toolchain environment
+        run: |
+          if [[ -d /root/.rustup && ! -d "${HOME}/.rustup" ]]; then
+            echo "RUSTUP_HOME=/root/.rustup" >> "$GITHUB_ENV"
+          fi
+          if [[ -d /root/.cargo && ! -d "${HOME}/.cargo" ]]; then
+            echo "CARGO_HOME=/root/.cargo" >> "$GITHUB_ENV"
+          fi
+          if [[ -d /root/.cargo/bin ]]; then
+            echo "/root/.cargo/bin" >> "$GITHUB_PATH"
+          fi
+
+      - name: Verify toolchain versions
+        run: |
+          rustc +nightly-2025-05-20 --version
+          cargo +nightly-2025-05-20 --version
+          qemu-system-riscv64 --version
+          qemu-system-loongarch64 --version
+
+      - name: Cache Cargo target directory
+        uses: actions/cache@v4
+        with:
+          path: target
+          key: cargo-target-fast-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'config/cargo.toml') }}
+          restore-keys: |
+            cargo-target-fast-
+
+      - name: Run fmt, host unit tests, and dual-arch default clippy
+        run: make check
+
+      - name: Run dual-arch contest clippy
+        run: |
+          cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked \
+            --target riscv64imac-unknown-none-elf --features contest -- -D warnings
+          cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked \
+            --target loongarch64-unknown-none-softfloat --features contest -- -D warnings
+
+      - name: Build release contest kernels and auxiliary disks
+        run: make all
+
+      - name: Run dual-arch smoke tests
+        run: |
+          mkdir -p logs/ci-fast
+          bash scripts/smoke.sh >logs/ci-fast/smoke.log 2>&1 || {
+            tail -n 120 logs/ci-fast/smoke.log
+            exit 1
+          }
+          tail -n 30 logs/ci-fast/smoke.log
+
+      - name: Run core user probes (RV64 + LA64)
+        run: |
+          mkdir -p logs/ci-fast
+          probes=(
+            "bash scripts/contest-boot.sh"
+            "bash scripts/pipe-probe.sh riscv64"
+            "bash scripts/pipe-probe.sh loongarch64"
+            "bash scripts/nofile-probe.sh riscv64"
+            "bash scripts/nofile-probe.sh loongarch64"
+            "bash scripts/pthread-probe.sh"
+            "bash scripts/readv-probe.sh"
+            "bash scripts/positioned-probe.sh"
+            "bash scripts/positioned-vector-probe.sh"
+            "bash scripts/fd-probe.sh"
+          )
+          status=0
+          for cmd in "${probes[@]}"; do
+            name=$(echo "$cmd" | tr ' /' '__')
+            echo "=== Running: $cmd ==="
+            if $cmd >"logs/ci-fast/${name}.log" 2>&1; then
+              echo "PASS: $cmd"
+            else
+              echo "FAIL: $cmd"
+              tail -n 80 "logs/ci-fast/${name}.log" || true
+              status=1
+            fi
+          done
+          # Rebuild unmodified contest artifacts after feature probes
+          make all
+          exit "$status"
+
+      - name: Upload fast-gate logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-fast-logs
+          path: |
+            logs/ci-fast/
+          retention-days: 7
+          if-no-files-found: ignore

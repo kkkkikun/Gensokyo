@@ -5,10 +5,17 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-make all
+if [[ "${SKIP_BUILD:-0}" != 1 ]]; then
+    make all
+fi
 
 mkdir -p logs
-evidence=$(mktemp -d logs/default-entry.XXXXXXXX)
+if [[ -n "${EVIDENCE_DIR:-}" ]]; then
+    evidence=$EVIDENCE_DIR
+    mkdir -p "$evidence"
+else
+    evidence=$(mktemp -d logs/default-entry.XXXXXXXX)
+fi
 chmod 755 "$evidence"
 runtime=$(mktemp -d)
 cleanup() {
@@ -19,17 +26,26 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-sha256sum kernel-rv kernel-la >"$evidence/kernels.sha256"
+read -r -a archs <<<"${ARCHS:-riscv64 loongarch64}"
+kernel_files=()
+for arch in "${archs[@]}"; do
+    case "$arch" in
+        riscv64) kernel_files+=(kernel-rv) ;;
+        loongarch64) kernel_files+=(kernel-la) ;;
+        *) echo "Unsupported ARCHS entry: $arch" >&2; exit 2 ;;
+    esac
+done
+sha256sum "${kernel_files[@]}" >"$evidence/kernels.sha256"
 {
-    qemu-system-riscv64 --version
-    qemu-system-loongarch64 --version
-    rustc +nightly-2025-05-20 --version
+    qemu-system-riscv64 --version || true
+    qemu-system-loongarch64 --version || true
+    rustc +nightly-2025-05-20 --version || true
     xz --version
 } >"$evidence/versions.log"
 
 checkers=tests-artifacts/official-basic/basic/user/src/oscomp
 status=0
-for arch in riscv64 loongarch64; do
+for arch in "${archs[@]}"; do
     case "$arch" in
         riscv64)
             asset=official-rv.img.xz

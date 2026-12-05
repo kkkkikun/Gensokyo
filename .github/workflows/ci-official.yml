@@ -1,0 +1,276 @@
+name: CI Official Disk Suites
+
+on:
+  workflow_dispatch:
+    inputs:
+      suite:
+        description: "Test suite to run against the official pre-20250615 disks"
+        required: true
+        default: "default-entry"
+        type: choice
+        options:
+          - default-entry
+          - perf-suite
+          - ltp-probe
+          - busybox-lua
+          - libctest
+      arch:
+        description: "Target architecture(s)"
+        required: true
+        default: "both"
+        type: choice
+        options:
+          - both
+          - riscv64
+          - loongarch64
+      ltp_profile:
+        description: "LTP profile name (used only when suite=ltp-probe)"
+        required: false
+        default: "core"
+        type: string
+      ltp_mode:
+        description: "LTP probe mode (used only when suite=ltp-probe)"
+        required: false
+        default: "normal"
+        type: choice
+        options:
+          - normal
+          - audit
+
+jobs:
+  build:
+    name: Build Contest Kernels & Aux Disks
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    container:
+      image: docker.educg.net/cg/os-contest@sha256:8d501be54f4d8391d53037ef4d0dba7463115d1ea796c8f157d5d07a87af8d58
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure container Rust toolchain environment
+        run: |
+          if [[ -d /root/.rustup && ! -d "${HOME}/.rustup" ]]; then
+            echo "RUSTUP_HOME=/root/.rustup" >> "$GITHUB_ENV"
+          fi
+          if [[ -d /root/.cargo && ! -d "${HOME}/.cargo" ]]; then
+            echo "CARGO_HOME=/root/.cargo" >> "$GITHUB_ENV"
+          fi
+          if [[ -d /root/.cargo/bin ]]; then
+            echo "/root/.cargo/bin" >> "$GITHUB_PATH"
+          fi
+
+      - name: Cache Cargo target directory
+        uses: actions/cache@v4
+        with:
+          path: target
+          key: cargo-target-official-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'config/cargo.toml') }}
+          restore-keys: |
+            cargo-target-official-
+
+      - name: Run quick quality gates
+        run: |
+          make check
+          cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked \
+            --target riscv64imac-unknown-none-elf --features contest -- -D warnings
+          cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked \
+            --target loongarch64-unknown-none-softfloat --features contest -- -D warnings
+
+      - name: Build default contest kernels and auxiliary disks
+        run: |
+          make all
+          sha256sum kernel-rv kernel-la disk.img disk-la.img
+
+      - name: Upload built contest artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: contest-build
+          path: |
+            kernel-rv
+            kernel-la
+            disk.img
+            disk-la.img
+          retention-days: 3
+
+  official-test:
+    name: Official ${{ inputs.suite }} (${{ matrix.arch }})
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    container:
+      image: docker.educg.net/cg/os-contest@sha256:8d501be54f4d8391d53037ef4d0dba7463115d1ea796c8f157d5d07a87af8d58
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: riscv64
+            short: rv
+            asset: official-rv.img.xz
+            url: https://github.com/oscomp/testsuits-for-oskernel/releases/download/pre-20250615/sdcard-rv.img.xz
+            sha256: 2b59aee4d26681b2d78a8faa615ac216f723a8ea157544e7867bbc8c77aac087
+          - arch: loongarch64
+            short: la
+            asset: official-la.img.xz
+            url: https://github.com/oscomp/testsuits-for-oskernel/releases/download/pre-20250615/sdcard-la.img.xz
+            sha256: 3cbeae1095d788cd8255e4929bcc6dace96dbe4999b6eaec003ae6fe2cdba42b
+    if: inputs.arch == 'both' || inputs.arch == matrix.arch
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure container Rust toolchain environment
+        run: |
+          if [[ -d /root/.rustup && ! -d "${HOME}/.rustup" ]]; then
+            echo "RUSTUP_HOME=/root/.rustup" >> "$GITHUB_ENV"
+          fi
+          if [[ -d /root/.cargo && ! -d "${HOME}/.cargo" ]]; then
+            echo "CARGO_HOME=/root/.cargo" >> "$GITHUB_ENV"
+          fi
+          if [[ -d /root/.cargo/bin ]]; then
+            echo "/root/.cargo/bin" >> "$GITHUB_PATH"
+          fi
+
+      - name: Download built contest artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: contest-build
+          path: .
+
+      - name: Restore cached official disk archive
+        id: disk-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ matrix.asset }}
+          key: official-disk-pre-20250615-${{ matrix.arch }}-${{ matrix.sha256 }}
+
+      - name: Download and verify official disk archive
+        run: |
+          if [[ ! -f "${{ matrix.asset }}" ]]; then
+            curl -fL --retry 3 --retry-delay 5 -o "${{ matrix.asset }}" "${{ matrix.url }}"
+          fi
+          printf '%s  %s\n' "${{ matrix.sha256 }}" "${{ matrix.asset }}" | sha256sum -c -
+          ls -lh "${{ matrix.asset }}"
+
+      - name: Run selected official suite
+        id: run-suite
+        run: |
+          mkdir -p logs/ci-evidence
+          status=0
+          case "${{ inputs.suite }}" in
+            default-entry)
+              SKIP_BUILD=1 ARCHS="${{ matrix.arch }}" EVIDENCE_DIR=logs/ci-evidence \
+                bash scripts/default-entry-check.sh || status=$?
+              ;;
+            perf-suite)
+              for cmd in \
+                "bash scripts/iozone-probe.sh ${{ matrix.arch }} ${{ matrix.asset }} suite" \
+                "bash scripts/lmbench-probe.sh ${{ matrix.arch }} ${{ matrix.asset }} suite" \
+                "bash scripts/libcbench-probe.sh ${{ matrix.arch }} ${{ matrix.asset }}" \
+                "bash scripts/net-probe.sh ${{ matrix.arch }} ${{ matrix.asset }}" \
+                "bash scripts/cyclictest-probe.sh ${{ matrix.arch }} ${{ matrix.asset }}"; do
+                echo "=== Running: $cmd ==="
+                $cmd || status=1
+              done
+              cp -a logs/*-probe.* logs/iozone-* logs/lmbench-* logs/libcbench-* logs/net-* logs/cyclictest-* logs/ci-evidence/ 2>/dev/null || true
+              ;;
+            ltp-probe)
+              bash scripts/ltp-probe.sh "${{ inputs.ltp_profile }}" "${{ matrix.arch }}" "${{ inputs.ltp_mode }}" || status=$?
+              cp -a logs/ltp-probe.* logs/ci-evidence/ 2>/dev/null || true
+              ;;
+            busybox-lua)
+              bash scripts/busybox-lua-baseline.sh "${{ matrix.arch }}" "${{ matrix.asset }}" || status=$?
+              cp -a logs/busybox-lua* logs/ci-evidence/ 2>/dev/null || true
+              ;;
+            libctest)
+              bash scripts/libctest-probe.sh "${{ matrix.arch }}" "${{ matrix.asset }}" observe || status=$?
+              cp -a logs/libctest-* logs/ci-evidence/ 2>/dev/null || true
+              ;;
+            *)
+              echo "Unknown suite: ${{ inputs.suite }}" >&2
+              exit 2
+              ;;
+          esac
+          printf '%s\n' "$status" > logs/ci-evidence/ci-exit-code.txt
+          exit "$status"
+
+      - name: Publish job step summary
+        if: always()
+        run: |
+          python3 - <<'PY'
+          import json, os, pathlib
+
+          arch = "${{ matrix.arch }}"
+          suite = "${{ inputs.suite }}"
+          ev = pathlib.Path("logs/ci-evidence")
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+          if not summary_path:
+              raise SystemExit(0)
+
+          lines = [f"### Official `{suite}` — `{arch}`\n"]
+          exit_file = ev / "ci-exit-code.txt"
+          if exit_file.exists():
+              lines.append(f"- Exit code: `{exit_file.read_text().strip()}`")
+          host_sec = ev / f"{arch}.host-seconds"
+          if host_sec.exists():
+              lines.append(f"- QEMU elapsed: `{host_sec.read_text().strip()}s`")
+          json_file = ev / f"{arch}.summary.json"
+          if json_file.exists():
+              data = json.loads(json_file.read_text())
+              lines.append(f"- QEMU status: `{data.get('qemu_status')}`")
+              groups = data.get("groups", {})
+              if groups:
+                  lines.append("\n| Group | Summary |")
+                  lines.append("| --- | --- |")
+                  for k, v in groups.items():
+                      if isinstance(v, dict):
+                          compact = ", ".join(
+                              f"{gk}={gv}"
+                              for gk, gv in v.items()
+                              if not isinstance(gv, (dict, list))
+                          )[:120]
+                      else:
+                          compact = str(v)[:120]
+                      lines.append(f"| `{k}` | `{compact}` |")
+          with open(summary_path, "a", encoding="utf-8") as f:
+              f.write("\n".join(lines) + "\n")
+          PY
+
+      - name: Upload official suite logs and evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: official-${{ inputs.suite }}-${{ matrix.arch }}
+          path: logs/ci-evidence/
+          retention-days: 14
+          if-no-files-found: ignore
+
+  report:
+    name: Aggregate Official Results
+    needs: [build, official-test]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all official evidence artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: official-*
+          path: collected
+
+      - name: Summarize collected artifacts
+        run: |
+          {
+            echo "## Official CI Run Summary (\`${{ inputs.suite }}\`)"
+            echo ""
+            echo "- Commit: \`${{ github.sha }}\`"
+            echo "- Ref: \`${{ github.ref_name }}\`"
+            echo "- Build job: \`${{ needs.build.result }}\`"
+            echo "- Official test matrix: \`${{ needs.official-test.result }}\`"
+            echo ""
+            echo "### Artifacts"
+            find collected -maxdepth 3 -type f | sort | sed 's/^/- `/; s/$/`/'
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [[ "${{ needs.build.result }}" != "success" || "${{ needs.official-test.result }}" != "success" ]]; then
+            exit 1
+          fi
