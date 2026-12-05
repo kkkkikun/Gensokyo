@@ -37,6 +37,10 @@ on:
           - normal
           - audit
 
+defaults:
+  run:
+    shell: bash
+
 jobs:
   build:
     name: Build Contest Kernels & Aux Disks
@@ -180,7 +184,12 @@ jobs:
       - name: Download and verify official disk archive
         run: |
           if [[ ! -f "${{ matrix.asset }}" ]]; then
-            curl -fL --retry 3 --retry-delay 5 -o "${{ matrix.asset }}" "${{ matrix.url }}"
+            if command -v curl >/dev/null 2>&1; then
+              curl -fL --retry 3 --retry-delay 5 -o "${{ matrix.asset }}" "${{ matrix.url }}"
+            else
+              python3 -c 'import urllib.request, sys; urllib.request.urlretrieve(sys.argv[1], sys.argv[2])' \
+                "${{ matrix.url }}" "${{ matrix.asset }}"
+            fi
           fi
           printf '%s  %s\n' "${{ matrix.sha256 }}" "${{ matrix.asset }}" | sha256sum -c -
           ls -lh "${{ matrix.asset }}"
@@ -301,6 +310,7 @@ jobs:
             echo "- Official test matrix: \`${{ needs.official-test.result }}\`"
             echo ""
             echo "### Artifacts"
+            mkdir -p collected
             find collected -maxdepth 3 -type f | sort | sed 's/^/- `/; s/$/`/'
           } >> "$GITHUB_STEP_SUMMARY"
           if [[ "${{ needs.build.result }}" != "success" || "${{ needs.official-test.result }}" != "success" ]]; then
