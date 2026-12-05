@@ -657,3 +657,9 @@ glibc wait401 通过后仍记录 4 次 ENOSYS，实参审计确认每次均为 1
 - **RV64 `lstat02` 启动栈溢出（`0x804fd070`）**：栈上 `SectorDevice` 内 4 KiB 缓存标签在 40 层 `ELOOP` 递归下溢出；迁入 `.bss` `StaticBlockCache`。
 - **`busybox-musl` `sh -c 'sleep 5' & ./busybox kill $!` 偶发失败（`task-3768` RV64）**：组内未绑定 `/bin/sleep`，子 shell 报 `sleep: not found` 立即退出，提速后 `kill $!` 落后于子进程退出；补充 `/bin/sleep` 组绑定。
 - **LA64 glibc `waitid07` 超时（`run.D4rKQDJu`）**：串口 `getpid was raised without a running process`；`waitid`/SysV IPC 阻塞的 6 处早退 `continue` 调用 `cpu::finish()` 却未置 `cpu_active = false`，`fast_resume` 下一线程跳过 `current::publish`。补齐重置后 `run.fBiNt46Q`（`pthread-check`）通过；全盘复测因服务器断连未执行。[阶段](stages/2026-12-04-phase4-perf-and-demand-zero.md)
+
+
+## 2026-12-05 第五阶段性能二期本地探针排障
+
+- **`positioned-vector-probe` 失败（`VPOSITIONED FAIL signed offset plus count overflow`）**：`dispatch_fast_io` 新增 `65 | 69`（`readv`/`preadv`）与 `63 | 67`（`read`/`pread64`）时遗漏 `pos + count > i64::MAX` 溢出检查，未回退至外层返回 `-EINVAL`。补齐溢出回退检查后通过。
+- **`positioned-probe` 失败（`POSITIONED FAIL bounded short write`）**：(1) 多页快路径写入中途遇错误返回 `None` 丢弃已写 `done` 字节，改为 `done > 0` 时 `break` 返回 POSIX 短计数；(2) `pread64(67)`/`pwrite64(68)` 设计上单次上限为 `4096 B`（`positioned.c` 断言 `6000 -> 4096`），将 64 KiB 多页快路径限定于 `read(63)`/`write(64)` 后 `positioned-probe` 与 `positioned-vector-probe` 全通过。[阶段](stages/2026-12-05-phase5-perf-round2.md)

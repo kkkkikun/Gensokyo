@@ -1,3 +1,13 @@
+# 最新换手（2026-12-05，第五阶段性能二期优化）
+
+第四阶段已推送（`a990882`）并完成官网实测：**`2407.37`**（`+68.16`，`basic`/`busybox`/`libctest`/`lua` 全满分，`ltp = 12,913`）。第五阶段全部内核与文档改动留在未提交工作树，暂存区为空；预存 `72`、`73`、`vendor/` 保留。
+
+- **实现**：`readv`/`writev`/`preadv`/`pwritev`/`statx(AT_EMPTY_PATH)` 与 64 KiB `read`/`write` 陷阱内快路径；RAMFS `resize_for_write` 免双清零与单页扩容零临时 `Vec`；双架构 `paging::switch_roots`（LA64 移除切换期 `ibar 0` 与 9 次冷启动 CSR 写，RV64 单 `sfence.vma`）及捕获 `SIGSEGV` 免 `restore_kernel()`；按需零页 32 KiB（8 页）集群预取；自适应调用时间片（`64/32/4`）与实时线程睡眠期 `P:0` `fast_budget=0` 保护。
+- **验证**：本地 `fmt`、`make check`（352/352 + 双架构默认 Clippy）、双架构 `contest` Clippy、`make all` 通过；本地轻量 QEMU 通过双架构启动/分页与 13 项 RV64 探针（`pipe`/`nofile`/`pthread`/`contest-boot`/`readv`/`positioned-vector`/`positioned`/`fd`/`msync`/`abi`/`wait-rusage`/`exec`/`proc-stat`）。因原测试服务器不可用且本地无完整 4 GB 原盘，尚未离线跑 24 组全盘。
+- **待确认**：由用户审阅阶段 5 改动并决定是否按模块拆分提交推送至官网评测；官网验证后再推进阶段 6（LTP 扩容）。[阶段记录](stages/2026-12-05-phase5-perf-round2.md)
+
+---
+
 # 最新换手（2026-12-04，第四阶段性能热路径优化与按需零页）
 
 第三阶段已推送（`8f485e6`）。第四阶段内核与启动计划改动按用户授权拆分提交并推送至 `origin/main`，供官网评测；预存 `72`、`73`、`vendor/` 与只读原盘保留。
