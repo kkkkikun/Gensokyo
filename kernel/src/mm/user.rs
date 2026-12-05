@@ -1480,12 +1480,92 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
         self.tables
             .map(&mut self.store, VirtAddr(page_va), phys, PAGE_SIZE, perms)
             .map_err(UserError::Page)?;
-        let page = if let Some(idx) = in_pages {
-            &mut self.pages[idx]
+        if let Some(idx) = in_pages {
+            self.pages[idx].frame = UserFrame::Private(owned);
+            // Fault-around up to 7 forward contiguous Reserved anonymous pages
+            // (32 KiB cluster) to amortize page-fault traps on linear fills
+            // (e.g. malloc/memset buffers) without eagerly allocating huge
+            // sparse reservations.
+            for step in 1..8usize {
+                let next_va = page_va + step * PAGE_SIZE;
+                let Some(next) = self.pages.get(idx + step) else {
+                    break;
+                };
+                if next.address != next_va
+                    || !next.anonymous
+                    || next.beyond_eof
+                    || !matches!(next.frame, UserFrame::Reserved)
+                    || next.permissions != perms
+                {
+                    break;
+                }
+                let Ok(extra) = self.allocate_user_frame() else {
+                    break;
+                };
+                let extra_phys = extra.address();
+                // SAFETY: freshly allocated unique aligned frame on sole hart.
+                unsafe {
+                    phys::zero_identity(self.store.ram, extra_phys, PAGE_SIZE);
+                }
+                if self
+                    .tables
+                    .map(
+                        &mut self.store,
+                        VirtAddr(next_va),
+                        extra_phys,
+                        PAGE_SIZE,
+                        perms,
+                    )
+                    .is_err()
+                {
+                    break;
+                }
+                self.pages[idx + step].frame = UserFrame::Private(extra);
+            }
         } else {
-            &mut self.heap.as_mut().expect("heap").pages[in_heap.unwrap()]
-        };
-        page.frame = UserFrame::Private(owned);
+            let idx = in_heap.unwrap();
+            self.heap.as_mut().expect("heap").pages[idx].frame = UserFrame::Private(owned);
+            for step in 1..8usize {
+                let next_va = page_va + step * PAGE_SIZE;
+                let can_prefault = self
+                    .heap
+                    .as_ref()
+                    .and_then(|h| h.pages.get(idx + step))
+                    .is_some_and(|next| {
+                        next.address == next_va
+                            && next.anonymous
+                            && !next.beyond_eof
+                            && matches!(next.frame, UserFrame::Reserved)
+                            && next.permissions == perms
+                    });
+                if !can_prefault {
+                    break;
+                }
+                let Ok(extra) = self.allocate_user_frame() else {
+                    break;
+                };
+                let extra_phys = extra.address();
+                // SAFETY: freshly allocated unique aligned frame on sole hart.
+                unsafe {
+                    phys::zero_identity(self.store.ram, extra_phys, PAGE_SIZE);
+                }
+                if self
+                    .tables
+                    .map(
+                        &mut self.store,
+                        VirtAddr(next_va),
+                        extra_phys,
+                        PAGE_SIZE,
+                        perms,
+                    )
+                    .is_err()
+                {
+                    break;
+                }
+                self.heap.as_mut().expect("heap").pages[idx + step].frame =
+                    UserFrame::Private(extra);
+            }
+        }
         self.tlb_dirty = true;
         self.record_resident_peak();
         Ok(true)

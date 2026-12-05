@@ -763,6 +763,35 @@ impl RamFs {
         Ok(())
     }
 
+    fn resize_for_write(
+        &self,
+        data: &mut FileData,
+        write_start: usize,
+        length: usize,
+        node: &Node,
+    ) -> Result<()> {
+        if length > self.quota.limits.file_bytes {
+            return Err(Error::TooLarge);
+        }
+        if length == data.len() {
+            return Ok(());
+        }
+        if node.mappings.get() != 0 {
+            return Err(Error::Busy);
+        }
+        let old = data.len();
+        let capacity = length.max(node.reserved_end.get());
+        self.set_capacity(data, capacity)?;
+        // Only zero any gap strictly between old EOF and write_start; bytes in
+        // [write_start, length) are about to be completely overwritten by the
+        // caller.
+        if write_start > old {
+            data.clear(old, write_start);
+        }
+        data.length = length;
+        Ok(())
+    }
+
     /// Charge physical capacity only on success. A partial allocation drops
     /// the new leases without publishing pages or changing the old EOF.
     fn set_capacity(&self, data: &mut FileData, capacity: usize) -> Result<()> {
@@ -774,17 +803,23 @@ impl RamFs {
         }
         if pages > data.pages.len() {
             let growth = pages - data.pages.len();
-            let mut pending = Vec::new();
-            pending
-                .try_reserve_exact(growth)
-                .map_err(|_| Error::NoMemory)?;
-            for _ in 0..growth {
-                pending.push(self.quota.source.allocate().ok_or(Error::NoMemory)?);
+            if growth == 1 {
+                data.pages.try_reserve(1).map_err(|_| Error::NoMemory)?;
+                let page = self.quota.source.allocate().ok_or(Error::NoMemory)?;
+                data.pages.push(page);
+            } else {
+                let mut pending = Vec::new();
+                pending
+                    .try_reserve_exact(growth)
+                    .map_err(|_| Error::NoMemory)?;
+                for _ in 0..growth {
+                    pending.push(self.quota.source.allocate().ok_or(Error::NoMemory)?);
+                }
+                data.pages
+                    .try_reserve(growth)
+                    .map_err(|_| Error::NoMemory)?;
+                data.pages.extend(pending);
             }
-            data.pages
-                .try_reserve(growth)
-                .map_err(|_| Error::NoMemory)?;
-            data.pages.extend(pending);
         } else {
             data.pages.truncate(pages);
         }
@@ -803,7 +838,7 @@ impl RamFs {
         let start = usize::try_from(offset).map_err(|_| Error::TooLarge)?;
         let end = start.checked_add(input.len()).ok_or(Error::TooLarge)?;
         if end > data.len() {
-            self.resize(data, end, &node.0)?;
+            self.resize_for_write(data, start, end, &node.0)?;
         }
         data.write(start, input);
         node.0.mtime.set(self.quota.now.get());

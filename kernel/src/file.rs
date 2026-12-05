@@ -1151,6 +1151,13 @@ impl<'a> Files<'a> {
         address: usize,
         bytes: &[u8],
     ) -> Result<i64, i64> {
+        if (address & (PAGE_SIZE - 1)) + bytes.len() <= PAGE_SIZE {
+            if let Ok(Some(())) = space.try_with_private_write_slice(address, bytes.len(), |dst| {
+                dst.copy_from_slice(bytes);
+            }) {
+                return Ok(0);
+            }
+        }
         space
             .check_writable(address, bytes.len())
             .map_err(|_| -14)?;
@@ -1352,16 +1359,54 @@ impl<'a> Files<'a> {
                         if count == 0 {
                             return Some(0);
                         }
-                        if (a[1] & (PAGE_SIZE - 1)) + count > PAGE_SIZE {
+                        if pos
+                            .checked_add(count as u64)
+                            .is_none_or(|end| end > i64::MAX as u64)
+                        {
                             return None;
                         }
                         let filesystem = fs.as_deref_mut()?;
                         let node_clone = node.clone();
-                        let got = match space.try_with_private_write_slice(a[1], count, |dst| {
-                            filesystem.read_at(&node_clone, pos, dst)
-                        }) {
-                            Ok(Some(Ok(n))) if n <= count => n,
-                            _ => return None,
+                        let got = if (a[1] & (PAGE_SIZE - 1)) + count <= PAGE_SIZE {
+                            match space.try_with_private_write_slice(a[1], count, |dst| {
+                                filesystem.read_at(&node_clone, pos, dst)
+                            }) {
+                                Ok(Some(Ok(n))) if n <= count => n,
+                                _ => return None,
+                            }
+                        } else if request.number == 63 && count <= 65536 {
+                            let mut check_off = 0usize;
+                            while check_off < count {
+                                let addr = a[1].checked_add(check_off)?;
+                                let chunk =
+                                    (count - check_off).min(PAGE_SIZE - (addr & (PAGE_SIZE - 1)));
+                                match space.try_with_private_write_slice(addr, chunk, |_| ()) {
+                                    Ok(Some(())) => {}
+                                    _ => return None,
+                                }
+                                check_off += chunk;
+                            }
+                            let mut done = 0usize;
+                            while done < count {
+                                let addr = a[1] + done;
+                                let chunk =
+                                    (count - done).min(PAGE_SIZE - (addr & (PAGE_SIZE - 1)));
+                                let n =
+                                    match space.try_with_private_write_slice(addr, chunk, |dst| {
+                                        filesystem.read_at(&node_clone, pos + done as u64, dst)
+                                    }) {
+                                        Ok(Some(Ok(n))) if n <= chunk => n,
+                                        _ if done > 0 => break,
+                                        _ => return None,
+                                    };
+                                done += n;
+                                if n < chunk {
+                                    break;
+                                }
+                            }
+                            done
+                        } else {
+                            return None;
                         };
                         if request.number == 63 {
                             description.offset = pos + got as u64;
@@ -1431,20 +1476,52 @@ impl<'a> Files<'a> {
                         if count == 0 {
                             return Some(0);
                         }
-                        if (a[1] & (PAGE_SIZE - 1)) + count > PAGE_SIZE {
-                            return None;
-                        }
                         let end = pos.checked_add(count as u64)?;
                         if end > i64::MAX as u64 {
                             return None;
                         }
                         let filesystem = fs.as_deref_mut()?;
                         let node_clone = node.clone();
-                        let got = match space.try_with_private_read_slice(a[1], count, |src| {
-                            filesystem.write_at(&node_clone, pos, src)
-                        }) {
-                            Ok(Some(Ok(n))) if n <= count => n,
-                            _ => return None,
+                        let got = if (a[1] & (PAGE_SIZE - 1)) + count <= PAGE_SIZE {
+                            match space.try_with_private_read_slice(a[1], count, |src| {
+                                filesystem.write_at(&node_clone, pos, src)
+                            }) {
+                                Ok(Some(Ok(n))) if n <= count => n,
+                                _ => return None,
+                            }
+                        } else if request.number == 64 && count <= 65536 {
+                            let mut check_off = 0usize;
+                            while check_off < count {
+                                let addr = a[1].checked_add(check_off)?;
+                                let chunk =
+                                    (count - check_off).min(PAGE_SIZE - (addr & (PAGE_SIZE - 1)));
+                                match space.try_with_private_read_slice(addr, chunk, |_| ()) {
+                                    Ok(Some(())) => {}
+                                    _ => return None,
+                                }
+                                check_off += chunk;
+                            }
+                            let mut done = 0usize;
+                            while done < count {
+                                let addr = a[1] + done;
+                                let chunk =
+                                    (count - done).min(PAGE_SIZE - (addr & (PAGE_SIZE - 1)));
+                                let n =
+                                    match space.try_with_private_read_slice(addr, chunk, |src| {
+                                        filesystem.write_at(&node_clone, pos + done as u64, src)
+                                    }) {
+                                        Ok(Some(Ok(n))) if n <= chunk => n,
+                                        _ if done > 0 => break,
+                                        _ => return None,
+                                    };
+                                done += n;
+                                if n < chunk {
+                                    break;
+                                }
+                            }
+                            done
+                        } else {
+                            return None;
                         };
                         if request.number == 64 {
                             description.offset = pos + got as u64;
@@ -1473,6 +1550,197 @@ impl<'a> Files<'a> {
                     _ => None,
                 }
             }
+            65 | 69 => {
+                let iovcnt = a[2] as u32 as i32;
+                if !(1..=4).contains(&iovcnt) {
+                    return None;
+                }
+                let mut description = self.table.description(descriptor).ok()?;
+                if description.status_flags & 3 == 1 {
+                    return None; // O_WRONLY
+                }
+                let Target::Node { node, .. } = &description.object else {
+                    return None;
+                };
+                if node.memory_device().is_some()
+                    || !node.is_regular()
+                    || matches!(node, Node::Proc(_))
+                {
+                    return None;
+                }
+                let pos = if request.number == 69 {
+                    let off = a[3] as i64;
+                    if off < 0 {
+                        return None;
+                    }
+                    off as u64
+                } else {
+                    description.offset
+                };
+                let nvec = iovcnt as usize;
+                let iov_bytes = nvec * 16;
+                if (a[1] & (PAGE_SIZE - 1)) + iov_bytes > PAGE_SIZE {
+                    return None;
+                }
+                let mut iovs = [(0usize, 0usize); 4];
+                match space.try_with_private_read_slice(a[1], iov_bytes, |src| {
+                    for (i, slot) in iovs[..nvec].iter_mut().enumerate() {
+                        let off = i * 16;
+                        let base = usize::from_le_bytes(src[off..off + 8].try_into().unwrap());
+                        let len = usize::from_le_bytes(src[off + 8..off + 16].try_into().unwrap());
+                        *slot = (base, len);
+                    }
+                }) {
+                    Ok(Some(())) => {}
+                    _ => return None,
+                }
+                let mut total = 0usize;
+                for &(base, len) in &iovs[..nvec] {
+                    total = total.checked_add(len)?;
+                    if len > isize::MAX as usize || total > 65536 {
+                        return None;
+                    }
+                    if len != 0 {
+                        if (base & (PAGE_SIZE - 1)) + len > PAGE_SIZE {
+                            return None;
+                        }
+                        if nvec > 1 {
+                            match space.try_with_private_write_slice(base, len, |_| ()) {
+                                Ok(Some(())) => {}
+                                _ => return None,
+                            }
+                        }
+                    }
+                }
+                if total == 0 {
+                    return Some(0);
+                }
+                if pos
+                    .checked_add(total as u64)
+                    .is_none_or(|end| end > i64::MAX as u64)
+                {
+                    return None;
+                }
+                let filesystem = fs.as_deref_mut()?;
+                let node_clone = node.clone();
+                let mut done = 0usize;
+                for &(base, len) in &iovs[..nvec] {
+                    if len == 0 {
+                        continue;
+                    }
+                    let got = match space.try_with_private_write_slice(base, len, |dst| {
+                        filesystem.read_at(&node_clone, pos + done as u64, dst)
+                    }) {
+                        Ok(Some(Ok(n))) if n <= len => n,
+                        _ if done > 0 => break,
+                        _ => return None,
+                    };
+                    done += got;
+                    if got < len {
+                        break;
+                    }
+                }
+                if request.number == 65 {
+                    description.offset = pos + done as u64;
+                }
+                Some(done as i64)
+            }
+            66 | 70 => {
+                let iovcnt = a[2] as u32 as i32;
+                if !(1..=4).contains(&iovcnt) {
+                    return None;
+                }
+                let mut description = self.table.description(descriptor).ok()?;
+                if description.status_flags & 3 == 0 {
+                    return None; // O_RDONLY
+                }
+                let Target::Node { node, .. } = &description.object else {
+                    return None;
+                };
+                if node.memory_device().is_some()
+                    || !node.is_regular()
+                    || matches!(node, Node::Proc(_))
+                    || description.status_flags & 0x400 != 0
+                    || !self.memfd_seals.borrow().is_empty()
+                    || self.inotify_hub.borrow().has_watches()
+                {
+                    return None;
+                }
+                let pos = if request.number == 70 {
+                    let off = a[3] as i64;
+                    if off < 0 {
+                        return None;
+                    }
+                    off as u64
+                } else {
+                    description.offset
+                };
+                let nvec = iovcnt as usize;
+                let iov_bytes = nvec * 16;
+                if (a[1] & (PAGE_SIZE - 1)) + iov_bytes > PAGE_SIZE {
+                    return None;
+                }
+                let mut iovs = [(0usize, 0usize); 4];
+                match space.try_with_private_read_slice(a[1], iov_bytes, |src| {
+                    for (i, slot) in iovs[..nvec].iter_mut().enumerate() {
+                        let off = i * 16;
+                        let base = usize::from_le_bytes(src[off..off + 8].try_into().unwrap());
+                        let len = usize::from_le_bytes(src[off + 8..off + 16].try_into().unwrap());
+                        *slot = (base, len);
+                    }
+                }) {
+                    Ok(Some(())) => {}
+                    _ => return None,
+                }
+                let mut total = 0usize;
+                for &(base, len) in &iovs[..nvec] {
+                    total = total.checked_add(len)?;
+                    if len > isize::MAX as usize || total > 65536 {
+                        return None;
+                    }
+                    if len != 0 {
+                        if (base & (PAGE_SIZE - 1)) + len > PAGE_SIZE {
+                            return None;
+                        }
+                        if nvec > 1 {
+                            match space.try_with_private_read_slice(base, len, |_| ()) {
+                                Ok(Some(())) => {}
+                                _ => return None,
+                            }
+                        }
+                    }
+                }
+                if total == 0 {
+                    return Some(0);
+                }
+                let end = pos.checked_add(total as u64)?;
+                if end > i64::MAX as u64 {
+                    return None;
+                }
+                let filesystem = fs.as_deref_mut()?;
+                let node_clone = node.clone();
+                let mut done = 0usize;
+                for &(base, len) in &iovs[..nvec] {
+                    if len == 0 {
+                        continue;
+                    }
+                    let got = match space.try_with_private_read_slice(base, len, |src| {
+                        filesystem.write_at(&node_clone, pos + done as u64, src)
+                    }) {
+                        Ok(Some(Ok(n))) if n <= len => n,
+                        _ if done > 0 => break,
+                        _ => return None,
+                    };
+                    done += got;
+                    if got < len {
+                        break;
+                    }
+                }
+                if request.number == 66 {
+                    description.offset = pos + done as u64;
+                }
+                Some(done as i64)
+            }
             80 => {
                 let description = self.table.description(descriptor).ok()?;
                 if let Target::Node { node, .. } = &description.object {
@@ -1482,6 +1750,37 @@ impl<'a> Files<'a> {
                 }
                 let (device, data) = self.stat_target(fs, &description.object).ok()?;
                 Self::write_stat(space, a[1], device, &data).ok()
+            }
+            291 => {
+                let flags = a[2] as u32;
+                let mask = a[3] as u32;
+                if flags & AT_EMPTY_PATH == 0
+                    || flags
+                        & !(AT_SYMLINK_NOFOLLOW
+                            | AT_NO_AUTOMOUNT
+                            | AT_EMPTY_PATH
+                            | AT_STATX_SYNC_TYPE)
+                        != 0
+                    || (flags & AT_STATX_SYNC_TYPE) == AT_STATX_SYNC_TYPE
+                    || mask & STATX_RESERVED != 0
+                {
+                    return None;
+                }
+                let is_empty = match space.try_with_private_read_slice(a[1], 1, |b| b[0] == 0) {
+                    Ok(Some(v)) => v,
+                    _ => return None,
+                };
+                if !is_empty {
+                    return None;
+                }
+                let description = self.table.description(descriptor).ok()?;
+                if let Target::Node { node, .. } = &description.object {
+                    if matches!(node, Node::Proc(_)) {
+                        return None;
+                    }
+                }
+                let (device, data) = self.stat_target(fs, &description.object).ok()?;
+                Self::write_statx(space, a[4], device, &data).ok()
             }
             206 | 207 => {
                 let _ = allow_ipc_fast;

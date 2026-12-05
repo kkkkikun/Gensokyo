@@ -334,7 +334,7 @@ impl ActiveRoots {
     pub unsafe fn restore_kernel(&mut self) {
         if self.active_roots != self.kernel_roots {
             // SAFETY: caller upholds live kernel_roots on the sole hart with SIE=0.
-            unsafe { crate::arch::paging::activate(self.kernel_roots) };
+            unsafe { crate::arch::paging::switch_roots(self.kernel_roots) };
             self.active_roots = self.kernel_roots;
         }
     }
@@ -404,7 +404,7 @@ impl ActiveRoots {
         if self.active_roots != space_roots {
             // SAFETY: `space_roots` shares the live kernel half and covers the
             // user slice; sole hart with interrupts disabled.
-            unsafe { crate::arch::paging::activate(space_roots) };
+            unsafe { crate::arch::paging::switch_roots(space_roots) };
             self.active_roots = space_roots;
         } else if tlb_dirty {
             crate::arch::paging::flush();

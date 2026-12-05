@@ -19,6 +19,21 @@ pub unsafe fn activate(roots: [PhysAddr; 2]) {
     };
 }
 
+/// Fast root switch when Sv39 paging is already active.
+///
+/// # Safety
+/// Same mapping/lifetime contract as [`activate`]; Sv39 must already be active.
+#[allow(dead_code)]
+pub unsafe fn switch_roots(roots: [PhysAddr; 2]) {
+    let satp = (8usize << 60) | (roots[0].0 >> 12);
+    // SAFETY: caller upholds live kernel mappings in the new root on the sole
+    // hart with SIE=0; a single trailing sfence.vma invalidates stale user TLBs.
+    unsafe {
+        asm!("csrw satp, {satp}", "sfence.vma zero, zero",
+        satp = in(reg) satp, options(nostack))
+    };
+}
+
 pub fn flush() {
     // SAFETY: single kernel CPU owns all table changes; interrupts are disabled.
     unsafe { asm!("sfence.vma zero, zero", options(nostack)) };

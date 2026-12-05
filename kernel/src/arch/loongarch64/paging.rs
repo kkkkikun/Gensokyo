@@ -57,16 +57,34 @@ pub unsafe fn activate(roots: [PhysAddr; 2]) {
     }
 }
 
-pub fn flush() {
-    // SAFETY: one CPU owns page-table updates. Refill sees published stores.
+/// Fast root switch when LoongArch48 paging, TLBRENTRY, STLBPS, DMW0..3, ASID
+/// and CRMD are already configured by [`activate`].
+///
+/// # Safety
+/// Same mapping/lifetime contract as [`activate`]; paging must already be active.
+#[allow(dead_code)]
+pub unsafe fn switch_roots(roots: [PhysAddr; 2]) {
+    let low = roots[0].0;
+    let high = roots[1].0;
+    // SAFETY: caller upholds live kernel mappings in `roots` on the sole hart
+    // with interrupts disabled. Avoids redundant boot CSR writes and `ibar 0`
+    // instruction-cache flushes on every context switch.
     unsafe {
         asm!(
             "dbar 0",
+            "csrwr {low}, 0x19",
+            "csrwr {high}, 0x1a",
             "invtlb 0, $zero, $zero",
-            "ibar 0",
-            options(nostack)
-        )
-    };
+            low = inout(reg) low => _,
+            high = inout(reg) high => _,
+            options(nostack),
+        );
+    }
+}
+
+pub fn flush() {
+    // SAFETY: one CPU owns page-table updates. Refill sees published stores.
+    unsafe { asm!("dbar 0", "invtlb 0, $zero, $zero", options(nostack)) };
 }
 
 /// Make written instructions visible to the fetch unit.

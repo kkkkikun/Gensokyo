@@ -3020,17 +3020,19 @@ pub fn run<'pool, 'storage>(
     // scheduling point. Bound consecutive completed calls to avoid both
     // excessive interleaving/context switches and syscall-loop starvation.
     const CALL_QUANTUM_SINGLE: usize = 64;
-    const CALL_QUANTUM_SHARED: usize = 8;
+    const CALL_QUANTUM_SHARED: usize = 32;
+    const CALL_QUANTUM_CONTENDED: usize = 4;
     let mut completed_calls = 0usize;
     let mut fast_resume: Option<usize> = None;
     let mut cpu_active = false;
-    let mut multi_ready = false;
+    let mut ready_snapshot = 1usize;
     #[cfg(feature = "disk-suite")]
     let mut active_slice_deadline: Option<u64> = None;
     #[cfg(feature = "disk-suite")]
     let mut last_slice_thread: Option<usize> = None;
     let mut any_timers = false;
     let mut any_waiters = false;
+    let mut any_rt_waiters = false;
     loop {
         let index = if let Some(fast_idx) = fast_resume.take() {
             fast_idx
@@ -3417,7 +3419,14 @@ pub fn run<'pool, 'storage>(
                 .flatten()
                 .filter(|thread| matches!(thread.state, State::Ready))
                 .count();
-            multi_ready = ready_count > 1;
+            ready_snapshot = ready_count;
+            any_rt_waiters = any_waiters
+                && family.threads[..family.thread_high]
+                    .iter()
+                    .flatten()
+                    .any(|thread| {
+                        thread.sched_priority > 0 && !matches!(thread.state, State::Ready)
+                    });
             #[cfg(feature = "disk-suite")]
             {
                 let timer_earliest = if any_timers {
@@ -3504,7 +3513,7 @@ pub fn run<'pool, 'storage>(
             }
             index
         };
-        let (space_pointer, files_pointer, context, proc_idx, tgid, tid) = {
+        let (space_pointer, files_pointer, context, proc_idx, tgid, tid, current_prio) = {
             let thread = family.threads[index].as_mut().expect("ready thread");
             let context = thread.context.take();
             let process = family.processes[thread.proc_idx]
@@ -3519,6 +3528,7 @@ pub fn run<'pool, 'storage>(
                 thread.proc_idx,
                 process.tgid,
                 thread.tid,
+                thread.sched_priority,
             )
         };
         if !cpu_active {
@@ -3535,12 +3545,18 @@ pub fn run<'pool, 'storage>(
         // live, the single hart is in non-interruptible S mode, and both
         // `FastFileGuard` and `ActiveRoots` clear all active borrows before
         // `run_family` resumes touching `family` or `filesystem`.
-        let quantum_limit = if multi_ready {
+        let quantum_limit = if ready_snapshot > 8 {
+            CALL_QUANTUM_CONTENDED
+        } else if ready_snapshot > 1 {
             CALL_QUANTUM_SHARED
         } else {
             CALL_QUANTUM_SINGLE
         };
-        let fast_budget = quantum_limit.saturating_sub(completed_calls);
+        let fast_budget = if any_rt_waiters && current_prio == 0 {
+            0
+        } else {
+            quantum_limit.saturating_sub(completed_calls)
+        };
         let mut fast_fs_view = filesystem_view(&mut filesystem);
         let (event, fast_consumed) = {
             let fast_guard = unsafe {
@@ -6120,9 +6136,6 @@ pub fn run<'pool, 'storage>(
                             .expect("fault thread")
                             .context = Some(context);
                     } else {
-                        // SAFETY: restore kernel roots before delivering a fatal
-                        // fault or dropping the faulting address space (SIE=0).
-                        unsafe { family.active_roots.restore_kernel() };
                         let process = family.processes[proc_idx].as_mut().expect("fault process");
                         let space = process.space.as_mut().expect("live space");
                         if !space.file_eof_fault(fault.fault_address)
@@ -6137,8 +6150,12 @@ pub fn run<'pool, 'storage>(
                                 )
                                 .is_ok()
                         {
-                            // Caught SIGSEGV handler frame installed; resume into handler.
+                            // Caught SIGSEGV handler frame installed; keep user roots
+                            // active and resume directly into handler without flushing TLB.
                         } else {
+                            // SAFETY: restore kernel roots before dropping the faulting
+                            // address space on the sole hart with SIE=0.
+                            unsafe { family.active_roots.restore_kernel() };
                             family.stop_process(proc_idx, Some(index), UserEnd::Faulted(fault));
                         }
                     }
