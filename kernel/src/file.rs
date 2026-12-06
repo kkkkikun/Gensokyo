@@ -112,6 +112,7 @@ fn dac_allows(uid: u32, gid: u32, meta: &Metadata, want: u32) -> bool {
 
 type FifoTable = Rc<RefCell<Vec<((u64, u64), gensokyo::pipe::FifoChannel)>>>;
 type XattrTable = Rc<RefCell<Vec<((u64, u64), Vec<u8>, Vec<u8>)>>>;
+type FileHandleTable = Rc<RefCell<Vec<(u64, u64, Vec<u8>)>>>;
 
 pub struct Files<'a> {
     table: fd::Table<'a, Target>,
@@ -125,6 +126,7 @@ pub struct Files<'a> {
     xattrs: XattrTable,
     mqueues: Rc<RefCell<gensokyo::mqueue::MqueueTable>>,
     inotify_hub: Rc<RefCell<gensokyo::inotify::InotifyHub>>,
+    file_handles: FileHandleTable,
 }
 
 fn copy_bytes(bytes: &[u8]) -> Result<Vec<u8>, i64> {
@@ -771,16 +773,17 @@ impl<'a> Files<'a> {
             let (_, meta) = filesystem.metadata(&node).map_err(fs_error)?;
             let file_size = meta.size;
             if flags & 3 == 1 {
-                if permissions.write
-                    && self
-                        .memfd_seals
-                        .borrow()
-                        .iter()
-                        .any(|(ino, seals)| *ino == meta.inode && seals & F_SEAL_WRITE != 0)
-                {
+                let sealed_write = self
+                    .memfd_seals
+                    .borrow()
+                    .iter()
+                    .any(|(ino, seals)| *ino == meta.inode && seals & F_SEAL_WRITE != 0);
+                if permissions.write && sealed_write {
                     return Err(-1);
                 }
-                let writable = description.status_flags & 3 == 2 && filesystem.writable(&node);
+                let writable = description.status_flags & 3 == 2
+                    && filesystem.writable(&node)
+                    && !sealed_write;
                 if permissions.write && !writable {
                     return Err(-13);
                 }
@@ -870,6 +873,7 @@ impl<'a> Files<'a> {
             xattrs: Rc::try_new(RefCell::new(Vec::new())).map_err(|_| -12i64)?,
             mqueues: Rc::try_new(RefCell::new(Default::default())).map_err(|_| -12i64)?,
             inotify_hub: Rc::try_new(RefCell::new(Default::default())).map_err(|_| -12i64)?,
+            file_handles: Rc::try_new(RefCell::new(Vec::new())).map_err(|_| -12i64)?,
         })
     }
 
@@ -893,6 +897,7 @@ impl<'a> Files<'a> {
             xattrs: self.xattrs.clone(),
             mqueues: self.mqueues.clone(),
             inotify_hub: self.inotify_hub.clone(),
+            file_handles: self.file_handles.clone(),
         })
     }
 
@@ -4383,10 +4388,19 @@ impl<'a> Files<'a> {
                         a[2] as u32,
                     )
                 };
-                fs.as_deref_mut()
-                    .ok_or(-19)?
-                    .chmod(&node, mode)
-                    .map_err(fs_error)?;
+                let filesystem = fs.as_deref_mut().ok_or(-19)?;
+                filesystem.chmod(&node, mode).map_err(fs_error)?;
+                if self.inotify_hub.borrow().has_watches() {
+                    if let Ok((dev, meta)) = filesystem.metadata(&node) {
+                        self.inotify_hub.borrow_mut().notify(
+                            dev,
+                            meta.inode,
+                            gensokyo::inotify::IN_ATTRIB,
+                            0,
+                            &[],
+                        );
+                    }
+                }
                 Ok(0)
             }
             25 => {
@@ -4535,10 +4549,19 @@ impl<'a> Files<'a> {
                     };
                     (node, a[2] as u32, a[3] as u32)
                 };
-                fs.as_deref_mut()
-                    .ok_or(-19)?
-                    .chown(&node, uid, gid)
-                    .map_err(fs_error)?;
+                let filesystem = fs.as_deref_mut().ok_or(-19)?;
+                filesystem.chown(&node, uid, gid).map_err(fs_error)?;
+                if self.inotify_hub.borrow().has_watches() {
+                    if let Ok((dev, meta)) = filesystem.metadata(&node) {
+                        self.inotify_hub.borrow_mut().notify(
+                            dev,
+                            meta.inode,
+                            gensokyo::inotify::IN_ATTRIB,
+                            0,
+                            &[],
+                        );
+                    }
+                }
                 Ok(0)
             }
             38 | crate::syscall::SYS_RENAMEAT2 => {
@@ -4790,7 +4813,6 @@ impl<'a> Files<'a> {
                         {
                             if (new_size < meta.size && seals & F_SEAL_SHRINK != 0)
                                 || (new_size > meta.size && seals & F_SEAL_GROW != 0)
-                                || (seals & F_SEAL_WRITE != 0 && new_size != meta.size)
                             {
                                 return Err(-1);
                             }
@@ -5286,42 +5308,55 @@ impl<'a> Files<'a> {
                     return Err(-95);
                 }
                 let path = self.path(fs, space, a[1], a[0] as u32 as i32)?;
-                let node = fs
-                    .as_deref_mut()
-                    .ok_or(-19)?
-                    .lookup(&path)
-                    .map_err(fs_error)?;
-                fs.as_deref_mut()
-                    .ok_or(-19)?
-                    .chmod(&node, a[2] as u32)
-                    .map_err(fs_error)?;
+                let filesystem = fs.as_deref_mut().ok_or(-19)?;
+                let node = filesystem.lookup(&path).map_err(fs_error)?;
+                filesystem.chmod(&node, a[2] as u32).map_err(fs_error)?;
+                self.inotify_emit(
+                    filesystem,
+                    &path,
+                    Some(&node),
+                    gensokyo::inotify::IN_ATTRIB,
+                    0,
+                );
                 Ok(0)
             }
             56 => {
+                const O_NOCTTY: u32 = 0x100;
+                const O_DSYNC: u32 = 0x1000;
+                const O_DIRECT: u32 = 0x4000;
+                const O_NOATIME: u32 = 0x40000;
+                const O_SYNC_HI: u32 = 0x100000;
+                const O_PATH: u32 = 0x200000;
                 let flags = a[2] as u32;
-                if flags & 3 == 3 {
+                if flags & O_PATH == 0 && flags & 3 == 3 {
                     return Err(-22);
                 }
                 if flags
                     & !(3
                         | 0x40
                         | 0x80
+                        | O_NOCTTY
                         | 0x200
                         | 0x400
-                        | 0x80000
+                        | 0x800
+                        | O_DSYNC
+                        | O_DIRECT
+                        | 0x8000
                         | 0x10000
                         | 0x20000
-                        | 0x8000
-                        | 0x800)
+                        | O_NOATIME
+                        | 0x80000
+                        | O_SYNC_HI
+                        | O_PATH)
                     != 0
                 {
                     return Err(-22);
                 }
                 // Explicit subset: no read-only truncation or O_CREAT directory.
-                if flags & 0x200 != 0 && flags & 3 == 0 {
+                if flags & O_PATH == 0 && flags & 0x200 != 0 && flags & 3 == 0 {
                     return Err(-22);
                 }
-                if flags & (0x40 | 0x10000) == (0x40 | 0x10000) {
+                if flags & O_PATH == 0 && flags & (0x40 | 0x10000) == (0x40 | 0x10000) {
                     return Err(-22);
                 }
                 self.table
@@ -5332,8 +5367,9 @@ impl<'a> Files<'a> {
                 // are used only after lookup/create validates every component.
                 let stored_path = Self::canonical(&path)?;
                 self.check_path_access(fs, &path, self.cred.fsuid, self.cred.fsgid, false)?;
+                let is_opath = flags & O_PATH != 0;
                 let nofollow = flags & 0x20000 != 0;
-                let creat_excl = flags & (0x40 | 0x80) == (0x40 | 0x80);
+                let creat_excl = !is_opath && flags & (0x40 | 0x80) == (0x40 | 0x80);
                 let mut created = false;
                 let node = if nofollow || creat_excl {
                     let lookup_res = fs.as_deref_mut().ok_or(-19)?.lookup_nofollow(&path);
@@ -5342,12 +5378,12 @@ impl<'a> Files<'a> {
                             if creat_excl {
                                 return Err(-17);
                             }
-                            if nofollow && node.is_symlink() {
+                            if nofollow && !is_opath && node.is_symlink() {
                                 return Err(-40);
                             }
                             node
                         }
-                        Err(FsError::NotFound) if flags & 0x40 != 0 => {
+                        Err(FsError::NotFound) if !is_opath && flags & 0x40 != 0 => {
                             self.check_path_access(
                                 fs,
                                 &path,
@@ -5369,7 +5405,7 @@ impl<'a> Files<'a> {
                     let lookup_res = fs.as_deref_mut().ok_or(-19)?.lookup(&path);
                     match lookup_res {
                         Ok(node) => node,
-                        Err(FsError::NotFound) if flags & 0x40 != 0 => {
+                        Err(FsError::NotFound) if !is_opath && flags & 0x40 != 0 => {
                             self.check_path_access(
                                 fs,
                                 &path,
@@ -5392,10 +5428,10 @@ impl<'a> Files<'a> {
                 if flags & 0x10000 != 0 && !node.is_directory() {
                     return Err(-20);
                 }
-                if flags & 3 != 0 && node.is_directory() {
+                if !is_opath && flags & (3 | 0x40) != 0 && node.is_directory() {
                     return Err(-21);
                 }
-                if !created && self.cred.fsuid != 0 {
+                if !is_opath && !created && self.cred.fsuid != 0 {
                     let want = match flags & 3 {
                         0 => 4,
                         1 => 2,
@@ -5404,6 +5440,9 @@ impl<'a> Files<'a> {
                     let (_, meta) = filesystem.metadata(&node).map_err(fs_error)?;
                     if !dac_allows(self.cred.fsuid, self.cred.fsgid, &meta, want) {
                         return Err(-13);
+                    }
+                    if flags & O_NOATIME != 0 && meta.uid != self.cred.fsuid {
+                        return Err(-1);
                     }
                 }
                 if node.is_fifo() {
@@ -5547,8 +5586,27 @@ impl<'a> Files<'a> {
                     return Err(-21);
                 }
                 let read = Self::read_file(fs, space, node, description.offset, a[1], a[2])?;
-                if node.memory_device().is_none() {
+                let is_mem_dev = node.memory_device().is_some();
+                if !is_mem_dev {
                     description.offset += read as u64;
+                }
+                if self.inotify_hub.borrow().has_watches() {
+                    let info = if let Target::Node { node, path } = &description.object {
+                        Some((node.clone(), path.clone()))
+                    } else {
+                        None
+                    };
+                    if let (Some(filesystem), Some((node_clone, path_bytes))) =
+                        (fs.as_deref_mut(), info)
+                    {
+                        self.inotify_emit(
+                            filesystem,
+                            &path_bytes,
+                            Some(&node_clone),
+                            gensokyo::inotify::IN_ACCESS,
+                            0,
+                        );
+                    }
                 }
                 Ok(read as i64)
             }
@@ -5661,6 +5719,9 @@ impl<'a> Files<'a> {
             crate::syscall::SYS_READAHEAD => {
                 let offset = a[1] as i64;
                 let description = self.table.description(descriptor).map_err(fd_error)?;
+                if description.status_flags & 0x200000 != 0 {
+                    return Err(-9); // EBADF on O_PATH fd
+                }
                 if offset < 0 {
                     return Err(-22);
                 }
@@ -5682,9 +5743,195 @@ impl<'a> Files<'a> {
                 let description = self.table.description(descriptor).map_err(fd_error)?;
                 match &description.object {
                     Target::Node { node, .. } if node.is_regular() => Ok(0),
-                    Target::Pipe(_) | Target::Socket(_) => Err(-29), // ESPIPE
-                    _ => Err(-22),
+                    _ => Err(-29), // ESPIPE for pipes, sockets, devices, directories
                 }
+            }
+            crate::syscall::SYS_CHROOT => {
+                let path = self.path(fs, space, a[0], AT_FDCWD)?;
+                self.check_path_access(fs, &path, self.cred.fsuid, self.cred.fsgid, false)?;
+                let filesystem = fs.as_deref_mut().ok_or(-19)?;
+                let node = filesystem.lookup(&path).map_err(fs_error)?;
+                if !node.is_directory() {
+                    return Err(-20);
+                }
+                if self.cred.fsuid != 0 {
+                    let (_, meta) = filesystem.metadata(&node).map_err(fs_error)?;
+                    if !dac_allows(self.cred.fsuid, self.cred.fsgid, &meta, 1) {
+                        return Err(-13);
+                    }
+                    return Err(-1); // EPERM
+                }
+                Ok(0)
+            }
+            crate::syscall::SYS_UNSHARE => {
+                const VALID_UNSHARE: u64 = 0x7e06_0680;
+                const NEED_ROOT: u64 = 0x6e02_0080; // CLONE_NEWNS|NEWCGROUP|NEWUTS|NEWIPC|NEWPID|NEWNET|NEWTIME
+                let flags = a[0] as u64;
+                if flags & !VALID_UNSHARE != 0 {
+                    return Err(-22);
+                }
+                if flags & NEED_ROOT != 0 && self.cred.fsuid != 0 {
+                    return Err(-1); // EPERM
+                }
+                Ok(0)
+            }
+            crate::syscall::SYS_NAME_TO_HANDLE_AT => {
+                const MAX_HANDLE_SZ: u32 = 128;
+                const HANDLE_PAYLOAD: u32 = 16;
+                const HANDLE_TYPE_INO: i32 = 1;
+                let dirfd = a[0] as u32 as i32;
+                let pathname = a[1];
+                let handle_ptr = a[2];
+                let mount_id_ptr = a[3];
+                let flags = a[4] as u32;
+                if flags & !(AT_EMPTY_PATH | AT_SYMLINK_FOLLOW) != 0 {
+                    return Err(-22);
+                }
+                if handle_ptr == 0 || mount_id_ptr == 0 {
+                    return Err(-14);
+                }
+                let mut hdr = [0u8; 8];
+                space
+                    .copy_from_user(handle_ptr, &mut hdr)
+                    .map_err(|_| -14)?;
+                let handle_bytes = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+                if handle_bytes > MAX_HANDLE_SZ {
+                    return Err(-22);
+                }
+                if space.check_writable(mount_id_ptr, 4).is_err() {
+                    return Err(-14);
+                }
+                let raw = self.read_user_path(space, pathname)?;
+                let (node, canonical_path) = if raw.is_empty() {
+                    if flags & AT_EMPTY_PATH == 0 {
+                        return Err(-2);
+                    }
+                    if dirfd == AT_FDCWD {
+                        (self.cwd_node.clone().ok_or(-19)?, copy_bytes(&self.cwd)?)
+                    } else {
+                        if dirfd < 0 {
+                            return Err(-9);
+                        }
+                        let desc = self.table.description(dirfd as usize).map_err(fd_error)?;
+                        let Target::Node { node, path } = &desc.object else {
+                            return Err(-22);
+                        };
+                        (node.clone(), copy_bytes(path)?)
+                    }
+                } else {
+                    let resolved = self.resolve_path(fs, raw, dirfd)?;
+                    let canon = Self::canonical(&resolved)?;
+                    let filesystem = fs.as_deref_mut().ok_or(-19)?;
+                    let node = if flags & AT_SYMLINK_FOLLOW != 0 {
+                        filesystem.lookup(&resolved).map_err(fs_error)?
+                    } else {
+                        filesystem.lookup_nofollow(&resolved).map_err(fs_error)?
+                    };
+                    (node, canon)
+                };
+                if handle_bytes < HANDLE_PAYLOAD {
+                    space
+                        .copy_to_user(handle_ptr, &HANDLE_PAYLOAD.to_le_bytes())
+                        .map_err(|_| -14)?;
+                    return Err(-75); // EOVERFLOW
+                }
+                let filesystem = fs.as_deref_mut().ok_or(-19)?;
+                let (dev, meta) = filesystem.metadata(&node).map_err(fs_error)?;
+                let mut out = [0u8; 24];
+                out[0..4].copy_from_slice(&HANDLE_PAYLOAD.to_le_bytes());
+                out[4..8].copy_from_slice(&HANDLE_TYPE_INO.to_le_bytes());
+                out[8..16].copy_from_slice(&dev.to_le_bytes());
+                out[16..24].copy_from_slice(&meta.inode.to_le_bytes());
+                space.copy_to_user(handle_ptr, &out).map_err(|_| -14)?;
+                space
+                    .copy_to_user(mount_id_ptr, &(dev as i32).to_le_bytes())
+                    .map_err(|_| -14)?;
+                let mut cache = self.file_handles.borrow_mut();
+                if let Some(entry) = cache
+                    .iter_mut()
+                    .find(|(d, i, _)| *d == dev && *i == meta.inode)
+                {
+                    entry.2 = canonical_path;
+                } else {
+                    if cache.len() >= 64 {
+                        cache.remove(0);
+                    }
+                    cache.push((dev, meta.inode, canonical_path));
+                }
+                Ok(0)
+            }
+            crate::syscall::SYS_OPEN_BY_HANDLE_AT => {
+                const MAX_HANDLE_SZ: u32 = 128;
+                const HANDLE_PAYLOAD: u32 = 16;
+                const HANDLE_TYPE_INO: i32 = 1;
+                let mount_fd = a[0] as u32 as i32;
+                let handle_ptr = a[1];
+                let flags = a[2] as u32;
+                if self.cred.fsuid != 0 {
+                    return Err(-1); // EPERM (CAP_DAC_READ_SEARCH required)
+                }
+                if mount_fd != AT_FDCWD {
+                    if mount_fd < 0 {
+                        return Err(-9);
+                    }
+                    let _ = self
+                        .table
+                        .description(mount_fd as usize)
+                        .map_err(fd_error)?;
+                }
+                if handle_ptr == 0 {
+                    return Err(-14);
+                }
+                let mut hdr = [0u8; 8];
+                space
+                    .copy_from_user(handle_ptr, &mut hdr)
+                    .map_err(|_| -14)?;
+                let handle_bytes = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+                let handle_type = i32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
+                if handle_bytes > MAX_HANDLE_SZ {
+                    return Err(-22);
+                }
+                if handle_bytes != HANDLE_PAYLOAD || handle_type != HANDLE_TYPE_INO {
+                    return Err(-116); // ESTALE
+                }
+                let mut payload = [0u8; 16];
+                space
+                    .copy_from_user(handle_ptr + 8, &mut payload)
+                    .map_err(|_| -14)?;
+                let dev = u64::from_le_bytes(payload[0..8].try_into().unwrap());
+                let ino = u64::from_le_bytes(payload[8..16].try_into().unwrap());
+                let cached_path = self
+                    .file_handles
+                    .borrow()
+                    .iter()
+                    .find(|(d, i, _)| *d == dev && *i == ino)
+                    .map(|(_, _, p)| p.clone())
+                    .ok_or(-116i64)?;
+                let filesystem = fs.as_deref_mut().ok_or(-19)?;
+                let node = filesystem.lookup(&cached_path).map_err(|_| -116i64)?;
+                let (cur_dev, cur_meta) = filesystem.metadata(&node).map_err(|_| -116i64)?;
+                if cur_dev != dev || cur_meta.inode != ino {
+                    return Err(-116);
+                }
+                if flags & 3 != 0 && node.is_directory() {
+                    return Err(-21);
+                }
+                let status = flags & (3 | 0x400 | 0x800);
+                let cloexec = flags & 0x80000 != 0;
+                let fd = self
+                    .table
+                    .open_limited(
+                        pool,
+                        Target::Node {
+                            node,
+                            path: cached_path,
+                        },
+                        status,
+                        cloexec,
+                        nofile,
+                    )
+                    .map_err(fd_error)?;
+                Ok(fd as i64)
             }
             _ => {
                 crate::syscall::record_unsupported(request.number);

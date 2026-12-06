@@ -1034,6 +1034,29 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
         }
         // Parent exit and PID reaping are distinct transitions.
         self.table.orphan_children_to(child, subreaper);
+        if let Some(reaper_pid) = subreaper {
+            // Linux prctl(PR_SET_CHILD_SUBREAPER): any already-zombie child
+            // reparented to a live subreaper must notify it with SIGCHLD.
+            let mut reparented = [(0usize, 0i32); MAX_LIVE_PROCESSES];
+            let mut count = 0usize;
+            for (idx, slot) in self.processes[..self.proc_high].iter().enumerate() {
+                let Some(p) = slot else { continue };
+                let Some(z_status) = p.zombie else { continue };
+                if self.table.lookup(p.tgid).and_then(|id| id.parent()) == Some(reaper_pid)
+                    && count < reparented.len()
+                {
+                    reparented[count] = (idx, z_status);
+                    count += 1;
+                }
+            }
+            for &(idx, z_status) in &reparented[..count] {
+                if let Some(p) = self.processes[idx].as_ref() {
+                    let z_tgid = p.tgid;
+                    let z_cpu = p.usage.own;
+                    self.notify_child_exit(z_tgid, z_status, z_cpu);
+                }
+            }
+        }
     }
 
     fn exit_thread(&mut self, thread_idx: usize, code: i32) {

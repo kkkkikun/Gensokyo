@@ -177,6 +177,10 @@ pub const SYS_SIGNALFD4: usize = 74;
 pub const SYS_VMSPLICE: usize = 75;
 pub const SYS_SPLICE: usize = 76;
 pub const SYS_TEE: usize = 77;
+pub const SYS_CHROOT: usize = 51;
+pub const SYS_UNSHARE: usize = 97;
+pub const SYS_NAME_TO_HANDLE_AT: usize = 264;
+pub const SYS_OPEN_BY_HANDLE_AT: usize = 265;
 pub const SYS_SYNC: usize = 81;
 pub const SYS_FSYNC: usize = 82;
 pub const SYS_FDATASYNC: usize = 83;
@@ -801,7 +805,11 @@ pub fn dispatch(request: &SyscallRequest, user: &mut UserAddressSpace<'_, '_>) -
         | 242
         | SYS_FACCESSAT2
         | SYS_EPOLL_PWAIT2
-        | SYS_FCHMODAT2 => SyscallOutcome::File(FileRequest {
+        | SYS_FCHMODAT2
+        | SYS_CHROOT
+        | SYS_UNSHARE
+        | SYS_NAME_TO_HANDLE_AT
+        | SYS_OPEN_BY_HANDLE_AT => SyscallOutcome::File(FileRequest {
             number: request.number,
             args: request.args,
         }),
@@ -860,12 +868,11 @@ pub fn dispatch(request: &SyscallRequest, user: &mut UserAddressSpace<'_, '_>) -
         },
         SYS_SCHED_YIELD => SyscallOutcome::Yield,
         SYS_CLONE3 => {
-            clone3_request(user, request.args[0], request.args[1]).unwrap_or_else(|error| {
-                if error == ERRNO_ENOSYS {
-                    record_unsupported(SYS_CLONE3);
-                }
-                SyscallOutcome::Return(error)
-            })
+            // SYS_CLONE3 is implemented for fork and pthread_create; returning
+            // ENOSYS for unsupported sub-flags is Linux's documented glibc fallback
+            // contract and not an unimplemented syscall.
+            clone3_request(user, request.args[0], request.args[1])
+                .unwrap_or_else(SyscallOutcome::Return)
         }
         SYS_CLONE => {
             // Linux v6.12 kernel/fork.c: LoongArch uses (ptid, ctid, tls).

@@ -184,6 +184,15 @@ ADDED_LTP = (
     "sem_nstest", "setpriority02", "shmat02", "shmctl02",
     "shmctl07", "shmget04", "signal03", "signal05",
     "socket01", "socketpair01", "waitid07", "waitid08",
+    "chroot01", "chroot03", "chroot04", "clock_gettime04",
+    "clock_nanosleep02", "dirtypipe", "epoll_wait02", "fcntl36",
+    "fcntl36_64", "fork_procs", "fsync02", "fsync03",
+    "futex_wait05", "futex_wake02", "geteuid02", "inotify11",
+    "mesgq_nstest", "name_to_handle_at01", "name_to_handle_at02", "open02",
+    "open11", "open_by_handle_at01", "poll02", "prctl09",
+    "pselect01", "pselect01_64", "semtest_2ns", "sendfile07",
+    "sendfile07_64", "sighold02", "sync_file_range01", "times03",
+    "unshare01", "unshare02",
 )
 EXPECTED_LTP = [
     "exit01",
