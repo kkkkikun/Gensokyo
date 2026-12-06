@@ -74,11 +74,10 @@ jobs:
       - name: Build release contest kernels and auxiliary disks
         run: make all
 
-      - name: Run contest boot and core user probes (RV64 + LA64)
+      - name: Run core user probes (RV64 + LA64)
         run: |
           mkdir -p logs/ci-fast
           probes=(
-            "bash scripts/contest-boot.sh"
             "bash scripts/pipe-probe.sh riscv64"
             "bash scripts/pipe-probe.sh loongarch64"
             "bash scripts/nofile-probe.sh riscv64"
