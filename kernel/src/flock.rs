@@ -136,6 +136,10 @@ impl LockTable {
         Self { locks: Vec::new() }
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.locks.is_empty()
+    }
+
     /// Query first conflicting lock. Returns `Some(FlockSpec)` on conflict, `None` if free.
     pub fn getlk(
         &self,

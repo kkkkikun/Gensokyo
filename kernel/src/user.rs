@@ -313,29 +313,31 @@ enum Entry<'a> {
 pub struct ActiveRoots {
     kernel_roots: [PhysAddr; 2],
     active_roots: [PhysAddr; 2],
+    active_asid: u16,
 }
 
 #[allow(dead_code)]
 impl ActiveRoots {
-    /// Start with the kernel root active.
+    /// Start with the kernel root active (ASID 0).
     pub fn new(kernel_roots: [PhysAddr; 2]) -> Self {
         Self {
             kernel_roots,
             active_roots: kernel_roots,
+            active_asid: 0,
         }
     }
 
-    /// Restore `kernel_roots` and flush hardware translations if a user root
-    /// is currently installed.
+    /// Restore `kernel_roots` (ASID 0) if a user root is currently installed.
     ///
     /// # Safety
     /// `kernel_roots` must remain a complete, live kernel mapping on the sole
     /// hart with interrupts disabled.
     pub unsafe fn restore_kernel(&mut self) {
-        if self.active_roots != self.kernel_roots {
+        if self.active_roots != self.kernel_roots || self.active_asid != 0 {
             // SAFETY: caller upholds live kernel_roots on the sole hart with SIE=0.
-            unsafe { crate::arch::paging::switch_roots(self.kernel_roots) };
+            unsafe { crate::arch::paging::switch_roots_asid(self.kernel_roots, 0) };
             self.active_roots = self.kernel_roots;
+            self.active_asid = 0;
         }
     }
 
@@ -400,14 +402,27 @@ impl ActiveRoots {
         // SAFETY: the caller keeps `space` alive for the whole slice.
         unsafe { set_active_user_space(space) };
         let space_roots = unsafe { (*space).roots() };
+        let cur_gen = crate::arch::paging::current_asid_gen();
+        let (asid, fresh_asid) = unsafe {
+            let existing = (*space).asid();
+            if existing != 0 && (*space).asid_gen() == cur_gen {
+                (existing, false)
+            } else {
+                let (gen, tag) = crate::arch::paging::alloc_asid();
+                (*space).set_asid(gen, tag);
+                (tag, true)
+            }
+        };
         let tlb_dirty = unsafe { (*space).take_tlb_dirty() };
-        if self.active_roots != space_roots {
+        if self.active_roots != space_roots || self.active_asid != asid {
             // SAFETY: `space_roots` shares the live kernel half and covers the
             // user slice; sole hart with interrupts disabled.
-            unsafe { crate::arch::paging::switch_roots(space_roots) };
+            unsafe { crate::arch::paging::switch_roots_asid(space_roots, asid) };
             self.active_roots = space_roots;
-        } else if tlb_dirty {
-            crate::arch::paging::flush();
+            self.active_asid = asid;
+        }
+        if tlb_dirty && !fresh_asid {
+            crate::arch::paging::flush_asid(asid);
         }
         // SAFETY: caller guarantees the user mappings; assembly returns here
         // when the slice yields, traps, or stops.

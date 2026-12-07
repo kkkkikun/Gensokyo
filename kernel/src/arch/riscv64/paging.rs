@@ -1,4 +1,5 @@
 use core::arch::{asm, global_asm};
+use core::sync::atomic::{AtomicU16, Ordering};
 use gensokyo::{mm::PhysAddr, paging::Format};
 
 pub const FORMAT: Format = Format::Sv39;
@@ -6,32 +7,98 @@ pub const MMIO: &[(usize, usize)] = &[(0x10000000, 4096)];
 
 global_asm!(include_str!("paging.S"));
 
+/// Hardware-supported ASID mask probed on boot (`0` if ASIDs are unsupported).
+static ASID_MASK: AtomicU16 = AtomicU16::new(0);
+/// Next ASID to allocate (`1..=ASID_MASK`; `0` is reserved for kernel roots).
+static NEXT_ASID: AtomicU16 = AtomicU16::new(1);
+/// Monotonic generation bumped on ASID wrap (accompanied by a full TLB flush).
+static ASID_GEN: AtomicU16 = AtomicU16::new(1);
+
 /// # Safety
 /// The roots must describe a complete live kernel mapping, including current PC,
 /// SP, trap vectors, UART and allocator/table storage. One CPU, interrupts off.
 pub unsafe fn activate(roots: [PhysAddr; 2]) {
+    let probe = (8usize << 60) | (0xffffusize << 44) | (roots[0].0 >> 12);
     let satp = (8usize << 60) | (roots[0].0 >> 12);
-    // SAFETY: caller establishes mappings and table lifetime. Fences publish PTE
-    // stores and invalidate local translations; there is no remote hart yet.
+    let readback: usize;
+    // SAFETY: caller establishes mappings and table lifetime. Probe hardware
+    // ASID width via satp[59:44] readback, then activate kernel root with ASID 0.
     unsafe {
-        asm!("sfence.vma zero, zero", "csrw satp, {satp}", "sfence.vma zero, zero",
-        satp = in(reg) satp, options(nostack))
+        asm!(
+            "sfence.vma zero, zero",
+            "csrw satp, {probe}",
+            "csrr {readback}, satp",
+            "csrw satp, {satp}",
+            "sfence.vma zero, zero",
+            probe = in(reg) probe,
+            readback = out(reg) readback,
+            satp = in(reg) satp,
+            options(nostack),
+        )
     };
+    let mask = ((readback >> 44) & 0xffff) as u16;
+    ASID_MASK.store(mask, Ordering::Relaxed);
+    NEXT_ASID.store(1, Ordering::Relaxed);
+    ASID_GEN.fetch_add(1, Ordering::Relaxed);
 }
 
-/// Fast root switch when Sv39 paging is already active.
+#[allow(dead_code)]
+pub fn current_asid_gen() -> u16 {
+    ASID_GEN.load(Ordering::Relaxed)
+}
+
+/// Allocate a fresh `(generation, asid)` pair for a user address space.
+/// On wrap, bumps generation and performs one full `sfence.vma zero, zero`.
+#[allow(dead_code)]
+pub fn alloc_asid() -> (u16, u16) {
+    let max = ASID_MASK.load(Ordering::Relaxed);
+    if max == 0 {
+        return (0, 0);
+    }
+    let cur = NEXT_ASID.load(Ordering::Relaxed);
+    if cur == 0 || cur > max {
+        flush();
+        let gen = ASID_GEN.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+        NEXT_ASID.store(2, Ordering::Relaxed);
+        (gen, 1)
+    } else {
+        NEXT_ASID.store(cur.wrapping_add(1), Ordering::Relaxed);
+        (ASID_GEN.load(Ordering::Relaxed), cur)
+    }
+}
+
+/// Fast ASID-tagged root switch when Sv39 paging is already active.
 ///
 /// # Safety
 /// Same mapping/lifetime contract as [`activate`]; Sv39 must already be active.
 #[allow(dead_code)]
-pub unsafe fn switch_roots(roots: [PhysAddr; 2]) {
-    let satp = (8usize << 60) | (roots[0].0 >> 12);
-    // SAFETY: caller upholds live kernel mappings in the new root on the sole
-    // hart with SIE=0; a single trailing sfence.vma invalidates stale user TLBs.
-    unsafe {
-        asm!("csrw satp, {satp}", "sfence.vma zero, zero",
-        satp = in(reg) satp, options(nostack))
-    };
+pub unsafe fn switch_roots_asid(roots: [PhysAddr; 2], asid: u16) {
+    let max = ASID_MASK.load(Ordering::Relaxed);
+    if max != 0 {
+        let satp = (8usize << 60) | (((asid & max) as usize) << 44) | (roots[0].0 >> 12);
+        // SAFETY: sole hart with SIE=0; distinct ASIDs isolate user TLBs without
+        // flushing the SoftMMU TLB on every context switch.
+        unsafe { asm!("csrw satp, {satp}", satp = in(reg) satp, options(nostack)) };
+    } else {
+        let satp = (8usize << 60) | (roots[0].0 >> 12);
+        unsafe {
+            asm!("csrw satp, {satp}", "sfence.vma zero, zero",
+            satp = in(reg) satp, options(nostack))
+        };
+    }
+}
+
+/// Invalidate TLB entries for one ASID (or all entries if ASIDs are unavailable).
+#[allow(dead_code)]
+pub fn flush_asid(asid: u16) {
+    let max = ASID_MASK.load(Ordering::Relaxed);
+    if max != 0 && asid != 0 {
+        let tag = (asid & max) as usize;
+        // SAFETY: sole hart with SIE=0; invalidates only the targeted ASID.
+        unsafe { asm!("sfence.vma zero, {asid}", asid = in(reg) tag, options(nostack)) };
+    } else {
+        flush();
+    }
 }
 
 pub fn flush() {

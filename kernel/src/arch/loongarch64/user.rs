@@ -114,7 +114,7 @@ pub fn kernel_call_environment() -> (usize, usize) {
 }
 
 /// Size of the dedicated trap stack used when trapping out of PLV3 user mode.
-pub const TRAP_STACK_SIZE: usize = 16384;
+pub const TRAP_STACK_SIZE: usize = 32768;
 
 #[repr(align(16))]
 #[allow(dead_code)]

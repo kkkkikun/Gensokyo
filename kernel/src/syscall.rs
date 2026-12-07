@@ -749,8 +749,6 @@ pub fn dispatch(request: &SyscallRequest, user: &mut UserAddressSpace<'_, '_>) -
         | 53
         | 54
         | 55
-        | 56
-        | 57
         | 59
         | 61
         | SYS_SETXATTR
@@ -782,7 +780,6 @@ pub fn dispatch(request: &SyscallRequest, user: &mut UserAddressSpace<'_, '_>) -
         | SYS_TEE
         | SYS_MEMFD_CREATE
         | SYS_COPY_FILE_RANGE
-        | 79
         | SYS_FSYNC
         | SYS_FDATASYNC
         | SYS_TIMERFD_CREATE
@@ -813,8 +810,8 @@ pub fn dispatch(request: &SyscallRequest, user: &mut UserAddressSpace<'_, '_>) -
             number: request.number,
             args: request.args,
         }),
-        62 | 63 | SYS_WRITE | SYS_READV | SYS_WRITEV | 67 | 68 | SYS_PREADV | SYS_PWRITEV | 80
-        | 206 | 207 | SYS_STATX => {
+        56 | 57 | 62 | 63 | SYS_WRITE | SYS_READV | SYS_WRITEV | 67 | 68 | SYS_PREADV
+        | SYS_PWRITEV | 79 | 80 | 206 | 207 | SYS_STATX => {
             let file_req = FileRequest {
                 number: request.number,
                 args: request.args,

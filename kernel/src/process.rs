@@ -509,6 +509,7 @@ struct Family<'pool, 'storage, 'table, 'files> {
     refused_breaks: usize,
     children: usize,
     reaped: usize,
+    zombie_count: usize,
     file_blocks: usize,
     futex_seq: u64,
     fork_failures: ForkFailures,
@@ -564,8 +565,11 @@ fn user_identity_clear() {
 /// through `UserContext` and the outer scheduler loop.
 struct FastFileCtx {
     files: *mut crate::file::Files<'static>,
+    pool: *const gensokyo::fd::OpenFiles<crate::file::Target>,
     fs: *mut Option<&'static mut dyn crate::file::FileSystem>,
     space: *mut UserAddressSpace<'static, 'static>,
+    nofile: usize,
+    locks_empty: bool,
     budget: usize,
     allow_ipc_fast: bool,
 }
@@ -577,8 +581,11 @@ unsafe impl Sync for FastFileCell {}
 
 static FAST_FILE_CTX: FastFileCell = FastFileCell(core::cell::UnsafeCell::new(FastFileCtx {
     files: core::ptr::null_mut(),
+    pool: core::ptr::null(),
     fs: core::ptr::null_mut(),
     space: core::ptr::null_mut(),
+    nofile: 0,
+    locks_empty: false,
     budget: 0,
     allow_ipc_fast: false,
 }));
@@ -589,10 +596,14 @@ impl FastFileGuard {
     /// # Safety
     /// All pointers must remain valid, aligned, and exclusively accessible for
     /// the lifetime of the returned guard on the sole hart with S-mode IRQs off.
+    #[allow(clippy::too_many_arguments)]
     unsafe fn arm<'a, 'b, 'c, 'd>(
         files: *mut crate::file::Files<'a>,
+        pool: &'a gensokyo::fd::OpenFiles<crate::file::Target>,
         fs: *mut Option<&'b mut dyn crate::file::FileSystem>,
         space: *mut UserAddressSpace<'c, 'd>,
+        nofile: usize,
+        locks_empty: bool,
         budget: usize,
         allow_ipc_fast: bool,
     ) -> Self {
@@ -600,8 +611,11 @@ impl FastFileGuard {
         unsafe {
             *FAST_FILE_CTX.0.get() = FastFileCtx {
                 files: files.cast(),
+                pool: pool as *const _,
                 fs: fs.cast(),
                 space: space.cast(),
+                nofile,
+                locks_empty,
                 budget,
                 allow_ipc_fast,
             };
@@ -622,6 +636,7 @@ impl Drop for FastFileGuard {
         unsafe {
             let ctx = &mut *FAST_FILE_CTX.0.get();
             ctx.files = core::ptr::null_mut();
+            ctx.pool = core::ptr::null();
             ctx.fs = core::ptr::null_mut();
             ctx.space = core::ptr::null_mut();
             ctx.budget = 0;
@@ -641,12 +656,21 @@ pub fn try_fast_file_syscall(request: crate::syscall::FileRequest) -> Option<i64
             return None;
         }
         let files = &mut *ctx.files;
+        let pool = &*ctx.pool;
         let fs = &mut *ctx.fs;
         let space = &mut *ctx.space;
-        let value = files.dispatch_fast_io(fs, space, request, ctx.allow_ipc_fast)?;
+        let value = files.dispatch_fast_io(
+            pool,
+            fs,
+            space,
+            request,
+            ctx.nofile,
+            ctx.locks_empty,
+            ctx.allow_ipc_fast,
+        )?;
         ctx.budget -= 1;
         if space.take_tlb_dirty() {
-            crate::arch::paging::flush();
+            crate::arch::paging::flush_asid(space.asid());
         }
         Some(value)
     }
@@ -787,6 +811,7 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
             .exit(process.tgid)
             .expect("reserved zombie identity");
         self.reaped += 1;
+        self.zombie_count = self.zombie_count.saturating_sub(1);
     }
 
     #[cfg(all(feature = "disk-suite", feature = "syscall-audit-detail"))]
@@ -1006,6 +1031,7 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
         process.zombie = Some(status);
         let child = process.tgid;
         let cpu = process.usage.own;
+        self.zombie_count += 1;
         self.locks.release_pid(exiting_pid);
         self.shm
             .detach_all(&mut shm_attaches, child.get() as i32, shm_now_secs());
@@ -2958,6 +2984,7 @@ pub fn run<'pool, 'storage>(
         refused_breaks: 0,
         children: 0,
         reaped: 0,
+        zombie_count: 0,
         file_blocks: 0,
         futex_seq: 0,
         fork_failures: ForkFailures::default(),
@@ -3056,6 +3083,7 @@ pub fn run<'pool, 'storage>(
     let mut any_timers = false;
     let mut any_waiters = false;
     let mut any_rt_waiters = false;
+    let mut any_child_wait = false;
     loop {
         let index = if let Some(fast_idx) = fast_resume.take() {
             fast_idx
@@ -3068,8 +3096,12 @@ pub fn run<'pool, 'storage>(
                 // orphan work. Drop all owned spaces/IDs only on the kernel root.
                 return Ok(family.result(end));
             }
-            family.wake_waiters();
-            family.reap_orphans();
+            if any_child_wait {
+                family.wake_waiters();
+            }
+            if family.zombie_count > 0 {
+                family.reap_orphans();
+            }
             // Complete timed sleeps and deliver default signals before the next
             // U entry. A fatal signal wins over reentry even when a sleep is due.
             let now = crate::arch::time::ticks();
@@ -3123,6 +3155,7 @@ pub fn run<'pool, 'storage>(
             let mut has_file_wait = false;
             let mut has_random_wait = false;
             any_waiters = false;
+            any_child_wait = false;
             for index in 0..family.thread_high {
                 let signal = {
                     let Some(thread) = family.threads[index].as_mut() else {
@@ -3166,9 +3199,12 @@ pub fn run<'pool, 'storage>(
                         }
                         State::Polling { .. }
                         | State::SignalWaiting(_)
-                        | State::SignalSuspending { .. }
-                        | State::Waiting(_) => {
+                        | State::SignalSuspending { .. } => {
                             any_waiters = true;
+                        }
+                        State::Waiting(_) => {
+                            any_waiters = true;
+                            any_child_wait = true;
                         }
                     }
                     if matches!(thread.state, State::SignalWaiting(_)) {
@@ -3405,51 +3441,66 @@ pub fn run<'pool, 'storage>(
             if family.proc_high == 0 {
                 break;
             }
-            let max_prio = family.threads[..family.thread_high]
-                .iter()
-                .flatten()
-                .filter(|thread| {
-                    matches!(thread.state, State::Ready)
-                        && family.processes[thread.proc_idx]
-                            .as_ref()
-                            .is_some_and(|p| p.stopped_signal.is_none())
-                })
-                .map(|thread| thread.sched_priority)
-                .max();
-            let selected = max_prio.and_then(|prio| {
-                let bound = family.thread_high;
-                let start = cursor % bound;
-                (0..bound)
-                    .map(|offset| (start + offset) % bound)
-                    .find(|&index| {
-                        family.threads[index].as_ref().is_some_and(|thread| {
-                            matches!(thread.state, State::Ready)
-                                && thread.sched_priority == prio
-                                && family.processes[thread.proc_idx]
-                                    .as_ref()
-                                    .is_some_and(|p| p.stopped_signal.is_none())
-                        })
-                    })
-            });
+            // Single fused pass over active threads for priority selection,
+            // runnable count, RT waiter detection, and earliest wake deadline.
+            let bound = family.thread_high;
+            let start = cursor % bound;
+            let mut best_prio = i32::MIN;
+            let mut selected: Option<usize> = None;
+            let mut ready_count = 0usize;
+            let mut rt_waiter = false;
+            #[cfg(feature = "disk-suite")]
+            let mut waiter_earliest: Option<u64> = None;
+            for offset in 0..bound {
+                let idx = (start + offset) % bound;
+                let Some(thread) = family.threads[idx].as_ref() else {
+                    continue;
+                };
+                if matches!(thread.state, State::Ready) {
+                    ready_count += 1;
+                    if family.processes[thread.proc_idx]
+                        .as_ref()
+                        .is_some_and(|p| p.stopped_signal.is_none())
+                        && thread.sched_priority > best_prio
+                    {
+                        best_prio = thread.sched_priority;
+                        selected = Some(idx);
+                    }
+                } else {
+                    if thread.sched_priority > 0 {
+                        rt_waiter = true;
+                    }
+                    #[cfg(feature = "disk-suite")]
+                    {
+                        let dl = match thread.state {
+                            State::ClockSleeping(sleep) => Some(sleep.deadline),
+                            State::SignalWaiting(wait) => wait.deadline,
+                            State::FileWaiting(_, deadline) => deadline,
+                            State::IpcWaiting(_, deadline) => deadline,
+                            State::FutexWaiting {
+                                deadline: Some(deadline),
+                                ..
+                            } => Some(deadline),
+                            State::Polling {
+                                timeout: Some(timeout),
+                                ..
+                            } => Some(timeout.deadline),
+                            _ => None,
+                        };
+                        if let Some(d) = dl {
+                            waiter_earliest = Some(waiter_earliest.map_or(d, |cur| cur.min(d)));
+                        }
+                    }
+                }
+            }
             let Some(index) = selected else {
                 // Every thread can be blocked. Kernel IRQs stay disabled, so poll
                 // wait conditions, sleep deadlines and the budget at the loop head.
                 core::hint::spin_loop();
                 continue;
             };
-            let ready_count = family.threads[..family.thread_high]
-                .iter()
-                .flatten()
-                .filter(|thread| matches!(thread.state, State::Ready))
-                .count();
             ready_snapshot = ready_count;
-            any_rt_waiters = any_waiters
-                && family.threads[..family.thread_high]
-                    .iter()
-                    .flatten()
-                    .any(|thread| {
-                        thread.sched_priority > 0 && !matches!(thread.state, State::Ready)
-                    });
+            any_rt_waiters = any_waiters && rt_waiter;
             #[cfg(feature = "disk-suite")]
             {
                 let timer_earliest = if any_timers {
@@ -3465,29 +3516,6 @@ pub fn run<'pool, 'storage>(
                                 (Some(a), Some(b)) => Some(a.min(b)),
                                 (a, b) => a.or(b),
                             }
-                        })
-                        .min()
-                } else {
-                    None
-                };
-                let waiter_earliest = if any_waiters {
-                    family.threads[..family.thread_high]
-                        .iter()
-                        .flatten()
-                        .filter_map(|thread| match thread.state {
-                            State::ClockSleeping(sleep) => Some(sleep.deadline),
-                            State::SignalWaiting(wait) => wait.deadline,
-                            State::FileWaiting(_, deadline) => deadline,
-                            State::IpcWaiting(_, deadline) => deadline,
-                            State::FutexWaiting {
-                                deadline: Some(deadline),
-                                ..
-                            } => Some(deadline),
-                            State::Polling {
-                                timeout: Some(timeout),
-                                ..
-                            } => Some(timeout.deadline),
-                            _ => None,
                         })
                         .min()
                 } else {
@@ -3536,7 +3564,16 @@ pub fn run<'pool, 'storage>(
             }
             index
         };
-        let (space_pointer, files_pointer, context, proc_idx, tgid, tid, current_prio) = {
+        let (
+            space_pointer,
+            files_pointer,
+            context,
+            proc_idx,
+            tgid,
+            tid,
+            current_prio,
+            current_nofile,
+        ) = {
             let thread = family.threads[index].as_mut().expect("ready thread");
             let context = thread.context.take();
             let process = family.processes[thread.proc_idx]
@@ -3544,6 +3581,7 @@ pub fn run<'pool, 'storage>(
                 .expect("ready process");
             assert!(context.is_some() || (!thread.started && process.tgid == root));
             thread.started = true;
+            let nofile = process.nofile.soft();
             (
                 process.space.as_mut().expect("ready space") as *mut UserAddressSpace<'_, '_>,
                 process.files.as_mut().expect("ready files") as *mut crate::file::Files<'_>,
@@ -3552,6 +3590,7 @@ pub fn run<'pool, 'storage>(
                 process.tgid,
                 thread.tid,
                 thread.sched_priority,
+                nofile,
             )
         };
         if !cpu_active {
@@ -3580,13 +3619,17 @@ pub fn run<'pool, 'storage>(
         } else {
             quantum_limit.saturating_sub(completed_calls)
         };
+        let locks_empty = family.locks.is_empty();
         let mut fast_fs_view = filesystem_view(&mut filesystem);
         let (event, fast_consumed) = {
             let fast_guard = unsafe {
                 FastFileGuard::arm(
                     files_pointer,
+                    &open_files,
                     &mut fast_fs_view as *mut _,
                     space_pointer,
+                    current_nofile,
+                    locks_empty,
                     fast_budget,
                     !any_waiters,
                 )
@@ -4235,6 +4278,7 @@ pub fn run<'pool, 'storage>(
                                 let thread = family.threads[index].as_mut().expect("waitid thread");
                                 thread.context = Some(context);
                                 thread.state = State::Waiting(wait_req);
+                                any_child_wait = true;
                                 family.complete_wait(index, wait_req);
                                 if pidfd_nonblock && (options & 1 == 0) {
                                     if let Some(t) = family.threads[index].as_mut() {
@@ -6028,6 +6072,17 @@ pub fn run<'pool, 'storage>(
                 // so stale translations cannot outlive unmapped shared pages.
                 unsafe { family.active_roots.restore_kernel() };
                 let value = family.service_shm(proc_idx, request);
+                if matches!(
+                    request.number,
+                    crate::syscall::SYS_SHMAT | crate::syscall::SYS_SHMDT
+                ) {
+                    if let Some(space) = family.processes[proc_idx]
+                        .as_mut()
+                        .and_then(|p| p.space.as_mut())
+                    {
+                        space.mark_tlb_dirty();
+                    }
+                }
                 context.set_return(value as usize);
                 family.threads[index]
                     .as_mut()
@@ -6043,11 +6098,18 @@ pub fn run<'pool, 'storage>(
                 unsafe { family.active_roots.restore_kernel() };
                 let mut view = filesystem_view(&mut filesystem);
                 let process = family.processes[proc_idx].as_mut().expect("memory caller");
-                let value = process.files.as_mut().expect("live file state").memory(
-                    &mut view,
-                    process.space.as_mut().expect("live space"),
-                    request,
-                );
+                let space = process.space.as_mut().expect("live space");
+                let value = process
+                    .files
+                    .as_mut()
+                    .expect("live file state")
+                    .memory(&mut view, space, request);
+                if matches!(
+                    request.number,
+                    215 | crate::syscall::SYS_MREMAP | 222 | 226 | crate::syscall::SYS_MADVISE
+                ) {
+                    space.mark_tlb_dirty();
+                }
                 context.set_return(value as usize);
                 family.threads[index]
                     .as_mut()
@@ -6241,6 +6303,7 @@ pub fn run<'pool, 'storage>(
                     want_stopped: options & 2 != 0,
                     want_continued: options & 8 != 0,
                 });
+                any_child_wait = true;
             }
         }
         if keep_slice_cursor

@@ -435,6 +435,10 @@ pub struct UserAddressSpace<'pool, 'storage> {
     /// is mapped in this address space. When false (the common case), direct
     /// user-slice I/O skips the `owned_page` binary search.
     pub(super) has_shared_file_pages: bool,
+    /// Hardware ASID tag (`1..=max_asid`; `0` = unassigned) and allocation
+    /// generation for TLB-preserving context switches in `ActiveRoots`.
+    asid: u16,
+    asid_gen: u16,
     /// Last observed user stack pointer, used to allow kernel `copy_to_user`
     /// to fault in unmapped stack pages above `current_sp - PAGE_SIZE` (matching
     /// Linux `expand_stack()` when user code passes a fresh stack buffer to I/O).
@@ -479,6 +483,8 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
             heap: None,
             refused_breaks: 0,
             tlb_dirty: false,
+            asid: 0,
+            asid_gen: 0,
             has_shared_file_pages: false,
             current_sp: 0,
             #[cfg(feature = "user-probe")]
@@ -513,6 +519,23 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
     /// since the last TLB flush (e.g., COW downgrade or break).
     pub fn take_tlb_dirty(&mut self) -> bool {
         core::mem::replace(&mut self.tlb_dirty, false)
+    }
+
+    pub fn mark_tlb_dirty(&mut self) {
+        self.tlb_dirty = true;
+    }
+
+    pub fn asid(&self) -> u16 {
+        self.asid
+    }
+
+    pub fn asid_gen(&self) -> u16 {
+        self.asid_gen
+    }
+
+    pub fn set_asid(&mut self, generation: u16, asid: u16) {
+        self.asid_gen = generation;
+        self.asid = asid;
     }
 
     /// Record the thread's current user stack pointer so kernel copy-out can

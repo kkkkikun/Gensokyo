@@ -863,17 +863,49 @@ impl<'a> Files<'a> {
                 // UDP drops packets when the receive queue is full.
                 if rx.len() < QUEUE_CAP {
                     let mut bytes = free_bufs.pop().unwrap_or_default();
+                    bytes.clear();
                     if bytes.capacity() < a[2] {
-                        bytes
-                            .try_reserve_exact(a[2] - bytes.len())
-                            .map_err(|_| -12)?;
+                        bytes.try_reserve_exact(a[2]).map_err(|_| -12)?;
                     }
-                    bytes.resize(a[2], 0);
-                    if !bytes.is_empty() && space.copy_from_user(a[1], &mut bytes).is_err() {
-                        if free_bufs.len() < DATAGRAM_POOL_CAP {
-                            free_bufs.push(bytes);
+                    if a[2] != 0 {
+                        let mut copied = 0usize;
+                        let mut faulted = false;
+                        while copied < a[2] {
+                            let cursor = match a[1].checked_add(copied) {
+                                Some(c) => c,
+                                None => {
+                                    faulted = true;
+                                    break;
+                                }
+                            };
+                            let chunk = (gensokyo::mm::paging::PAGE_SIZE
+                                - (cursor & (gensokyo::mm::paging::PAGE_SIZE - 1)))
+                                .min(a[2] - copied);
+                            match space.try_with_private_read_slice(cursor, chunk, |src| {
+                                bytes.extend_from_slice(src);
+                            }) {
+                                Ok(Some(())) => {}
+                                Ok(None) => {
+                                    let old = bytes.len();
+                                    bytes.resize(old + chunk, 0);
+                                    if space.copy_from_user(cursor, &mut bytes[old..]).is_err() {
+                                        faulted = true;
+                                        break;
+                                    }
+                                }
+                                Err(_) => {
+                                    faulted = true;
+                                    break;
+                                }
+                            }
+                            copied += chunk;
                         }
-                        return Err(-14);
+                        if faulted {
+                            if free_bufs.len() < DATAGRAM_POOL_CAP && bytes.capacity() <= 65536 {
+                                free_bufs.push(bytes);
+                            }
+                            return Err(-14);
+                        }
                     }
                     rx.try_reserve(1).map_err(|_| -12)?;
                     rx.push_back(Datagram { from, bytes });
@@ -961,14 +993,30 @@ impl<'a> Files<'a> {
                 let packet = rx.front().ok_or(-11i64)?;
                 let count = a[2].min(packet.bytes.len());
                 if count != 0 {
-                    space
-                        .copy_to_user(a[1], &packet.bytes[..count])
-                        .map_err(|_| -14)?;
+                    let mut copied = 0usize;
+                    while copied < count {
+                        let cursor = a[1].checked_add(copied).ok_or(-14i64)?;
+                        let chunk = (gensokyo::mm::paging::PAGE_SIZE
+                            - (cursor & (gensokyo::mm::paging::PAGE_SIZE - 1)))
+                            .min(count - copied);
+                        match space
+                            .try_with_private_write_slice(cursor, chunk, |dst| {
+                                dst.copy_from_slice(&packet.bytes[copied..copied + chunk]);
+                            })
+                            .map_err(|_| -14i64)?
+                        {
+                            Some(()) => {}
+                            None => space
+                                .copy_to_user(cursor, &packet.bytes[copied..copied + chunk])
+                                .map_err(|_| -14i64)?,
+                        }
+                        copied += chunk;
+                    }
                 }
                 AddressOut::write(space, address, packet.from)?;
                 if !peek {
                     if let Some(pkt) = rx.pop_front() {
-                        if free_bufs.len() < DATAGRAM_POOL_CAP && pkt.bytes.capacity() <= 8192 {
+                        if free_bufs.len() < DATAGRAM_POOL_CAP && pkt.bytes.capacity() <= 65536 {
                             free_bufs.push(pkt.bytes);
                         }
                     }
@@ -995,12 +1043,34 @@ impl<'a> Files<'a> {
                 if count > page_rem || n1 < count {
                     space.check_writable(a[1], count).map_err(|_| -14)?;
                 }
+                let mut copy_slice = |mut dst_va: usize, src: &[u8]| -> Result<(), i64> {
+                    let mut off = 0usize;
+                    while off < src.len() {
+                        let chunk = (gensokyo::mm::paging::PAGE_SIZE
+                            - (dst_va & (gensokyo::mm::paging::PAGE_SIZE - 1)))
+                            .min(src.len() - off);
+                        match space
+                            .try_with_private_write_slice(dst_va, chunk, |dst| {
+                                dst.copy_from_slice(&src[off..off + chunk]);
+                            })
+                            .map_err(|_| -14i64)?
+                        {
+                            Some(()) => {}
+                            None => space
+                                .copy_to_user(dst_va, &src[off..off + chunk])
+                                .map_err(|_| -14i64)?,
+                        }
+                        dst_va += chunk;
+                        off += chunk;
+                    }
+                    Ok(())
+                };
                 if n1 != 0 {
-                    space.copy_to_user(a[1], &s1[..n1]).map_err(|_| -14)?;
+                    copy_slice(a[1], &s1[..n1])?;
                 }
                 if n1 < count {
                     let n2 = count - n1;
-                    space.copy_to_user(a[1] + n1, &s2[..n2]).map_err(|_| -14)?;
+                    copy_slice(a[1] + n1, &s2[..n2])?;
                 }
                 AddressOut::write(space, address, *remote)?;
                 if !peek {

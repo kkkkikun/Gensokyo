@@ -110,9 +110,18 @@ fn dac_allows(uid: u32, gid: u32, meta: &Metadata, want: u32) -> bool {
     (perm & want) == want
 }
 
-type FifoTable = Rc<RefCell<Vec<((u64, u64), gensokyo::pipe::FifoChannel)>>>;
-type XattrTable = Rc<RefCell<Vec<((u64, u64), Vec<u8>, Vec<u8>)>>>;
-type FileHandleTable = Rc<RefCell<Vec<(u64, u64, Vec<u8>)>>>;
+type FifoEntry = ((u64, u64), gensokyo::pipe::FifoChannel);
+type XattrEntry = ((u64, u64), Vec<u8>, Vec<u8>);
+type FileHandleEntry = (u64, u64, Vec<u8>);
+
+struct SharedFsState {
+    fifos: RefCell<Vec<FifoEntry>>,
+    memfd_seals: RefCell<Vec<(u64, u32)>>,
+    xattrs: RefCell<Vec<XattrEntry>>,
+    mqueues: RefCell<gensokyo::mqueue::MqueueTable>,
+    inotify_hub: RefCell<gensokyo::inotify::InotifyHub>,
+    file_handles: RefCell<Vec<FileHandleEntry>>,
+}
 
 pub struct Files<'a> {
     table: fd::Table<'a, Target>,
@@ -121,12 +130,7 @@ pub struct Files<'a> {
     umask: u32,
     cred: FsCred,
     network: Rc<RefCell<socket_io::Network>>,
-    fifos: FifoTable,
-    memfd_seals: Rc<RefCell<Vec<(u64, u32)>>>,
-    xattrs: XattrTable,
-    mqueues: Rc<RefCell<gensokyo::mqueue::MqueueTable>>,
-    inotify_hub: Rc<RefCell<gensokyo::inotify::InotifyHub>>,
-    file_handles: FileHandleTable,
+    shared: Rc<SharedFsState>,
 }
 
 fn copy_bytes(bytes: &[u8]) -> Result<Vec<u8>, i64> {
@@ -234,10 +238,10 @@ impl<'a> Files<'a> {
         mask: u32,
         cookie: u32,
     ) {
-        if !self.inotify_hub.borrow().has_watches() {
+        if !self.shared.inotify_hub.borrow().has_watches() {
             return;
         }
-        let mut hub = self.inotify_hub.borrow_mut();
+        let mut hub = self.shared.inotify_hub.borrow_mut();
         if let Some(n) = node {
             let is_dir = if n.is_directory() {
                 gensokyo::inotify::IN_ISDIR
@@ -774,6 +778,7 @@ impl<'a> Files<'a> {
             let file_size = meta.size;
             if flags & 3 == 1 {
                 let sealed_write = self
+                    .shared
                     .memfd_seals
                     .borrow()
                     .iter()
@@ -868,12 +873,15 @@ impl<'a> Files<'a> {
             umask: 0o022,
             cred: FsCred::default(),
             network: Rc::try_new(RefCell::new(Default::default())).map_err(|_| -12i64)?,
-            fifos: Rc::try_new(RefCell::new(Vec::new())).map_err(|_| -12i64)?,
-            memfd_seals: Rc::try_new(RefCell::new(Vec::new())).map_err(|_| -12i64)?,
-            xattrs: Rc::try_new(RefCell::new(Vec::new())).map_err(|_| -12i64)?,
-            mqueues: Rc::try_new(RefCell::new(Default::default())).map_err(|_| -12i64)?,
-            inotify_hub: Rc::try_new(RefCell::new(Default::default())).map_err(|_| -12i64)?,
-            file_handles: Rc::try_new(RefCell::new(Vec::new())).map_err(|_| -12i64)?,
+            shared: Rc::try_new(SharedFsState {
+                fifos: RefCell::new(Vec::new()),
+                memfd_seals: RefCell::new(Vec::new()),
+                xattrs: RefCell::new(Vec::new()),
+                mqueues: RefCell::new(Default::default()),
+                inotify_hub: RefCell::new(Default::default()),
+                file_handles: RefCell::new(Vec::new()),
+            })
+            .map_err(|_| -12i64)?,
         })
     }
 
@@ -892,12 +900,7 @@ impl<'a> Files<'a> {
             umask: self.umask,
             cred: self.cred,
             network: self.network.clone(),
-            fifos: self.fifos.clone(),
-            memfd_seals: self.memfd_seals.clone(),
-            xattrs: self.xattrs.clone(),
-            mqueues: self.mqueues.clone(),
-            inotify_hub: self.inotify_hub.clone(),
-            file_handles: self.file_handles.clone(),
+            shared: self.shared.clone(),
         })
     }
 
@@ -1275,27 +1278,198 @@ impl<'a> Files<'a> {
         Ok(out)
     }
 
+    /// Stack-allocated zero-heap helper for absolute non-`/proc` paths in the
+    /// trap fast path. Rejects relative paths, `chroot` prefixes, non-root
+    /// callers, `/proc` paths, `/..` or `/.` components, `//`, and paths
+    /// crossing a page boundary so the normal slow path handles all edge cases.
+    fn fast_abs_path<'p>(
+        &self,
+        space: &mut UserAddressSpace<'_, '_>,
+        path_ptr: usize,
+        buf: &'p mut [u8; 256],
+    ) -> Option<&'p [u8]> {
+        if self.cred.fsuid != 0 || path_ptr == 0 {
+            return None;
+        }
+        let max_in_page = (PAGE_SIZE - (path_ptr & (PAGE_SIZE - 1))).min(buf.len());
+        if max_in_page < 2 {
+            return None;
+        }
+        let len = match space.try_with_private_read_slice(path_ptr, max_in_page, |src| {
+            let nul = src.iter().position(|&b| b == 0)?;
+            if nul < 2 || src[0] != b'/' || src[nul - 1] == b'/' {
+                return None;
+            }
+            buf[..nul].copy_from_slice(&src[..nul]);
+            Some(nul)
+        }) {
+            Ok(Some(Some(n))) => n,
+            _ => return None,
+        };
+        let path = &buf[..len];
+        if path.starts_with(b"/proc") || path.windows(2).any(|w| w == b"/." || w == b"//") {
+            return None;
+        }
+        Some(path)
+    }
+
     /// Dedicated small-stack fast path for hot, non-blocking I/O syscalls
-    /// (`lseek`, `read`, `write`, `pread64`, `pwrite64`, `fstat`, `sendto`,
-    /// `recvfrom`) executed inline on the trap stack without unwinding through
-    /// `UserContext` or the outer scheduler loop. Returns `None` on any error,
-    /// multi-page/shared fallback, blocking condition, or signal so the normal
-    /// `UserEvent::File` path handles it with identical semantics.
+    /// (`openat`, `close`, `lseek`, `read`, `write`, `pread64`, `pwrite64`,
+    /// `newfstatat`, `fstat`, `statx`, `sendto`, `recvfrom`) executed inline
+    /// on the trap stack without unwinding through `UserContext` or the outer
+    /// scheduler loop. Returns `None` on any error, multi-page/shared fallback,
+    /// blocking condition, or signal so the normal `UserEvent::File` path
+    /// handles it with identical semantics.
     #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
     pub fn dispatch_fast_io(
         &mut self,
+        pool: &'a fd::OpenFiles<Target>,
         fs: &mut Option<&mut dyn FileSystem>,
         space: &mut UserAddressSpace<'_, '_>,
         request: crate::syscall::FileRequest,
+        nofile: usize,
+        locks_empty: bool,
         allow_ipc_fast: bool,
     ) -> Option<i64> {
         let a = request.args;
+        match request.number {
+            56 => {
+                // Simple existing regular-file openat (e.g. lmbench open/close).
+                const O_NONBLOCK: u32 = 0x800;
+                const O_LARGEFILE: u32 = 0x8000;
+                const O_NOATIME: u32 = 0x40000;
+                const O_CLOEXEC: u32 = 0x80000;
+                let flags = a[2] as u32;
+                if flags & 3 == 3
+                    || flags & !(3 | O_NONBLOCK | O_LARGEFILE | O_NOATIME | O_CLOEXEC) != 0
+                {
+                    return None;
+                }
+                if self.shared.inotify_hub.borrow().has_watches()
+                    || !self.shared.fifos.borrow().is_empty()
+                    || !self.shared.memfd_seals.borrow().is_empty()
+                {
+                    return None;
+                }
+                let mut path_buf = [0u8; 256];
+                let path = self.fast_abs_path(space, a[1], &mut path_buf)?;
+                let filesystem = fs.as_deref_mut()?;
+                let node = filesystem.lookup(path).ok()?;
+                if !node.is_regular()
+                    || matches!(node, Node::Proc(_))
+                    || node.memory_device().is_some()
+                {
+                    return None;
+                }
+                if flags & 3 != 0 && !filesystem.writable(&node) {
+                    return None;
+                }
+                let mut stored_path = Vec::new();
+                stored_path.try_reserve_exact(path.len()).ok()?;
+                stored_path.extend_from_slice(path);
+                let fd = self
+                    .table
+                    .open_limited(
+                        pool,
+                        Target::Node {
+                            node,
+                            path: stored_path,
+                        },
+                        flags & !O_CLOEXEC,
+                        flags & O_CLOEXEC != 0,
+                        nofile,
+                    )
+                    .ok()?;
+                return Some(fd as i64);
+            }
+            79 => {
+                let flags = a[3] as u32;
+                if flags & !(AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT) != 0 {
+                    return None;
+                }
+                let mut path_buf = [0u8; 256];
+                let path = self.fast_abs_path(space, a[1], &mut path_buf)?;
+                let filesystem = fs.as_deref_mut()?;
+                let node = if flags & AT_SYMLINK_NOFOLLOW != 0 {
+                    filesystem.lookup_nofollow(path).ok()?
+                } else {
+                    filesystem.lookup(path).ok()?
+                };
+                if matches!(node, Node::Proc(_)) {
+                    return None;
+                }
+                let (device, data) = filesystem.metadata(&node).ok()?;
+                return Self::write_stat(space, a[2], device, &data).ok();
+            }
+            291 => {
+                let flags = a[2] as u32;
+                let mask = a[3] as u32;
+                if flags
+                    & !(AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT | AT_EMPTY_PATH | AT_STATX_SYNC_TYPE)
+                    != 0
+                    || (flags & AT_STATX_SYNC_TYPE) == AT_STATX_SYNC_TYPE
+                    || mask & STATX_RESERVED != 0
+                {
+                    return None;
+                }
+                let first_byte = match space.try_with_private_read_slice(a[1], 1, |b| b[0]) {
+                    Ok(Some(b)) => b,
+                    _ => return None,
+                };
+                if first_byte == 0 {
+                    if flags & AT_EMPTY_PATH == 0 {
+                        return None;
+                    }
+                    let fd = a[0] as u32 as i32;
+                    if fd < 0 {
+                        return None;
+                    }
+                    let description = self.table.description(fd as usize).ok()?;
+                    if let Target::Node { node, .. } = &description.object {
+                        if matches!(node, Node::Proc(_)) {
+                            return None;
+                        }
+                    }
+                    let (device, data) = self.stat_target(fs, &description.object).ok()?;
+                    return Self::write_statx(space, a[4], device, &data).ok();
+                }
+                let mut path_buf = [0u8; 256];
+                let path = self.fast_abs_path(space, a[1], &mut path_buf)?;
+                let filesystem = fs.as_deref_mut()?;
+                let node = if flags & AT_SYMLINK_NOFOLLOW != 0 {
+                    filesystem.lookup_nofollow(path).ok()?
+                } else {
+                    filesystem.lookup(path).ok()?
+                };
+                if matches!(node, Node::Proc(_)) {
+                    return None;
+                }
+                let (device, data) = filesystem.metadata(&node).ok()?;
+                return Self::write_statx(space, a[4], device, &data).ok();
+            }
+            _ => {}
+        }
         let fd = a[0] as u32 as i32;
         if fd < 0 {
             return None;
         }
         let descriptor = fd as usize;
         match request.number {
+            57 => {
+                if !locks_empty || self.shared.inotify_hub.borrow().has_watches() {
+                    return None;
+                }
+                let is_simple_node = {
+                    let desc = self.table.description(descriptor).ok()?;
+                    matches!(&desc.object, Target::Node { node, .. } if !matches!(node, Node::Proc(_)))
+                };
+                if !is_simple_node {
+                    return None;
+                }
+                self.table.close(descriptor).ok()?;
+                Some(0)
+            }
             62 => {
                 let mut description = self.table.description(descriptor).ok()?;
                 let Target::Node { node, .. } = &description.object else {
@@ -1379,18 +1553,8 @@ impl<'a> Files<'a> {
                                 Ok(Some(Ok(n))) if n <= count => n,
                                 _ => return None,
                             }
-                        } else if request.number == 63 && count <= 65536 {
-                            let mut check_off = 0usize;
-                            while check_off < count {
-                                let addr = a[1].checked_add(check_off)?;
-                                let chunk =
-                                    (count - check_off).min(PAGE_SIZE - (addr & (PAGE_SIZE - 1)));
-                                match space.try_with_private_write_slice(addr, chunk, |_| ()) {
-                                    Ok(Some(())) => {}
-                                    _ => return None,
-                                }
-                                check_off += chunk;
-                            }
+                        } else if request.number == 63 && count <= 1_048_576 {
+                            a[1].checked_add(count)?;
                             let mut done = 0usize;
                             while done < count {
                                 let addr = a[1] + done;
@@ -1422,19 +1586,67 @@ impl<'a> Files<'a> {
                         if count == 0 {
                             return Some(0);
                         }
-                        if (a[1] & (PAGE_SIZE - 1)) + count > PAGE_SIZE {
+                        if count > 65536 || a[1].checked_add(count).is_none() {
                             return None;
                         }
-                        let got = match space
-                            .try_with_private_write_slice(a[1], count, |dst| pipe.peek(dst))
-                        {
-                            Ok(Some(Ok(n))) => n,
-                            _ => return None,
-                        };
-                        if got > 0 {
-                            pipe.discard(got).ok()?;
+                        if (a[1] & (PAGE_SIZE - 1)) + count <= PAGE_SIZE {
+                            let got = match space
+                                .try_with_private_write_slice(a[1], count, |dst| pipe.peek(dst))
+                            {
+                                Ok(Some(Ok(n))) => n,
+                                _ => return None,
+                            };
+                            if got > 0 {
+                                pipe.discard(got).ok()?;
+                            }
+                            Some(got as i64)
+                        } else {
+                            let want = pipe.readable_bytes().min(count);
+                            if want == 0 {
+                                return None;
+                            }
+                            // Pre-check that every destination page for the
+                            // available pipe bytes is already materialized and
+                            // private-writable so a Reserved demand-fault stack
+                            // page never causes a spurious short read (e.g.
+                            // LTP epoll_wait01 SAFE_READ(65536)).
+                            let mut check = 0usize;
+                            while check < want {
+                                let addr = a[1] + check;
+                                let chunk =
+                                    (want - check).min(PAGE_SIZE - (addr & (PAGE_SIZE - 1)));
+                                match space.try_with_private_write_slice(addr, chunk, |_| ()) {
+                                    Ok(Some(())) => {}
+                                    _ => return None,
+                                }
+                                check += chunk;
+                            }
+                            let mut done = 0usize;
+                            while done < want {
+                                let addr = a[1] + done;
+                                let chunk = (want - done).min(PAGE_SIZE - (addr & (PAGE_SIZE - 1)));
+                                let got =
+                                    match space.try_with_private_write_slice(addr, chunk, |dst| {
+                                        pipe.peek(dst)
+                                    }) {
+                                        Ok(Some(Ok(n))) => n,
+                                        _ if done > 0 => break,
+                                        _ => return None,
+                                    };
+                                if got == 0 {
+                                    break;
+                                }
+                                pipe.discard(got).ok()?;
+                                done += got;
+                                if got < chunk {
+                                    break;
+                                }
+                            }
+                            if done == 0 {
+                                return None;
+                            }
+                            Some(done as i64)
                         }
-                        Some(got as i64)
                     }
                     Target::Socket(socket) if request.number == 63 => {
                         let sock = socket.clone();
@@ -1464,8 +1676,8 @@ impl<'a> Files<'a> {
                         if !node.is_regular()
                             || matches!(node, Node::Proc(_))
                             || description.status_flags & 0x400 != 0
-                            || !self.memfd_seals.borrow().is_empty()
-                            || self.inotify_hub.borrow().has_watches()
+                            || !self.shared.memfd_seals.borrow().is_empty()
+                            || self.shared.inotify_hub.borrow().has_watches()
                         {
                             return None;
                         }
@@ -1494,18 +1706,8 @@ impl<'a> Files<'a> {
                                 Ok(Some(Ok(n))) if n <= count => n,
                                 _ => return None,
                             }
-                        } else if request.number == 64 && count <= 65536 {
-                            let mut check_off = 0usize;
-                            while check_off < count {
-                                let addr = a[1].checked_add(check_off)?;
-                                let chunk =
-                                    (count - check_off).min(PAGE_SIZE - (addr & (PAGE_SIZE - 1)));
-                                match space.try_with_private_read_slice(addr, chunk, |_| ()) {
-                                    Ok(Some(())) => {}
-                                    _ => return None,
-                                }
-                                check_off += chunk;
-                            }
+                        } else if request.number == 64 && count <= 1_048_576 {
+                            a[1].checked_add(count)?;
                             let mut done = 0usize;
                             while done < count {
                                 let addr = a[1] + done;
@@ -1533,18 +1735,48 @@ impl<'a> Files<'a> {
                         }
                         Some(got as i64)
                     }
-                    Target::Pipe(pipe) if allow_ipc_fast && request.number == 64 => {
+                    Target::Pipe(pipe) if request.number == 64 => {
                         if count == 0 {
                             return Some(0);
                         }
-                        if (a[1] & (PAGE_SIZE - 1)) + count > PAGE_SIZE {
+                        if count > 65536 || a[1].checked_add(count).is_none() {
                             return None;
                         }
-                        match space.try_with_private_read_slice(a[1], count, |src| {
-                            pipe.write(src, count <= gensokyo::pipe::PIPE_BUF)
-                        }) {
-                            Ok(Some(Ok(n))) => Some(n as i64),
-                            _ => None,
+                        if (a[1] & (PAGE_SIZE - 1)) + count <= PAGE_SIZE {
+                            match space.try_with_private_read_slice(a[1], count, |src| {
+                                pipe.write(src, count <= gensokyo::pipe::PIPE_BUF)
+                            }) {
+                                Ok(Some(Ok(n))) => Some(n as i64),
+                                _ => None,
+                            }
+                        } else if count > gensokyo::pipe::PIPE_BUF {
+                            // POSIX only requires atomicity for writes <= PIPE_BUF;
+                            // larger transfers (e.g. lmbench 64 KiB bw_pipe) may
+                            // stream page-by-page without an intermediate buffer.
+                            let mut done = 0usize;
+                            while done < count {
+                                let addr = a[1] + done;
+                                let chunk =
+                                    (count - done).min(PAGE_SIZE - (addr & (PAGE_SIZE - 1)));
+                                let n =
+                                    match space.try_with_private_read_slice(addr, chunk, |src| {
+                                        pipe.write(src, false)
+                                    }) {
+                                        Ok(Some(Ok(n))) => n,
+                                        _ if done > 0 => break,
+                                        _ => return None,
+                                    };
+                                done += n;
+                                if n < chunk {
+                                    break;
+                                }
+                            }
+                            if done == 0 {
+                                return None;
+                            }
+                            Some(done as i64)
+                        } else {
+                            return None;
                         }
                     }
                     Target::Socket(socket) if request.number == 64 => {
@@ -1599,21 +1831,21 @@ impl<'a> Files<'a> {
                     Ok(Some(())) => {}
                     _ => return None,
                 }
+                let max_total = if request.number == 65 {
+                    1_048_576
+                } else {
+                    65536
+                };
                 let mut total = 0usize;
                 for &(base, len) in &iovs[..nvec] {
                     total = total.checked_add(len)?;
-                    if len > isize::MAX as usize || total > 65536 {
+                    if len > isize::MAX as usize || total > max_total {
                         return None;
                     }
                     if len != 0 {
-                        if (base & (PAGE_SIZE - 1)) + len > PAGE_SIZE {
+                        base.checked_add(len)?;
+                        if request.number == 69 && (base & (PAGE_SIZE - 1)) + len > PAGE_SIZE {
                             return None;
-                        }
-                        if nvec > 1 {
-                            match space.try_with_private_write_slice(base, len, |_| ()) {
-                                Ok(Some(())) => {}
-                                _ => return None,
-                            }
                         }
                     }
                 }
@@ -1629,20 +1861,23 @@ impl<'a> Files<'a> {
                 let filesystem = fs.as_deref_mut()?;
                 let node_clone = node.clone();
                 let mut done = 0usize;
-                for &(base, len) in &iovs[..nvec] {
-                    if len == 0 {
-                        continue;
-                    }
-                    let got = match space.try_with_private_write_slice(base, len, |dst| {
-                        filesystem.read_at(&node_clone, pos + done as u64, dst)
-                    }) {
-                        Ok(Some(Ok(n))) if n <= len => n,
-                        _ if done > 0 => break,
-                        _ => return None,
-                    };
-                    done += got;
-                    if got < len {
-                        break;
+                'vec_read: for &(base, len) in &iovs[..nvec] {
+                    let mut off = 0usize;
+                    while off < len {
+                        let addr = base + off;
+                        let chunk = (len - off).min(PAGE_SIZE - (addr & (PAGE_SIZE - 1)));
+                        let got = match space.try_with_private_write_slice(addr, chunk, |dst| {
+                            filesystem.read_at(&node_clone, pos + done as u64, dst)
+                        }) {
+                            Ok(Some(Ok(n))) if n <= chunk => n,
+                            _ if done > 0 => break 'vec_read,
+                            _ => return None,
+                        };
+                        done += got;
+                        off += got;
+                        if got < chunk {
+                            break 'vec_read;
+                        }
                     }
                 }
                 if request.number == 65 {
@@ -1666,8 +1901,8 @@ impl<'a> Files<'a> {
                     || !node.is_regular()
                     || matches!(node, Node::Proc(_))
                     || description.status_flags & 0x400 != 0
-                    || !self.memfd_seals.borrow().is_empty()
-                    || self.inotify_hub.borrow().has_watches()
+                    || !self.shared.memfd_seals.borrow().is_empty()
+                    || self.shared.inotify_hub.borrow().has_watches()
                 {
                     return None;
                 }
@@ -1697,21 +1932,21 @@ impl<'a> Files<'a> {
                     Ok(Some(())) => {}
                     _ => return None,
                 }
+                let max_total = if request.number == 66 {
+                    1_048_576
+                } else {
+                    65536
+                };
                 let mut total = 0usize;
                 for &(base, len) in &iovs[..nvec] {
                     total = total.checked_add(len)?;
-                    if len > isize::MAX as usize || total > 65536 {
+                    if len > isize::MAX as usize || total > max_total {
                         return None;
                     }
                     if len != 0 {
-                        if (base & (PAGE_SIZE - 1)) + len > PAGE_SIZE {
+                        base.checked_add(len)?;
+                        if request.number == 70 && (base & (PAGE_SIZE - 1)) + len > PAGE_SIZE {
                             return None;
-                        }
-                        if nvec > 1 {
-                            match space.try_with_private_read_slice(base, len, |_| ()) {
-                                Ok(Some(())) => {}
-                                _ => return None,
-                            }
                         }
                     }
                 }
@@ -1725,20 +1960,23 @@ impl<'a> Files<'a> {
                 let filesystem = fs.as_deref_mut()?;
                 let node_clone = node.clone();
                 let mut done = 0usize;
-                for &(base, len) in &iovs[..nvec] {
-                    if len == 0 {
-                        continue;
-                    }
-                    let got = match space.try_with_private_read_slice(base, len, |src| {
-                        filesystem.write_at(&node_clone, pos + done as u64, src)
-                    }) {
-                        Ok(Some(Ok(n))) if n <= len => n,
-                        _ if done > 0 => break,
-                        _ => return None,
-                    };
-                    done += got;
-                    if got < len {
-                        break;
+                'vec_write: for &(base, len) in &iovs[..nvec] {
+                    let mut off = 0usize;
+                    while off < len {
+                        let addr = base + off;
+                        let chunk = (len - off).min(PAGE_SIZE - (addr & (PAGE_SIZE - 1)));
+                        let got = match space.try_with_private_read_slice(addr, chunk, |src| {
+                            filesystem.write_at(&node_clone, pos + done as u64, src)
+                        }) {
+                            Ok(Some(Ok(n))) if n <= chunk => n,
+                            _ if done > 0 => break 'vec_write,
+                            _ => return None,
+                        };
+                        done += got;
+                        off += got;
+                        if got < chunk {
+                            break 'vec_write;
+                        }
                     }
                 }
                 if request.number == 66 {
@@ -1755,37 +1993,6 @@ impl<'a> Files<'a> {
                 }
                 let (device, data) = self.stat_target(fs, &description.object).ok()?;
                 Self::write_stat(space, a[1], device, &data).ok()
-            }
-            291 => {
-                let flags = a[2] as u32;
-                let mask = a[3] as u32;
-                if flags & AT_EMPTY_PATH == 0
-                    || flags
-                        & !(AT_SYMLINK_NOFOLLOW
-                            | AT_NO_AUTOMOUNT
-                            | AT_EMPTY_PATH
-                            | AT_STATX_SYNC_TYPE)
-                        != 0
-                    || (flags & AT_STATX_SYNC_TYPE) == AT_STATX_SYNC_TYPE
-                    || mask & STATX_RESERVED != 0
-                {
-                    return None;
-                }
-                let is_empty = match space.try_with_private_read_slice(a[1], 1, |b| b[0] == 0) {
-                    Ok(Some(v)) => v,
-                    _ => return None,
-                };
-                if !is_empty {
-                    return None;
-                }
-                let description = self.table.description(descriptor).ok()?;
-                if let Target::Node { node, .. } = &description.object {
-                    if matches!(node, Node::Proc(_)) {
-                        return None;
-                    }
-                }
-                let (device, data) = self.stat_target(fs, &description.object).ok()?;
-                Self::write_statx(space, a[4], device, &data).ok()
             }
             206 | 207 => {
                 let _ = allow_ipc_fast;
@@ -3062,7 +3269,7 @@ impl<'a> Files<'a> {
             F_SEAL_SEAL
         };
         {
-            let mut seals = self.memfd_seals.borrow_mut();
+            let mut seals = self.shared.memfd_seals.borrow_mut();
             seals.try_reserve(1).map_err(|_| -12)?;
             seals.push((meta.inode, initial_seals));
         }
@@ -3244,7 +3451,7 @@ impl<'a> Files<'a> {
                     val.resize(size, 0);
                     space.copy_from_user(val_ptr, &mut val).map_err(|_| -14)?;
                 }
-                let mut table = self.xattrs.borrow_mut();
+                let mut table = self.shared.xattrs.borrow_mut();
                 if let Some(slot) = table.iter_mut().find(|(k, n, _)| *k == key && *n == name) {
                     if flags & XATTR_CREATE != 0 {
                         return Err(-17); // EEXIST
@@ -3263,7 +3470,7 @@ impl<'a> Files<'a> {
                 let name = read_xattr_name(space, a[1])?;
                 let val_ptr = a[2];
                 let size = a[3];
-                let table = self.xattrs.borrow();
+                let table = self.shared.xattrs.borrow();
                 let Some((_, _, val)) = table.iter().find(|(k, n, _)| *k == key && *n == name)
                 else {
                     return Err(-61); // ENODATA
@@ -3285,7 +3492,7 @@ impl<'a> Files<'a> {
             SYS_LISTXATTR | SYS_LLISTXATTR | SYS_FLISTXATTR => {
                 let list_ptr = a[1];
                 let size = a[2];
-                let table = self.xattrs.borrow();
+                let table = self.shared.xattrs.borrow();
                 let mut total = 0usize;
                 for (k, n, _) in table.iter() {
                     if *k == key {
@@ -3322,7 +3529,7 @@ impl<'a> Files<'a> {
             }
             SYS_REMOVEXATTR | SYS_LREMOVEXATTR | SYS_FREMOVEXATTR => {
                 let name = read_xattr_name(space, a[1])?;
-                let mut table = self.xattrs.borrow_mut();
+                let mut table = self.shared.xattrs.borrow_mut();
                 let Some(pos) = table.iter().position(|(k, n, _)| *k == key && *n == name) else {
                     return Err(-61); // ENODATA
                 };
@@ -3413,7 +3620,7 @@ impl<'a> Files<'a> {
                     self.table
                         .check_open_capacity_limited(pool, nofile)
                         .map_err(fd_error)?;
-                    let mq = self.mqueues.borrow_mut().open_with_uid(
+                    let mq = self.shared.mqueues.borrow_mut().open_with_uid(
                         &name,
                         oflag,
                         attr,
@@ -3430,7 +3637,8 @@ impl<'a> Files<'a> {
             SYS_MQ_UNLINK => {
                 let res = (|| -> Result<i64, i64> {
                     let name = self.read_user_path(space, a[0])?;
-                    self.mqueues
+                    self.shared
+                        .mqueues
                         .borrow_mut()
                         .unlink_with_uid(&name, self.cred.euid)?;
                     Ok(0)
@@ -4200,9 +4408,10 @@ impl<'a> Files<'a> {
             return Err(-21);
         }
         let filesystem = fs.as_deref_mut().ok_or(-19)?;
-        let cur_meta_size = if !self.memfd_seals.borrow().is_empty() {
+        let cur_meta_size = if !self.shared.memfd_seals.borrow().is_empty() {
             if let Ok((_, meta)) = filesystem.metadata(&node) {
                 if let Some(&(_, seals)) = self
+                    .shared
                     .memfd_seals
                     .borrow()
                     .iter()
@@ -4390,9 +4599,9 @@ impl<'a> Files<'a> {
                 };
                 let filesystem = fs.as_deref_mut().ok_or(-19)?;
                 filesystem.chmod(&node, mode).map_err(fs_error)?;
-                if self.inotify_hub.borrow().has_watches() {
+                if self.shared.inotify_hub.borrow().has_watches() {
                     if let Ok((dev, meta)) = filesystem.metadata(&node) {
-                        self.inotify_hub.borrow_mut().notify(
+                        self.shared.inotify_hub.borrow_mut().notify(
                             dev,
                             meta.inode,
                             gensokyo::inotify::IN_ATTRIB,
@@ -4481,7 +4690,7 @@ impl<'a> Files<'a> {
                         }
                         let filesystem = fs.as_deref_mut().ok_or(-19)?;
                         let (_, meta) = filesystem.metadata(node).map_err(fs_error)?;
-                        let mut seals = self.memfd_seals.borrow_mut();
+                        let mut seals = self.shared.memfd_seals.borrow_mut();
                         let Some((_, cur)) = seals.iter_mut().find(|(ino, _)| *ino == meta.inode)
                         else {
                             return Err(-22);
@@ -4499,7 +4708,7 @@ impl<'a> Files<'a> {
                         };
                         let filesystem = fs.as_deref_mut().ok_or(-19)?;
                         let (_, meta) = filesystem.metadata(node).map_err(fs_error)?;
-                        let seals = self.memfd_seals.borrow();
+                        let seals = self.shared.memfd_seals.borrow();
                         match seals.iter().find(|(ino, _)| *ino == meta.inode) {
                             Some((_, cur)) => Ok(i64::from(*cur)),
                             None => Err(-22),
@@ -4551,9 +4760,9 @@ impl<'a> Files<'a> {
                 };
                 let filesystem = fs.as_deref_mut().ok_or(-19)?;
                 filesystem.chown(&node, uid, gid).map_err(fs_error)?;
-                if self.inotify_hub.borrow().has_watches() {
+                if self.shared.inotify_hub.borrow().has_watches() {
                     if let Ok((dev, meta)) = filesystem.metadata(&node) {
-                        self.inotify_hub.borrow_mut().notify(
+                        self.shared.inotify_hub.borrow_mut().notify(
                             dev,
                             meta.inode,
                             gensokyo::inotify::IN_ATTRIB,
@@ -4576,7 +4785,7 @@ impl<'a> Files<'a> {
                 filesystem
                     .rename(&old, &new, flags == 1)
                     .map_err(fs_error)?;
-                let cookie = self.inotify_hub.borrow_mut().next_cookie();
+                let cookie = self.shared.inotify_hub.borrow_mut().next_cookie();
                 self.inotify_emit(
                     filesystem,
                     &old,
@@ -4593,7 +4802,7 @@ impl<'a> Files<'a> {
                 );
                 if let Some(ref n) = old_node {
                     if let Ok((dev, meta)) = filesystem.metadata(n) {
-                        self.inotify_hub.borrow_mut().notify(
+                        self.shared.inotify_hub.borrow_mut().notify(
                             dev,
                             meta.inode,
                             gensokyo::inotify::IN_MOVE_SELF,
@@ -4654,7 +4863,7 @@ impl<'a> Files<'a> {
                         0,
                     );
                     if let Some((dev, ino)) = victim_id {
-                        self.inotify_hub.borrow_mut().notify(
+                        self.shared.inotify_hub.borrow_mut().notify(
                             dev,
                             ino,
                             gensokyo::inotify::IN_DELETE_SELF,
@@ -4803,9 +5012,10 @@ impl<'a> Files<'a> {
                 }
                 let filesystem = fs.as_deref_mut().ok_or(-19)?;
                 let new_size = a[1] as u64;
-                if !self.memfd_seals.borrow().is_empty() {
+                if !self.shared.memfd_seals.borrow().is_empty() {
                     if let Ok((_, meta)) = filesystem.metadata(node) {
                         if let Some(&(_, seals)) = self
+                            .shared
                             .memfd_seals
                             .borrow()
                             .iter()
@@ -5450,7 +5660,7 @@ impl<'a> Files<'a> {
                     let acc = flags & 3;
                     let nonblock = flags & 0x800 != 0;
                     let channel = {
-                        let mut fifos = self.fifos.borrow_mut();
+                        let mut fifos = self.shared.fifos.borrow_mut();
                         if let Some((_, ch)) = fifos.iter().find(|(k, _)| *k == (dev, meta.inode)) {
                             ch.clone()
                         } else {
@@ -5590,7 +5800,7 @@ impl<'a> Files<'a> {
                 if !is_mem_dev {
                     description.offset += read as u64;
                 }
-                if self.inotify_hub.borrow().has_watches() {
+                if self.shared.inotify_hub.borrow().has_watches() {
                     let info = if let Target::Node { node, path } = &description.object {
                         Some((node.clone(), path.clone()))
                     } else {
@@ -5649,7 +5859,7 @@ impl<'a> Files<'a> {
                     return Err(-22);
                 }
                 let inst = Rc::try_new(RefCell::new(InotifyInstance::new())).map_err(|_| -12i64)?;
-                self.inotify_hub.borrow_mut().register(&inst)?;
+                self.shared.inotify_hub.borrow_mut().register(&inst)?;
                 self.table
                     .open_limited(
                         pool,
@@ -5846,7 +6056,7 @@ impl<'a> Files<'a> {
                 space
                     .copy_to_user(mount_id_ptr, &(dev as i32).to_le_bytes())
                     .map_err(|_| -14)?;
-                let mut cache = self.file_handles.borrow_mut();
+                let mut cache = self.shared.file_handles.borrow_mut();
                 if let Some(entry) = cache
                     .iter_mut()
                     .find(|(d, i, _)| *d == dev && *i == meta.inode)
@@ -5901,6 +6111,7 @@ impl<'a> Files<'a> {
                 let dev = u64::from_le_bytes(payload[0..8].try_into().unwrap());
                 let ino = u64::from_le_bytes(payload[8..16].try_into().unwrap());
                 let cached_path = self
+                    .shared
                     .file_handles
                     .borrow()
                     .iter()

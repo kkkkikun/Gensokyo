@@ -48,7 +48,7 @@ assert text.count("GETRUSAGE SELF THREAD CHILDREN AND COPYOUT OK\n") == 1
 assert text.count("CLONE3 PRIVATE FORK REAP TID AND ABI OK\n") == 1
 assert "disk suite result: /musl/basic/wait_rusage_probe: exited=0" in text
 assert "process family children=6 reaped=7" in text
-assert "unsupported syscalls count=1 first=435 last=435" in text
+assert "unsupported syscalls count=0 first=0 last=0" in text
 assert namespace_heap_verified(text)
 accounts = re.findall(r"frames=(\d+)->(\d+) live=(\d+) heap=(.+)->(.+)$", text, re.M)
 assert len(accounts) == 1 and accounts[0][0] == accounts[0][1] and accounts[0][2] == "0"

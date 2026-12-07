@@ -104,7 +104,7 @@ const _: () = assert!(size_of::<UserContext>() == 66 * 8);
 /// A trap taken in user mode must not build its frame on the user stack, so the
 /// kernel keeps a private stack for it. Sized at 16 KiB to cover the full
 /// integer/FP `TrapFrame` and unoptimized debug syscall/event frames.
-pub const TRAP_STACK_SIZE: usize = 16384;
+pub const TRAP_STACK_SIZE: usize = 32768;
 
 #[repr(align(16))]
 #[allow(dead_code)]

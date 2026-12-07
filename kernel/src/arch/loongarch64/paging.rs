@@ -1,7 +1,13 @@
 //! LA464 software refill: CSR/ELO layout checked against Linux v6.12
 //! arch/loongarch/include/asm/loongarch.h and QEMU v10.0.2 (see references.md).
 use core::arch::{asm, global_asm};
+use core::sync::atomic::{AtomicU16, Ordering};
 use gensokyo::{mm::PhysAddr, paging::Format};
+
+/// LA464 implements 10-bit ASIDs (`0..=1023`); ASID `0` is reserved for kernel roots.
+const MAX_ASID: u16 = 1023;
+static NEXT_ASID: AtomicU16 = AtomicU16::new(1);
+static ASID_GEN: AtomicU16 = AtomicU16::new(1);
 
 pub const FORMAT: Format = Format::LoongArch48;
 pub const MMIO: &[(usize, usize)] = &[(0x1fe00000, 4096), (0x100e0000, 4096)];
@@ -55,30 +61,67 @@ pub unsafe fn activate(roots: [PhysAddr; 2]) {
             entry = inout(reg) entry => _, scratch = out(reg) _, options(nostack),
         );
     }
+    NEXT_ASID.store(1, Ordering::Relaxed);
+    ASID_GEN.fetch_add(1, Ordering::Relaxed);
 }
 
-/// Fast root switch when LoongArch48 paging, TLBRENTRY, STLBPS, DMW0..3, ASID
-/// and CRMD are already configured by [`activate`].
+#[allow(dead_code)]
+pub fn current_asid_gen() -> u16 {
+    ASID_GEN.load(Ordering::Relaxed)
+}
+
+/// Allocate a fresh `(generation, asid)` pair (`1..=1023`). On wrap, bumps
+/// generation and flushes the full TLB once.
+#[allow(dead_code)]
+pub fn alloc_asid() -> (u16, u16) {
+    let cur = NEXT_ASID.load(Ordering::Relaxed);
+    if cur == 0 || cur > MAX_ASID {
+        flush();
+        let gen = ASID_GEN.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+        NEXT_ASID.store(2, Ordering::Relaxed);
+        (gen, 1)
+    } else {
+        NEXT_ASID.store(cur.wrapping_add(1), Ordering::Relaxed);
+        (ASID_GEN.load(Ordering::Relaxed), cur)
+    }
+}
+
+/// Fast ASID-tagged root switch when LoongArch48 paging is already active.
 ///
 /// # Safety
 /// Same mapping/lifetime contract as [`activate`]; paging must already be active.
 #[allow(dead_code)]
-pub unsafe fn switch_roots(roots: [PhysAddr; 2]) {
+pub unsafe fn switch_roots_asid(roots: [PhysAddr; 2], asid: u16) {
     let low = roots[0].0;
     let high = roots[1].0;
-    // SAFETY: caller upholds live kernel mappings in `roots` on the sole hart
-    // with interrupts disabled. Avoids redundant boot CSR writes and `ibar 0`
-    // instruction-cache flushes on every context switch.
+    let tag = (asid & MAX_ASID) as usize;
+    // SAFETY: sole hart with interrupts disabled; distinct CSR.ASID (0x18) tags
+    // isolate per-process STLB entries without flushing the TLB on every switch.
     unsafe {
         asm!(
             "dbar 0",
             "csrwr {low}, 0x19",
             "csrwr {high}, 0x1a",
-            "invtlb 0, $zero, $zero",
+            "csrwr {asid}, 0x18",
             low = inout(reg) low => _,
             high = inout(reg) high => _,
+            asid = inout(reg) tag => _,
             options(nostack),
         );
+    }
+}
+
+/// Invalidate non-global TLB entries for one ASID (`invtlb 0x4, rj, $zero`).
+#[allow(dead_code)]
+pub fn flush_asid(asid: u16) {
+    if asid != 0 {
+        let tag = (asid & MAX_ASID) as usize;
+        // SAFETY: sole hart with interrupts disabled; invalidates only `asid`.
+        unsafe {
+            asm!("dbar 0", "invtlb 0x4, {asid}, $zero", asid = in(reg) tag, options(nostack))
+        };
+    } else {
+        flush();
     }
 }
 
