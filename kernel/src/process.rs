@@ -894,6 +894,10 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
             address,
             private_flag: true,
         };
+        if let Some(index) = self.first_futex_waiter(private, None, u32::MAX) {
+            self.resume_futex_waiter(index);
+            return;
+        }
         let shared = self
             .futex_target(proc_idx, address, false)
             .ok()
@@ -3069,9 +3073,10 @@ pub fn run<'pool, 'storage>(
     // A syscall event is an ownership boundary, not necessarily a voluntary
     // scheduling point. Bound consecutive completed calls to avoid both
     // excessive interleaving/context switches and syscall-loop starvation.
+    const CALL_QUANTUM_SOLO: usize = 1024;
     const CALL_QUANTUM_SINGLE: usize = 64;
-    const CALL_QUANTUM_SHARED: usize = 32;
-    const CALL_QUANTUM_CONTENDED: usize = 4;
+    const CALL_QUANTUM_SHARED: usize = 256;
+    const CALL_QUANTUM_CONTENDED: usize = 16;
     let mut completed_calls = 0usize;
     let mut fast_resume: Option<usize> = None;
     let mut cpu_active = false;
@@ -3611,8 +3616,10 @@ pub fn run<'pool, 'storage>(
             CALL_QUANTUM_CONTENDED
         } else if ready_snapshot > 1 {
             CALL_QUANTUM_SHARED
-        } else {
+        } else if any_waiters {
             CALL_QUANTUM_SINGLE
+        } else {
+            CALL_QUANTUM_SOLO
         };
         let fast_budget = if any_rt_waiters && current_prio == 0 {
             0
@@ -6093,9 +6100,16 @@ pub fn run<'pool, 'storage>(
                 mut context,
                 request,
             } => {
-                // SAFETY: restore kernel roots before mmap/munmap/mprotect/mremap
-                // mutates or frees user PTEs on the sole hart with SIE=0.
-                unsafe { family.active_roots.restore_kernel() };
+                let need_kernel_root = request.number == crate::syscall::SYS_MREMAP
+                    || family.processes[proc_idx]
+                        .as_ref()
+                        .and_then(|p| p.space.as_ref())
+                        .is_none_or(|s| s.uses_shadow_tables());
+                if need_kernel_root {
+                    // SAFETY: restore kernel roots before mremap or shadow-table
+                    // replacement frees/swaps page-table frames (sole hart, SIE=0).
+                    unsafe { family.active_roots.restore_kernel() };
+                }
                 let mut view = filesystem_view(&mut filesystem);
                 let process = family.processes[proc_idx].as_mut().expect("memory caller");
                 let space = process.space.as_mut().expect("live space");
@@ -6104,10 +6118,7 @@ pub fn run<'pool, 'storage>(
                     .as_mut()
                     .expect("live file state")
                     .memory(&mut view, space, request);
-                if matches!(
-                    request.number,
-                    215 | crate::syscall::SYS_MREMAP | 222 | 226 | crate::syscall::SYS_MADVISE
-                ) {
+                if request.number == crate::syscall::SYS_MREMAP {
                     space.mark_tlb_dirty();
                 }
                 context.set_return(value as usize);

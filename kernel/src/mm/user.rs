@@ -443,6 +443,12 @@ pub struct UserAddressSpace<'pool, 'storage> {
     /// to fault in unmapped stack pages above `current_sp - PAGE_SIZE` (matching
     /// Linux `expand_stack()` when user code passes a fresh stack buffer to I/O).
     current_sp: usize,
+    /// 1-entry software micro-TLB for private non-shared user pages:
+    /// `tlb_va` is page-aligned VA (`usize::MAX` = empty); `tlb_pa` packs
+    /// `phys_page | usize::from(writable)`. Cleared whenever any PTE is
+    /// unmapped, downgraded (COW/mprotect), remapped, or replaced.
+    tlb_va: core::cell::Cell<usize>,
+    tlb_pa: core::cell::Cell<usize>,
     /// The number of frames that the space may still take.
     ///
     /// The budget exists for the directed probe: it makes the failure of an
@@ -487,6 +493,8 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
             asid_gen: 0,
             has_shared_file_pages: false,
             current_sp: 0,
+            tlb_va: core::cell::Cell::new(usize::MAX),
+            tlb_pa: core::cell::Cell::new(0),
             #[cfg(feature = "user-probe")]
             frame_budget: None,
             #[cfg(feature = "user-probe")]
@@ -523,6 +531,16 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
 
     pub fn mark_tlb_dirty(&mut self) {
         self.tlb_dirty = true;
+        self.clear_tlb_cache();
+    }
+
+    #[inline]
+    pub(super) fn clear_tlb_cache(&self) {
+        self.tlb_va.set(usize::MAX);
+    }
+
+    pub fn uses_shadow_tables(&self) -> bool {
+        self.use_shadow_tables()
     }
 
     pub fn asid(&self) -> u16 {
@@ -702,6 +720,7 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
         if self.retired_frames() != 0 {
             return Err(UserError::HeapInvariant);
         }
+        self.clear_tlb_cache();
         let mut child = Self::new(self.tables.format(), self.store.pool, self.store.ram)?;
         child.share_kernel_half(kernel_tables, kernel_store)?;
         #[cfg(feature = "user-probe")]
@@ -897,6 +916,7 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
         if self.retired_frames() != 0 {
             return Err(UserError::HeapInvariant);
         }
+        self.clear_tlb_cache();
         let mut child = Self::new(self.tables.format(), self.store.pool, self.store.ram)?;
         child.share_kernel_half(kernel_tables, kernel_store)?;
         child.has_shared_file_pages = self.has_shared_file_pages;
@@ -1043,6 +1063,7 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
             let owned = Rc::into_inner(rc).expect("unique cow rc");
             page.frame = UserFrame::Private(owned);
             self.tlb_dirty = true;
+            self.clear_tlb_cache();
             return Ok(true);
         }
         let owned = self.allocate_user_frame()?;
@@ -1062,6 +1083,7 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
         };
         page.frame = UserFrame::Private(owned);
         self.tlb_dirty = true;
+        self.clear_tlb_cache();
         self.record_resident_peak();
         Ok(true)
     }
@@ -1406,6 +1428,7 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
             self.tables
                 .unmap(&mut self.store, VirtAddr(address))
                 .map_err(UserError::Page)?;
+            self.clear_tlb_cache();
         }
         // The leaf is gone; the frame is retired and waits for the
         // invalidation of the translation cache.
@@ -1807,20 +1830,26 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
         if (address & (PAGE_SIZE - 1)) + len > PAGE_SIZE {
             return Ok(None);
         }
-        if self.has_shared_file_pages {
-            let page_va = address & !(PAGE_SIZE - 1);
-            if self
+        let page_va = address & !(PAGE_SIZE - 1);
+        let offset = address & (PAGE_SIZE - 1);
+        if self.tlb_va.get() == page_va {
+            let phys = PhysAddr((self.tlb_pa.get() & !(PAGE_SIZE - 1)) + offset);
+            // SAFETY: cached entry was validated as a single-page user-readable
+            // non-shared RAM mapping and invalidated on any PTE removal/downgrade.
+            return Ok(Some(unsafe {
+                phys::with_identity_slice(self.store.ram, phys, len, f)
+            }));
+        }
+        if self.has_shared_file_pages
+            && self
                 .owned_page(page_va)
                 .is_some_and(|p| matches!(p.frame, UserFrame::Shared(_)))
-            {
-                return Ok(None);
-            }
+        {
+            return Ok(None);
         }
         let mapping = match self.translate_user(address) {
             Ok(m) => m,
-            Err(UserError::NotMapped)
-                if self.is_demand_accessible(address & !(PAGE_SIZE - 1), false) =>
-            {
+            Err(UserError::NotMapped) if self.is_demand_accessible(page_va, false) => {
                 return Ok(None);
             }
             Err(e) => return Err(e),
@@ -1834,6 +1863,9 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
         if !mapping.permissions.read {
             return Err(UserError::NotReadable);
         }
+        self.tlb_va.set(page_va);
+        self.tlb_pa
+            .set((mapping.physical.0 & !(PAGE_SIZE - 1)) | usize::from(mapping.permissions.write));
         // SAFETY: validated single-page user-readable RAM, not a shared file
         // page, on the sole hart with user frozen and SIE=0.
         Ok(Some(unsafe {
@@ -1858,14 +1890,25 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
         if (address & (PAGE_SIZE - 1)) + len > PAGE_SIZE {
             return Ok(None);
         }
-        if self.has_shared_file_pages {
-            let page_va = address & !(PAGE_SIZE - 1);
-            if self
+        let page_va = address & !(PAGE_SIZE - 1);
+        let offset = address & (PAGE_SIZE - 1);
+        if self.tlb_va.get() == page_va {
+            let pa_word = self.tlb_pa.get();
+            if pa_word & 1 != 0 {
+                let phys = PhysAddr((pa_word & !(PAGE_SIZE - 1)) + offset);
+                // SAFETY: cached entry was validated as a single-page exclusively
+                // writable non-shared RAM mapping and invalidated on any mutation.
+                return Ok(Some(unsafe {
+                    phys::with_identity_slice_mut(self.store.ram, phys, len, f)
+                }));
+            }
+        }
+        if self.has_shared_file_pages
+            && self
                 .owned_page(page_va)
                 .is_some_and(|p| matches!(p.frame, UserFrame::Shared(_)))
-            {
-                return Ok(None);
-            }
+        {
+            return Ok(None);
         }
         let mut mapping = match self.translate_user(address) {
             Ok(m) => m,
@@ -1896,6 +1939,8 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
             }
             mapping = self.translate_user(address)?;
         }
+        self.tlb_va.set(page_va);
+        self.tlb_pa.set((mapping.physical.0 & !(PAGE_SIZE - 1)) | 1);
         // SAFETY: validated single-page exclusively writable RAM (COW broken,
         // not a shared file page), on the sole hart with user frozen and SIE=0.
         Ok(Some(unsafe {

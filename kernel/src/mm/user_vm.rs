@@ -157,13 +157,57 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
             & !(PAGE_SIZE - 1);
         validate_user_range(address, rounded).map_err(|_| UserError::NotMapped)?;
         let end = address + rounded;
-        for va in (address..end).step_by(PAGE_SIZE) {
-            if self.owned_page(va).is_none() {
-                return Err(UserError::NotMapped);
-            }
+        let count = rounded / PAGE_SIZE;
+        let lo = self.pages.partition_point(|p| p.address < address);
+        let hi = self.pages.partition_point(|p| p.address < end);
+        let (hlo, hhi) = self.heap.as_ref().map_or((0, 0), |h| {
+            (
+                h.pages.partition_point(|p| p.address < address),
+                h.pages.partition_point(|p| p.address < end),
+            )
+        });
+        if (hi - lo) + (hhi - hlo) != count {
+            return Err(UserError::NotMapped);
         }
         if dontneed {
             let eager = self.eager_anonymous();
+            if !eager {
+                let mut unmapped_any = false;
+                for p in &mut self.pages[lo..hi] {
+                    if self.signal_restorer == Some(p.address) || !p.anonymous || p.beyond_eof {
+                        continue;
+                    }
+                    if !matches!(p.frame, UserFrame::Reserved) {
+                        if p.visible() {
+                            self.tables
+                                .unmap(&mut self.store, VirtAddr(p.address))
+                                .map_err(UserError::Page)?;
+                            unmapped_any = true;
+                        }
+                        p.frame = UserFrame::Reserved;
+                    }
+                }
+                if let Some(h) = self.heap.as_mut() {
+                    for p in &mut h.pages[hlo..hhi] {
+                        if self.signal_restorer == Some(p.address) || !p.anonymous || p.beyond_eof {
+                            continue;
+                        }
+                        if !matches!(p.frame, UserFrame::Reserved) {
+                            if p.visible() {
+                                self.tables
+                                    .unmap(&mut self.store, VirtAddr(p.address))
+                                    .map_err(UserError::Page)?;
+                                unmapped_any = true;
+                            }
+                            p.frame = UserFrame::Reserved;
+                        }
+                    }
+                }
+                if unmapped_any {
+                    self.mark_tlb_dirty();
+                }
+                return Ok(());
+            }
             for va in (address..end).step_by(PAGE_SIZE) {
                 if self.signal_restorer == Some(va) {
                     continue;
@@ -182,30 +226,6 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
                     continue;
                 };
                 if !page.anonymous || page.beyond_eof {
-                    continue;
-                }
-                if !eager {
-                    let was_visible = page.visible();
-                    if !matches!(page.frame, UserFrame::Reserved) {
-                        if was_visible {
-                            self.tables
-                                .unmap(&mut self.store, VirtAddr(va))
-                                .map_err(UserError::Page)?;
-                            self.tlb_dirty = true;
-                        }
-                        let page =
-                            if let Ok(idx) = self.pages.binary_search_by_key(&va, |p| p.address) {
-                                &mut self.pages[idx]
-                            } else {
-                                let h = self.heap.as_mut().expect("heap page");
-                                let idx = h
-                                    .pages
-                                    .binary_search_by_key(&va, |p| p.address)
-                                    .expect("validated heap page");
-                                &mut h.pages[idx]
-                            };
-                        page.frame = UserFrame::Reserved;
-                    }
                     continue;
                 }
                 if let UserFrame::Private(frame) = &page.frame {
@@ -234,7 +254,7 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
                             self.tables
                                 .remap_page(&mut self.store, VirtAddr(va), dst, perms)
                                 .map_err(UserError::Page)?;
-                            self.tlb_dirty = true;
+                            self.mark_tlb_dirty();
                         }
                         let page =
                             if let Ok(idx) = self.pages.binary_search_by_key(&va, |p| p.address) {
@@ -281,7 +301,7 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
         }
     }
 
-    fn use_shadow_tables(&self) -> bool {
+    pub(super) fn use_shadow_tables(&self) -> bool {
         #[cfg(feature = "user-probe")]
         {
             self.vm_table_budget.is_some()
@@ -939,6 +959,7 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
             self.tables = tables;
             let old_store = core::mem::replace(&mut self.store, store);
             self.commit_fresh_pages(address, end, fresh);
+            self.mark_tlb_dirty();
             drop(old_store);
         } else {
             let mut replaced_visible = Vec::new();
@@ -960,6 +981,7 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
                         .map_err(UserError::Page)?;
                 }
             }
+            let mut mapped_any = false;
             for (idx, page) in fresh.iter().enumerate() {
                 if page.visible() {
                     let phys = page.frame.address().ok_or(UserError::HeapInvariant)?;
@@ -982,7 +1004,11 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
                         }
                         return Err(UserError::Page(err));
                     }
+                    mapped_any = true;
                 }
+            }
+            if !replaced_visible.is_empty() || mapped_any {
+                self.mark_tlb_dirty();
             }
             self.commit_fresh_pages(address, end, fresh);
         }
@@ -1041,8 +1067,10 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
             if let Some(h) = self.heap.as_mut() {
                 h.pages.drain(hlo..hhi);
             }
+            self.mark_tlb_dirty();
             drop(old_store);
         } else {
+            let mut unmapped_any = false;
             for p in self.pages[lo..hi]
                 .iter()
                 .chain(self.heap.iter().flat_map(|h| h.pages[hlo..hhi].iter()))
@@ -1051,11 +1079,15 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
                     self.tables
                         .unmap(&mut self.store, VirtAddr(p.address))
                         .map_err(UserError::Page)?;
+                    unmapped_any = true;
                 }
             }
             self.pages.drain(lo..hi);
             if let Some(h) = self.heap.as_mut() {
                 h.pages.drain(hlo..hhi);
+            }
+            if unmapped_any {
+                self.mark_tlb_dirty();
             }
         }
         Ok(())
@@ -1148,9 +1180,11 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
             }
             self.tables = tables;
             let old_store = core::mem::replace(&mut self.store, store);
+            self.mark_tlb_dirty();
             drop(old_store);
         } else {
             let count = (end - address) / PAGE_SIZE;
+            let mut mutated_pte = false;
             for idx in 0..count {
                 let a = address + idx * PAGE_SIZE;
                 let (was_visible, old_pte_perm, new_pte_perm, phys, beyond_eof) = {
@@ -1189,6 +1223,7 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
                     self.tables
                         .unmap(&mut self.store, VirtAddr(a))
                         .map_err(UserError::Page)?;
+                    mutated_pte = true;
                 }
                 if new_vis_page {
                     let phys = phys.ok_or(UserError::HeapInvariant)?;
@@ -1219,9 +1254,16 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
                                     .expect("restore protected mapping");
                             }
                         }
+                        if mutated_pte {
+                            self.mark_tlb_dirty();
+                        }
                         return Err(UserError::Page(err));
                     }
+                    mutated_pte = true;
                 }
+            }
+            if mutated_pte {
+                self.mark_tlb_dirty();
             }
         }
         if !promoted.is_empty() {

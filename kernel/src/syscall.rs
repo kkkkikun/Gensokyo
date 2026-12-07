@@ -787,8 +787,6 @@ pub fn dispatch(request: &SyscallRequest, user: &mut UserAddressSpace<'_, '_>) -
         | SYS_TIMERFD_GETTIME
         | SYS_UTIMENSAT
         | 166
-        | SYS_PSELECT6
-        | SYS_PPOLL
         | SYS_PREADV2
         | SYS_PWRITEV2
         | SYS_RENAMEAT2
@@ -811,7 +809,7 @@ pub fn dispatch(request: &SyscallRequest, user: &mut UserAddressSpace<'_, '_>) -
             args: request.args,
         }),
         56 | 57 | 62 | 63 | SYS_WRITE | SYS_READV | SYS_WRITEV | 67 | 68 | SYS_PREADV
-        | SYS_PWRITEV | 79 | 80 | 206 | 207 | SYS_STATX => {
+        | SYS_PWRITEV | SYS_PSELECT6 | SYS_PPOLL | 79 | 80 | 206 | 207 | SYS_STATX => {
             let file_req = FileRequest {
                 number: request.number,
                 args: request.args,
