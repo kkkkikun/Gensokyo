@@ -699,15 +699,24 @@ pub fn dispatch(request: &SyscallRequest, user: &mut UserAddressSpace<'_, '_>) -
             args: [request.args[0], request.args[1], request.args[2], 0, 0, 0],
         }),
         SYS_RT_SIGSUSPEND | 134 | 135 | SYS_RT_SIGPENDING | SYS_RT_SIGTIMEDWAIT
-        | SYS_RT_SIGRETURN => SyscallOutcome::Signal(SignalRequest {
-            number: request.number,
-            args: [
-                request.args[0],
-                request.args[1],
-                request.args[2],
-                request.args[3],
-            ],
-        }),
+        | SYS_RT_SIGRETURN => {
+            let sig_req = SignalRequest {
+                number: request.number,
+                args: [
+                    request.args[0],
+                    request.args[1],
+                    request.args[2],
+                    request.args[3],
+                ],
+            };
+            #[cfg(any(feature = "user-elf", feature = "disk-elf"))]
+            if matches!(request.number, 134 | 135) {
+                if let Some(value) = crate::process::try_fast_signal_syscall(sig_req) {
+                    return SyscallOutcome::Return(value);
+                }
+            }
+            SyscallOutcome::Signal(sig_req)
+        }
         178 => SyscallOutcome::Return(gettid()),
         215 | SYS_MREMAP | 222 | 226 | SYS_MSYNC | SYS_MINCORE | SYS_MADVISE | SYS_SHMGET
         | SYS_SHMCTL | SYS_SHMAT | SYS_SHMDT => SyscallOutcome::Memory(MemoryRequest {

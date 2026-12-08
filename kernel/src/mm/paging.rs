@@ -1033,4 +1033,95 @@ impl PageTables {
         }
         Ok(())
     }
+
+    /// Share immutable kernel page-table subtrees above `user_va_end` (1 GiB)
+    /// directly by reference, copying only kernel leaves inside `[0, user_va_end)`.
+    ///
+    /// Callers must guarantee that `source_store` outlives `self`, remains
+    /// immutable after sharing, and that `store` only reclaims frames it
+    /// allocated itself (never borrowed kernel subtrees).
+    pub fn share_kernel_mappings(
+        &mut self,
+        store: &mut impl TableStore,
+        source: &PageTables,
+        source_store: &impl TableStore,
+        user_va_end: usize,
+    ) -> Result<(), PageError> {
+        if source.format != self.format || user_va_end != (1usize << 30) {
+            return self.copy_leaves(store, source, source_store);
+        }
+        match self.format {
+            Format::Sv39 => {
+                // Sv39 L2 has 512 × 1 GiB slots; slot 0 is `[0, 1 GiB)`.
+                // Slots 1..512 are immutable kernel subtrees shared directly.
+                for idx in 1..512 {
+                    let entry = source_store.read(source.roots[0], idx)?;
+                    if entry & 1 != 0 {
+                        store.write(self.roots[0], idx, entry)?;
+                    }
+                }
+                let slot0 = source_store.read(source.roots[0], 0)?;
+                if slot0 & 1 != 0 {
+                    if source.format.leaf(slot0, 2) {
+                        self.map(
+                            store,
+                            VirtAddr(0),
+                            source.format.physical(slot0),
+                            1 << 30,
+                            source.format.permissions(slot0),
+                        )?;
+                    } else {
+                        let child = source.format.physical(slot0);
+                        self.copy_level(store, source, source_store, child, 1, 0)?;
+                    }
+                }
+                Ok(())
+            }
+            Format::LoongArch48 => {
+                // PGDH (`roots[1]`) is 100% upper-half kernel space: share L3 entries directly.
+                for idx in 0..512 {
+                    let entry = source_store.read(source.roots[1], idx)?;
+                    if entry & 1 != 0 {
+                        store.write(self.roots[1], idx, entry)?;
+                    }
+                }
+                // PGDL (`roots[0]`): L3 slots 1..512 are >= 512 GiB (kernel only).
+                for idx in 1..512 {
+                    let entry = source_store.read(source.roots[0], idx)?;
+                    if entry & 1 != 0 {
+                        store.write(self.roots[0], idx, entry)?;
+                    }
+                }
+                // Inside PGDL L3[0], L2 slots 1..512 are >= 1 GiB (kernel RAM/text).
+                let l3_0 = source_store.read(source.roots[0], 0)?;
+                if l3_0 & 1 != 0 {
+                    let src_l2 = source.format.physical(l3_0);
+                    let dst_l2 = store.allocate_table()?;
+                    store.write(self.roots[0], 0, self.format.pointer(dst_l2)?)?;
+                    for idx in 1..512 {
+                        let entry = source_store.read(src_l2, idx)?;
+                        if entry & 1 != 0 {
+                            store.write(dst_l2, idx, entry)?;
+                        }
+                    }
+                    let l2_0 = source_store.read(src_l2, 0)?;
+                    if l2_0 & 1 != 0 {
+                        if source.format.leaf(l2_0, 2) {
+                            self.map(
+                                store,
+                                VirtAddr(0),
+                                source.format.physical(l2_0),
+                                1 << 30,
+                                source.format.permissions(l2_0),
+                            )?;
+                        } else {
+                            let child = source.format.physical(l2_0);
+                            self.copy_level(store, source, source_store, child, 1, 0)?;
+                        }
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
 }

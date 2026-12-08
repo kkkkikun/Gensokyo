@@ -669,3 +669,10 @@ glibc wait401 通过后仍记录 4 次 ENOSYS，实参审计确认每次均为 1
 
 - **`positioned-vector-probe` 失败（`VPOSITIONED FAIL signed offset plus count overflow`）**：`dispatch_fast_io` 新增 `65 | 69`（`readv`/`preadv`）与 `63 | 67`（`read`/`pread64`）时遗漏 `pos + count > i64::MAX` 溢出检查，未回退至外层返回 `-EINVAL`。补齐溢出回退检查后通过。
 - **`positioned-probe` 失败（`POSITIONED FAIL bounded short write`）**：(1) 多页快路径写入中途遇错误返回 `None` 丢弃已写 `done` 字节，改为 `done > 0` 时 `break` 返回 POSIX 短计数；(2) `pread64(67)`/`pwrite64(68)` 设计上单次上限为 `4096 B`（`positioned.c` 断言 `6000 -> 4096`），将 64 KiB 多页快路径限定于 `read(63)`/`write(64)` 后 `positioned-probe` 与 `positioned-vector-probe` 全通过。[阶段](stages/2026-12-05-phase5-perf-round2.md)
+
+
+## 2026-12-08 第九阶段实时调度、共享内核页表与惰性 `fork_cow` 排障
+
+- **惰性 `fork_cow` 下共享 `futex` 报 `-EFAULT`（`run.cLdwXlpA` `proc-stat`）**：子进程 `child_fifo1` 在未触发用户态缺页前直接调用 `SYS_futex(&shared[0])`，`futex_target` 调用 `space.mapping_at(uaddr)` 仅查硬件页表返回 `None`。新增 `UserAddressSpace::logical_mapping_at()` 回退逻辑页表后在 `run.KUBHfZeG` 全绿通过。
+- **共享内核页表子树触发 LA64 `OwnedTableStore::read` 拒绝（`run.LvKQxeaF`）**：`PageTables::share_kernel_mappings` 直接引用 `kernel_store` 的 `PGDH`/`PGDL` 不可变子树后，`OwnedTableStore::read` 的 `owns(table)` 拒绝遍历非本空间分配的内核表页，导致 `0xffffff8000000000` 校验失败。增加 `borrowed_kernel` 标记与 `FramePool::contains_frame` 允许只读遍历（`write` 仍严格要求 `owns(table)`）后在 `run.gy2tvATG` 双架构全绿。
+- **`cyclictest STRESS_P8` `T:4..7` 仍饿死（`run.ula5XyXo`）**：首版 RT 优先级调度恢复了 `T:0..3`，但每次 RT 唤醒仍遍历 `400+` `hackbench` 线程与定时器，占满单核 CPU 导致主线程无暇创建 `T:4..7`。加入 `O(RT)` 快速调度通路与 `any_timers` 门控后，`run.DBjvuQxk` 双架构 `T:0..7` 全部正常运行且 `Min` 降至 `7–15 µs`。[阶段](stages/2026-12-08-phase9-rt-scheduler-shared-kernel-pt-and-vm-fastpaths.md)

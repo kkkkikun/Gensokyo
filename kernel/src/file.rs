@@ -1385,8 +1385,28 @@ impl<'a> Files<'a> {
             }
             79 => {
                 let flags = a[3] as u32;
-                if flags & !(AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT) != 0 {
+                if flags & !(AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT | AT_EMPTY_PATH) != 0 {
                     return None;
+                }
+                if flags & AT_EMPTY_PATH != 0 {
+                    let first_byte = match space.try_with_private_read_slice(a[1], 1, |b| b[0]) {
+                        Ok(Some(b)) => b,
+                        _ => return None,
+                    };
+                    if first_byte == 0 {
+                        let fd = a[0] as u32 as i32;
+                        if fd < 0 {
+                            return None;
+                        }
+                        let description = self.table.description(fd as usize).ok()?;
+                        if let Target::Node { node, .. } = &description.object {
+                            if matches!(node, Node::Proc(_)) {
+                                return None;
+                            }
+                        }
+                        let (device, data) = self.stat_target(fs, &description.object).ok()?;
+                        return Self::write_stat(space, a[2], device, &data).ok();
+                    }
                 }
                 let mut path_buf = [0u8; 256];
                 let path = self.fast_abs_path(space, a[1], &mut path_buf)?;

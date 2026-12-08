@@ -15,10 +15,10 @@ const DONTWAIT: usize = 0x40;
 const LOOPBACK: u32 = 0x7f000001;
 const STREAM_CAP: usize = 1024 * 1024;
 const QUEUE_CAP: usize = 512;
-const DATAGRAM_POOL_CAP: usize = 64;
+const DATAGRAM_POOL_CAP: usize = 512;
 type Endpoint = Rc<RefCell<Socket>>;
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 struct Address {
     ip: u32,
     port: u16,
@@ -114,6 +114,7 @@ enum State {
         peer: Option<Address>,
         rx: VecDeque<Datagram>,
         free_bufs: Vec<Vec<u8>>,
+        cached_route: Option<(Address, u64, Weak<RefCell<Socket>>)>,
     },
     Fresh,
     Listener {
@@ -159,6 +160,7 @@ impl Socket {
                     peer: None,
                     rx: VecDeque::new(),
                     free_bufs: Vec::new(),
+                    cached_route: None,
                 }
             } else {
                 State::Fresh
@@ -232,6 +234,7 @@ impl Socket {
 pub(super) struct Network {
     bound: Vec<Weak<RefCell<Socket>>>,
     next_port: u16,
+    bound_gen: u64,
 }
 
 impl Network {
@@ -308,6 +311,9 @@ impl Network {
         self.bound.try_reserve(1).map_err(|_| -12)?;
         self.bound.push(Rc::downgrade(socket));
         socket.borrow_mut().local = addr;
+        if datagram {
+            self.bound_gen = self.bound_gen.wrapping_add(1);
+        }
         Ok(addr)
     }
     fn autobind(&mut self, socket: &Endpoint, ip: u32) -> Result<Address, i64> {
@@ -561,8 +567,16 @@ impl<'a> Files<'a> {
                     space.copy_from_user(a[1], &mut fam).map_err(|_| -14)?;
                     if u16::from_le_bytes(fam) == 0 {
                         // AF_UNSPEC dissolves a datagram socket association.
-                        if let State::Datagram { peer, .. } = &mut socket.borrow_mut().state {
+                        if let State::Datagram {
+                            peer, cached_route, ..
+                        } = &mut socket.borrow_mut().state
+                        {
                             *peer = None;
+                            *cached_route = None;
+                        }
+                        {
+                            let mut net = self.network.borrow_mut();
+                            net.bound_gen = net.bound_gen.wrapping_add(1);
                         }
                         return Ok(0);
                     }
@@ -573,9 +587,17 @@ impl<'a> Files<'a> {
                     if destination.port == 0 {
                         return Err(-22);
                     }
-                    self.network.borrow_mut().autobind(socket, destination.ip)?;
-                    if let State::Datagram { peer, .. } = &mut socket.borrow_mut().state {
+                    {
+                        let mut net = self.network.borrow_mut();
+                        net.autobind(socket, destination.ip)?;
+                        net.bound_gen = net.bound_gen.wrapping_add(1);
+                    }
+                    if let State::Datagram {
+                        peer, cached_route, ..
+                    } = &mut socket.borrow_mut().state
+                    {
                         *peer = Some(destination);
+                        *cached_route = None;
                     }
                     return Ok(0);
                 }
@@ -852,10 +874,45 @@ impl<'a> Files<'a> {
             if a[2] > 65507 {
                 return Err(-90);
             }
+            let cur_gen = self.network.borrow().bound_gen;
+            let cached = if s.local.port != 0 {
+                let from = Address {
+                    ip: if s.local.ip == 0 {
+                        destination.ip
+                    } else {
+                        s.local.ip
+                    },
+                    port: s.local.port,
+                };
+                match &s.state {
+                    State::Datagram {
+                        cached_route: Some((dst, gen, weak)),
+                        ..
+                    } if *dst == destination && *gen == cur_gen => {
+                        weak.upgrade().map(|recv| (from, recv))
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            };
             drop(s);
-            let mut net = self.network.borrow_mut();
-            let from = net.autobind(socket, destination.ip)?;
-            if let Some(receiver) = net.find_datagram(destination, from) {
+            let (from, receiver_opt) = if let Some((from, recv)) = cached {
+                (from, Some(recv))
+            } else {
+                let mut net = self.network.borrow_mut();
+                let from = net.autobind(socket, destination.ip)?;
+                let recv = net.find_datagram(destination, from);
+                let new_gen = net.bound_gen;
+                drop(net);
+                if let Some(r) = &recv {
+                    if let State::Datagram { cached_route, .. } = &mut socket.borrow_mut().state {
+                        *cached_route = Some((destination, new_gen, Rc::downgrade(r)));
+                    }
+                }
+                (from, recv)
+            };
+            if let Some(receiver) = receiver_opt {
                 let mut receiver = receiver.borrow_mut();
                 let State::Datagram { rx, free_bufs, .. } = &mut receiver.state else {
                     unreachable!("datagram state");

@@ -100,15 +100,30 @@ impl<'a> FrameAllocator<'a> {
         if self.allocated == self.total {
             return None;
         }
+        let words = self.total.div_ceil(64);
+        let mut word_idx = self.cursor / 64;
+        let mut start_bit = self.cursor % 64;
         loop {
-            let index = self.cursor;
-            self.cursor = (index + 1) % self.total;
-            let mask = 1u64 << (index % 64);
-            if self.bitmap[index / 64] & mask == 0 {
-                self.bitmap[index / 64] |= mask;
+            let valid_bits = (self.total - word_idx * 64).min(64);
+            let valid_mask = if valid_bits == 64 {
+                u64::MAX
+            } else {
+                (1u64 << valid_bits) - 1
+            };
+            let free = (!self.bitmap[word_idx]) & valid_mask & (!0u64 << start_bit);
+            if free != 0 {
+                let bit = free.trailing_zeros() as usize;
+                let index = word_idx * 64 + bit;
+                self.bitmap[word_idx] |= 1u64 << bit;
                 self.allocated += 1;
+                self.cursor = if index + 1 < self.total { index + 1 } else { 0 };
                 return Some(PhysAddr(self.address_at(index)));
             }
+            word_idx += 1;
+            if word_idx == words {
+                word_idx = 0;
+            }
+            start_bit = 0;
         }
     }
 

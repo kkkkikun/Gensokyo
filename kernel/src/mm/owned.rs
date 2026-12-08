@@ -28,6 +28,16 @@ impl<'storage> FramePool<'storage> {
     pub fn free_frames(&self) -> usize {
         self.allocator.borrow().free_frames()
     }
+    pub fn contains_frame(&self, address: PhysAddr) -> bool {
+        address.0 % FRAME_SIZE == 0
+            && self
+                .allocator
+                .borrow()
+                .regions()
+                .as_slice()
+                .iter()
+                .any(|r| r.contains(address.0))
+    }
     pub fn allocate(&self) -> Option<OwnedFrames<'_, 'storage>> {
         let address = self.allocator.borrow_mut().allocate()?;
         Some(OwnedFrames {
