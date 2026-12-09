@@ -28,12 +28,20 @@ struct FatMount {
     volume: Rc<fat32::Volume>,
 }
 
+struct TmpfsMount {
+    path: Vec<u8>,
+    source: Vec<u8>,
+    readonly: bool,
+    nosymfollow: bool,
+}
+
 /// This owner holds only filesystem data, never user address spaces or FDs.
 /// Internal shadow directories are quota-charged caches, not visible inodes.
 pub struct RootState {
     memory: MemoryVolume,
     shadows: Vec<Shadow>,
     fat: Option<FatMount>,
+    tmpfs_mounts: Vec<TmpfsMount>,
 }
 impl RootState {
     pub fn new(source: PageSource) -> Result<Self, FsError> {
@@ -45,15 +53,16 @@ impl RootState {
             // Charge benchmark-sized payloads (e.g. iozone 4 MiB and UnixBench
             // fstime 32 MiB copy pairs) to the frame pool. Heap-only fixtures
             // keep the smaller defaults and never reserve this budget.
-            // Include 8 KiB (2 pages) for seeded /etc/passwd and /etc/group so
-            // user workloads retain the full 96 MiB frame-backed quota.
-            limits.data_capacity = 96 * 1024 * 1024 + 8192;
+            // Include 12 KiB (3 pages) for seeded /etc/passwd, /etc/group, and
+            // /etc/kconfig so user workloads retain the full 96 MiB frame quota.
+            limits.data_capacity = 96 * 1024 * 1024 + 12288;
             limits.file_bytes = 48 * 1024 * 1024;
         }
         Ok(Self {
             memory: MemoryVolume::with_backing(limits, Timestamp::default(), source)?,
             shadows: Vec::new(),
             fat: None,
+            tmpfs_mounts: Vec::new(),
         })
     }
     pub fn retained_frames(&self) -> usize {
@@ -314,6 +323,18 @@ impl FileSystem for RootOverlay<'_> {
                 read_only: true,
             });
         }
+        for mount in &self.state.tmpfs_mounts {
+            visit(Mount {
+                source: if mount.source.is_empty() {
+                    b"tmpfs"
+                } else {
+                    &mount.source
+                },
+                at: &mount.path,
+                kind: b"tmpfs",
+                read_only: mount.readonly,
+            });
+        }
     }
 
     fn statfs(&self, node: &Node) -> Result<super::metadata::StatFs, FsError> {
@@ -364,7 +385,173 @@ impl FileSystem for RootOverlay<'_> {
         Ok(())
     }
 
+    fn is_path_readonly(&self, path: &[u8]) -> bool {
+        if self.state.tmpfs_mounts.is_empty() {
+            return false;
+        }
+        // Normalize redundant slashes and `.` / `..` segments before prefix matching.
+        let mut stack: Vec<&[u8]> = Vec::new();
+        for seg in path.split(|&b| b == b'/') {
+            match seg {
+                b"" | b"." => {}
+                b".." => {
+                    stack.pop();
+                }
+                other => stack.push(other),
+            }
+        }
+        let mut norm = Vec::with_capacity(path.len().max(1));
+        if stack.is_empty() {
+            norm.push(b'/');
+        } else {
+            for seg in stack {
+                norm.push(b'/');
+                norm.extend_from_slice(seg);
+            }
+        }
+        self.state.tmpfs_mounts.iter().any(|m| {
+            m.readonly
+                && (norm == m.path
+                    || (norm.len() > m.path.len()
+                        && norm.starts_with(&m.path)
+                        && norm[m.path.len()] == b'/'))
+        })
+    }
+
+    fn is_path_nosymfollow(&self, path: &[u8]) -> bool {
+        if self.state.tmpfs_mounts.is_empty() {
+            return false;
+        }
+        let mut stack: Vec<&[u8]> = Vec::new();
+        for seg in path.split(|&b| b == b'/') {
+            match seg {
+                b"" | b"." => {}
+                b".." => {
+                    stack.pop();
+                }
+                other => stack.push(other),
+            }
+        }
+        let mut norm = Vec::with_capacity(path.len().max(1));
+        if stack.is_empty() {
+            norm.push(b'/');
+        } else {
+            for seg in stack {
+                norm.push(b'/');
+                norm.extend_from_slice(seg);
+            }
+        }
+        self.state.tmpfs_mounts.iter().any(|m| {
+            m.nosymfollow
+                && (norm == m.path
+                    || (norm.len() > m.path.len()
+                        && norm.starts_with(&m.path)
+                        && norm[m.path.len()] == b'/'))
+        })
+    }
+
+    fn set_mount_nosymfollow(&mut self, target: &[u8], nosymfollow: bool) {
+        if let Some(m) = self
+            .state
+            .tmpfs_mounts
+            .iter_mut()
+            .find(|m| m.path == target)
+        {
+            m.nosymfollow = nosymfollow;
+        }
+    }
+
+    fn mount_id(&self, path: &[u8]) -> usize {
+        if self.state.tmpfs_mounts.is_empty() {
+            return 0;
+        }
+        let mut stack: Vec<&[u8]> = Vec::new();
+        for seg in path.split(|&b| b == b'/') {
+            match seg {
+                b"" | b"." => {}
+                b".." => {
+                    stack.pop();
+                }
+                other => stack.push(other),
+            }
+        }
+        let mut norm = Vec::with_capacity(path.len().max(1));
+        if stack.is_empty() {
+            norm.push(b'/');
+        } else {
+            for seg in stack {
+                norm.push(b'/');
+                norm.extend_from_slice(seg);
+            }
+        }
+        let mut best_id = 0usize;
+        let mut best_len = 0usize;
+        for (idx, m) in self.state.tmpfs_mounts.iter().enumerate() {
+            let matches = norm == m.path
+                || (norm.len() > m.path.len()
+                    && norm.starts_with(&m.path)
+                    && norm[m.path.len()] == b'/');
+            if matches && m.path.len() >= best_len {
+                best_len = m.path.len();
+                best_id = idx + 1;
+            }
+        }
+        best_id
+    }
+
+    fn mount_tmpfs(&mut self, source: &[u8], target: &[u8], readonly: bool) -> Result<(), FsError> {
+        if let Some(existing) = self
+            .state
+            .tmpfs_mounts
+            .iter_mut()
+            .find(|m| m.path == target)
+        {
+            existing.readonly = readonly;
+            return Ok(());
+        }
+        if self.state.tmpfs_mounts.len() >= 16 {
+            return Err(FsError::NoSpace);
+        }
+        let node = self.lookup(target)?;
+        if !node.is_directory() {
+            return Err(FsError::NotDirectory);
+        }
+        let mountpoint = self.identity(&node)?;
+        let root = self.lookup(b"/")?;
+        if mountpoint == self.identity(&root)? {
+            return Err(FsError::Busy);
+        }
+        let mut path = Vec::new();
+        path.try_reserve_exact(target.len())
+            .map_err(|_| FsError::NoMemory)?;
+        path.extend_from_slice(target);
+        let mut src = Vec::new();
+        src.try_reserve_exact(source.len())
+            .map_err(|_| FsError::NoMemory)?;
+        src.extend_from_slice(source);
+        self.state
+            .tmpfs_mounts
+            .try_reserve(1)
+            .map_err(|_| FsError::NoMemory)?;
+        self.state.tmpfs_mounts.push(TmpfsMount {
+            path,
+            source: src,
+            readonly,
+            nosymfollow: false,
+        });
+        Ok(())
+    }
+
     fn umount(&mut self, target: &[u8]) -> Result<(), FsError> {
+        if let Some(pos) = self
+            .state
+            .tmpfs_mounts
+            .iter()
+            .position(|m| m.path == target)
+        {
+            self.state.tmpfs_mounts.remove(pos);
+            return Ok(());
+        }
         let Node::Fat(node) = self.lookup(target)? else {
             return Err(FsError::InvalidName);
         };
@@ -555,6 +742,9 @@ impl FileSystem for RootOverlay<'_> {
             Err(FsError::NotFound) => {}
             Err(error) => return Err(error),
         }
+        if self.is_path_readonly(path) {
+            return Err(FsError::ReadOnly);
+        }
         let handle = self.parent_handle(&directory)?;
         self.state
             .memory
@@ -576,6 +766,9 @@ impl FileSystem for RootOverlay<'_> {
             Ok(_) => return Err(FsError::AlreadyExists),
             Err(FsError::NotFound) => {}
             Err(error) => return Err(error),
+        }
+        if self.is_path_readonly(path) {
+            return Err(FsError::ReadOnly);
         }
         let handle = self.parent_handle(&directory)?;
         self.state
@@ -602,6 +795,9 @@ impl FileSystem for RootOverlay<'_> {
             Err(FsError::NotFound) => {}
             Err(error) => return Err(error),
         }
+        if self.is_path_readonly(linkpath) {
+            return Err(FsError::ReadOnly);
+        }
         let Node::Memory(target_handle) = target else {
             return Err(FsError::CrossDevice);
         };
@@ -627,7 +823,7 @@ impl FileSystem for RootOverlay<'_> {
             return Err(FsError::CrossDevice);
         }
         let source = self.lookup_nofollow(old)?;
-        if !self.own(&source) {
+        if !self.own(&source) || self.is_path_readonly(old) || self.is_path_readonly(new) {
             return Err(FsError::ReadOnly);
         }
         match self.lookup_nofollow(new) {
@@ -645,6 +841,17 @@ impl FileSystem for RootOverlay<'_> {
             .map_err(super::vfs::ram_error)
     }
     fn remove(&mut self, path: &[u8], kind: Kind) -> Result<(), FsError> {
+        if self
+            .state
+            .tmpfs_mounts
+            .iter()
+            .any(|m| path == m.path.as_slice())
+        {
+            return Err(FsError::Busy);
+        }
+        if self.is_path_readonly(path) {
+            return Err(FsError::ReadOnly);
+        }
         let (base, name) = parent(path)?;
         let directory = self.lookup(base)?;
         let node = self.lookup_nofollow(path)?;

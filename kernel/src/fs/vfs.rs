@@ -30,8 +30,11 @@ pub enum DeviceKind {
     Rtc,
     Null,
     Zero,
+    Full,
     Random,
     Urandom,
+    LoopControl,
+    Loop0,
 }
 impl DeviceKind {
     pub(super) fn inode(self) -> u64 {
@@ -42,17 +45,23 @@ impl DeviceKind {
             Self::Zero => 4,
             Self::Random => 5,
             Self::Urandom => 6,
+            Self::LoopControl => 7,
+            Self::Loop0 => 8,
+            Self::Full => 9,
         }
     }
     pub(super) fn rdev(self) -> u64 {
-        // Linux memory major 1 and misc RTC major 10, all low minors.
+        // Linux memory major 1, loop major 7, and misc major 10.
         match self {
             Self::Root => 0,
             Self::Rtc => (10 << 8) | 135,
             Self::Null => (1 << 8) | 3,
             Self::Zero => (1 << 8) | 5,
+            Self::Full => (1 << 8) | 7,
             Self::Random => (1 << 8) | 8,
             Self::Urandom => (1 << 8) | 9,
+            Self::LoopControl => (10 << 8) | 237,
+            Self::Loop0 => 7 << 8,
         }
     }
 }
@@ -64,6 +73,7 @@ impl Node {
             Self::Device(
                 kind @ (DeviceKind::Null
                 | DeviceKind::Zero
+                | DeviceKind::Full
                 | DeviceKind::Random
                 | DeviceKind::Urandom),
             ) => Some(*kind),
@@ -103,8 +113,14 @@ impl Node {
             Self::Device(DeviceKind::Root) => 0o040555,
             Self::Device(DeviceKind::Rtc) => 0o020444,
             Self::Device(
-                DeviceKind::Null | DeviceKind::Zero | DeviceKind::Random | DeviceKind::Urandom,
+                DeviceKind::Null
+                | DeviceKind::Zero
+                | DeviceKind::Full
+                | DeviceKind::Random
+                | DeviceKind::Urandom,
             ) => 0o020666,
+            Self::Device(DeviceKind::LoopControl) => 0o020660,
+            Self::Device(DeviceKind::Loop0) => 0o060660,
             Self::Proc(kind) => {
                 if kind.is_directory() {
                     0o040555
@@ -172,6 +188,26 @@ pub trait FileSystem {
     }
     fn mount_vfat(&mut self, _source: &[u8], _target: &[u8]) -> Result<(), FsError> {
         Err(FsError::Unsupported("volume mounts in this namespace"))
+    }
+    fn mount_tmpfs(
+        &mut self,
+        _source: &[u8],
+        _target: &[u8],
+        _readonly: bool,
+    ) -> Result<(), FsError> {
+        Err(FsError::Unsupported("tmpfs mounts in this namespace"))
+    }
+    /// True when `path` lies inside a read-only mount (e.g. `MS_RDONLY` tmpfs).
+    fn is_path_readonly(&self, _path: &[u8]) -> bool {
+        false
+    }
+    fn is_path_nosymfollow(&self, _path: &[u8]) -> bool {
+        false
+    }
+    fn set_mount_nosymfollow(&mut self, _target: &[u8], _nosymfollow: bool) {}
+    /// Distinguish mounted tmpfs subtrees from the root filesystem for EXDEV checks.
+    fn mount_id(&self, _path: &[u8]) -> usize {
+        0
     }
     fn umount(&mut self, _target: &[u8]) -> Result<(), FsError> {
         Err(FsError::Unsupported("volume mounts in this namespace"))

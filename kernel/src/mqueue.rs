@@ -55,6 +55,7 @@ pub struct Mqueue {
     pub msgs: VecDeque<Message>,
     pub notify_owner: Option<(u32, u8)>, // (pid, signo; 0 = SIGEV_NONE)
     pub owner_uid: u32,
+    pub mode: u32,
 }
 
 impl Mqueue {
@@ -68,6 +69,7 @@ impl Mqueue {
             msgs: VecDeque::new(),
             notify_owner: None,
             owner_uid: 0,
+            mode: 0o666,
         })
     }
 
@@ -154,7 +156,7 @@ impl MqueueTable {
         oflag: u32,
         attr: Option<MqAttr>,
     ) -> Result<Rc<RefCell<Mqueue>>, i64> {
-        self.open_with_uid(raw_name, oflag, attr, 0)
+        self.open_with_uid(raw_name, oflag, attr, 0, 0o666)
     }
 
     pub fn open_with_uid(
@@ -163,6 +165,7 @@ impl MqueueTable {
         oflag: u32,
         attr: Option<MqAttr>,
         euid: u32,
+        mode: u32,
     ) -> Result<Rc<RefCell<Mqueue>>, i64> {
         let name = validate_name(raw_name)?;
         let creat = oflag & 0x40 != 0;
@@ -171,12 +174,31 @@ impl MqueueTable {
             if creat && excl {
                 return Err(-17); // EEXIST
             }
+            if euid != 0 {
+                let qb = q.borrow();
+                let perm = if euid == qb.owner_uid {
+                    (qb.mode >> 6) & 7
+                } else {
+                    qb.mode & 7
+                };
+                let acc = oflag & 3;
+                let need = match acc {
+                    0 => 4,
+                    1 => 2,
+                    2 => 6,
+                    _ => 0,
+                };
+                if (perm & need) != need {
+                    return Err(-13); // EACCES
+                }
+            }
             return Ok(q.clone());
         }
         if !creat {
             return Err(-2); // ENOENT
         }
-        if self.entries.len() >= MAX_QUEUES {
+        if self.entries.len() >= MAX_QUEUES || self.entries.len() >= crate::fs::procfs::queues_max()
+        {
             return Err(-28); // ENOSPC
         }
         let (maxmsg, msgsize) = match attr {
@@ -185,6 +207,7 @@ impl MqueueTable {
         };
         let mut mq = Mqueue::new(maxmsg, msgsize)?;
         mq.owner_uid = euid;
+        mq.mode = mode & 0o777;
         let rc = Rc::try_new(RefCell::new(mq)).map_err(|_| -12i64)?;
         let mut key = Vec::new();
         key.try_reserve_exact(name.len()).map_err(|_| -12i64)?;

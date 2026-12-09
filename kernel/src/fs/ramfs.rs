@@ -847,7 +847,17 @@ impl RamFs {
     }
     pub fn truncate(&mut self, node: &Handle, length: u64) -> Result<()> {
         self.validate(node)?;
-        let mut contents = node.0.contents.try_borrow_mut().map_err(|_| Error::Busy)?;
+        let Ok(mut contents) = node.0.contents.try_borrow_mut() else {
+            // A same-size truncate does not reallocate or drop mapped pages.
+            if let Ok(ro) = node.0.contents.try_borrow() {
+                if let Contents::File(data) = &*ro {
+                    if data.len() as u64 == length {
+                        return Ok(());
+                    }
+                }
+            }
+            return Err(Error::Busy);
+        };
         let Contents::File(data) = &mut *contents else {
             return Err(Error::IsDirectory);
         };

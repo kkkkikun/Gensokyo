@@ -187,7 +187,12 @@ impl<'pool, 'storage> ShmTable<'pool, 'storage> {
                 return Err(ENOENT);
             }
         }
-        if size == 0 || size > MAX_SHM_BYTES {
+        if (shmflg & 0o4000) != 0 {
+            // SHM_HUGETLB is unsupported.
+            return Err(EINVAL);
+        }
+        let shmmax = crate::fs::procfs::shmmax();
+        if size == 0 || size > shmmax || size > MAX_SHM_BYTES {
             return Err(EINVAL);
         }
         if self.segments.len() >= MAX_SHM_SEGMENTS {
@@ -359,6 +364,7 @@ impl<'pool, 'storage> ShmTable<'pool, 'storage> {
         now_secs: i64,
     ) -> Result<(), i64> {
         self.shmctl_with_cred(space, shmid, cmd, buf, now_secs, 0, 0)
+            .map(|_| ())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -371,13 +377,62 @@ impl<'pool, 'storage> ShmTable<'pool, 'storage> {
         now_secs: i64,
         euid: u32,
         egid: u32,
-    ) -> Result<(), i64> {
+    ) -> Result<i64, i64> {
+        let base_cmd = cmd & !IPC_64;
+        if base_cmd == 3 {
+            // IPC_INFO: struct shminfo (6 * u64 = 48 bytes).
+            if buf == 0 {
+                return Err(EFAULT);
+            }
+            let mut info = [0u8; 48];
+            let shmmax = crate::fs::procfs::shmmax() as u64;
+            info[0..8].copy_from_slice(&shmmax.to_le_bytes()); // shmmax
+            info[8..16].copy_from_slice(&(1u64).to_le_bytes()); // shmmin
+            info[16..24].copy_from_slice(&(MAX_SHM_SEGMENTS as u64).to_le_bytes()); // shmmni
+            info[24..32].copy_from_slice(&(MAX_SHM_SEGMENTS as u64).to_le_bytes()); // shmseg
+            info[32..40].copy_from_slice(&(4096u64).to_le_bytes()); // shmall
+            space.copy_to_user(buf, &info).map_err(|_| EFAULT)?;
+            return Ok(self.segments.len().saturating_sub(1) as i64);
+        }
+        if base_cmd == 14 {
+            // SHM_INFO: struct shm_info (48 bytes on LP64).
+            if buf == 0 {
+                return Err(EFAULT);
+            }
+            let mut info = [0u8; 48];
+            let used_ids = self.segments.len() as i32;
+            let total_pages: u64 = self.segments.iter().map(|s| s.pages.len() as u64).sum();
+            info[0..4].copy_from_slice(&used_ids.to_le_bytes());
+            info[8..16].copy_from_slice(&total_pages.to_le_bytes()); // shm_tot
+            info[16..24].copy_from_slice(&total_pages.to_le_bytes()); // shm_rss
+            space.copy_to_user(buf, &info).map_err(|_| EFAULT)?;
+            return Ok(self.segments.len().saturating_sub(1) as i64);
+        }
+        if base_cmd == 13 || base_cmd == 15 {
+            // SHM_STAT (13) / SHM_STAT_ANY (15): shmid is index into segments.
+            if shmid < 0 || (shmid as usize) >= self.segments.len() {
+                return Err(EINVAL);
+            }
+            let seg = &self.segments[shmid as usize];
+            if base_cmd == 13 && !seg.dac_allows(euid, egid, 0o444) {
+                return Err(EACCES);
+            }
+            if buf == 0 {
+                return Err(EFAULT);
+            }
+            let raw = seg.to_shmid64_ds();
+            space
+                .check_writable(buf, SHMID64_DS_SIZE)
+                .map_err(|_| EFAULT)?;
+            space.copy_to_user(buf, &raw).map_err(|_| EFAULT)?;
+            return Ok(i64::from(seg.id));
+        }
         let seg_idx = self
             .segments
             .iter()
             .position(|s| s.id == shmid)
             .ok_or(EINVAL)?;
-        match cmd & !IPC_64 {
+        match base_cmd {
             IPC_RMID => {
                 let seg = &mut self.segments[seg_idx];
                 if euid != 0 && euid != seg.uid && euid != seg.cuid {
@@ -388,7 +443,7 @@ impl<'pool, 'storage> ShmTable<'pool, 'storage> {
                 if seg.nattch == 0 {
                     self.segments.swap_remove(seg_idx);
                 }
-                Ok(())
+                Ok(0)
             }
             IPC_STAT => {
                 if !self.segments[seg_idx].dac_allows(euid, egid, 0o444) {
@@ -402,7 +457,7 @@ impl<'pool, 'storage> ShmTable<'pool, 'storage> {
                     .check_writable(buf, SHMID64_DS_SIZE)
                     .map_err(|_| EFAULT)?;
                 space.copy_to_user(buf, &raw).map_err(|_| EFAULT)?;
-                Ok(())
+                Ok(0)
             }
             IPC_SET => {
                 if buf == 0 {
@@ -422,21 +477,21 @@ impl<'pool, 'storage> ShmTable<'pool, 'storage> {
                 let mode = u32::from_le_bytes(raw[20..24].try_into().unwrap());
                 seg.mode = (seg.mode & SHM_LOCKED) | (mode & 0o777);
                 seg.ctime = now_secs;
-                Ok(())
+                Ok(0)
             }
             SHM_LOCK => {
                 if euid != 0 {
                     return Err(EPERM);
                 }
                 self.segments[seg_idx].mode |= SHM_LOCKED;
-                Ok(())
+                Ok(0)
             }
             SHM_UNLOCK => {
                 if euid != 0 {
                     return Err(EPERM);
                 }
                 self.segments[seg_idx].mode &= !SHM_LOCKED;
-                Ok(())
+                Ok(0)
             }
             _ => Err(EINVAL),
         }

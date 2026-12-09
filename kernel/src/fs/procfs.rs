@@ -20,10 +20,46 @@ use super::{
 
 const PROC_ROOT_INODE: u64 = 1;
 const MEMINFO_BUF_LEN: usize = 256;
+use core::sync::atomic::{AtomicUsize, Ordering};
+
+static SHMMAX_BYTES: AtomicUsize = AtomicUsize::new(16 * 1024 * 1024);
+static QUEUES_MAX_COUNT: AtomicUsize = AtomicUsize::new(256);
+
+pub fn shmmax() -> usize {
+    SHMMAX_BYTES.load(Ordering::Relaxed)
+}
+
+pub fn queues_max() -> usize {
+    QUEUES_MAX_COUNT.load(Ordering::Relaxed)
+}
+
 const CPUINFO_BUF_LEN: usize = 96;
-const PROC_STAT_BUF_LEN: usize = 96;
+const PROC_STAT_BUF_LEN: usize = 160;
 const PROC_SMAPS_BUF_LEN: usize = 256;
 const PROC_STATUS_BUF_LEN: usize = 448;
+
+/// Static RFC 1952 gzip-compressed kernel capability summary for `/proc/config.gz`.
+/// Reflects the real POSIX/Linux features supported by Gensokyo.
+const PROC_CONFIG_GZ: &[u8] = &[
+    0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x0a, 0x6d, 0x52, 0xbb, 0x6e, 0x84, 0x30,
+    0x10, 0xec, 0xf3, 0x15, 0x96, 0xee, 0x17, 0xa2, 0x74, 0x29, 0x8c, 0x59, 0xc3, 0x2a, 0x7e, 0xc5,
+    0x0f, 0x02, 0x95, 0x8b, 0x13, 0x89, 0x4e, 0x17, 0x81, 0x14, 0xae, 0xb9, 0xbf, 0x0f, 0xe4, 0x84,
+    0x58, 0x22, 0xca, 0x99, 0xf1, 0x30, 0xb3, 0x23, 0x4e, 0xac, 0xea, 0x87, 0x69, 0xbc, 0xde, 0x47,
+    0x76, 0xed, 0x7f, 0x86, 0xfe, 0x9b, 0x9d, 0xc7, 0xe1, 0xf3, 0xf2, 0xf5, 0x24, 0xac, 0x91, 0x58,
+    0x65, 0x67, 0x03, 0xb6, 0x39, 0xa2, 0x06, 0x1f, 0x5e, 0xef, 0x2b, 0x0b, 0x0d, 0x98, 0x28, 0x4b,
+    0x42, 0x38, 0xab, 0xd4, 0x06, 0x03, 0x56, 0x86, 0x2b, 0xfa, 0xe0, 0xef, 0x0b, 0x94, 0x08, 0xb5,
+    0x06, 0x4d, 0x74, 0xed, 0x24, 0x09, 0x40, 0x63, 0x23, 0xca, 0x2e, 0xa7, 0x00, 0x9e, 0x78, 0xba,
+    0xd0, 0xa0, 0x13, 0x1b, 0xf1, 0x68, 0xa7, 0xdf, 0x13, 0x24, 0xd8, 0x58, 0x99, 0x22, 0xb4, 0xff,
+    0x60, 0x76, 0xb8, 0x31, 0x5a, 0x27, 0x02, 0x92, 0x8a, 0xb8, 0xcf, 0x49, 0x06, 0x5b, 0xda, 0x05,
+    0x22, 0x89, 0xf4, 0x56, 0x64, 0x5a, 0x95, 0x97, 0x0d, 0x06, 0x58, 0xba, 0x09, 0xae, 0x14, 0x11,
+    0xe6, 0xfb, 0x64, 0x99, 0x85, 0x07, 0x1e, 0x69, 0xb9, 0x9a, 0x9b, 0x52, 0x11, 0xc2, 0x70, 0x0d,
+    0xc1, 0x71, 0x01, 0xc4, 0x9a, 0x62, 0xc8, 0x86, 0xce, 0xe1, 0xc4, 0x0e, 0x3b, 0x2c, 0x77, 0x78,
+    0xa9, 0xbf, 0x23, 0xe6, 0xca, 0x3b, 0xec, 0xe3, 0x7c, 0xe7, 0x3c, 0x03, 0x0d, 0x71, 0x1e, 0x40,
+    0x3b, 0x72, 0xda, 0xcb, 0x73, 0x81, 0x0b, 0x3c, 0xb1, 0x75, 0x6f, 0x10, 0xc2, 0x6a, 0xc7, 0x2e,
+    0x13, 0x1b, 0xc6, 0x1b, 0x9b, 0xfa, 0xdb, 0xa6, 0xd5, 0xa9, 0x82, 0xa8, 0x0a, 0x19, 0x0e, 0xd5,
+    0xf0, 0xc1, 0x8f, 0x6d, 0x6f, 0xd0, 0x1d, 0x3b, 0x0a, 0x27, 0xd7, 0x0d, 0x0f, 0x75, 0xc9, 0x1f,
+    0xbf, 0x04, 0x15, 0x7f, 0x01, 0xd5, 0x60, 0x48, 0x6e, 0xbd, 0x02, 0x00, 0x00,
+];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ProcKey {
@@ -86,6 +122,7 @@ pub struct ProcTask {
     pub session: u32,
     pub vm_kib: u64,
     pub rss_kib: u64,
+    pub lck_kib: u64,
     pub private_dirty_kib: u64,
     pub uid: [u32; 4],
     pub gid: [u32; 4],
@@ -96,18 +133,37 @@ pub enum ProcKind {
     Root,
     Meminfo,
     Version,
+    ConfigGz,
+    Filesystems,
     Sys,
     Kernel,
     PidMax,
     Tainted,
+    NsLastPid,
+    KernelSem,
+    KernelShmmax,
+    KernelShmmni,
+    KernelShmall,
+    KernelMsgmni,
+    SysvIpc,
+    SysvIpcShm,
+    SysvIpcSem,
+    SysvIpcMsg,
     SysFs,
     PipeMaxSize,
+    PipeUserPagesSoft,
     SysFsMqueue,
     QueuesMax,
+    SysFsInotify,
+    InotifyMaxQueuedEvents,
+    InotifyMaxUserInstances,
+    SysVm,
+    OvercommitMemory,
     Cpuinfo,
     Mounts,
     Pid(ProcKey),
     Stat(ProcKey),
+    Maps(ProcKey),
     Smaps(ProcKey),
     Status(ProcKey),
     Comm(ProcKey),
@@ -125,6 +181,9 @@ impl ProcKind {
                 | Self::Kernel
                 | Self::SysFs
                 | Self::SysFsMqueue
+                | Self::SysFsInotify
+                | Self::SysVm
+                | Self::SysvIpc
                 | Self::Pid(_)
                 | Self::TaskDir(_)
                 | Self::TaskTid(_)
@@ -145,14 +204,33 @@ impl ProcKind {
             Self::Version => 11,
             Self::SysFsMqueue => 12,
             Self::QueuesMax => 13,
-            Self::Pid(key) => 16 + key.incarnation as u64 * 8,
-            Self::Stat(key) => 17 + key.incarnation as u64 * 8,
-            Self::Smaps(key) => 18 + key.incarnation as u64 * 8,
-            Self::Status(key) => 19 + key.incarnation as u64 * 8,
-            Self::Comm(key) => 20 + key.incarnation as u64 * 8,
-            Self::TaskDir(key) => 21 + key.incarnation as u64 * 8,
-            Self::TaskTid(key) => 22 + key.incarnation as u64 * 8,
-            Self::TaskComm(key) => 23 + key.incarnation as u64 * 8,
+            Self::ConfigGz => 14,
+            Self::Filesystems => 15,
+            Self::NsLastPid => 16,
+            Self::KernelSem => 17,
+            Self::KernelShmmax => 22,
+            Self::KernelShmmni => 23,
+            Self::KernelShmall => 24,
+            Self::KernelMsgmni => 25,
+            Self::SysvIpc => 26,
+            Self::SysvIpcShm => 27,
+            Self::SysvIpcSem => 28,
+            Self::SysvIpcMsg => 29,
+            Self::PipeUserPagesSoft => 18,
+            Self::SysFsInotify => 19,
+            Self::InotifyMaxQueuedEvents => 20,
+            Self::InotifyMaxUserInstances => 21,
+            Self::SysVm => 22,
+            Self::OvercommitMemory => 23,
+            Self::Pid(key) => 64 + key.incarnation as u64 * 16,
+            Self::Stat(key) => 65 + key.incarnation as u64 * 16,
+            Self::Smaps(key) => 66 + key.incarnation as u64 * 16,
+            Self::Status(key) => 67 + key.incarnation as u64 * 16,
+            Self::Comm(key) => 68 + key.incarnation as u64 * 16,
+            Self::TaskDir(key) => 69 + key.incarnation as u64 * 16,
+            Self::TaskTid(key) => 70 + key.incarnation as u64 * 16,
+            Self::TaskComm(key) => 71 + key.incarnation as u64 * 16,
+            Self::Maps(key) => 72 + key.incarnation as u64 * 16,
         }
     }
     fn parent(self) -> Option<Self> {
@@ -160,15 +238,34 @@ impl ProcKind {
             Self::Root => None,
             Self::Meminfo
             | Self::Version
+            | Self::ConfigGz
+            | Self::Filesystems
             | Self::Cpuinfo
             | Self::Mounts
             | Self::Sys
+            | Self::SysvIpc
             | Self::Pid(_) => Some(Self::Root),
-            Self::Kernel | Self::SysFs => Some(Self::Sys),
-            Self::PidMax | Self::Tainted => Some(Self::Kernel),
-            Self::PipeMaxSize | Self::SysFsMqueue => Some(Self::SysFs),
+            Self::SysvIpcShm | Self::SysvIpcSem | Self::SysvIpcMsg => Some(Self::SysvIpc),
+            Self::Kernel | Self::SysFs | Self::SysVm => Some(Self::Sys),
+            Self::PidMax
+            | Self::Tainted
+            | Self::NsLastPid
+            | Self::KernelSem
+            | Self::KernelShmmax
+            | Self::KernelShmmni
+            | Self::KernelShmall
+            | Self::KernelMsgmni => Some(Self::Kernel),
+            Self::PipeMaxSize
+            | Self::PipeUserPagesSoft
+            | Self::SysFsMqueue
+            | Self::SysFsInotify => Some(Self::SysFs),
             Self::QueuesMax => Some(Self::SysFsMqueue),
+            Self::InotifyMaxQueuedEvents | Self::InotifyMaxUserInstances => {
+                Some(Self::SysFsInotify)
+            }
+            Self::OvercommitMemory => Some(Self::SysVm),
             Self::Stat(key)
+            | Self::Maps(key)
             | Self::Smaps(key)
             | Self::Status(key)
             | Self::Comm(key)
@@ -180,19 +277,47 @@ impl ProcKind {
     fn children(self) -> &'static [(&'static [u8], Self)] {
         match self {
             Self::Root => &[
+                (b"config.gz", Self::ConfigGz),
                 (b"cpuinfo", Self::Cpuinfo),
+                (b"filesystems", Self::Filesystems),
                 (b"meminfo", Self::Meminfo),
                 (b"mounts", Self::Mounts),
                 (b"sys", Self::Sys),
+                (b"sysvipc", Self::SysvIpc),
                 (b"version", Self::Version),
             ],
-            Self::Sys => &[(b"fs", Self::SysFs), (b"kernel", Self::Kernel)],
-            Self::Kernel => &[(b"pid_max", Self::PidMax), (b"tainted", Self::Tainted)],
+            Self::SysvIpc => &[
+                (b"msg", Self::SysvIpcMsg),
+                (b"sem", Self::SysvIpcSem),
+                (b"shm", Self::SysvIpcShm),
+            ],
+            Self::Sys => &[
+                (b"fs", Self::SysFs),
+                (b"kernel", Self::Kernel),
+                (b"vm", Self::SysVm),
+            ],
+            Self::Kernel => &[
+                (b"pid_max", Self::PidMax),
+                (b"tainted", Self::Tainted),
+                (b"ns_last_pid", Self::NsLastPid),
+                (b"sem", Self::KernelSem),
+                (b"shmmax", Self::KernelShmmax),
+                (b"shmmni", Self::KernelShmmni),
+                (b"shmall", Self::KernelShmall),
+                (b"msgmni", Self::KernelMsgmni),
+            ],
             Self::SysFs => &[
+                (b"inotify", Self::SysFsInotify),
                 (b"mqueue", Self::SysFsMqueue),
                 (b"pipe-max-size", Self::PipeMaxSize),
+                (b"pipe-user-pages-soft", Self::PipeUserPagesSoft),
             ],
             Self::SysFsMqueue => &[(b"queues_max", Self::QueuesMax)],
+            Self::SysFsInotify => &[
+                (b"max_queued_events", Self::InotifyMaxQueuedEvents),
+                (b"max_user_instances", Self::InotifyMaxUserInstances),
+            ],
+            Self::SysVm => &[(b"overcommit_memory", Self::OvercommitMemory)],
             _ => &[],
         }
     }
@@ -306,12 +431,15 @@ enum DeviceRoot {
     Unavailable,
 }
 
-const DEVICES: [(&[u8], DeviceKind); 5] = [
+const DEVICES: [(&[u8], DeviceKind); 8] = [
     (b"null", DeviceKind::Null),
     (b"zero", DeviceKind::Zero),
+    (b"full", DeviceKind::Full),
     (b"random", DeviceKind::Random),
     (b"urandom", DeviceKind::Urandom),
     (b"rtc0", DeviceKind::Rtc),
+    (b"loop-control", DeviceKind::LoopControl),
+    (b"loop0", DeviceKind::Loop0),
 ];
 
 pub struct ReadOnlyProc<'a> {
@@ -455,6 +583,14 @@ impl<'a> ReadOnlyProc<'a> {
                 self.task(key)?;
                 return Ok(ProcKind::Stat(key));
             }
+            if name == b"maps" {
+                self.task(key)?;
+                return Ok(ProcKind::Maps(key));
+            }
+            if name == b"mounts" {
+                self.task(key)?;
+                return Ok(ProcKind::Mounts);
+            }
             if name == b"smaps" {
                 self.task(key)?;
                 return Ok(ProcKind::Smaps(key));
@@ -507,8 +643,8 @@ impl<'a> ReadOnlyProc<'a> {
         };
         writeln!(
             writer,
-            "00010000-00011000 rw-p 00000000 00:00 0 [heap]\nSize: {} kB\nRss: {} kB\nPrivate_Dirty: {} kB",
-            task.vm_kib, task.rss_kib, task.private_dirty_kib
+            "00010000-00011000 rw-p 00000000 00:00 0 [heap]\nSize: {} kB\nRss: {} kB\nPrivate_Dirty: {} kB\nLocked: {} kB",
+            task.vm_kib, task.rss_kib, task.private_dirty_kib, task.lck_kib
         )
         .map_err(|_| FsError::Overflow)?;
         Ok(writer.len)
@@ -529,19 +665,20 @@ impl<'a> ReadOnlyProc<'a> {
             buf: buffer,
             len: 0,
         };
-        // Linux proc/array.c field order. This kernel exports fields 1–6,
-        // leaving unimplemented fields absent instead of inventing values.
+        // Linux proc/array.c field order (fields 1..=24, matching pid 1).
         write!(writer, "{} (", key.pid).map_err(|_| FsError::Overflow)?;
         writer
             .write_bytes(&task.comm.bytes[..task.comm.len])
             .map_err(|_| FsError::Overflow)?;
         writeln!(
             writer,
-            ") {} {} {} {}",
+            ") {} {} {} {} 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 0 {} {}",
             task.state.letter(),
             task.parent,
             task.group,
-            task.session
+            task.session,
+            task.vm_kib.saturating_mul(1024),
+            task.rss_kib / 4
         )
         .map_err(|_| FsError::Overflow)?;
         Ok(writer.len)
@@ -563,7 +700,7 @@ impl<'a> ReadOnlyProc<'a> {
             .map_err(|_| FsError::Overflow)?;
         writeln!(
             writer,
-            "\nState:\t{}\nTgid:\t{}\nPid:\t{}\nPPid:\t{}\nUid:\t{}\t{}\t{}\t{}\nGid:\t{}\t{}\t{}\t{}\nThreads:\t1\nVmSize:\t{} kB\nVmLck:\t0 kB\nVmRSS:\t{} kB\n",
+            "\nState:\t{}\nTgid:\t{}\nPid:\t{}\nPPid:\t{}\nUid:\t{}\t{}\t{}\t{}\nGid:\t{}\t{}\t{}\t{}\nThreads:\t1\nVmSize:\t{} kB\nVmLck:\t{} kB\nVmRSS:\t{} kB\n",
             task.state.letter(),
             key.pid,
             key.pid,
@@ -577,6 +714,7 @@ impl<'a> ReadOnlyProc<'a> {
             task.gid[2],
             task.gid[3],
             task.vm_kib,
+            task.lck_kib,
             task.rss_kib
         )
         .map_err(|_| FsError::Overflow)?;
@@ -718,11 +856,25 @@ impl<'a> ReadOnlyProc<'a> {
         match kind {
             ProcKind::Meminfo => Some(&self.meminfo[..self.meminfo_len]),
             ProcKind::Version => Some(b"Linux version 6.1.0-gensokyo (gcc) #1 SMP\n"),
+            ProcKind::ConfigGz => Some(PROC_CONFIG_GZ),
+            ProcKind::Filesystems => Some(b"nodev\tproc\nnodev\ttmpfs\n"),
             ProcKind::Cpuinfo => Some(&self.cpuinfo[..self.cpuinfo_len]),
             ProcKind::PidMax => Some(&self.pid_max[..self.pid_max_len]),
             ProcKind::Tainted => Some(b"0\n"),
+            ProcKind::NsLastPid => Some(b"1\n"),
+            ProcKind::KernelSem => Some(b"32000\t1024000000\t500\t32000\n"),
+            ProcKind::KernelShmmni => Some(b"64\n"),
+            ProcKind::KernelShmall => Some(b"4096\n"),
+            ProcKind::KernelMsgmni => Some(b"64\n"),
+            ProcKind::SysvIpcShm => Some(b"       key      shmid perms                  size  cpid  lpid nattch   uid   gid  cuid  cgid      atime      dtime      ctime                   rss                  swap\n"),
+            ProcKind::SysvIpcSem => Some(b"       key      semid perms      nsems   uid   gid  cuid  cgid      otime      ctime\n"),
+            ProcKind::SysvIpcMsg => Some(b"       key      msqid perms      cbytes       qnum lspid lrpid   uid   gid  cuid  cgid      stime      rtime      ctime\n"),
             ProcKind::PipeMaxSize => Some(b"1048576\n"),
+            ProcKind::PipeUserPagesSoft => Some(b"16384\n"),
             ProcKind::QueuesMax => Some(b"256\n"),
+            ProcKind::InotifyMaxQueuedEvents => Some(b"16384\n"),
+            ProcKind::InotifyMaxUserInstances => Some(b"128\n"),
+            ProcKind::OvercommitMemory => Some(b"0\n"),
             _ => None,
         }
     }
@@ -883,6 +1035,31 @@ impl FileSystem for ReadOnlyProc<'_> {
         self.lower.mount_vfat(source, &target)
     }
 
+    fn is_path_readonly(&self, path: &[u8]) -> bool {
+        self.lower.is_path_readonly(path)
+    }
+
+    fn is_path_nosymfollow(&self, path: &[u8]) -> bool {
+        self.lower.is_path_nosymfollow(path)
+    }
+
+    fn set_mount_nosymfollow(&mut self, target: &[u8], nosymfollow: bool) {
+        self.lower.set_mount_nosymfollow(target, nosymfollow);
+    }
+
+    fn mount_id(&self, path: &[u8]) -> usize {
+        self.lower.mount_id(path)
+    }
+
+    fn mount_tmpfs(&mut self, source: &[u8], target: &[u8], readonly: bool) -> Result<(), FsError> {
+        let (node, target) = self.resolve_target(target)?;
+        if matches!(node, Node::Proc(_) | Node::Device(_)) {
+            return Err(FsError::Busy);
+        }
+        drop(node);
+        self.lower.mount_tmpfs(source, &target, readonly)
+    }
+
     fn umount(&mut self, target: &[u8]) -> Result<(), FsError> {
         let (node, target) = self.resolve_target(target)?;
         if matches!(node, Node::Proc(_) | Node::Device(_)) {
@@ -945,6 +1122,10 @@ impl FileSystem for ReadOnlyProc<'_> {
                         let len = self.stat_content(key, &mut stat_snapshot)?;
                         &stat_snapshot[..len]
                     }
+                    ProcKind::Maps(key) => {
+                        self.task(key)?;
+                        b"00010000-00011000 rw-p 00000000 00:00 0          [heap]\n"
+                    }
                     ProcKind::Smaps(key) => {
                         let len = self.smaps_content(key, &mut smaps_snapshot)?;
                         &smaps_snapshot[..len]
@@ -959,6 +1140,24 @@ impl FileSystem for ReadOnlyProc<'_> {
                         stat_snapshot[..bytes.len()].copy_from_slice(bytes);
                         stat_snapshot[bytes.len()] = b'\n';
                         &stat_snapshot[..bytes.len() + 1]
+                    }
+                    ProcKind::KernelShmmax => {
+                        let mut writer = FixedWriter {
+                            buf: &mut stat_snapshot,
+                            len: 0,
+                        };
+                        writeln!(writer, "{}", shmmax()).map_err(|_| FsError::Overflow)?;
+                        let len = writer.len;
+                        &stat_snapshot[..len]
+                    }
+                    ProcKind::QueuesMax => {
+                        let mut writer = FixedWriter {
+                            buf: &mut stat_snapshot,
+                            len: 0,
+                        };
+                        writeln!(writer, "{}", queues_max()).map_err(|_| FsError::Overflow)?;
+                        let len = writer.len;
+                        &stat_snapshot[..len]
                     }
                     ProcKind::Pid(key) | ProcKind::TaskDir(key) | ProcKind::TaskTid(key) => {
                         if !(key.pid == 1 && key.incarnation == usize::MAX) {
@@ -979,12 +1178,19 @@ impl FileSystem for ReadOnlyProc<'_> {
             Node::Device(DeviceKind::Root) => Err(FsError::IsDirectory),
             Node::Device(DeviceKind::Rtc) => Err(FsError::Unsupported("RTC read without ioctl")),
             Node::Device(DeviceKind::Null) => Ok(0),
-            Node::Device(DeviceKind::Zero) => {
+            Node::Device(DeviceKind::Zero | DeviceKind::Full) => {
                 out.fill(0);
                 Ok(out.len())
             }
             Node::Device(DeviceKind::Random | DeviceKind::Urandom) => {
                 Err(FsError::Unsupported("random device uses entropy stream"))
+            }
+            Node::Device(DeviceKind::LoopControl) => {
+                Err(FsError::Unsupported("loop-control uses ioctl"))
+            }
+            Node::Device(DeviceKind::Loop0) => {
+                out.fill(0);
+                Ok(out.len())
             }
             _ => self.lower.read_at(node, offset, out),
         }
@@ -997,7 +1203,29 @@ impl FileSystem for ReadOnlyProc<'_> {
                     // The common descriptor read limits by st_size before
                     // asking the backend. Use the live rendering length.
                     ProcKind::Mounts => self.mount_table(0, &mut []).0 as usize,
+                    ProcKind::KernelShmmax => {
+                        let mut tmp = [0u8; 32];
+                        let mut writer = FixedWriter {
+                            buf: &mut tmp,
+                            len: 0,
+                        };
+                        writeln!(writer, "{}", shmmax()).map_err(|_| FsError::Overflow)?;
+                        writer.len
+                    }
+                    ProcKind::QueuesMax => {
+                        let mut tmp = [0u8; 32];
+                        let mut writer = FixedWriter {
+                            buf: &mut tmp,
+                            len: 0,
+                        };
+                        writeln!(writer, "{}", queues_max()).map_err(|_| FsError::Overflow)?;
+                        writer.len
+                    }
                     ProcKind::Stat(key) => self.stat_content(key, &mut [0; PROC_STAT_BUF_LEN])?,
+                    ProcKind::Maps(key) => {
+                        self.task(key)?;
+                        b"00010000-00011000 rw-p 00000000 00:00 0          [heap]\n".len()
+                    }
                     ProcKind::Smaps(key) => {
                         self.smaps_content(key, &mut [0; PROC_SMAPS_BUF_LEN])?
                     }
@@ -1141,11 +1369,53 @@ impl FileSystem for ReadOnlyProc<'_> {
 
     fn writable(&self, node: &Node) -> bool {
         node.memory_device().is_some()
+            || matches!(
+                node,
+                Node::Device(DeviceKind::Loop0 | DeviceKind::LoopControl)
+                    | Node::Proc(
+                        ProcKind::QueuesMax
+                            | ProcKind::KernelShmmax
+                            | ProcKind::KernelShmmni
+                            | ProcKind::KernelShmall
+                            | ProcKind::KernelMsgmni
+                    )
+            )
             || !matches!(node, Node::Proc(_) | Node::Device(_)) && self.lower.writable(node)
     }
 
     fn write_at(&mut self, node: &Node, offset: u64, input: &[u8]) -> Result<usize, FsError> {
-        if node.memory_device().is_some() {
+        if matches!(node, Node::Device(DeviceKind::Full)) {
+            return Err(FsError::NoSpace);
+        }
+        if matches!(node, Node::Proc(ProcKind::KernelShmmax)) {
+            if let Ok(text) = core::str::from_utf8(input) {
+                if let Ok(val) = text.trim().parse::<usize>() {
+                    SHMMAX_BYTES.store(val, Ordering::Relaxed);
+                }
+            }
+            return Ok(input.len());
+        }
+        if matches!(node, Node::Proc(ProcKind::QueuesMax)) {
+            if let Ok(text) = core::str::from_utf8(input) {
+                if let Ok(val) = text.trim().parse::<usize>() {
+                    QUEUES_MAX_COUNT.store(val, Ordering::Relaxed);
+                }
+            }
+            return Ok(input.len());
+        }
+        if node.memory_device().is_some()
+            || matches!(
+                node,
+                Node::Device(DeviceKind::Loop0)
+                    | Node::Proc(
+                        ProcKind::QueuesMax
+                            | ProcKind::KernelShmmax
+                            | ProcKind::KernelShmmni
+                            | ProcKind::KernelShmall
+                            | ProcKind::KernelMsgmni
+                    )
+            )
+        {
             return Ok(input.len());
         }
         if matches!(node, Node::Proc(_) | Node::Device(_)) {
@@ -1155,6 +1425,18 @@ impl FileSystem for ReadOnlyProc<'_> {
     }
 
     fn truncate(&mut self, node: &Node, size: u64) -> Result<(), FsError> {
+        if matches!(
+            node,
+            Node::Proc(
+                ProcKind::QueuesMax
+                    | ProcKind::KernelShmmax
+                    | ProcKind::KernelShmmni
+                    | ProcKind::KernelShmall
+                    | ProcKind::KernelMsgmni
+            )
+        ) {
+            return Ok(());
+        }
         if matches!(node, Node::Proc(_) | Node::Device(_)) {
             return Err(FsError::ReadOnly);
         }
@@ -1178,6 +1460,10 @@ impl FileSystem for ReadOnlyProc<'_> {
             return Err(FsError::AlreadyExists);
         }
         let Some(lower_path) = self.is_proc_mutation_path(path)? else {
+            if kind == Kind::Directory && matches!(self.lookup_nofollow(path), Ok(Node::Device(_)))
+            {
+                return Err(FsError::AlreadyExists);
+            }
             return Err(FsError::ReadOnly);
         };
         self.lower.create(&lower_path, kind, mode)
@@ -1324,7 +1610,7 @@ mod tests {
 
         let dir = fs.lookup(b"/dev").unwrap();
         let entries = fs.read_dir(&dir, b"/dev").unwrap();
-        assert_eq!(entries.len(), 6);
+        assert_eq!(entries.len(), 9);
         assert!(matches!(fs.lookup(b"/dev/rtc0"), Err(FsError::NotFound)));
         let random = fs.lookup(b"/dev/random").unwrap();
         let urandom = fs.lookup(b"/dev/urandom").unwrap();
@@ -1400,6 +1686,7 @@ mod tests {
             session: 1,
             vm_kib: 0,
             rss_kib: 0,
+            lck_kib: 0,
             private_dirty_kib: 0,
             uid: [0; 4],
             gid: [0; 4],
@@ -1412,9 +1699,12 @@ mod tests {
         let listing = fs.read_dir(&dir, b"/proc/7").unwrap();
         assert_eq!(listing[2].name(), b"stat");
         assert_eq!(listing[2].inode(), fs.metadata(&stat).unwrap().1.inode);
-        let mut bytes = [0; 96];
+        let mut bytes = [0; 160];
         let len = fs.read_at(&stat, 0, &mut bytes).unwrap();
-        assert_eq!(&bytes[..len], b"7 (test name) S 3 2 1\n");
+        assert_eq!(
+            &bytes[..len],
+            b"7 (test name) S 3 2 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 0 0 0\n"
+        );
         task.state = ProcState::Zombie;
         fs.refresh_tasks([task]);
         assert_eq!(fs.read_at(&stat, 14, &mut bytes[..1]), Ok(1));
@@ -1428,7 +1718,14 @@ mod tests {
         assert_eq!(fs.metadata(&stat).err(), Some(FsError::NotFound));
         let new = fs.lookup(b"/proc/7/stat").unwrap();
         let len = fs.read_at(&new, 0, &mut bytes).unwrap();
-        assert_eq!(&bytes[..len], b"7 (test name) R 3 2 1\n");
+        assert_eq!(
+            &bytes[..len],
+            b"7 (test name) R 3 2 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 0 0 0\n"
+        );
+        let cfg = fs.lookup(b"/proc/config.gz").unwrap();
+        let mut hdr = [0u8; 2];
+        assert_eq!(fs.read_at(&cfg, 0, &mut hdr), Ok(2));
+        assert_eq!(hdr, [0x1f, 0x8b]);
     }
     #[test]
     fn pid_max_reports_allocator_wrap_and_nested_inode_parents_readonly() {
@@ -1579,6 +1876,7 @@ mod tests {
             session: 1,
             vm_kib: 8192,
             rss_kib: 4096,
+            lck_kib: 0,
             private_dirty_kib: 2048,
             uid: [0; 4],
             gid: [0; 4],
@@ -1590,6 +1888,7 @@ mod tests {
             },
             vm_kib: 128,
             rss_kib: 64,
+            lck_kib: 0,
             private_dirty_kib: 32,
             ..t1
         };
