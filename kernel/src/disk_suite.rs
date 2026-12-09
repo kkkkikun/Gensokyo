@@ -211,6 +211,7 @@ pub fn run_plan(
             }
             // The command owns any userspace test protocol markers.
             crate::println!("Gensokyo: boot command: {}", group.label);
+            crate::perf_prof::reset();
             if run_batch(
                 pool,
                 ram,
@@ -231,6 +232,7 @@ pub fn run_plan(
             {
                 crate::arch::shutdown(true);
             }
+            crate::perf_prof::dump(group.label);
             groups_run += 1;
             continue;
         }

@@ -83,6 +83,12 @@ impl UserContext {
         self.registers[3] = sp;
     }
 
+    /// Read the user thread pointer (`$tp` / `$r2` on LoongArch64).
+    #[allow(dead_code)]
+    pub const fn tls(&self) -> usize {
+        self.registers[2]
+    }
+
     /// Set the user thread pointer (`$tp` / `$r2` on LoongArch64).
     #[allow(dead_code)]
     pub fn set_tls(&mut self, tls: usize) {

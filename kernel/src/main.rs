@@ -15,6 +15,7 @@ mod heap;
 mod itimer;
 mod memory;
 mod paging;
+mod perf_prof;
 #[cfg(any(feature = "user-elf", feature = "disk-elf"))]
 mod rtc;
 mod syscall;

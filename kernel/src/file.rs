@@ -1666,11 +1666,15 @@ impl<'a> Files<'a> {
                 if !locks_empty || self.shared.inotify_hub.borrow().has_watches() {
                     return None;
                 }
-                let is_simple_node = {
+                let can_fast_close = {
                     let desc = self.table.description(descriptor).ok()?;
-                    matches!(&desc.object, Target::Node { node, .. } if !matches!(node, Node::Proc(_)))
+                    match &desc.object {
+                        Target::Node { node, .. } => !matches!(node, Node::Proc(_)),
+                        Target::Pipe(_) | Target::Socket(_) => allow_ipc_fast,
+                        _ => false,
+                    }
                 };
-                if !is_simple_node {
+                if !can_fast_close {
                     return None;
                 }
                 self.table.close(descriptor).ok()?;
@@ -2214,6 +2218,10 @@ impl<'a> Files<'a> {
                     Self::socket_recv(space, &sock, request).ok()
                 }
             }
+            208 | 209 => match self.socket_io(pool, space, request, nofile) {
+                Some(FileOutcome::Return(val)) => Some(val),
+                _ => None,
+            },
             _ => None,
         }
     }

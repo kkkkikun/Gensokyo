@@ -697,12 +697,11 @@ pub fn try_fast_signal_syscall(request: crate::syscall::SignalRequest) -> Option
                 Some(rc)
             }
             135 => {
-                // Fall back if any signal is pending (unblocking may require
-                // immediate delivery) or if SIGCHLD disposal needs family check.
+                // `rt_sigprocmask` only mutates the calling thread's own signal
+                // mask, so it is safe in-trap even in multi-threaded processes.
+                // Fall back only if any signal is pending (unblocking may require
+                // immediate delivery).
                 if sig.pending_mask() != 0 || thread_sig.pending_mask() != 0 {
-                    return None;
-                }
-                if !ctx.single_threaded && a[1] != 0 {
                     return None;
                 }
                 let rc =
@@ -2747,6 +2746,19 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
                                                 if stack != 0 {
                                                     context.set_stack_pointer(stack);
                                                 }
+                                                // Pre-map the immediate child working set around
+                                                // PC, SP, and TLS so glibc/musl children avoid
+                                                // immediate post-fork demand faults.
+                                                space.premap_lazy_window(context.pc, 4, 12);
+                                                space.premap_lazy_window(
+                                                    context.stack_pointer(),
+                                                    4,
+                                                    4,
+                                                );
+                                                let child_tls = context.tls();
+                                                if child_tls != 0 {
+                                                    space.premap_lazy_window(child_tls, 2, 2);
+                                                }
                                                 let mut thread =
                                                     gensokyo::task::thread::ThreadState::new();
                                                 if flags & crate::syscall::CLONE_CHILD_CLEARTID != 0
@@ -3174,6 +3186,7 @@ pub fn run<'pool, 'storage>(
     let mut rt_len = 0usize;
     let mut rt_overflow = false;
     loop {
+        let sched_t0 = crate::perf_prof::now();
         let index = if let Some(fast_idx) = fast_resume.take() {
             fast_idx
         } else {
@@ -3300,7 +3313,10 @@ pub fn run<'pool, 'storage>(
                 }
                 let mut has_ipc_wait = false;
                 let mut has_file_wait = false;
+                let mut has_file_deadlines = false;
+                let mut has_timed_waiters = false;
                 let mut has_random_wait = false;
+                let mut any_ready_in_scan = false;
                 let mut any_rt_ready = false;
                 let mut rt_earliest_deadline: Option<u64> = None;
                 any_waiters = false;
@@ -3320,6 +3336,7 @@ pub fn run<'pool, 'storage>(
                                     thread.state = State::Ready;
                                 } else {
                                     any_waiters = true;
+                                    has_timed_waiters = true;
                                     if thread.sched_priority > 0 {
                                         rt_earliest_deadline = Some(
                                             rt_earliest_deadline
@@ -3338,14 +3355,20 @@ pub fn run<'pool, 'storage>(
                                     thread.state = State::Ready;
                                 } else {
                                     any_waiters = true;
+                                    if deadline.is_some() {
+                                        has_timed_waiters = true;
+                                    }
                                 }
                             }
                             State::IpcWaiting(..) => {
                                 has_ipc_wait = true;
                                 any_waiters = true;
                             }
-                            State::FileWaiting(..) => {
+                            State::FileWaiting(_, deadline) => {
                                 has_file_wait = true;
+                                if deadline.is_some() {
+                                    has_file_deadlines = true;
+                                }
                                 any_waiters = true;
                             }
                             State::RandomWaiting(_) => {
@@ -3356,6 +3379,7 @@ pub fn run<'pool, 'storage>(
                             | State::SignalWaiting(_)
                             | State::SignalSuspending { .. } => {
                                 any_waiters = true;
+                                has_timed_waiters = true;
                             }
                             State::Waiting(_) => {
                                 any_waiters = true;
@@ -3365,54 +3389,61 @@ pub fn run<'pool, 'storage>(
                         if matches!(thread.state, State::SignalWaiting(_)) {
                             thread.complete_signal_wait(process, now);
                         }
-                        // Linux poll gives a ready descriptor priority over an
-                        // interrupted result. A signal still runs before U entry.
-                        let space = process.space.as_mut().expect("live poll/signal space");
-                        if matches!(thread.state, State::Polling { .. }) {
-                            let files = process.files.as_ref().expect("polling files");
-                            thread.check_poll_ready(files, space, now);
-                        }
+                        let is_polling = matches!(thread.state, State::Polling { .. });
                         let has_sig = process.signals.pending_mask() != 0
                             || thread.signals.pending_mask() != 0;
-                        let sig = if has_sig {
-                            thread.deliver_pending(&mut process.signals, space, now)
+                        if is_polling || has_sig {
+                            // Linux poll gives a ready descriptor priority over an
+                            // interrupted result. A signal still runs before U entry.
+                            let space = process.space.as_mut().expect("live poll/signal space");
+                            if is_polling {
+                                let files = process.files.as_ref().expect("polling files");
+                                thread.check_poll_ready(files, space, now);
+                            }
+                            let sig = if has_sig {
+                                thread.deliver_pending(&mut process.signals, space, now)
+                            } else {
+                                None
+                            };
+                            if has_sig
+                                && sig.is_none()
+                                && process.stopped_signal.is_none()
+                                && process
+                                    .signals
+                                    .take_default_stop_for(&mut thread.signals)
+                                    .is_some_and(|stop_sig| {
+                                        process.stopped_signal = Some(stop_sig);
+                                        process.stop_unreported = true;
+                                        process.continued_unreported = false;
+                                        true
+                                    })
+                            {
+                                Some(0u8)
+                            } else if sig.is_none()
+                                && matches!(thread.state, State::Polling { timeout: Some(t), .. } if now >= t.deadline)
+                            {
+                                thread.finish_poll(space, Ok(0), now);
+                                // Restoring the old mask can make an earlier signal
+                                // deliverable. Its handler must see the timeout's 0.
+                                thread.deliver_pending(&mut process.signals, space, now)
+                            } else {
+                                sig
+                            }
                         } else {
                             None
-                        };
-                        if has_sig
-                            && sig.is_none()
-                            && process.stopped_signal.is_none()
-                            && process
-                                .signals
-                                .take_default_stop_for(&mut thread.signals)
-                                .is_some_and(|stop_sig| {
-                                    process.stopped_signal = Some(stop_sig);
-                                    process.stop_unreported = true;
-                                    process.continued_unreported = false;
-                                    true
-                                })
-                        {
-                            Some(0u8)
-                        } else if sig.is_none()
-                            && matches!(thread.state, State::Polling { timeout: Some(t), .. } if now >= t.deadline)
-                        {
-                            thread.finish_poll(space, Ok(0), now);
-                            // Restoring the old mask can make an earlier signal
-                            // deliverable. Its handler must see the timeout's 0.
-                            thread.deliver_pending(&mut process.signals, space, now)
-                        } else {
-                            sig
                         }
                     };
                     if signal.is_none() {
                         if let Some(t) = family.threads[index].as_ref() {
-                            if t.sched_priority > 0
-                                && matches!(t.state, State::Ready)
-                                && family.processes[t.proc_idx]
-                                    .as_ref()
-                                    .is_some_and(|p| p.stopped_signal.is_none())
-                            {
-                                any_rt_ready = true;
+                            if matches!(t.state, State::Ready) {
+                                any_ready_in_scan = true;
+                                if t.sched_priority > 0
+                                    && family.processes[t.proc_idx]
+                                        .as_ref()
+                                        .is_some_and(|p| p.stopped_signal.is_none())
+                                {
+                                    any_rt_ready = true;
+                                }
                             }
                         }
                     }
@@ -3531,9 +3562,13 @@ pub fn run<'pool, 'storage>(
                 // Skip completely if an RT thread is already runnable, and bound
                 // retries while an RT thread is sleeping so non-preemptible S-mode
                 // work cannot delay an impending RT wakeup.
+                let mut file_woke: Option<usize> = None;
                 if has_file_wait && !any_rt_ready {
                     let mut serviced_under_rt = 0usize;
-                    for index in 0..family.thread_high {
+                    let bound = family.thread_high;
+                    let start = if bound > 0 { cursor % bound } else { 0 };
+                    for offset in 0..bound {
+                        let index = (start + offset) % bound;
                         if let Some(rt_dl) = rt_earliest_deadline {
                             if serviced_under_rt >= 2 || crate::arch::time::ticks() >= rt_dl {
                                 break;
@@ -3578,6 +3613,29 @@ pub fn run<'pool, 'storage>(
                                     .usage
                                     .own
                                     .add(delta);
+                                if file_woke.is_none()
+                                    && family.threads[index]
+                                        .as_ref()
+                                        .is_some_and(|t| matches!(t.state, State::Ready))
+                                    && family.processes[proc_idx]
+                                        .as_ref()
+                                        .is_some_and(|p| p.stopped_signal.is_none())
+                                {
+                                    file_woke = Some(index);
+                                    // Direct pipe/socket ring handoff: when no other
+                                    // thread is runnable and no timed file waits exist,
+                                    // stop scanning immediately and dispatch `index`.
+                                    if !any_ready_in_scan
+                                        && !has_file_deadlines
+                                        && !has_ipc_wait
+                                        && !has_random_wait
+                                        && rt_earliest_deadline.is_none()
+                                        && rt_len == 0
+                                        && !any_timers
+                                    {
+                                        break;
+                                    }
+                                }
                             }
                         }
                     }
@@ -3627,65 +3685,81 @@ pub fn run<'pool, 'storage>(
                 let mut selected: Option<usize> = None;
                 let mut ready_count = 0usize;
                 let mut rt_waiter = false;
-                rt_len = 0;
-                rt_overflow = false;
                 #[cfg(feature = "disk-suite")]
                 let mut waiter_earliest: Option<u64> = None;
-                for offset in 0..bound {
-                    let idx = (start + offset) % bound;
-                    let Some(thread) = family.threads[idx].as_ref() else {
-                        continue;
-                    };
-                    if thread.sched_priority > 0 {
-                        if rt_len < rt_slots.len() {
-                            rt_slots[rt_len] = idx as u16;
-                            rt_len += 1;
-                        } else {
-                            rt_overflow = true;
-                        }
-                    }
-                    if matches!(thread.state, State::Ready) {
-                        ready_count += 1;
-                        let eff_prio = if thread.sched_priority > 0 {
-                            thread.sched_priority + 1
-                        } else if !thread.started {
-                            // Newly spawned threads get one prompt startup turn
-                            // before joining the normal round-robin ring.
-                            1
-                        } else {
-                            0
+                let direct_handoff = file_woke.filter(|_| {
+                    !any_ready_in_scan
+                        && !has_file_deadlines
+                        && !has_timed_waiters
+                        && !has_ipc_wait
+                        && !has_random_wait
+                        && rt_earliest_deadline.is_none()
+                        && rt_len == 0
+                        && !any_timers
+                });
+                if let Some(woke) = direct_handoff {
+                    selected = Some(woke);
+                    ready_count = 1;
+                } else {
+                    rt_len = 0;
+                    rt_overflow = false;
+                    for offset in 0..bound {
+                        let idx = (start + offset) % bound;
+                        let Some(thread) = family.threads[idx].as_ref() else {
+                            continue;
                         };
-                        if family.processes[thread.proc_idx]
-                            .as_ref()
-                            .is_some_and(|p| p.stopped_signal.is_none())
-                            && eff_prio > best_prio
-                        {
-                            best_prio = eff_prio;
-                            selected = Some(idx);
-                        }
-                    } else {
                         if thread.sched_priority > 0 {
-                            rt_waiter = true;
+                            if rt_len < rt_slots.len() {
+                                rt_slots[rt_len] = idx as u16;
+                                rt_len += 1;
+                            } else {
+                                rt_overflow = true;
+                            }
                         }
-                        #[cfg(feature = "disk-suite")]
-                        {
-                            let dl = match thread.state {
-                                State::ClockSleeping(sleep) => Some(sleep.deadline),
-                                State::SignalWaiting(wait) => wait.deadline,
-                                State::FileWaiting(_, deadline) => deadline,
-                                State::IpcWaiting(_, deadline) => deadline,
-                                State::FutexWaiting {
-                                    deadline: Some(deadline),
-                                    ..
-                                } => Some(deadline),
-                                State::Polling {
-                                    timeout: Some(timeout),
-                                    ..
-                                } => Some(timeout.deadline),
-                                _ => None,
+                        if matches!(thread.state, State::Ready) {
+                            ready_count += 1;
+                            let eff_prio = if thread.sched_priority > 0 {
+                                thread.sched_priority + 1
+                            } else if !thread.started {
+                                // Newly spawned threads get one prompt startup turn
+                                // before joining the normal round-robin ring.
+                                1
+                            } else {
+                                0
                             };
-                            if let Some(d) = dl {
-                                waiter_earliest = Some(waiter_earliest.map_or(d, |cur| cur.min(d)));
+                            if family.processes[thread.proc_idx]
+                                .as_ref()
+                                .is_some_and(|p| p.stopped_signal.is_none())
+                                && eff_prio > best_prio
+                            {
+                                best_prio = eff_prio;
+                                selected = Some(idx);
+                            }
+                        } else {
+                            if thread.sched_priority > 0 {
+                                rt_waiter = true;
+                            }
+                            #[cfg(feature = "disk-suite")]
+                            {
+                                let dl = match thread.state {
+                                    State::ClockSleeping(sleep) => Some(sleep.deadline),
+                                    State::SignalWaiting(wait) => wait.deadline,
+                                    State::FileWaiting(_, deadline) => deadline,
+                                    State::IpcWaiting(_, deadline) => deadline,
+                                    State::FutexWaiting {
+                                        deadline: Some(deadline),
+                                        ..
+                                    } => Some(deadline),
+                                    State::Polling {
+                                        timeout: Some(timeout),
+                                        ..
+                                    } => Some(timeout.deadline),
+                                    _ => None,
+                                };
+                                if let Some(d) = dl {
+                                    waiter_earliest =
+                                        Some(waiter_earliest.map_or(d, |cur| cur.min(d)));
+                                }
                             }
                         }
                     }
@@ -3847,6 +3921,8 @@ pub fn run<'pool, 'storage>(
                     !any_waiters,
                 )
             };
+            let slice_t0 = crate::perf_prof::now();
+            crate::perf_prof::record_sched(slice_t0.wrapping_sub(sched_t0));
             let ev = if let Some(context) = context {
                 family.resumptions = family.resumptions.saturating_add(1);
                 unsafe { family.active_roots.resume_user(space_pointer, &context) }
@@ -3857,9 +3933,40 @@ pub fn run<'pool, 'storage>(
                         .enter_user_slice(space_pointer, entry.pc, entry.stack, 0)
                 }
             };
+            crate::perf_prof::record_slice(crate::perf_prof::now().wrapping_sub(slice_t0));
             let consumed = fast_budget.saturating_sub(fast_guard.remaining_budget());
             (ev, consumed)
         };
+        let (prof_evt_kind, prof_slow_nr) = match &event {
+            UserEvent::File { request, .. } => (
+                Some(crate::perf_prof::EventKind::File),
+                Some(request.number),
+            ),
+            UserEvent::Memory { request, .. } => (
+                Some(crate::perf_prof::EventKind::Memory),
+                Some(request.number),
+            ),
+            UserEvent::PageFault { .. } => {
+                (Some(crate::perf_prof::EventKind::PageFaultOther), None)
+            }
+            UserEvent::Fork { .. } => (Some(crate::perf_prof::EventKind::Fork), Some(220)),
+            UserEvent::Wait { .. } => (Some(crate::perf_prof::EventKind::Wait), Some(260)),
+            UserEvent::Process { request, .. } => (
+                Some(crate::perf_prof::EventKind::Process),
+                Some(request.number),
+            ),
+            UserEvent::Thread { request, .. } => (
+                Some(crate::perf_prof::EventKind::Thread),
+                Some(request.number),
+            ),
+            UserEvent::Signal { request, .. } => (
+                Some(crate::perf_prof::EventKind::Signal),
+                Some(request.number),
+            ),
+            UserEvent::Yielded(_) => (Some(crate::perf_prof::EventKind::Yielded), Some(124)),
+            UserEvent::Stopped(_) | UserEvent::ExitThread(_) => (None, None),
+        };
+        let event_t0 = crate::perf_prof::now();
         let fast_continue_event = matches!(
             event,
             UserEvent::File { .. } | UserEvent::Memory { .. } | UserEvent::PageFault { .. }
@@ -6420,6 +6527,9 @@ pub fn run<'pool, 'storage>(
                         Ok(true)
                     );
                 if cow_resolved || demand_resolved {
+                    if demand_resolved {
+                        crate::arch::paging::flush_demand_va(space.asid(), fault.fault_address);
+                    }
                     family.threads[index]
                         .as_mut()
                         .expect("fault thread")
@@ -6441,6 +6551,7 @@ pub fn run<'pool, 'storage>(
                     let grew =
                         stack_candidate && space.grow_stack_page(fault.fault_address).is_ok();
                     if grew {
+                        crate::arch::paging::flush_demand_va(space.asid(), fault.fault_address);
                         family.threads[index]
                             .as_mut()
                             .expect("fault thread")
@@ -6529,6 +6640,13 @@ pub fn run<'pool, 'storage>(
                     want_continued: options & 8 != 0,
                 });
                 any_child_wait = true;
+            }
+        }
+        if let Some(kind) = prof_evt_kind {
+            let dt = crate::perf_prof::now().wrapping_sub(event_t0);
+            crate::perf_prof::record_event(kind, dt);
+            if let Some(nr) = prof_slow_nr {
+                crate::perf_prof::record_slow_syscall(nr, dt);
             }
         }
         if keep_slice_cursor

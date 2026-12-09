@@ -125,6 +125,25 @@ pub fn flush_asid(asid: u16) {
     }
 }
 
+/// Invalidate a single VA in one ASID (`invtlb 0x5, rj, rk`) after a V=0 -> V=1
+/// demand-fault fill so any negative TLB entry for `va` is cleared without
+/// flushing the entire ASID TLB.
+#[allow(dead_code)]
+pub fn flush_demand_va(asid: u16, va: usize) {
+    let tag = (asid & MAX_ASID) as usize;
+    let page_va = va & !0xfff;
+    // SAFETY: sole hart with interrupts disabled; invalidates only `(asid, page_va)`.
+    unsafe {
+        asm!(
+            "dbar 0",
+            "invtlb 0x5, {asid}, {va}",
+            asid = in(reg) tag,
+            va = in(reg) page_va,
+            options(nostack)
+        )
+    };
+}
+
 pub fn flush() {
     // SAFETY: one CPU owns page-table updates. Refill sees published stores.
     unsafe { asm!("dbar 0", "invtlb 0, $zero, $zero", options(nostack)) };

@@ -563,6 +563,18 @@ fn clone3_request(
 /// An unknown call number returns `-ENOSYS`; the kernel never fabricates a
 /// successful result for a call it does not implement.
 pub fn dispatch(request: &SyscallRequest, user: &mut UserAddressSpace<'_, '_>) -> SyscallOutcome {
+    let t0 = crate::perf_prof::now();
+    let outcome = dispatch_inner(request, user);
+    if matches!(outcome, SyscallOutcome::Return(_)) {
+        crate::perf_prof::record_fast_syscall(
+            request.number,
+            crate::perf_prof::now().wrapping_sub(t0),
+        );
+    }
+    outcome
+}
+
+fn dispatch_inner(request: &SyscallRequest, user: &mut UserAddressSpace<'_, '_>) -> SyscallOutcome {
     match request.number {
         129 | SYS_TKILL | SYS_TGKILL | 154..=157 => SyscallOutcome::Process(ProcessRequest {
             number: request.number,
@@ -804,7 +816,7 @@ pub fn dispatch(request: &SyscallRequest, user: &mut UserAddressSpace<'_, '_>) -
         | SYS_LINKAT
         | SYS_READLINKAT
         | 198..=205
-        | 208..=210
+        | 210
         | SYS_POSIX_FADVISE64
         | 242
         | SYS_FACCESSAT2
@@ -818,7 +830,7 @@ pub fn dispatch(request: &SyscallRequest, user: &mut UserAddressSpace<'_, '_>) -
             args: request.args,
         }),
         56 | 57 | 62 | 63 | SYS_WRITE | SYS_READV | SYS_WRITEV | 67 | 68 | SYS_PREADV
-        | SYS_PWRITEV | SYS_PSELECT6 | SYS_PPOLL | 79 | 80 | 206 | 207 | SYS_STATX => {
+        | SYS_PWRITEV | SYS_PSELECT6 | SYS_PPOLL | 79 | 80 | 206 | 207 | 208 | 209 | SYS_STATX => {
             let file_req = FileRequest {
                 number: request.number,
                 args: request.args,
@@ -1032,19 +1044,15 @@ fn brk(request: &SyscallRequest, user: &mut UserAddressSpace<'_, '_>) -> i64 {
     // before the retired frames are released. That holds for the successful
     // change and for the rolled back attempt as well, because the attempt
     // mapped pages and took them out again.
-    let invalidated = match &change {
-        Ok(HeapChange::Changed { .. }) | Ok(HeapChange::RolledBack { .. }) => true,
-        Ok(HeapChange::Unchanged { .. }) | Ok(HeapChange::Refused { .. }) => false,
-        // An internal failure: some pages may have been taken out already, so
-        // the cache is invalidated as well.
-        Err(_) => true,
-    };
-    if invalidated {
-        crate::arch::paging::flush();
-        // SAFETY: the cache was just invalidated for the whole address space,
-        // so no stale entry can reach a retired frame. One CPU runs the kernel
-        // and the interrupts are disabled, so nothing else reaches the frame
-        // between the invalidation and this call.
+    let need_flush = user.retired_frames() > 0
+        || user.take_tlb_dirty()
+        || user.uses_shadow_tables()
+        || matches!(change, Ok(HeapChange::RolledBack { .. }) | Err(_));
+    if need_flush {
+        crate::arch::paging::flush_asid(user.asid());
+        // SAFETY: the cache was just invalidated for this address space's ASID
+        // (or globally when asid == 0), so no stale entry can reach a retired
+        // frame. One CPU runs the kernel with interrupts disabled.
         unsafe { user.release_retired() };
     }
     match change {
@@ -1074,13 +1082,17 @@ fn gettimeofday(request: &SyscallRequest, user: &mut UserAddressSpace<'_, '_>) -
         let mut structure = [0u8; gensokyo::time::TIMEVAL_SIZE];
         structure[..8].copy_from_slice(&seconds.to_le_bytes());
         structure[8..].copy_from_slice(&microseconds.to_le_bytes());
-        if user
-            .check_writable(tv, gensokyo::time::TIMEVAL_SIZE)
-            .is_err()
-        {
-            return ERRNO_EFAULT;
-        }
-        if user.copy_to_user(tv, &structure).is_err() {
+        let ok = match user.try_with_private_write_slice(tv, structure.len(), |dst| {
+            dst.copy_from_slice(&structure);
+        }) {
+            Ok(Some(())) => true,
+            Ok(None) => {
+                user.check_writable(tv, structure.len()).is_ok()
+                    && user.copy_to_user(tv, &structure).is_ok()
+            }
+            Err(_) => false,
+        };
+        if !ok {
             return ERRNO_EFAULT;
         }
     }
@@ -1407,11 +1419,17 @@ fn clock_query(request: &SyscallRequest, user: &mut UserAddressSpace<'_, '_>) ->
     let mut structure = [0u8; gensokyo::time::TIMESPEC_SIZE];
     structure[..8].copy_from_slice(&seconds.to_le_bytes());
     structure[8..].copy_from_slice(&nanoseconds.to_le_bytes());
-    if user
-        .check_writable(tp, gensokyo::time::TIMESPEC_SIZE)
-        .is_err()
-        || user.copy_to_user(tp, &structure).is_err()
-    {
+    let ok = match user.try_with_private_write_slice(tp, structure.len(), |dst| {
+        dst.copy_from_slice(&structure);
+    }) {
+        Ok(Some(())) => true,
+        Ok(None) => {
+            user.check_writable(tp, structure.len()).is_ok()
+                && user.copy_to_user(tp, &structure).is_ok()
+        }
+        Err(_) => false,
+    };
+    if !ok {
         return ERRNO_EFAULT;
     }
     0

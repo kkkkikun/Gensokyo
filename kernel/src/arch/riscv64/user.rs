@@ -63,6 +63,12 @@ impl UserContext {
         self.registers[2] = sp;
     }
 
+    /// Read the user thread pointer (`tp` / `x4` on RISC-V).
+    #[allow(dead_code)]
+    pub const fn tls(&self) -> usize {
+        self.registers[4]
+    }
+
     /// Set the user thread pointer (`tp` / `x4` on RISC-V).
     #[allow(dead_code)]
     pub fn set_tls(&mut self, tls: usize) {

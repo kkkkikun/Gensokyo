@@ -454,12 +454,13 @@ pub struct UserAddressSpace<'pool, 'storage> {
     /// to fault in unmapped stack pages above `current_sp - PAGE_SIZE` (matching
     /// Linux `expand_stack()` when user code passes a fresh stack buffer to I/O).
     current_sp: usize,
-    /// 1-entry software micro-TLB for private non-shared user pages:
-    /// `tlb_va` is page-aligned VA (`usize::MAX` = empty); `tlb_pa` packs
+    /// 2-entry software micro-TLB for private non-shared user pages:
+    /// `tlb_va[i]` is page-aligned VA (`usize::MAX` = empty); `tlb_pa[i]` packs
     /// `phys_page | usize::from(writable)`. Cleared whenever any PTE is
     /// unmapped, downgraded (COW/mprotect), remapped, or replaced.
-    tlb_va: core::cell::Cell<usize>,
-    tlb_pa: core::cell::Cell<usize>,
+    tlb_va: [core::cell::Cell<usize>; 2],
+    tlb_pa: [core::cell::Cell<usize>; 2],
+    tlb_next: core::cell::Cell<u8>,
     /// The number of frames that the space may still take.
     ///
     /// The budget exists for the directed probe: it makes the failure of an
@@ -504,8 +505,12 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
             asid_gen: 0,
             has_shared_file_pages: false,
             current_sp: 0,
-            tlb_va: core::cell::Cell::new(usize::MAX),
-            tlb_pa: core::cell::Cell::new(0),
+            tlb_va: [
+                core::cell::Cell::new(usize::MAX),
+                core::cell::Cell::new(usize::MAX),
+            ],
+            tlb_pa: [core::cell::Cell::new(0), core::cell::Cell::new(0)],
+            tlb_next: core::cell::Cell::new(0),
             #[cfg(feature = "user-probe")]
             frame_budget: None,
             #[cfg(feature = "user-probe")]
@@ -549,7 +554,16 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
 
     #[inline]
     pub(super) fn clear_tlb_cache(&self) {
-        self.tlb_va.set(usize::MAX);
+        self.tlb_va[0].set(usize::MAX);
+        self.tlb_va[1].set(usize::MAX);
+    }
+
+    #[inline(always)]
+    fn insert_tlb_cache(&self, page_va: usize, pa_word: usize) {
+        let slot = usize::from(self.tlb_next.get() & 1);
+        self.tlb_va[slot].set(page_va);
+        self.tlb_pa[slot].set(pa_word);
+        self.tlb_next.set((slot as u8) ^ 1);
     }
 
     pub fn uses_shadow_tables(&self) -> bool {
@@ -1157,6 +1171,10 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
         page.mapped = true;
         self.tlb_dirty = true;
         self.clear_tlb_cache();
+        #[cfg(target_arch = "loongarch64")]
+        {
+            self.tlb_dirty = true;
+        }
         self.record_resident_peak();
         Ok(true)
     }
@@ -1447,6 +1465,24 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
     /// A heap page is readable and writable, but never executable, so the
     /// user bit and the strict policy of the kernel both hold.
     fn map_heap_page(&mut self, address: usize) -> Result<(), UserError> {
+        if !self.eager_anonymous() {
+            let heap = self.heap.as_mut().ok_or(UserError::OutOfRange)?;
+            Self::insert_page_sorted(
+                &mut heap.pages,
+                UserPage {
+                    address,
+                    frame: UserFrame::Reserved,
+                    permissions: Permissions {
+                        user: true,
+                        ..Permissions::RW
+                    },
+                    beyond_eof: false,
+                    anonymous: true,
+                    mapped: false,
+                },
+            );
+            return Ok(());
+        }
         // A heap page is readable and writable, but never executable, so the
         // user bit and the strict policy of the kernel both hold.
         let owned = self.map_fresh_user_page(address, Permissions::RW, UserPagePolicy::Strict)?;
@@ -1573,6 +1609,87 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
         })
     }
 
+    /// Eagerly install hardware PTEs for a contiguous window `[-back_pages, +fwd_pages]`
+    /// of lazily-unmapped (`!mapped && visible()`) forked pages around `center_va`.
+    /// Best-effort: stops on any mapping error or non-contiguous boundary.
+    pub fn premap_lazy_window(&mut self, center_va: usize, back_pages: usize, fwd_pages: usize) {
+        if center_va >= USER_VA_END {
+            return;
+        }
+        let page_va = center_va & !(PAGE_SIZE - 1);
+        if let Ok(idx) = self.pages.binary_search_by_key(&page_va, |p| p.address) {
+            let start = idx.saturating_sub(back_pages);
+            let end = (idx + fwd_pages + 1).min(self.pages.len());
+            for i in start..end {
+                let page = &self.pages[i];
+                if page.mapped || !page.visible() {
+                    continue;
+                }
+                let expected = page_va
+                    .wrapping_add(i.wrapping_mul(PAGE_SIZE))
+                    .wrapping_sub(idx.wrapping_mul(PAGE_SIZE));
+                if page.address != expected {
+                    continue;
+                }
+                let Some(phys) = page.frame.address() else {
+                    continue;
+                };
+                let perm = page.effective_pte_permissions();
+                if self
+                    .tables
+                    .map(
+                        &mut self.store,
+                        VirtAddr(page.address),
+                        phys,
+                        PAGE_SIZE,
+                        perm,
+                    )
+                    .is_ok()
+                {
+                    self.pages[i].mapped = true;
+                } else {
+                    break;
+                }
+            }
+            return;
+        }
+        if let Some(h) = self.heap.as_ref() {
+            if let Ok(idx) = h.pages.binary_search_by_key(&page_va, |p| p.address) {
+                let start = idx.saturating_sub(back_pages);
+                let end = (idx + fwd_pages + 1).min(h.pages.len());
+                for i in start..end {
+                    let info = self.heap.as_ref().and_then(|h| {
+                        let page = h.pages.get(i)?;
+                        let expected = page_va
+                            .wrapping_add(i.wrapping_mul(PAGE_SIZE))
+                            .wrapping_sub(idx.wrapping_mul(PAGE_SIZE));
+                        if page.address == expected && !page.mapped && page.visible() {
+                            Some((
+                                page.address,
+                                page.frame.address()?,
+                                page.effective_pte_permissions(),
+                            ))
+                        } else {
+                            None
+                        }
+                    });
+                    let Some((va, phys, perm)) = info else {
+                        continue;
+                    };
+                    if self
+                        .tables
+                        .map(&mut self.store, VirtAddr(va), phys, PAGE_SIZE, perm)
+                        .is_ok()
+                    {
+                        self.heap.as_mut().expect("heap").pages[i].mapped = true;
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
     /// Resolve a demand-zero page fault on a `UserFrame::Reserved` anonymous
     /// page by allocating and zeroing a fresh physical frame and installing
     /// its hardware PTE. Returns `Ok(true)` if resolved, `Ok(false)` if the
@@ -1638,59 +1755,22 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
                 .map_err(UserError::Page)?;
             if let Some(idx) = in_pages {
                 self.pages[idx].mapped = true;
-                // Fault-around up to 7 contiguous lazily-unmapped forked pages
-                // to amortize trap overhead if the child executes instead of exec/exit.
-                for step in 1..8usize {
-                    let next_va = page_va + step * PAGE_SIZE;
-                    let Some(next) = self.pages.get(idx + step) else {
-                        break;
-                    };
-                    if next.address != next_va || next.mapped || !next.visible() {
-                        break;
-                    }
-                    let Some(nphys) = next.frame.address() else {
-                        break;
-                    };
-                    let nperm = next.effective_pte_permissions();
-                    if self
-                        .tables
-                        .map(&mut self.store, VirtAddr(next_va), nphys, PAGE_SIZE, nperm)
-                        .is_err()
-                    {
-                        break;
-                    }
-                    self.pages[idx + step].mapped = true;
-                }
             } else {
                 let idx = in_heap.unwrap();
                 self.heap.as_mut().expect("heap").pages[idx].mapped = true;
-                for step in 1..8usize {
-                    let next_va = page_va + step * PAGE_SIZE;
-                    let next_info = self
-                        .heap
-                        .as_ref()
-                        .and_then(|h| h.pages.get(idx + step))
-                        .and_then(|next| {
-                            if next.address == next_va && !next.mapped && next.visible() {
-                                Some((next.frame.address()?, next.effective_pte_permissions()))
-                            } else {
-                                None
-                            }
-                        });
-                    let Some((nphys, nperm)) = next_info else {
-                        break;
-                    };
-                    if self
-                        .tables
-                        .map(&mut self.store, VirtAddr(next_va), nphys, PAGE_SIZE, nperm)
-                        .is_err()
-                    {
-                        break;
-                    }
-                    self.heap.as_mut().expect("heap").pages[idx + step].mapped = true;
-                }
             }
-            self.tlb_dirty = true;
+            // Bidirectional fault-around `[-4, +28]` contiguous lazily-unmapped
+            // forked pages (up to 128 KiB) to amortize trap overhead on dynamic
+            // glibc / multi-process I/O workloads.
+            self.premap_lazy_window(page_va, 4, 28);
+            // Sv39 never caches invalid (V=0) PTEs, so RV64 needs no flush.
+            // LoongArch64 STLB caches 8 KiB dual-page entries including V=0
+            // neighbors, so mark `tlb_dirty` on LA64 to clear any negative
+            // entries across both `page_va` and fault-around neighbors.
+            #[cfg(target_arch = "loongarch64")]
+            {
+                self.tlb_dirty = true;
+            }
             return Ok(true);
         }
         let owned = self.allocate_user_frame()?;
@@ -1742,7 +1822,10 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
             let idx = in_heap.unwrap();
             self.heap.as_mut().expect("heap").pages[idx].frame = UserFrame::Private(owned);
             self.heap.as_mut().expect("heap").pages[idx].mapped = true;
-            for step in 1..8usize {
+            // Fault-around up to 31 forward contiguous Reserved heap pages
+            // (128 KiB cluster) to amortize traps on linear brk() fills
+            // (e.g. glibc malloc_bubble/sparse) while staying lazy for sparse heaps.
+            for step in 1..32usize {
                 let next_va = page_va + step * PAGE_SIZE;
                 let can_prefault = self
                     .heap
@@ -1780,7 +1863,10 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
                 hp.mapped = true;
             }
         }
-        self.tlb_dirty = true;
+        #[cfg(target_arch = "loongarch64")]
+        {
+            self.tlb_dirty = true;
+        }
         self.record_resident_peak();
         Ok(true)
     }
@@ -2000,8 +2086,16 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
         }
         let page_va = address & !(PAGE_SIZE - 1);
         let offset = address & (PAGE_SIZE - 1);
-        if self.tlb_va.get() == page_va {
-            let phys = PhysAddr((self.tlb_pa.get() & !(PAGE_SIZE - 1)) + offset);
+        if self.tlb_va[0].get() == page_va {
+            let phys = PhysAddr((self.tlb_pa[0].get() & !(PAGE_SIZE - 1)) + offset);
+            // SAFETY: cached entry was validated as a single-page user-readable
+            // non-shared RAM mapping and invalidated on any PTE removal/downgrade.
+            return Ok(Some(unsafe {
+                phys::with_identity_slice(self.store.ram, phys, len, f)
+            }));
+        }
+        if self.tlb_va[1].get() == page_va {
+            let phys = PhysAddr((self.tlb_pa[1].get() & !(PAGE_SIZE - 1)) + offset);
             // SAFETY: cached entry was validated as a single-page user-readable
             // non-shared RAM mapping and invalidated on any PTE removal/downgrade.
             return Ok(Some(unsafe {
@@ -2018,7 +2112,11 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
         let mapping = match self.translate_user(address) {
             Ok(m) => m,
             Err(UserError::NotMapped) if self.is_demand_accessible(page_va, false) => {
-                return Ok(None);
+                // Unmaterialized demand-zero Reserved page: serve directly from
+                // the shared static zero page without allocating a frame or
+                // falling back out of the in-trap fast I/O path.
+                static ZERO_PAGE: [u8; PAGE_SIZE] = [0u8; PAGE_SIZE];
+                return Ok(Some(f(&ZERO_PAGE[..len])));
             }
             Err(e) => return Err(e),
         };
@@ -2031,9 +2129,10 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
         if !mapping.permissions.read {
             return Err(UserError::NotReadable);
         }
-        self.tlb_va.set(page_va);
-        self.tlb_pa
-            .set((mapping.physical.0 & !(PAGE_SIZE - 1)) | usize::from(mapping.permissions.write));
+        self.insert_tlb_cache(
+            page_va,
+            (mapping.physical.0 & !(PAGE_SIZE - 1)) | usize::from(mapping.permissions.write),
+        );
         // SAFETY: validated single-page user-readable RAM, not a shared file
         // page, on the sole hart with user frozen and SIE=0.
         Ok(Some(unsafe {
@@ -2060,8 +2159,18 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
         }
         let page_va = address & !(PAGE_SIZE - 1);
         let offset = address & (PAGE_SIZE - 1);
-        if self.tlb_va.get() == page_va {
-            let pa_word = self.tlb_pa.get();
+        if self.tlb_va[0].get() == page_va {
+            let pa_word = self.tlb_pa[0].get();
+            if pa_word & 1 != 0 {
+                let phys = PhysAddr((pa_word & !(PAGE_SIZE - 1)) + offset);
+                // SAFETY: cached entry was validated as a single-page exclusively
+                // writable non-shared RAM mapping and invalidated on any mutation.
+                return Ok(Some(unsafe {
+                    phys::with_identity_slice_mut(self.store.ram, phys, len, f)
+                }));
+            }
+        } else if self.tlb_va[1].get() == page_va {
+            let pa_word = self.tlb_pa[1].get();
             if pa_word & 1 != 0 {
                 let phys = PhysAddr((pa_word & !(PAGE_SIZE - 1)) + offset);
                 // SAFETY: cached entry was validated as a single-page exclusively
@@ -2107,8 +2216,7 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
             }
             mapping = self.translate_user(address)?;
         }
-        self.tlb_va.set(page_va);
-        self.tlb_pa.set((mapping.physical.0 & !(PAGE_SIZE - 1)) | 1);
+        self.insert_tlb_cache(page_va, (mapping.physical.0 & !(PAGE_SIZE - 1)) | 1);
         // SAFETY: validated single-page exclusively writable RAM (COW broken,
         // not a shared file page), on the sole hart with user frozen and SIE=0.
         Ok(Some(unsafe {

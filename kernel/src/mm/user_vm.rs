@@ -1102,6 +1102,12 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
                 self.mark_tlb_dirty();
             }
         }
+        // Rewind `mmap_cursor` on LIFO tail unmaps (e.g. pthread stacks) so
+        // repeated mmap/munmap cycles reuse the same L0 page-table subtree
+        // instead of marching across hundreds of fresh 2 MiB table pages.
+        if address >= MMAP_BASE && end == self.mmap_cursor {
+            self.mmap_cursor = address;
+        }
         Ok(())
     }
 

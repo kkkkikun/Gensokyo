@@ -101,6 +101,12 @@ pub fn flush_asid(asid: u16) {
     }
 }
 
+/// Invalidate a single VA in one ASID after a V=0 -> V=1 demand-fault fill.
+/// Sv39 hardware never caches invalid PTEs, so no `sfence.vma` is required.
+#[allow(dead_code)]
+#[inline(always)]
+pub fn flush_demand_va(_asid: u16, _va: usize) {}
+
 pub fn flush() {
     // SAFETY: single kernel CPU owns all table changes; interrupts are disabled.
     unsafe { asm!("sfence.vma zero, zero", options(nostack)) };
