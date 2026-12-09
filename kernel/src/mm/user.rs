@@ -335,6 +335,10 @@ struct UserPage<'pool, 'storage> {
     anonymous: bool,
     /// True iff a hardware leaf PTE for `address` is currently installed in `self.tables`.
     mapped: bool,
+    /// True iff this page is currently pinned in `VmLck` via `mlock`/`mlock2`/`mlockall`.
+    locked: bool,
+    /// True iff `mlock2(..., MLOCK_ONFAULT)` or `mlockall(MCL_ONFAULT)` should lock on fault.
+    lock_onfault: bool,
 }
 
 /// The heap of a user program.
@@ -446,6 +450,10 @@ pub struct UserAddressSpace<'pool, 'storage> {
     /// is mapped in this address space. When false (the common case), direct
     /// user-slice I/O skips the `owned_page` binary search.
     pub(super) has_shared_file_pages: bool,
+    /// Set by `mlockall(MCL_FUTURE)`, cleared by `munlockall()` and across `fork`.
+    pub(super) mlock_future: bool,
+    /// True when `mlockall(MCL_FUTURE | MCL_ONFAULT)` is active.
+    pub(super) mlock_future_onfault: bool,
     /// Hardware ASID tag (`1..=max_asid`; `0` = unassigned) and allocation
     /// generation for TLB-preserving context switches in `ActiveRoots`.
     asid: u16,
@@ -504,6 +512,8 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
             asid: 0,
             asid_gen: 0,
             has_shared_file_pages: false,
+            mlock_future: false,
+            mlock_future_onfault: false,
             current_sp: 0,
             tlb_va: [
                 core::cell::Cell::new(usize::MAX),
@@ -678,6 +688,8 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
                 beyond_eof: false,
                 anonymous,
                 mapped: true,
+                locked: self.mlock_future,
+                lock_onfault: false,
             },
         );
         self.record_resident_peak();
@@ -813,6 +825,8 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
                 beyond_eof: page.beyond_eof,
                 anonymous: page.anonymous,
                 mapped: child_mapped,
+                locked: false,
+                lock_onfault: false,
             });
         }
         if let Some(heap) = &self.heap {
@@ -881,6 +895,8 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
                         beyond_eof: page.beyond_eof,
                         anonymous: page.anonymous,
                         mapped: child_mapped,
+                        locked: false,
+                        lock_onfault: false,
                     });
             }
             child
@@ -992,6 +1008,8 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
                 beyond_eof: page.beyond_eof,
                 anonymous: page.anonymous,
                 mapped: child_mapped,
+                locked: false,
+                lock_onfault: false,
             });
         }
         if let Some(heap_start) = self
@@ -1045,6 +1063,8 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
                         beyond_eof,
                         anonymous,
                         mapped: child_mapped,
+                        locked: false,
+                        lock_onfault: false,
                     });
             }
             child
@@ -1479,6 +1499,8 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
                     beyond_eof: false,
                     anonymous: true,
                     mapped: false,
+                    locked: self.mlock_future && !self.mlock_future_onfault,
+                    lock_onfault: self.mlock_future && self.mlock_future_onfault,
                 },
             );
             return Ok(());
@@ -1499,6 +1521,8 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
                 beyond_eof: false,
                 anonymous: true,
                 mapped: true,
+                locked: self.mlock_future,
+                lock_onfault: false,
             },
         );
         Ok(())
@@ -1781,6 +1805,10 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
         if let Some(idx) = in_pages {
             self.pages[idx].frame = UserFrame::Private(owned);
             self.pages[idx].mapped = true;
+            if self.pages[idx].lock_onfault {
+                self.pages[idx].locked = true;
+                self.pages[idx].lock_onfault = false;
+            }
             // Fault-around up to 7 forward contiguous Reserved anonymous pages
             // (32 KiB cluster) to amortize page-fault traps on linear fills
             // (e.g. malloc/memset buffers) without eagerly allocating huge
@@ -1793,6 +1821,7 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
                 if next.address != next_va
                     || !next.anonymous
                     || next.beyond_eof
+                    || next.lock_onfault
                     || !matches!(next.frame, UserFrame::Reserved)
                     || next.permissions != perms
                 {
@@ -1820,8 +1849,15 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
             }
         } else {
             let idx = in_heap.unwrap();
-            self.heap.as_mut().expect("heap").pages[idx].frame = UserFrame::Private(owned);
-            self.heap.as_mut().expect("heap").pages[idx].mapped = true;
+            {
+                let hpage = &mut self.heap.as_mut().expect("heap").pages[idx];
+                hpage.frame = UserFrame::Private(owned);
+                hpage.mapped = true;
+                if hpage.lock_onfault {
+                    hpage.locked = true;
+                    hpage.lock_onfault = false;
+                }
+            }
             // Fault-around up to 31 forward contiguous Reserved heap pages
             // (128 KiB cluster) to amortize traps on linear brk() fills
             // (e.g. glibc malloc_bubble/sparse) while staying lazy for sparse heaps.
@@ -1835,6 +1871,7 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
                         next.address == next_va
                             && next.anonymous
                             && !next.beyond_eof
+                            && !next.lock_onfault
                             && matches!(next.frame, UserFrame::Reserved)
                             && next.permissions == perms
                     });

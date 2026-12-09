@@ -145,6 +145,226 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
         length: usize,
         dontneed: bool,
     ) -> Result<(), UserError> {
+        self.madvise_range_ex(address, length, dontneed, false)
+    }
+
+    pub fn madvise_free_range(&mut self, address: usize, length: usize) -> Result<(), UserError> {
+        self.madvise_range_ex(address, length, false, true)
+    }
+
+    pub fn locked_pages(&self) -> usize {
+        let a = self.pages.iter().filter(|p| p.locked).count();
+        let b = self
+            .heap
+            .as_ref()
+            .map_or(0, |h| h.pages.iter().filter(|p| p.locked).count());
+        a + b
+    }
+
+    /// Return `Some(true)` if `va` is resident (or mlocked), `Some(false)` if
+    /// mapped as demand-zero (`Reserved`) and not locked, or `None` if unmapped.
+    pub fn mincore_page(&self, va: usize) -> Option<bool> {
+        let page_va = va & !(PAGE_SIZE - 1);
+        if let Ok(idx) = self.pages.binary_search_by_key(&page_va, |p| p.address) {
+            let p = &self.pages[idx];
+            return Some(p.locked || !matches!(p.frame, UserFrame::Reserved));
+        }
+        if let Some(h) = self.heap.as_ref() {
+            if let Ok(idx) = h.pages.binary_search_by_key(&page_va, |p| p.address) {
+                let p = &h.pages[idx];
+                return Some(p.locked || !matches!(p.frame, UserFrame::Reserved));
+            }
+        }
+        None
+    }
+
+    pub fn mlock_range(
+        &mut self,
+        addr: usize,
+        len: usize,
+        onfault: bool,
+        rlimit_memlock: u64,
+        is_root: bool,
+    ) -> Result<(), i64> {
+        if len == 0 {
+            return Ok(());
+        }
+        let start = addr & !(PAGE_SIZE - 1);
+        let raw_end = addr.checked_add(len).ok_or(-12i64)?;
+        let end = raw_end.checked_add(PAGE_SIZE - 1).ok_or(-12i64)? & !(PAGE_SIZE - 1);
+        if end <= start {
+            return Err(-12);
+        }
+        validate_user_range(start, end - start).map_err(|_| -12i64)?;
+        let count = (end - start) / PAGE_SIZE;
+        let lo = self.pages.partition_point(|p| p.address < start);
+        let hi = self.pages.partition_point(|p| p.address < end);
+        let (hlo, hhi) = self.heap.as_ref().map_or((0, 0), |h| {
+            (
+                h.pages.partition_point(|p| p.address < start),
+                h.pages.partition_point(|p| p.address < end),
+            )
+        });
+        if (hi - lo) + (hhi - hlo) != count {
+            return Err(-12);
+        }
+        let will_lock = |p: &UserPage<'_, '_>| -> bool {
+            !p.locked && (!onfault || !matches!(p.frame, UserFrame::Reserved))
+        };
+        let newly_locked = self.pages[lo..hi].iter().filter(|p| will_lock(p)).count()
+            + self.heap.as_ref().map_or(0, |h| {
+                h.pages[hlo..hhi].iter().filter(|p| will_lock(p)).count()
+            });
+        if !is_root {
+            if rlimit_memlock == 0 {
+                return Err(-1);
+            }
+            let total_bytes = (self.locked_pages() + newly_locked) as u64 * PAGE_SIZE as u64;
+            if total_bytes > rlimit_memlock {
+                return Err(-12);
+            }
+        }
+        let apply = |p: &mut UserPage<'_, '_>| {
+            if onfault {
+                if !matches!(p.frame, UserFrame::Reserved) {
+                    p.locked = true;
+                    p.lock_onfault = false;
+                } else {
+                    p.lock_onfault = true;
+                }
+            } else {
+                p.locked = true;
+                p.lock_onfault = false;
+            }
+        };
+        for p in &mut self.pages[lo..hi] {
+            apply(p);
+        }
+        if let Some(h) = self.heap.as_mut() {
+            for p in &mut h.pages[hlo..hhi] {
+                apply(p);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn munlock_range(&mut self, addr: usize, len: usize) -> Result<(), i64> {
+        if len == 0 {
+            return Ok(());
+        }
+        let start = addr & !(PAGE_SIZE - 1);
+        let raw_end = addr.checked_add(len).ok_or(-12i64)?;
+        let end = raw_end.checked_add(PAGE_SIZE - 1).ok_or(-12i64)? & !(PAGE_SIZE - 1);
+        if end <= start {
+            return Err(-12);
+        }
+        validate_user_range(start, end - start).map_err(|_| -12i64)?;
+        let count = (end - start) / PAGE_SIZE;
+        let lo = self.pages.partition_point(|p| p.address < start);
+        let hi = self.pages.partition_point(|p| p.address < end);
+        let (hlo, hhi) = self.heap.as_ref().map_or((0, 0), |h| {
+            (
+                h.pages.partition_point(|p| p.address < start),
+                h.pages.partition_point(|p| p.address < end),
+            )
+        });
+        if (hi - lo) + (hhi - hlo) != count {
+            return Err(-12);
+        }
+        for p in &mut self.pages[lo..hi] {
+            p.locked = false;
+            p.lock_onfault = false;
+        }
+        if let Some(h) = self.heap.as_mut() {
+            for p in &mut h.pages[hlo..hhi] {
+                p.locked = false;
+                p.lock_onfault = false;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn mlockall(&mut self, flags: i32, rlimit_memlock: u64, is_root: bool) -> Result<(), i64> {
+        const MCL_CURRENT: i32 = 1;
+        const MCL_FUTURE: i32 = 2;
+        const MCL_ONFAULT: i32 = 4;
+        if flags == 0 || (flags & !7) != 0 || (flags & MCL_ONFAULT != 0 && flags & 3 == 0) {
+            return Err(-22);
+        }
+        let onfault = flags & MCL_ONFAULT != 0;
+        if flags & MCL_CURRENT != 0 {
+            let will_lock = |p: &UserPage<'_, '_>| -> bool {
+                !p.locked && (!onfault || !matches!(p.frame, UserFrame::Reserved))
+            };
+            let newly_locked = self.pages.iter().filter(|p| will_lock(p)).count()
+                + self
+                    .heap
+                    .as_ref()
+                    .map_or(0, |h| h.pages.iter().filter(|p| will_lock(p)).count());
+            if !is_root {
+                let total_bytes = (self.locked_pages() + newly_locked) as u64 * PAGE_SIZE as u64;
+                if total_bytes > rlimit_memlock {
+                    return Err(-12);
+                }
+            }
+            for p in &mut self.pages {
+                if onfault {
+                    if !matches!(p.frame, UserFrame::Reserved) {
+                        p.locked = true;
+                        p.lock_onfault = false;
+                    } else {
+                        p.lock_onfault = true;
+                    }
+                } else {
+                    p.locked = true;
+                    p.lock_onfault = false;
+                }
+            }
+            if let Some(h) = self.heap.as_mut() {
+                for p in &mut h.pages {
+                    if onfault {
+                        if !matches!(p.frame, UserFrame::Reserved) {
+                            p.locked = true;
+                            p.lock_onfault = false;
+                        } else {
+                            p.lock_onfault = true;
+                        }
+                    } else {
+                        p.locked = true;
+                        p.lock_onfault = false;
+                    }
+                }
+            }
+        }
+        if flags & MCL_FUTURE != 0 {
+            self.mlock_future = true;
+            self.mlock_future_onfault = onfault;
+        }
+        Ok(())
+    }
+
+    pub fn munlockall(&mut self) {
+        self.mlock_future = false;
+        self.mlock_future_onfault = false;
+        for p in &mut self.pages {
+            p.locked = false;
+            p.lock_onfault = false;
+        }
+        if let Some(h) = self.heap.as_mut() {
+            for p in &mut h.pages {
+                p.locked = false;
+                p.lock_onfault = false;
+            }
+        }
+    }
+
+    fn madvise_range_ex(
+        &mut self,
+        address: usize,
+        length: usize,
+        dontneed: bool,
+        free_advice: bool,
+    ) -> Result<(), UserError> {
         if !address.is_multiple_of(PAGE_SIZE) {
             return Err(UserError::OutOfRange);
         }
@@ -169,7 +389,31 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
         if (hi - lo) + (hhi - hlo) != count {
             return Err(UserError::NotMapped);
         }
+        if free_advice {
+            // Linux madvise(MADV_FREE) requires private anonymous pages.
+            let invalid = self.pages[lo..hi].iter().any(|p| {
+                !p.anonymous || matches!(p.frame, UserFrame::Shared(_) | UserFrame::SharedAnon(_))
+            }) || self.heap.as_ref().is_some_and(|h| {
+                h.pages[hlo..hhi].iter().any(|p| {
+                    !p.anonymous
+                        || matches!(p.frame, UserFrame::Shared(_) | UserFrame::SharedAnon(_))
+                })
+            });
+            if invalid {
+                return Err(UserError::OutOfRange);
+            }
+            return Ok(());
+        }
         if dontneed {
+            // Linux madvise(MADV_DONTNEED) fails with EINVAL on mlock'd pages.
+            if self.pages[lo..hi].iter().any(|p| p.locked)
+                || self
+                    .heap
+                    .as_ref()
+                    .is_some_and(|h| h.pages[hlo..hhi].iter().any(|p| p.locked))
+            {
+                return Err(UserError::OutOfRange);
+            }
             let eager = self.eager_anonymous();
             if !eager {
                 let mut unmapped_any = false;
@@ -679,6 +923,7 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
                     UserFrame::Private(frame)
                 }
             };
+            let is_res = !matches!(frame, UserFrame::Reserved);
             fresh.push(UserPage {
                 address: a,
                 frame,
@@ -686,6 +931,8 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
                 beyond_eof,
                 anonymous,
                 mapped: false,
+                locked: self.mlock_future && (!self.mlock_future_onfault || is_res),
+                lock_onfault: self.mlock_future && self.mlock_future_onfault && !is_res,
             });
         }
         self.commit_mapped_pages(address, end, replace, old_count, fresh)
@@ -774,6 +1021,7 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
             } else {
                 UserFrame::Reserved
             };
+            let is_res = !matches!(frame, UserFrame::Reserved);
             tail.push(UserPage {
                 address: target + old_size + index * PAGE_SIZE,
                 frame,
@@ -781,6 +1029,8 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
                 beyond_eof: false,
                 anonymous: true,
                 mapped: false,
+                locked: self.mlock_future && (!self.mlock_future_onfault || is_res),
+                lock_onfault: self.mlock_future && self.mlock_future_onfault && !is_res,
             });
         }
         if target == address {
@@ -931,6 +1181,8 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
                 beyond_eof: false,
                 anonymous: false,
                 mapped: false,
+                locked: self.mlock_future,
+                lock_onfault: false,
             });
         }
         self.commit_mapped_pages(address, end, replace, old_count, fresh)
