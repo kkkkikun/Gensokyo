@@ -19,6 +19,7 @@ image=docker.educg.net/cg/os-contest@sha256:8d501be54f4d8391d53037ef4d0dba746311
 la_asset=
 la_asset_run=
 dual_asset_run=
+perf_ab_base_commit=
 case "${1:-smoke}" in
     la-pci-check) task='make check && make check-virtio && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target riscv64imac-unknown-none-elf --features contest -- -D warnings && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target loongarch64-unknown-none-softfloat --features contest -- -D warnings && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target loongarch64-unknown-none-softfloat --features virtio-probe -- -D warnings && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target loongarch64-unknown-none-softfloat --features block-probe -- -D warnings && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target loongarch64-unknown-none-softfloat --features block-budget -- -D warnings && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target loongarch64-unknown-none-softfloat --features block-timeout -- -D warnings && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target loongarch64-unknown-none-softfloat --features ext4-probe -- -D warnings && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target loongarch64-unknown-none-softfloat --features ext4-file-probe -- -D warnings && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target riscv64imac-unknown-none-elf --features virtio-probe -- -D warnings && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target riscv64imac-unknown-none-elf --features block-budget -- -D warnings && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target riscv64imac-unknown-none-elf --features block-timeout -- -D warnings && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target riscv64imac-unknown-none-elf --features ext4-probe -- -D warnings && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target riscv64imac-unknown-none-elf --features ext4-file-probe -- -D warnings && bash scripts/la-pci-probe.sh && bash scripts/block-probe.sh && bash scripts/virtio-probe.sh && make all' ;;
     la-pci-probe) task='bash scripts/la-pci-probe.sh && make all' ;;
@@ -116,6 +117,44 @@ case "${1:-smoke}" in
             echo 'Expected a previous run.XXXXXXXX with both official compressed disks' >&2; exit 2;
         }
         task='bash scripts/net-probe.sh dual'
+        ;;
+    perf-ab)
+        dual_asset_run=${2:-}
+        perf_ab_base_ref=${3:-}
+        perf_suites=${4:-all}
+        perf_archs=${5:-dual}
+        perf_rounds=${6:-1}
+        [[ "$dual_asset_run" =~ ^run\.[a-zA-Z0-9]{8}$ ]] || {
+            echo 'Usage: bash scripts/remote.sh perf-ab <asset_run> <base_ref> [suites=all] [archs=dual] [rounds=1]' >&2; exit 2;
+        }
+        [[ -n "$perf_ab_base_ref" ]] || {
+            echo 'Expected a baseline git ref (commit/tag/branch) for perf-ab' >&2; exit 2;
+        }
+        perf_ab_base_commit=$(git rev-parse --verify "${perf_ab_base_ref}^{commit}") || {
+            echo "Unknown baseline git ref: $perf_ab_base_ref" >&2; exit 2;
+        }
+        perf_ab_base_short=$(git rev-parse --short "$perf_ab_base_commit")
+        [[ "$perf_suites" =~ ^[a-z,]+$ ]] || { echo "Invalid suites list: $perf_suites" >&2; exit 2; }
+        [[ "$perf_archs" =~ ^(dual|both|riscv64|rv|loongarch64|la)$ ]] || { echo "Invalid archs: $perf_archs" >&2; exit 2; }
+        [[ "$perf_rounds" =~ ^[1-5]$ ]] || { echo "Invalid rounds (1..5): $perf_rounds" >&2; exit 2; }
+        cand_short=$(git rev-parse --short HEAD 2>/dev/null || printf 'worktree')
+        if [[ -n "$(git status --porcelain --untracked-files=all 2>/dev/null)" ]]; then
+            cand_label="${cand_short}-dirty"
+        else
+            cand_label="$cand_short"
+        fi
+        task="bash scripts/perf-ab.sh .perf-ab-base $perf_suites $perf_archs $perf_rounds $perf_ab_base_short $cand_label"
+        ;;
+    perf-profile)
+        dual_asset_run=${2:-}
+        prof_suites=${3:-all}
+        prof_archs=${4:-loongarch64}
+        [[ "$dual_asset_run" =~ ^run\.[a-zA-Z0-9]{8}$ ]] || {
+            echo 'Usage: bash scripts/remote.sh perf-profile <asset_run> [suites=all] [archs=loongarch64]' >&2; exit 2;
+        }
+        [[ "$prof_suites" =~ ^[a-z,]+$ ]] || { echo "Invalid suites list: $prof_suites" >&2; exit 2; }
+        [[ "$prof_archs" =~ ^(dual|both|riscv64|rv|loongarch64|la)$ ]] || { echo "Invalid archs: $prof_archs" >&2; exit 2; }
+        task="bash scripts/perf-profile.sh $prof_suites $prof_archs"
         ;;
     aux-disk-check)
         dual_asset_run=${2:-}
@@ -329,7 +368,8 @@ echo "Source snapshot: $run_dir"
 # Record the actual uploaded bytes, including uncommitted/untracked source.
 # The archive is retained on the server, not accumulated on the local machine.
 archive=$(mktemp)
-trap 'rm -f -- "$archive"' EXIT
+base_archive=
+trap 'rm -f -- "$archive" ${base_archive:+"$base_archive"}' EXIT
 base_commit=$(git rev-parse HEAD 2>/dev/null || printf 'unborn')
 dirty=false
 if [[ -n "$(git status --porcelain --untracked-files=all 2>/dev/null)" ]]; then dirty=true; fi
@@ -342,6 +382,13 @@ tar --exclude=.git --exclude=target --exclude=logs \
 archive_sha256=$(sha256sum "$archive" | cut -d ' ' -f 1)
 ssh_run "cat > '$run_dir/source.tar.gz'" <"$archive"
 ssh_run "printf '%s  %s\n' '$archive_sha256' '$run_dir/source.tar.gz' | sha256sum -c - >/dev/null && tar -xzf '$run_dir/source.tar.gz' --touch -C '$run_dir'"
+if [[ -n "$perf_ab_base_commit" ]]; then
+    base_archive=$(mktemp)
+    git archive --format=tar.gz "$perf_ab_base_commit" >"$base_archive"
+    base_archive_sha256=$(sha256sum "$base_archive" | cut -d ' ' -f 1)
+    ssh_run "cat > '$run_dir/base.tar.gz'" <"$base_archive"
+    ssh_run "printf '%s  %s\n' '$base_archive_sha256' '$run_dir/base.tar.gz' | sha256sum -c - >/dev/null && mkdir -p '$run_dir/.perf-ab-base' && tar -xzf '$run_dir/base.tar.gz' --touch -C '$run_dir/.perf-ab-base'"
+fi
 if [[ -n "${la_asset:-}" ]]; then
     if [[ -n "$la_asset_run" ]]; then
         prior_asset="$remote_root/runs/$la_asset_run/official-la.img.xz"
