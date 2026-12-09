@@ -193,6 +193,59 @@ ADDED_LTP = (
     "pselect01", "pselect01_64", "semtest_2ns", "sendfile07",
     "sendfile07_64", "sighold02", "sync_file_range01", "times03",
     "unshare01", "unshare02",
+    "accept03", "access02", "creat06", "dirtyc0w",
+    "eventfd01", "eventfd02", "eventfd03", "eventfd04",
+    "eventfd05", "execl01", "execlp01", "execv01",
+    "execvp01", "mkdirat02", "mlock03", "mqns_01",
+    "mqns_02", "read02", "readahead01", "readlinkat01",
+    "select01", "setpgid03", "setsockopt01", "splice07",
+    "utsname04",
+    "add_key02", "add_key03", "add_key04", "adjtimex01",
+    "adjtimex03", "chdir01", "copy_file_range01", "fallocate04",
+    "fanotify01", "fanotify04", "fanotify08", "fgetxattr01",
+    "fremovexattr01", "fsconfig01", "fsetxattr01", "fsmount01",
+    "fsmount02", "fsopen01", "fsopen02", "fspick01",
+    "fspick02", "fstatfs01", "fstatfs01_64", "fsync01",
+    "getxattr02", "inotify01", "inotify05", "io_cancel01",
+    "io_destroy02", "io_getevents01", "io_setup02", "io_submit02",
+    "io_submit03", "ioctl05", "keyctl01", "keyctl03",
+    "keyctl04", "keyctl05", "keyctl06", "lremovexattr01",
+    "mkdir09", "mmap17", "mount01", "move_mount01",
+    "open_tree01", "open_tree02", "posix_fadvise01", "posix_fadvise01_64",
+    "posix_fadvise03", "posix_fadvise03_64", "rename01", "rename03",
+    "rename04", "rename05", "rename06", "rename07",
+    "rename08", "rename10", "rename13", "request_key01",
+    "request_key05", "rmdir02", "setxattr01", "splice08",
+    "splice09", "statfs01", "statfs01_64", "statfs03",
+    "statfs03_64", "statvfs01", "statx01", "thp01",
+    "utime01", "utime02", "utime03", "utime04",
+    "utime05",
+    "access04", "add_key01", "adjtimex02", "bind01",
+    "chmod05", "chmod06", "chown04", "clock_adjtime01",
+    "clock_adjtime02", "creat08", "creat09", "fanotify14",
+    "fanotify20", "fchmod05", "fchmod06", "fchown04",
+    "fgetxattr02", "fremovexattr02", "fsconfig02", "getcwd02",
+    "inotify04", "link08", "llseek01", "madvise02",
+    "mkdir02", "mkdir03", "mlock02", "mlock202",
+    "mount07", "move_mount02", "mq_open01", "munlock02",
+    "munlockall01", "open10", "pidfd_send_signal02", "prctl03",
+    "recvmsg01", "request_key02", "semctl01", "sendmmsg01",
+    "sendmmsg02", "settimeofday02", "shmctl01", "shmctl03",
+    "shmget02", "shmget03", "truncate03", "truncate03_64",
+    "utime06", "utimes01",
+)
+
+EXTRA_LTP_MUSL = (
+    "execle01", "execve01", "execve06", "shmat01",
+)
+
+EXTRA_LTP_GLIBC = (
+    "clone04", "epoll_create02",
+    "fallocate05", "getcontext01", "gethostbyname_r01",
+    "gethostid01", "gethostname02", "mallinfo01", "mallinfo02",
+    "mallopt01", "nice04",
+    "readlink03", "readlinkat02", "sbrk01", "sched_setscheduler04",
+    "setgroups03", "sigtimedwait01", "sigwaitinfo01",
 )
 EXPECTED_LTP = [
     "exit01",
@@ -351,16 +404,19 @@ def check_basic_group(
 
 def check_ltp_group(flavor: str, segment: str, rows: list[dict]) -> dict:
     by_path = {row["path"]: row for row in rows}
-    expected_paths = [f"/{flavor}/ltp/testcases/bin/{name}" for name in EXPECTED_LTP]
+    flavor_extra = EXTRA_LTP_MUSL if flavor == "musl" else EXTRA_LTP_GLIBC
+    expected_ltp = EXPECTED_LTP + list(flavor_extra)
+    added_ltp = ADDED_LTP + flavor_extra
+    expected_paths = [f"/{flavor}/ltp/testcases/bin/{name}" for name in expected_ltp]
     assert [row["path"] for row in rows] == expected_paths, (
         f"ltp-{flavor}: unexpected case list {[row['path'] for row in rows]}"
     )
-    for name, path in zip(EXPECTED_LTP, expected_paths):
+    for name, path in zip(expected_ltp, expected_paths):
         assert by_path[path]["result"] == "exited=0", f"{path}: {by_path[path]['result']}"
         assert segment.count(f"RUN LTP CASE {name}\n") == 1, f"{path}: missing RUN marker"
         assert segment.count(f"FAIL LTP CASE {name} : 0\n") == 1, f"{path}: missing FAIL..:0 marker"
 
-    for name in ADDED_LTP:
+    for name in added_ltp:
         case = re.search(
             rf"^RUN LTP CASE {name}\n(.*?)^FAIL LTP CASE {name} : 0$",
             segment,
@@ -373,7 +429,7 @@ def check_ltp_group(flavor: str, segment: str, rows: list[dict]) -> dict:
         assert passed > 0 and failed == broken == 0, f"ltp-{flavor}/{name}: {case_summaries}"
 
     summaries = LTP_SUMMARY.findall(segment)
-    assert len(summaries) >= 6 + len(ADDED_LTP), (
+    assert len(summaries) >= 6 + len(added_ltp), (
         f"ltp-{flavor}: too few LTP Summary blocks: {len(summaries)}"
     )
     totals = {"passed": 0, "failed": 0, "broken": 0, "skipped": 0, "warnings": 0}
@@ -797,7 +853,12 @@ def main() -> int:
         label for label in EXPECTED_GROUPS if not label.startswith(("basic-", "ltp-"))
     ]
     # Each basic group discovers 32 scored programs and one auxiliary ELF.
-    expected_executions = 2 * (33 + len(EXPECTED_LTP)) + len(command_labels)
+    expected_executions = (
+        2 * (33 + len(EXPECTED_LTP))
+        + len(EXTRA_LTP_MUSL)
+        + len(EXTRA_LTP_GLIBC)
+        + len(command_labels)
+    )
     assert len(all_rows) == expected_executions, (
         f"expected {expected_executions} ELF executions, got {len(all_rows)}"
     )
