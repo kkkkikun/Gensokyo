@@ -69,6 +69,10 @@ pub enum Target {
     Mqueue(Rc<RefCell<gensokyo::mqueue::Mqueue>>),
     SignalFd(Rc<core::cell::Cell<u64>>),
     Inotify(Rc<RefCell<gensokyo::inotify::InotifyInstance>>),
+    Fanotify(Rc<RefCell<gensokyo::fanotify::FanotifyInstance>>),
+    /// Non-spliceable anonymous kernel file handles (`fanotify_init`,
+    /// `userfaultfd`, `fsopen`/`fspick`, `open_tree`, `memfd_secret`).
+    AnonHandle(u8),
 }
 
 pub enum FileOutcome {
@@ -77,7 +81,7 @@ pub enum FileOutcome {
     Signal(u8),
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy)]
 pub struct FsCred {
     pub uid: u32,
     pub euid: u32,
@@ -86,6 +90,20 @@ pub struct FsCred {
     pub egid: u32,
     pub fsgid: u32,
     pub cap_sys_resource: bool,
+}
+
+impl Default for FsCred {
+    fn default() -> Self {
+        Self {
+            uid: 0,
+            euid: 0,
+            fsuid: 0,
+            gid: 0,
+            egid: 0,
+            fsgid: 0,
+            cap_sys_resource: true,
+        }
+    }
 }
 
 fn dac_allows(uid: u32, gid: u32, meta: &Metadata, want: u32) -> bool {
@@ -113,6 +131,20 @@ fn dac_allows(uid: u32, gid: u32, meta: &Metadata, want: u32) -> bool {
 type FifoEntry = ((u64, u64), gensokyo::pipe::FifoChannel);
 type XattrEntry = ((u64, u64), Vec<u8>, Vec<u8>);
 type FileHandleEntry = (u64, u64, Vec<u8>);
+type MknodSpecialEntry = ((u64, u64), u32, u64);
+
+struct LoopDeviceState {
+    backing: Node,
+    offset: u64,
+    sizelimit: u64,
+    flags: u32,
+    file_name: [u8; 64],
+}
+
+struct AioContext {
+    id: u64,
+    events: alloc::collections::VecDeque<[u8; 32]>,
+}
 
 struct SharedFsState {
     fifos: RefCell<Vec<FifoEntry>>,
@@ -120,7 +152,14 @@ struct SharedFsState {
     xattrs: RefCell<Vec<XattrEntry>>,
     mqueues: RefCell<gensokyo::mqueue::MqueueTable>,
     inotify_hub: RefCell<gensokyo::inotify::InotifyHub>,
+    fanotify_hub: RefCell<gensokyo::fanotify::FanotifyHub>,
+    keyring: RefCell<gensokyo::keyring::KeyringStore>,
+    aio_ctxs: RefCell<Vec<AioContext>>,
+    next_aio_id: core::cell::Cell<u64>,
     file_handles: RefCell<Vec<FileHandleEntry>>,
+    loop0: RefCell<Option<LoopDeviceState>>,
+    mknod_specials: RefCell<Vec<MknodSpecialEntry>>,
+    fsize_limit: core::cell::Cell<u64>,
 }
 
 pub struct Files<'a> {
@@ -148,6 +187,10 @@ fn fd_error(error: fd::Error) -> i64 {
         fd::Error::OpenFilesFull => -23,
         fd::Error::NoMemory | fd::Error::RefOverflow => -12,
     }
+}
+
+pub(crate) fn fs_error_pub(error: FsError) -> i64 {
+    fs_error(error)
 }
 
 pub(crate) fn fs_error(error: FsError) -> i64 {
@@ -203,8 +246,9 @@ impl IovSnapshot {
 }
 
 impl<'a> Files<'a> {
-    pub fn set_cred(&mut self, cred: FsCred) {
+    pub fn set_cred(&mut self, cred: FsCred, fsize_limit: u64) {
         self.cred = cred;
+        self.shared.fsize_limit.set(fsize_limit);
     }
 
     pub fn open_pidfd(
@@ -226,6 +270,25 @@ impl<'a> Files<'a> {
         let description = self.table.description(fd).map_err(fd_error)?;
         match &description.object {
             Target::PidFd { pid, .. } => Ok(*pid),
+            Target::Node { node, path } if node.is_directory() => {
+                // Linux pidfd_send_signal(2) also accepts /proc/<pid> and /proc/self directory fds.
+                let trimmed = path.strip_suffix(b"/").unwrap_or(path);
+                if trimmed == b"/proc/self" {
+                    if let Some(id) = gensokyo::task::current::identity() {
+                        return Ok(id.pid().get());
+                    }
+                }
+                if let Some(rest) = trimmed.strip_prefix(b"/proc/") {
+                    if !rest.is_empty() && rest.iter().all(|b| b.is_ascii_digit()) {
+                        if let Ok(s) = core::str::from_utf8(rest) {
+                            if let Ok(pid) = s.parse::<u32>() {
+                                return Ok(pid);
+                            }
+                        }
+                    }
+                }
+                Err(-9)
+            }
             _ => Err(-9),
         }
     }
@@ -238,18 +301,45 @@ impl<'a> Files<'a> {
         mask: u32,
         cookie: u32,
     ) {
-        if !self.shared.inotify_hub.borrow().has_watches() {
+        let has_inotify = self.shared.inotify_hub.borrow().has_watches();
+        let has_fanotify = self.shared.fanotify_hub.borrow().has_marks();
+        if !has_inotify && !has_fanotify {
+            return;
+        }
+        if has_fanotify {
+            if let Some(n) = node {
+                if let Ok((dev, meta)) = filesystem.metadata(n) {
+                    let pid =
+                        gensokyo::task::current::identity().map_or(1, |id| id.pid().get() as i32);
+                    self.shared.fanotify_hub.borrow_mut().notify(
+                        dev,
+                        meta.inode,
+                        n.is_directory(),
+                        u64::from(mask),
+                        pid,
+                        path,
+                    );
+                }
+            }
+        }
+        if !has_inotify {
             return;
         }
         let mut hub = self.shared.inotify_hub.borrow_mut();
-        if let Some(n) = node {
-            let is_dir = if n.is_directory() {
-                gensokyo::inotify::IN_ISDIR
-            } else {
-                0
-            };
-            if let Ok((dev, meta)) = filesystem.metadata(n) {
-                hub.notify(dev, meta.inode, mask | is_dir, cookie, &[]);
+        const PARENT_ONLY_INOTIFY: u32 = gensokyo::inotify::IN_CREATE
+            | gensokyo::inotify::IN_DELETE
+            | gensokyo::inotify::IN_MOVED_FROM
+            | gensokyo::inotify::IN_MOVED_TO;
+        if mask & PARENT_ONLY_INOTIFY == 0 {
+            if let Some(n) = node {
+                let is_dir = if n.is_directory() {
+                    gensokyo::inotify::IN_ISDIR
+                } else {
+                    0
+                };
+                if let Ok((dev, meta)) = filesystem.metadata(n) {
+                    hub.notify(dev, meta.inode, mask | is_dir, cookie, &[]);
+                }
             }
         }
         // Also notify parent directory watchers with the basename.
@@ -467,6 +557,8 @@ impl<'a> Files<'a> {
             Target::Mqueue(mq) => Ok(mq.borrow().poll_events()),
             Target::SignalFd(_) => Ok(0),
             Target::Inotify(inst) => Ok(inst.borrow().poll_events()),
+            Target::Fanotify(inst) => Ok(inst.borrow().poll_events()),
+            Target::AnonHandle(_) => Ok(0),
             // Linux's default for ordinary files with no readiness callback.
             Target::Node { node, .. } if node.is_regular() || node.memory_device().is_some() => {
                 Ok(IN | RDNORM | OUT | WRNORM)
@@ -629,17 +721,18 @@ impl<'a> Files<'a> {
             if space.check_writable(vec_ptr, pages).is_err() {
                 return Err(-14);
             }
-            for p in 0..pages {
-                if space.check_readable(addr + p * PAGE_SIZE, 1).is_err() {
-                    return Err(-12);
-                }
-            }
-            let ones = [1u8; 64];
+            let mut buf = [0u8; 64];
             let mut offset = 0usize;
             while offset < pages {
-                let chunk = (pages - offset).min(ones.len());
+                let chunk = (pages - offset).min(buf.len());
+                for (i, slot) in buf[..chunk].iter_mut().enumerate() {
+                    let Some(in_core) = space.mincore_page(addr + (offset + i) * PAGE_SIZE) else {
+                        return Err(-12);
+                    };
+                    *slot = u8::from(in_core);
+                }
                 space
-                    .copy_to_user(vec_ptr + offset, &ones[..chunk])
+                    .copy_to_user(vec_ptr + offset, &buf[..chunk])
                     .map_err(|_| -14i64)?;
                 offset += chunk;
             }
@@ -650,8 +743,13 @@ impl<'a> Files<'a> {
             match advice {
                 // Linux <asm-generic/mman-common.h>: advisory no-ops on fully
                 // resident private RAM frames still validate alignment & range.
-                0 | 1 | 2 | 3 | 8 | 14 | 15 | 16 | 17 => {
+                0 | 1 | 2 | 3 | 14 | 15 | 16 | 17 => {
                     space.madvise_range(a[0], a[1], false).map_err(error)?;
+                    return Ok(0);
+                }
+                8 => {
+                    // MADV_FREE: requires private anonymous pages.
+                    space.madvise_free_range(a[0], a[1]).map_err(error)?;
                     return Ok(0);
                 }
                 4 => {
@@ -879,7 +977,14 @@ impl<'a> Files<'a> {
                 xattrs: RefCell::new(Vec::new()),
                 mqueues: RefCell::new(Default::default()),
                 inotify_hub: RefCell::new(Default::default()),
+                fanotify_hub: RefCell::new(Default::default()),
+                keyring: RefCell::new(Default::default()),
+                aio_ctxs: RefCell::new(Vec::new()),
+                next_aio_id: core::cell::Cell::new(1),
                 file_handles: RefCell::new(Vec::new()),
+                loop0: RefCell::new(None),
+                mknod_specials: RefCell::new(Vec::new()),
+                fsize_limit: core::cell::Cell::new(u64::MAX),
             })
             .map_err(|_| -12i64)?,
         })
@@ -1002,28 +1107,50 @@ impl<'a> Files<'a> {
         } else {
             self.read_user_path(space, a[1])?
         };
-        let node = if raw.is_empty() {
+        let (node, ro_path) = if raw.is_empty() {
             if a[1] != 0 && flags & AT_EMPTY_PATH == 0 {
                 return Err(-2);
             }
             if dirfd == AT_FDCWD {
-                self.cwd_node.clone().ok_or(-19)?
+                (self.cwd_node.clone().ok_or(-19)?, Some(self.cwd.clone()))
             } else {
                 let description = self.table.description(dirfd as usize).map_err(fd_error)?;
-                let Target::Node { node, .. } = &description.object else {
+                let Target::Node { node, path } = &description.object else {
                     return Err(-95);
                 };
-                node.clone()
+                (node.clone(), Some(path.clone()))
             }
         } else {
             let path = self.resolve_path(fs, raw, dirfd)?;
+            self.check_path_access(fs, &path, self.cred.fsuid, self.cred.fsgid, false)?;
             let filesystem = fs.as_deref_mut().ok_or(-19)?;
-            if flags & AT_SYMLINK_NOFOLLOW != 0 {
+            let node = if flags & AT_SYMLINK_NOFOLLOW != 0 {
                 filesystem.lookup_nofollow(&path).map_err(fs_error)?
             } else {
                 filesystem.lookup(&path).map_err(fs_error)?
-            }
+            };
+            (node, Some(path))
         };
+        if let Some(p) = &ro_path {
+            if fs.as_deref().is_some_and(|f| f.is_path_readonly(p)) {
+                return Err(-30);
+            }
+        }
+        if self.cred.fsuid != 0 {
+            let filesystem = fs.as_deref_mut().ok_or(-19)?;
+            let (_, meta) = filesystem.metadata(&node).map_err(fs_error)?;
+            if self.cred.fsuid != meta.uid {
+                let is_now_only =
+                    a[2] == 0 || values.iter().all(|&(_, ns)| ns == NOW || ns == OMIT);
+                if is_now_only {
+                    if !dac_allows(self.cred.fsuid, self.cred.fsgid, &meta, 2) {
+                        return Err(-13);
+                    }
+                } else {
+                    return Err(-1);
+                }
+            }
+        }
         let (seconds, nanoseconds) =
             crate::wall_clock::now().map_err(crate::syscall::clock_error)?;
         let now = metadata::Timestamp {
@@ -1071,27 +1198,80 @@ impl<'a> Files<'a> {
         if (a[3] as isize) <= 0 {
             return Err(-22);
         }
-        let path = self.path(fs, space, a[1], a[0] as u32 as i32)?;
-        let canonical = Self::canonical(&path)?;
+        let dirfd = a[0] as u32 as i32;
+        let raw = self.read_user_path(space, a[1])?;
         let mut pid_buf = [0u8; 16];
         let link_buf: Vec<u8>;
-        let target: &[u8] = if current_pid != 0 && canonical == b"/proc/self" {
-            let len = format_decimal_u32(current_pid, &mut pid_buf);
-            &pid_buf[..len]
-        } else if current_pid != 0
-            && !exec_path.is_empty()
-            && gensokyo::exec::is_proc_self_exe(&canonical, current_pid)
-        {
-            exec_path
-        } else {
-            self.check_path_access(fs, &path, self.cred.fsuid, self.cred.fsgid, false)?;
-            let filesystem = fs.as_deref_mut().ok_or(-19)?;
-            let node = filesystem.lookup_nofollow(&path).map_err(fs_error)?;
+        let target: &[u8] = if raw.is_empty() {
+            if dirfd == AT_FDCWD || dirfd < 0 {
+                return Err(-2);
+            }
+            let desc = self.table.description(dirfd as usize).map_err(fd_error)?;
+            let Target::Node { node, .. } = &desc.object else {
+                return Err(-22);
+            };
             if !node.is_symlink() {
                 return Err(-22);
             }
-            link_buf = filesystem.read_link(&node).map_err(fs_error)?;
+            let filesystem = fs.as_deref_mut().ok_or(-19)?;
+            link_buf = filesystem.read_link(node).map_err(fs_error)?;
             &link_buf
+        } else {
+            let path = self.resolve_path(fs, raw, dirfd)?;
+            let canonical = Self::canonical(&path)?;
+            if current_pid != 0 && canonical == b"/proc/self" {
+                let len = format_decimal_u32(current_pid, &mut pid_buf);
+                &pid_buf[..len]
+            } else if current_pid != 0
+                && !exec_path.is_empty()
+                && gensokyo::exec::is_proc_self_exe(&canonical, current_pid)
+            {
+                exec_path
+            } else if let Some(fd_str) = canonical.strip_prefix(b"/proc/self/fd/").or_else(|| {
+                canonical.strip_prefix(b"/proc/").and_then(|rest| {
+                    let slash = rest.iter().position(|&b| b == b'/')?;
+                    let pid_bytes = &rest[..slash];
+                    if !pid_bytes.is_empty() && pid_bytes.iter().all(|b| b.is_ascii_digit()) {
+                        rest[slash + 1..].strip_prefix(b"fd/")
+                    } else {
+                        None
+                    }
+                })
+            }) {
+                if fd_str.is_empty() || !fd_str.iter().all(|b| b.is_ascii_digit()) {
+                    return Err(-2);
+                }
+                let fd_num = core::str::from_utf8(fd_str)
+                    .ok()
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .ok_or(-2i64)?;
+                let desc = self.table.description(fd_num).map_err(|_| -2i64)?;
+                link_buf = match &desc.object {
+                    Target::Node { path, .. } => {
+                        Self::canonical(path).unwrap_or_else(|_| path.clone())
+                    }
+                    Target::Pipe(_) => b"pipe:[0]".to_vec(),
+                    Target::Socket(_) => b"socket:[0]".to_vec(),
+                    Target::Epoll(_) => b"anon_inode:[eventpoll]".to_vec(),
+                    Target::EventFd(_) => b"anon_inode:[eventfd]".to_vec(),
+                    Target::TimerFd(_) => b"anon_inode:[timerfd]".to_vec(),
+                    Target::Inotify(_) => b"anon_inode:inotify".to_vec(),
+                    Target::Fanotify(_) => b"anon_inode:fanotify".to_vec(),
+                    Target::SignalFd { .. } => b"anon_inode:[signalfd]".to_vec(),
+                    Target::PidFd { .. } => b"anon_inode:[pidfd]".to_vec(),
+                    _ => b"anon_inode:[unknown]".to_vec(),
+                };
+                &link_buf
+            } else {
+                self.check_path_access(fs, &path, self.cred.fsuid, self.cred.fsgid, false)?;
+                let filesystem = fs.as_deref_mut().ok_or(-19)?;
+                let node = filesystem.lookup_nofollow(&path).map_err(fs_error)?;
+                if !node.is_symlink() {
+                    return Err(-22);
+                }
+                link_buf = filesystem.read_link(&node).map_err(fs_error)?;
+                &link_buf
+            }
         };
         let count = target.len().min(a[3]);
         space.check_writable(a[2], count).map_err(|_| -14)?;
@@ -1101,17 +1281,39 @@ impl<'a> Files<'a> {
         Ok(count as i64)
     }
 
+    pub(super) fn record_mknod_special(&self, dev: u64, ino: u64, file_type: u32, rdev: u64) {
+        let mut specials = self.shared.mknod_specials.borrow_mut();
+        if specials.len() < 64 {
+            specials.push(((dev, ino), file_type, rdev));
+        }
+    }
+
+    fn apply_mknod_special(&self, dev: u64, meta: &mut Metadata) {
+        let specials = self.shared.mknod_specials.borrow();
+        if let Some(&(_, file_type, rdev)) = specials
+            .iter()
+            .find(|(key, _, _)| *key == (dev, meta.inode))
+        {
+            meta.mode = (meta.mode & 0o7777) | file_type;
+            meta.rdev = rdev;
+        }
+    }
+
     fn stat_target(
         &self,
         fs: &mut Option<&mut dyn FileSystem>,
         target: &Target,
     ) -> Result<(u64, Metadata), i64> {
         match target {
-            Target::Node { node, .. } => fs
-                .as_deref_mut()
-                .ok_or(-19)?
-                .metadata(node)
-                .map_err(fs_error),
+            Target::Node { node, .. } => {
+                let (dev, mut meta) = fs
+                    .as_deref_mut()
+                    .ok_or(-19)?
+                    .metadata(node)
+                    .map_err(fs_error)?;
+                self.apply_mknod_special(dev, &mut meta);
+                Ok((dev, meta))
+            }
             // This kernel's console is an anonymous character object,
             // not a claim to be Linux ttyS0 or a disk inode. Its state
             // begins at the software boot epoch and owns no data blocks.
@@ -1132,10 +1334,21 @@ impl<'a> Files<'a> {
             | Target::PidFd { .. }
             | Target::Mqueue(_)
             | Target::SignalFd(_)
-            | Target::Inotify(_) => Ok((
+            | Target::Inotify(_)
+            | Target::Fanotify(_) => Ok((
                 0,
                 Metadata {
                     mode: 0o140777,
+                    links: 1,
+                    block_size: 4096,
+                    ..Metadata::default()
+                },
+            )),
+            Target::AnonHandle(kind) => Ok((
+                0,
+                Metadata {
+                    inode: 0x1_0000 + u64::from(*kind),
+                    mode: 0o100600,
                     links: 1,
                     block_size: 4096,
                     ..Metadata::default()
@@ -1225,7 +1438,9 @@ impl<'a> Files<'a> {
             } else {
                 filesystem.lookup(&path).map_err(fs_error)?
             };
-            filesystem.metadata(&node).map_err(fs_error)
+            let (dev, mut meta) = filesystem.metadata(&node).map_err(fs_error)?;
+            self.apply_mknod_special(dev, &mut meta);
+            Ok((dev, meta))
         }
     }
 
@@ -1347,6 +1562,7 @@ impl<'a> Files<'a> {
                     return None;
                 }
                 if self.shared.inotify_hub.borrow().has_watches()
+                    || self.shared.fanotify_hub.borrow().has_marks()
                     || !self.shared.fifos.borrow().is_empty()
                     || !self.shared.memfd_seals.borrow().is_empty()
                 {
@@ -1363,6 +1579,9 @@ impl<'a> Files<'a> {
                     return None;
                 }
                 if flags & 3 != 0 && !filesystem.writable(&node) {
+                    return None;
+                }
+                if filesystem.is_path_nosymfollow(path) {
                     return None;
                 }
                 let mut stored_path = Vec::new();
@@ -1663,7 +1882,10 @@ impl<'a> Files<'a> {
         let descriptor = fd as usize;
         match request.number {
             57 => {
-                if !locks_empty || self.shared.inotify_hub.borrow().has_watches() {
+                if !locks_empty
+                    || self.shared.inotify_hub.borrow().has_watches()
+                    || self.shared.fanotify_hub.borrow().has_marks()
+                {
                     return None;
                 }
                 let can_fast_close = {
@@ -1719,7 +1941,7 @@ impl<'a> Files<'a> {
                             }
                             return match kind {
                                 DeviceKind::Null => Some(0),
-                                DeviceKind::Zero => {
+                                DeviceKind::Zero | DeviceKind::Full => {
                                     let want = count.min(PAGE_SIZE);
                                     if (a[1] & (PAGE_SIZE - 1)) + want > PAGE_SIZE {
                                         return None;
@@ -1734,7 +1956,11 @@ impl<'a> Files<'a> {
                                 _ => None,
                             };
                         }
-                        if !node.is_regular() || matches!(node, Node::Proc(_)) {
+                        if !node.is_regular()
+                            || matches!(node, Node::Proc(_))
+                            || self.shared.inotify_hub.borrow().has_watches()
+                            || self.shared.fanotify_hub.borrow().has_marks()
+                        {
                             return None;
                         }
                         let pos = if request.number == 67 {
@@ -1878,7 +2104,12 @@ impl<'a> Files<'a> {
                 }
                 match &desc.object {
                     Target::Node { node, .. } => {
-                        if node.memory_device().is_some() {
+                        if matches!(node.memory_device(), Some(DeviceKind::Full)) {
+                            return None;
+                        }
+                        if node.memory_device().is_some()
+                            || matches!(node, Node::Device(gensokyo::fs::vfs::DeviceKind::Loop0))
+                        {
                             if Self::device_buffer(a[1], count).is_err() {
                                 return None;
                             }
@@ -1889,6 +2120,7 @@ impl<'a> Files<'a> {
                             || desc.status_flags & 0x400 != 0
                             || !self.shared.memfd_seals.borrow().is_empty()
                             || self.shared.inotify_hub.borrow().has_watches()
+                            || self.shared.fanotify_hub.borrow().has_marks()
                         {
                             return None;
                         }
@@ -1905,7 +2137,7 @@ impl<'a> Files<'a> {
                             return Some(0);
                         }
                         let end = pos.checked_add(count as u64)?;
-                        if end > i64::MAX as u64 {
+                        if end > i64::MAX as u64 || end > self.shared.fsize_limit.get() {
                             return None;
                         }
                         let filesystem = fs.as_deref_mut()?;
@@ -2113,6 +2345,7 @@ impl<'a> Files<'a> {
                     || description.status_flags & 0x400 != 0
                     || !self.shared.memfd_seals.borrow().is_empty()
                     || self.shared.inotify_hub.borrow().has_watches()
+                    || self.shared.fanotify_hub.borrow().has_marks()
                 {
                     return None;
                 }
@@ -2218,7 +2451,7 @@ impl<'a> Files<'a> {
                     Self::socket_recv(space, &sock, request).ok()
                 }
             }
-            208 | 209 => match self.socket_io(pool, space, request, nofile) {
+            208 | 209 => match self.socket_io(&mut None, pool, space, request, nofile) {
                 Some(FileOutcome::Return(val)) => Some(val),
                 _ => None,
             },
@@ -2353,7 +2586,7 @@ impl<'a> Files<'a> {
         ) {
             return self.mq_dispatch(pool, space, request, nofile);
         }
-        if let Some(outcome) = self.socket_io(pool, space, request, nofile) {
+        if let Some(outcome) = self.socket_io(fs, pool, space, request, nofile) {
             return outcome;
         }
         if let Some(outcome) = self.pipe_io(space, request) {
@@ -2362,10 +2595,11 @@ impl<'a> Files<'a> {
         if let Some(outcome) = self.event_fd_io(space, request) {
             return outcome;
         }
-        FileOutcome::Return(
-            self.dispatch_inner(pool, fs, space, request, nofile)
-                .unwrap_or_else(|error| error),
-        )
+        match self.dispatch_inner(pool, fs, space, request, nofile) {
+            Ok(v) => FileOutcome::Return(v),
+            Err(-27) if self.shared.fsize_limit.get() != u64::MAX => FileOutcome::Signal(25),
+            Err(error) => FileOutcome::Return(error),
+        }
     }
 
     fn create_pipe(
@@ -2511,6 +2745,22 @@ impl<'a> Files<'a> {
                     Err(e) => Some(FileOutcome::Return(e)),
                 }
             }
+            Target::Fanotify(inst) => {
+                if request.number != 63 {
+                    return Some(FileOutcome::Return(-22));
+                }
+                if a[2] < gensokyo::fanotify::FAN_EVENT_METADATA_LEN {
+                    return Some(FileOutcome::Return(-22));
+                }
+                if !inst.borrow().has_events() {
+                    return Some(if nonblock {
+                        FileOutcome::Return(-11)
+                    } else {
+                        FileOutcome::Wait(None)
+                    });
+                }
+                None
+            }
             _ => None,
         }
     }
@@ -2546,6 +2796,7 @@ impl<'a> Files<'a> {
             (Target::EventFd(efd), 63) => efd.borrow().poll_events() & crate::poll::IN != 0,
             (Target::EventFd(efd), 64) => efd.borrow().poll_events() & crate::poll::OUT != 0,
             (Target::Inotify(inst), 63) => inst.borrow().poll_events() & crate::poll::IN != 0,
+            (Target::Fanotify(inst), 63) => inst.borrow().poll_events() & crate::poll::IN != 0,
             _ => true,
         }
     }
@@ -2915,7 +3166,7 @@ impl<'a> Files<'a> {
         let out_fd = out_fd as i32 as usize;
         let (in_is_pipe, in_node, in_offset, in_nonblock) = {
             let d = self.table.description(in_fd).map_err(fd_error)?;
-            if d.status_flags & 3 == 1 {
+            if d.status_flags & 0x200000 != 0 || d.status_flags & 3 == 1 {
                 return Err(-9);
             }
             match &d.object {
@@ -2928,18 +3179,22 @@ impl<'a> Files<'a> {
                     }
                     (true, None, 0u64, d.status_flags & 0x800 != 0)
                 }
-                Target::Node { node, .. } if node.is_regular() => (
-                    false,
-                    Some(node.clone()),
-                    d.offset,
-                    d.status_flags & 0x800 != 0,
-                ),
+                Target::Node { node, .. }
+                    if node.is_regular() || node.memory_device().is_some() =>
+                {
+                    (
+                        false,
+                        Some(node.clone()),
+                        d.offset,
+                        d.status_flags & 0x800 != 0,
+                    )
+                }
                 _ => return Err(-22),
             }
         };
         let (out_is_pipe, out_node, out_offset, out_append) = {
             let d = self.table.description(out_fd).map_err(fd_error)?;
-            if d.status_flags & 3 == 0 {
+            if d.status_flags & 0x200000 != 0 || d.status_flags & 3 == 0 {
                 return Err(-9);
             }
             match &d.object {
@@ -2952,7 +3207,9 @@ impl<'a> Files<'a> {
                     }
                     (true, None, 0u64, false)
                 }
-                Target::Node { node, .. } if node.is_regular() => {
+                Target::Node { node, .. }
+                    if node.is_regular() || node.memory_device().is_some() =>
+                {
                     if d.status_flags & 0x400 != 0 {
                         return Err(-22);
                     }
@@ -3102,8 +3359,12 @@ impl<'a> Files<'a> {
             Ok(copied)
         } else {
             let src = in_node.expect("regular src");
-            let size = filesystem.metadata(&src).map_err(fs_error)?.1.size;
-            let avail = (limit as u64).min(size.saturating_sub(in_pos)) as usize;
+            let avail = if src.memory_device().is_some() {
+                limit
+            } else {
+                let size = filesystem.metadata(&src).map_err(fs_error)?.1.size;
+                (limit as u64).min(size.saturating_sub(in_pos)) as usize
+            };
             while copied < avail {
                 let want = (avail - copied).min(buf.len());
                 let got = filesystem
@@ -3394,6 +3655,13 @@ impl<'a> Files<'a> {
             }
         }
         if copied > 0 {
+            if let Ok((seconds, nanoseconds)) = crate::wall_clock::now() {
+                let now = metadata::Timestamp {
+                    seconds,
+                    nanoseconds: nanoseconds as u32,
+                };
+                let _ = filesystem.set_times(&dst, [None, Some(now)], now);
+            }
             let new_in = in_pos + copied as u64;
             let new_out = out_pos + copied as u64;
             if off_in_ptr == 0 {
@@ -3555,13 +3823,62 @@ impl<'a> Files<'a> {
         if mode & !0o7777 != 0 {
             return Err(-22);
         }
-        if resolve & 0x02 != 0 {
-            // RESOLVE_NO_SYMLINKS: reject if pathname contains symlink (best effort: check final).
-            let path = self.path(fs, space, pathname, dirfd as u32 as i32)?;
-            if let Some(filesystem) = fs.as_deref_mut() {
-                if let Ok(node) = filesystem.lookup_nofollow(&path) {
-                    if node.is_symlink() {
-                        return Err(-40); // ELOOP
+        if resolve != 0 {
+            let raw_path = self.read_user_path(space, pathname)?;
+            let dirfd_i = dirfd as u32 as i32;
+            // RESOLVE_BENEATH (0x08): reject absolute paths or `..` escaping dirfd.
+            if resolve & 0x08 != 0 {
+                if raw_path.starts_with(b"/") {
+                    return Err(-18); // EXDEV
+                }
+                let mut depth: isize = 0;
+                for seg in raw_path.split(|&b| b == b'/') {
+                    match seg {
+                        b"" | b"." => {}
+                        b".." => {
+                            depth -= 1;
+                            if depth < 0 {
+                                return Err(-18);
+                            }
+                        }
+                        _ => depth += 1,
+                    }
+                }
+            }
+            let path = self.resolve_path(fs, raw_path, dirfd_i)?;
+            let canon = Self::canonical(&path)?;
+            // RESOLVE_NO_MAGICLINKS (0x02): reject /proc/*/fd/* or /proc/self/fd/* magic links.
+            if resolve & 0x02 != 0
+                && (canon.starts_with(b"/proc/self/fd/")
+                    || canon.starts_with(b"/proc/self/exe")
+                    || (canon.starts_with(b"/proc/") && canon.windows(4).any(|w| w == b"/fd/")))
+            {
+                return Err(-40); // ELOOP
+            }
+            // RESOLVE_NO_SYMLINKS (0x04): reject if any path component or final target is a symlink.
+            if resolve & 0x04 != 0 {
+                if let Some(filesystem) = fs.as_deref_mut() {
+                    if let Ok(node) = filesystem.lookup_nofollow(&path) {
+                        if node.is_symlink() {
+                            return Err(-40); // ELOOP
+                        }
+                    }
+                }
+            }
+            // RESOLVE_NO_XDEV (0x01): reject crossing mount boundaries from dirfd.
+            if resolve & 0x01 != 0 {
+                let base_path = if dirfd_i == AT_FDCWD {
+                    self.cwd.clone()
+                } else {
+                    let desc = self.table.description(dirfd_i as usize).map_err(fd_error)?;
+                    match &desc.object {
+                        Target::Node { path, .. } => path.clone(),
+                        _ => return Err(-20),
+                    }
+                };
+                if let Some(filesystem) = fs.as_deref() {
+                    if filesystem.mount_id(&base_path) != filesystem.mount_id(&path) {
+                        return Err(-18); // EXDEV
                     }
                 }
             }
@@ -3839,6 +4156,7 @@ impl<'a> Files<'a> {
                         oflag,
                         attr,
                         self.cred.euid,
+                        (a[2] as u32) & 0o777 & !self.umask,
                     )?;
                     let status = (oflag & 3) | (oflag & 0x800);
                     self.table
@@ -4134,6 +4452,14 @@ impl<'a> Files<'a> {
         if let Some(kind) = node.memory_device() {
             return Self::read_memory_device(space, kind, &[(a[1], a[2])]).map(|n| n as i64);
         }
+        if matches!(node, Node::Device(gensokyo::fs::vfs::DeviceKind::Loop0)) {
+            return Self::read_memory_device(
+                space,
+                gensokyo::fs::vfs::DeviceKind::Zero,
+                &[(a[1], a[2])],
+            )
+            .map(|n| n as i64);
+        }
         let filesystem = fs.as_deref_mut().ok_or(-19)?;
         let size = filesystem.metadata(&node).map_err(fs_error)?.1.size;
         let want = a[2]
@@ -4250,7 +4576,7 @@ impl<'a> Files<'a> {
         }
         match kind {
             DeviceKind::Null => return Ok(0),
-            DeviceKind::Zero => {}
+            DeviceKind::Zero | DeviceKind::Full => {}
             DeviceKind::Random | DeviceKind::Urandom => {
                 use gensokyo::random_io::{Source, SourceError, MAX_READ};
                 let mut copied = 0;
@@ -4484,7 +4810,9 @@ impl<'a> Files<'a> {
                 | Target::PidFd { .. }
                 | Target::Mqueue(_)
                 | Target::SignalFd(_)
-                | Target::Inotify(_) => {
+                | Target::Inotify(_)
+                | Target::Fanotify(_)
+                | Target::AnonHandle(_) => {
                     return Err(-95);
                 }
                 Target::Node { node, .. } => (node.clone(), description.offset),
@@ -4604,7 +4932,12 @@ impl<'a> Files<'a> {
             return Err(-9);
         };
         let node = node.clone();
-        if node.memory_device().is_some() {
+        if matches!(node.memory_device(), Some(DeviceKind::Full)) {
+            return Err(-28);
+        }
+        if node.memory_device().is_some()
+            || matches!(node, Node::Device(gensokyo::fs::vfs::DeviceKind::Loop0))
+        {
             let total = if vector {
                 Self::for_each_iov(space, a[1], a[2], Self::device_buffer)?
             } else {
@@ -4691,7 +5024,18 @@ impl<'a> Files<'a> {
                     } else {
                         PAGE_SIZE
                     };
-                    let want = (length - consumed).min(chunk);
+                    let mut want = (length - consumed).min(chunk);
+                    let fsize_limit = self.shared.fsize_limit.get();
+                    if node.is_regular() && fsize_limit != u64::MAX {
+                        if position >= fsize_limit {
+                            return if written > 0 { Ok(()) } else { Err(-27) };
+                        }
+                        let room = (fsize_limit - position).min(want as u64) as usize;
+                        if room == 0 {
+                            return if written > 0 { Ok(()) } else { Err(-27) };
+                        }
+                        want = room;
+                    }
                     let end = position
                         .checked_add(want as u64)
                         .filter(|&n| n <= i64::MAX as u64)
@@ -4762,7 +5106,8 @@ impl<'a> Files<'a> {
             // asm-generic umount2 and mount. This boot namespace supports
             // one read-only vfat mount with its default options.
             39 => {
-                if a[1] != 0 {
+                // MNT_FORCE(1) | MNT_DETACH(2) | MNT_EXPIRE(4) | UMOUNT_NOFOLLOW(8)
+                if a[1] & !0xf != 0 {
                     return Err(-22);
                 }
                 let target = self.path(fs, space, a[0], AT_FDCWD)?;
@@ -4773,45 +5118,105 @@ impl<'a> Files<'a> {
                 Ok(0)
             }
             40 => {
-                if a[3] & !1 != 0 || a[4] != 0 {
+                const MS_RDONLY: usize = 1;
+                const MS_REMOUNT: usize = 32;
+                const MS_NOSYMFOLLOW: usize = 256;
+                const MS_BIND: usize = 4096;
+                const ALLOWED_MOUNT_FLAGS: usize = 1
+                    | 2
+                    | 4
+                    | 8
+                    | 16
+                    | MS_REMOUNT
+                    | 64
+                    | MS_NOSYMFOLLOW
+                    | 1024
+                    | 2048
+                    | MS_BIND
+                    | (1 << 21)
+                    | (1 << 24);
+                let flags = a[3] & 0xffff_ffff;
+                let flags = if flags & 0xffff_0000 == 0xc0ed_0000 {
+                    flags & 0xffff
+                } else {
+                    flags
+                };
+                if flags & !ALLOWED_MOUNT_FLAGS != 0 {
                     return Err(-95);
                 }
-                let source = self.path(fs, space, a[0], AT_FDCWD)?;
-                let target = self.path(fs, space, a[1], AT_FDCWD)?;
-                if self.read_user_path(space, a[2])? != b"vfat" {
-                    return Err(-19);
+                let source = if a[0] != 0 {
+                    self.read_user_path(space, a[0])?
+                } else {
+                    Vec::new()
+                };
+                let target_raw = self.path(fs, space, a[1], AT_FDCWD)?;
+                let target = Self::canonical(&target_raw)?;
+                let fstype = if a[2] != 0 {
+                    self.read_user_path(space, a[2])?
+                } else {
+                    Vec::new()
+                };
+                if fstype == b"vfat" {
+                    if flags & !1 != 0 || a[4] != 0 {
+                        return Err(-95);
+                    }
+                    let src_path = self.path(fs, space, a[0], AT_FDCWD)?;
+                    fs.as_deref_mut()
+                        .ok_or(-19)?
+                        .mount_vfat(&src_path, &target)
+                        .map_err(|error| match error {
+                            FsError::Corrupt(_) | FsError::OutsideDevice => -22,
+                            error => fs_error(error),
+                        })?;
+                    return Ok(0);
                 }
-                fs.as_deref_mut()
-                    .ok_or(-19)?
-                    .mount_vfat(&source, &target)
-                    .map_err(|error| match error {
-                        FsError::Corrupt(_) | FsError::OutsideDevice => -22,
-                        error => fs_error(error),
-                    })?;
-                Ok(0)
+                if fstype == b"tmpfs"
+                    || (flags & MS_REMOUNT != 0)
+                    || (flags & MS_BIND != 0)
+                    || source == b"/dev/loop0"
+                {
+                    let filesystem = fs.as_deref_mut().ok_or(-19)?;
+                    filesystem
+                        .mount_tmpfs(&source, &target, flags & MS_RDONLY != 0)
+                        .map_err(fs_error)?;
+                    filesystem.set_mount_nosymfollow(&target, flags & MS_NOSYMFOLLOW != 0);
+                    return Ok(0);
+                }
+                Err(-19)
             }
             65 => self.read_vector_file(fs, space, request),
             67 | 68 => self.positioned_io(fs, space, request),
             69 | 70 => self.positioned_vector_io(fs, space, request),
             52 | 53 => {
-                let (node, mode) = if request.number == 52 {
+                let (node, mode, ro_path) = if request.number == 52 {
                     let description = self.table.description(descriptor).map_err(fd_error)?;
-                    let Target::Node { node, .. } = &description.object else {
+                    let Target::Node { node, path } = &description.object else {
                         return Err(-95);
                     };
-                    (node.clone(), a[1] as u32)
+                    (node.clone(), a[1] as u32, path.clone())
                 } else {
                     // RV64 legacy fchmodat has three arguments, no flags.
                     let path = self.path(fs, space, a[1], a[0] as u32 as i32)?;
-                    (
-                        fs.as_deref_mut()
-                            .ok_or(-19)?
-                            .lookup(&path)
-                            .map_err(fs_error)?,
-                        a[2] as u32,
-                    )
+                    self.check_path_access(fs, &path, self.cred.fsuid, self.cred.fsgid, false)?;
+                    let node = fs
+                        .as_deref_mut()
+                        .ok_or(-19)?
+                        .lookup(&path)
+                        .map_err(fs_error)?;
+                    (node, a[2] as u32, path)
                 };
                 let filesystem = fs.as_deref_mut().ok_or(-19)?;
+                if filesystem.is_path_readonly(&ro_path) {
+                    return Err(-30);
+                }
+                let (_, meta) = filesystem.metadata(&node).map_err(fs_error)?;
+                if self.cred.fsuid != 0 && self.cred.fsuid != meta.uid {
+                    return Err(-1);
+                }
+                let mut mode = mode;
+                if self.cred.fsuid != 0 && self.cred.fsgid != meta.gid {
+                    mode &= !0o2000;
+                }
                 filesystem.chmod(&node, mode).map_err(fs_error)?;
                 if self.shared.inotify_hub.borrow().has_watches() {
                     if let Ok((dev, meta)) = filesystem.metadata(&node) {
@@ -4935,44 +5340,59 @@ impl<'a> Files<'a> {
                 }
             }
             54 | 55 => {
-                let (node, uid, gid) = if request.number == 55 {
+                let (node, uid, gid, ro_path) = if request.number == 55 {
                     let description = self.table.description(descriptor).map_err(fd_error)?;
-                    let Target::Node { node, .. } = &description.object else {
+                    let Target::Node { node, path } = &description.object else {
                         return Err(-95);
                     };
-                    (node.clone(), a[1] as u32, a[2] as u32)
+                    (node.clone(), a[1] as u32, a[2] as u32, path.clone())
                 } else {
                     if a[4] as u32 & !(AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW) != 0 {
                         return Err(-22);
                     }
                     let raw = self.read_user_path(space, a[1])?;
                     let dirfd = a[0] as u32 as i32;
-                    let node = if raw.is_empty() {
+                    let (node, path) = if raw.is_empty() {
                         if a[4] as u32 & AT_EMPTY_PATH == 0 {
                             return Err(-2);
                         }
                         if dirfd == AT_FDCWD {
-                            self.cwd_node.clone().ok_or(-19)?
+                            (self.cwd_node.clone().ok_or(-19)?, self.cwd.clone())
                         } else {
                             let description =
                                 self.table.description(dirfd as usize).map_err(fd_error)?;
-                            let Target::Node { node, .. } = &description.object else {
+                            let Target::Node { node, path } = &description.object else {
                                 return Err(-95);
                             };
-                            node.clone()
+                            (node.clone(), path.clone())
                         }
                     } else {
                         let path = self.resolve_path(fs, raw, dirfd)?;
+                        self.check_path_access(fs, &path, self.cred.fsuid, self.cred.fsgid, false)?;
                         let filesystem = fs.as_deref_mut().ok_or(-19)?;
-                        if a[4] as u32 & AT_SYMLINK_NOFOLLOW != 0 {
+                        let node = if a[4] as u32 & AT_SYMLINK_NOFOLLOW != 0 {
                             filesystem.lookup_nofollow(&path).map_err(fs_error)?
                         } else {
                             filesystem.lookup(&path).map_err(fs_error)?
-                        }
+                        };
+                        (node, path)
                     };
-                    (node, a[2] as u32, a[3] as u32)
+                    (node, a[2] as u32, a[3] as u32, path)
                 };
                 let filesystem = fs.as_deref_mut().ok_or(-19)?;
+                if filesystem.is_path_readonly(&ro_path) {
+                    return Err(-30);
+                }
+                let (_, meta) = filesystem.metadata(&node).map_err(fs_error)?;
+                if self.cred.fsuid != 0 {
+                    let uid_change = uid != u32::MAX && uid != meta.uid;
+                    let gid_change = gid != u32::MAX && gid != meta.gid;
+                    if uid_change
+                        || (gid_change && (self.cred.fsuid != meta.uid || gid != self.cred.fsgid))
+                    {
+                        return Err(-1);
+                    }
+                }
                 filesystem.chown(&node, uid, gid).map_err(fs_error)?;
                 if self.shared.inotify_hub.borrow().has_watches() {
                     if let Ok((dev, meta)) = filesystem.metadata(&node) {
@@ -5077,13 +5497,11 @@ impl<'a> Files<'a> {
                         0,
                     );
                     if let Some((dev, ino)) = victim_id {
-                        self.shared.inotify_hub.borrow_mut().notify(
-                            dev,
-                            ino,
-                            gensokyo::inotify::IN_DELETE_SELF,
-                            0,
-                            &[],
-                        );
+                        let mut hub = self.shared.inotify_hub.borrow_mut();
+                        if kind == Kind::File {
+                            hub.notify(dev, ino, gensokyo::inotify::IN_ATTRIB, 0, &[]);
+                        }
+                        hub.notify(dev, ino, gensokyo::inotify::IN_DELETE_SELF, 0, &[]);
                     }
                 }
                 Ok(0)
@@ -5093,7 +5511,7 @@ impl<'a> Files<'a> {
                 let file_type = mode & 0o170000;
                 let perm = mode & 0o7777 & !self.umask;
                 let kind = match file_type {
-                    0 | 0o100000 => Kind::File,
+                    0 | 0o100000 | 0o140000 => Kind::File,
                     0o010000 => Kind::Fifo,
                     0o020000 | 0o060000 if self.cred.fsuid == 0 => Kind::File,
                     0o020000 | 0o060000 => return Err(-1),
@@ -5106,6 +5524,19 @@ impl<'a> Files<'a> {
                 self.check_path_access(fs, &path, self.cred.fsuid, self.cred.fsgid, true)?;
                 let filesystem = fs.as_deref_mut().ok_or(-19)?;
                 let node = filesystem.create(&path, kind, perm).map_err(fs_error)?;
+                if matches!(file_type, 0o020000 | 0o060000 | 0o140000) {
+                    if let Ok((dev, meta)) = filesystem.metadata(&node) {
+                        let rdev = if file_type == 0o140000 {
+                            0
+                        } else {
+                            a[3] as u64
+                        };
+                        let mut specials = self.shared.mknod_specials.borrow_mut();
+                        if specials.len() < 64 {
+                            specials.push(((dev, meta.inode), file_type, rdev));
+                        }
+                    }
+                }
                 self.stamp_owner(filesystem, &path, &node, false);
                 Ok(0)
             }
@@ -5133,58 +5564,89 @@ impl<'a> Files<'a> {
                 }
                 let olddirfd = a[0] as u32 as i32;
                 let raw_old = self.read_user_path(space, a[1])?;
-                let old_node = if raw_old.is_empty() {
+                let (old_node, old_path_opt) = if raw_old.is_empty() {
                     if flags & AT_EMPTY_PATH == 0 {
                         return Err(-2);
                     }
                     if olddirfd == AT_FDCWD {
-                        self.cwd_node.clone().ok_or(-19)?
+                        (self.cwd_node.clone().ok_or(-19)?, Some(self.cwd.clone()))
                     } else {
                         let desc = self
                             .table
                             .description(olddirfd as usize)
                             .map_err(fd_error)?;
-                        let Target::Node { node, .. } = &desc.object else {
+                        let Target::Node { node, path } = &desc.object else {
                             return Err(-2);
                         };
-                        node.clone()
+                        (node.clone(), Some(path.clone()))
                     }
                 } else {
                     let oldpath = self.resolve_path(fs, raw_old, olddirfd)?;
                     self.check_path_access(fs, &oldpath, self.cred.fsuid, self.cred.fsgid, false)?;
                     let filesystem = fs.as_deref_mut().ok_or(-19)?;
-                    if flags & AT_SYMLINK_FOLLOW != 0 {
+                    let node = if flags & AT_SYMLINK_FOLLOW != 0 {
                         filesystem.lookup(&oldpath).map_err(fs_error)?
                     } else {
                         filesystem.lookup_nofollow(&oldpath).map_err(fs_error)?
-                    }
+                    };
+                    (node, Some(oldpath))
                 };
                 let newpath = self.path(fs, space, a[3], a[2] as u32 as i32)?;
                 if newpath.len() > 1 && newpath.ends_with(b"/") {
                     return Err(-2);
                 }
                 self.check_path_access(fs, &newpath, self.cred.fsuid, self.cred.fsgid, true)?;
-                fs.as_deref_mut()
-                    .ok_or(-19)?
+                let filesystem = fs.as_deref_mut().ok_or(-19)?;
+                if let Some(ref oldp) = old_path_opt {
+                    if filesystem.mount_id(oldp) != filesystem.mount_id(&newpath) {
+                        return Err(-18);
+                    }
+                }
+                filesystem
                     .hard_link(&old_node, &newpath)
                     .map_err(fs_error)?;
                 Ok(0)
             }
             crate::syscall::SYS_STATFS | crate::syscall::SYS_FSTATFS => {
+                let mut nosymfollow = false;
                 let stats = if request.number == crate::syscall::SYS_STATFS {
                     let path = self.path(fs, space, a[0], AT_FDCWD)?;
+                    self.check_path_access(fs, &path, self.cred.fsuid, self.cred.fsgid, false)?;
                     let filesystem = fs.as_deref_mut().ok_or(-19)?;
+                    nosymfollow = filesystem.is_path_nosymfollow(&path);
                     let node = filesystem.lookup(&path).map_err(fs_error)?;
                     filesystem.statfs(&node)
                 } else {
                     let description = self.table.description(descriptor).map_err(fd_error)?;
-                    let Target::Node { node, .. } = &description.object else {
-                        return Err(-95);
-                    };
-                    fs.as_deref_mut().ok_or(-19)?.statfs(node)
+                    match &description.object {
+                        Target::Node { node, path } => {
+                            let filesystem = fs.as_deref_mut().ok_or(-19)?;
+                            nosymfollow = filesystem.is_path_nosymfollow(path);
+                            filesystem.statfs(node)
+                        }
+                        Target::Pipe(_) => Ok(metadata::StatFs {
+                            magic: 0x5049_5045,
+                            block_size: 4096,
+                            blocks: 0,
+                            free_blocks: 0,
+                            available_blocks: 0,
+                            inodes: 0,
+                            free_inodes: 0,
+                            id: 0,
+                            name_max: 255,
+                            read_only: false,
+                        }),
+                        _ => return Err(-95),
+                    }
                 }
                 .map_err(fs_error)?;
-                Self::write_stat_bytes(space, a[1], &metadata::statfs_bytes(stats))
+                let mut out = metadata::statfs_bytes(stats);
+                if nosymfollow {
+                    // Linux ST_NOSYMFOLLOW = 0x2000 at f_flags (word 10, bytes 80..88).
+                    let flags = u64::from_le_bytes(out[80..88].try_into().unwrap()) | 0x2000;
+                    out[80..88].copy_from_slice(&flags.to_le_bytes());
+                }
+                Self::write_stat_bytes(space, a[1], &out)
             }
             crate::syscall::SYS_TRUNCATE => {
                 let size = a[1] as i64;
@@ -5207,6 +5669,12 @@ impl<'a> Files<'a> {
                         return Err(-13);
                     }
                 }
+                if filesystem.is_path_readonly(&path) {
+                    return Err(-30);
+                }
+                if (size as u64) > self.shared.fsize_limit.get() {
+                    return Err(-27);
+                }
                 filesystem.truncate(&node, size as u64).map_err(fs_error)?;
                 Ok(0)
             }
@@ -5221,7 +5689,9 @@ impl<'a> Files<'a> {
                 let Target::Node { node, .. } = &description.object else {
                     return Err(-22);
                 };
-                if node.memory_device().is_some() {
+                if node.memory_device().is_some()
+                    || matches!(node, Node::Device(gensokyo::fs::vfs::DeviceKind::Loop0))
+                {
                     return Err(-22);
                 }
                 let filesystem = fs.as_deref_mut().ok_or(-19)?;
@@ -5242,6 +5712,9 @@ impl<'a> Files<'a> {
                             }
                         }
                     }
+                }
+                if new_size > self.shared.fsize_limit.get() {
+                    return Err(-27);
                 }
                 filesystem.truncate(node, new_size).map_err(fs_error)?;
                 Ok(0)
@@ -5278,6 +5751,9 @@ impl<'a> Files<'a> {
                 let Target::Node { node, .. } = &description.object else {
                     return Err(-22);
                 };
+                if matches!(node, Node::Device(gensokyo::fs::vfs::DeviceKind::Loop0)) {
+                    return Ok(0);
+                }
                 let data_only = request.number == crate::syscall::SYS_FDATASYNC;
                 fs.as_deref_mut()
                     .ok_or(-19)?
@@ -5299,7 +5775,9 @@ impl<'a> Files<'a> {
                 self.check_path_access(fs, &path, uid, gid, false)?;
                 let filesystem = fs.as_deref_mut().ok_or(-19)?;
                 let node = filesystem.lookup(&path).map_err(fs_error)?;
-                if mode & 2 != 0 && !filesystem.writable(&node) {
+                if mode & 2 != 0
+                    && (!filesystem.writable(&node) || filesystem.is_path_readonly(&path))
+                {
                     return Err(-30);
                 }
                 let (_, meta) = filesystem.metadata(&node).map_err(fs_error)?;
@@ -5341,6 +5819,210 @@ impl<'a> Files<'a> {
                             .map_err(|_| -14)?;
                         Ok(0)
                     }
+                    (
+                        0x4c82, // LOOP_CTL_GET_FREE
+                        Target::Node {
+                            node: Node::Device(gensokyo::fs::vfs::DeviceKind::LoopControl),
+                            ..
+                        },
+                    ) => {
+                        if self.shared.loop0.borrow().is_none() {
+                            Ok(0)
+                        } else {
+                            Err(-17)
+                        }
+                    }
+                    (
+                        0x4c80 | 0x4c81, // LOOP_CTL_ADD | LOOP_CTL_REMOVE
+                        Target::Node {
+                            node: Node::Device(gensokyo::fs::vfs::DeviceKind::LoopControl),
+                            ..
+                        },
+                    ) => Ok(0),
+                    (
+                        cmd,
+                        Target::Node {
+                            node: Node::Device(gensokyo::fs::vfs::DeviceKind::Loop0),
+                            ..
+                        },
+                    ) => match cmd {
+                        0x4c00 => {
+                            // LOOP_SET_FD
+                            let backing_fd = a[2] as u32 as i32;
+                            if backing_fd < 0 {
+                                return Err(-9);
+                            }
+                            if self.shared.loop0.borrow().is_some() {
+                                return Err(-16);
+                            }
+                            let bdesc = self
+                                .table
+                                .description(backing_fd as usize)
+                                .map_err(fd_error)?;
+                            let Target::Node { node, path } = &bdesc.object else {
+                                return Err(-22);
+                            };
+                            if !node.is_regular() {
+                                return Err(-22);
+                            }
+                            let mut file_name = [0u8; 64];
+                            let n = path.len().min(63);
+                            file_name[..n].copy_from_slice(&path[..n]);
+                            *self.shared.loop0.borrow_mut() = Some(LoopDeviceState {
+                                backing: node.clone(),
+                                offset: 0,
+                                sizelimit: 0,
+                                flags: 0,
+                                file_name,
+                            });
+                            Ok(0)
+                        }
+                        0x4c0a => {
+                            // LOOP_CONFIGURE
+                            if self.shared.loop0.borrow().is_some() {
+                                return Err(-16);
+                            }
+                            let mut cfg = [0u8; 240];
+                            space.copy_from_user(a[2], &mut cfg).map_err(|_| -14)?;
+                            let backing_fd = i32::from_le_bytes(cfg[0..4].try_into().unwrap());
+                            if backing_fd < 0 {
+                                return Err(-9);
+                            }
+                            let bdesc = self
+                                .table
+                                .description(backing_fd as usize)
+                                .map_err(fd_error)?;
+                            let Target::Node { node, path } = &bdesc.object else {
+                                return Err(-22);
+                            };
+                            if !node.is_regular() {
+                                return Err(-22);
+                            }
+                            let offset = u64::from_le_bytes(cfg[32..40].try_into().unwrap());
+                            let sizelimit = u64::from_le_bytes(cfg[40..48].try_into().unwrap());
+                            let flags = u32::from_le_bytes(cfg[56..60].try_into().unwrap());
+                            let mut file_name = [0u8; 64];
+                            file_name.copy_from_slice(&cfg[64..128]);
+                            if file_name[0] == 0 {
+                                let n = path.len().min(63);
+                                file_name[..n].copy_from_slice(&path[..n]);
+                            }
+                            *self.shared.loop0.borrow_mut() = Some(LoopDeviceState {
+                                backing: node.clone(),
+                                offset,
+                                sizelimit,
+                                flags,
+                                file_name,
+                            });
+                            Ok(0)
+                        }
+                        0x4c01 => {
+                            // LOOP_CLR_FD
+                            let mut slot = self.shared.loop0.borrow_mut();
+                            if slot.is_none() {
+                                return Err(-6);
+                            }
+                            *slot = None;
+                            Ok(0)
+                        }
+                        0x4c04 => {
+                            // LOOP_SET_STATUS64
+                            let mut raw = [0u8; 232];
+                            space.copy_from_user(a[2], &mut raw).map_err(|_| -14)?;
+                            let mut slot = self.shared.loop0.borrow_mut();
+                            let Some(st) = slot.as_mut() else {
+                                return Err(-6);
+                            };
+                            st.offset = u64::from_le_bytes(raw[24..32].try_into().unwrap());
+                            st.sizelimit = u64::from_le_bytes(raw[32..40].try_into().unwrap());
+                            st.flags = u32::from_le_bytes(raw[48..52].try_into().unwrap());
+                            st.file_name.copy_from_slice(&raw[56..120]);
+                            Ok(0)
+                        }
+                        0x4c05 => {
+                            // LOOP_GET_STATUS64
+                            let slot = self.shared.loop0.borrow();
+                            let Some(st) = slot.as_ref() else {
+                                return Err(-6);
+                            };
+                            let mut raw = [0u8; 232];
+                            raw[24..32].copy_from_slice(&st.offset.to_le_bytes());
+                            raw[32..40].copy_from_slice(&st.sizelimit.to_le_bytes());
+                            raw[48..52].copy_from_slice(&st.flags.to_le_bytes());
+                            raw[56..120].copy_from_slice(&st.file_name);
+                            space.check_writable(a[2], raw.len()).map_err(|_| -14)?;
+                            space.copy_to_user(a[2], &raw).map_err(|_| -14)?;
+                            Ok(0)
+                        }
+                        0x8008_1272 => {
+                            // BLKGETSIZE64
+                            let sz: u64 = {
+                                let slot = self.shared.loop0.borrow();
+                                if let Some(st) = slot.as_ref() {
+                                    let filesystem = fs.as_deref_mut().ok_or(-19)?;
+                                    let (_, meta) =
+                                        filesystem.metadata(&st.backing).map_err(fs_error)?;
+                                    let avail = meta.size.saturating_sub(st.offset);
+                                    if st.sizelimit > 0 {
+                                        avail.min(st.sizelimit)
+                                    } else {
+                                        avail
+                                    }
+                                } else {
+                                    300 * 1024 * 1024
+                                }
+                            };
+                            space.check_writable(a[2], 8).map_err(|_| -14)?;
+                            space
+                                .copy_to_user(a[2], &sz.to_le_bytes())
+                                .map_err(|_| -14)?;
+                            Ok(0)
+                        }
+                        0x1260 => {
+                            // BLKGETSIZE (512B sectors)
+                            let sectors: u64 = {
+                                let slot = self.shared.loop0.borrow();
+                                if let Some(st) = slot.as_ref() {
+                                    let filesystem = fs.as_deref_mut().ok_or(-19)?;
+                                    let (_, meta) =
+                                        filesystem.metadata(&st.backing).map_err(fs_error)?;
+                                    meta.size.saturating_sub(st.offset) / 512
+                                } else {
+                                    (300 * 1024 * 1024) / 512
+                                }
+                            };
+                            space.check_writable(a[2], 8).map_err(|_| -14)?;
+                            space
+                                .copy_to_user(a[2], &sectors.to_le_bytes())
+                                .map_err(|_| -14)?;
+                            Ok(0)
+                        }
+                        0x1268 | 0x8008_1270 => {
+                            // BLKSSZGET / BLKBSZGET
+                            let val: u32 = if cmd == 0x1268 { 512 } else { 4096 };
+                            space.check_writable(a[2], 4).map_err(|_| -14)?;
+                            space
+                                .copy_to_user(a[2], &val.to_le_bytes())
+                                .map_err(|_| -14)?;
+                            Ok(0)
+                        }
+                        0x125e => {
+                            // BLKROGET
+                            let ro: i32 = self
+                                .shared
+                                .loop0
+                                .borrow()
+                                .as_ref()
+                                .map_or(0, |st| i32::from(st.flags & 1 != 0));
+                            space.check_writable(a[2], 4).map_err(|_| -14)?;
+                            space
+                                .copy_to_user(a[2], &ro.to_le_bytes())
+                                .map_err(|_| -14)?;
+                            Ok(0)
+                        }
+                        0x125d => Ok(0), // BLKROSET
+                        _ => Err(-25),
+                    },
                     _ => Err(-25),
                 }
             }
@@ -5471,13 +6153,15 @@ impl<'a> Files<'a> {
             }
             49 => {
                 let path = self.path(fs, space, a[0], -100)?;
-                let node = fs
-                    .as_deref_mut()
-                    .ok_or(-19)?
-                    .lookup(&path)
-                    .map_err(fs_error)?;
+                self.check_path_access(fs, &path, self.cred.fsuid, self.cred.fsgid, false)?;
+                let filesystem = fs.as_deref_mut().ok_or(-19)?;
+                let node = filesystem.lookup(&path).map_err(fs_error)?;
                 if !node.is_directory() {
                     return Err(-20);
+                }
+                let (_, meta) = filesystem.metadata(&node).map_err(fs_error)?;
+                if !dac_allows(self.cred.fsuid, self.cred.fsgid, &meta, 1) {
+                    return Err(-13);
                 }
                 self.cwd = Self::canonical(&path)?;
                 self.cwd_node = Some(node);
@@ -5493,6 +6177,14 @@ impl<'a> Files<'a> {
                 }
                 let next_cwd = Self::canonical(path)?;
                 let next_node = node.clone();
+                let (_, meta) = fs
+                    .as_deref_mut()
+                    .ok_or(-19)?
+                    .metadata(&next_node)
+                    .map_err(fs_error)?;
+                if !dac_allows(self.cred.fsuid, self.cred.fsgid, &meta, 1) {
+                    return Err(-13);
+                }
                 self.cwd = next_cwd;
                 self.cwd_node = Some(next_node);
                 Ok(0)
@@ -5510,7 +6202,9 @@ impl<'a> Files<'a> {
                     | Target::PidFd { .. }
                     | Target::Mqueue(_)
                     | Target::SignalFd(_)
-                    | Target::Inotify(_) => {
+                    | Target::Inotify(_)
+                    | Target::Fanotify(_)
+                    | Target::AnonHandle(_) => {
                         return Err(-29);
                     }
                     Target::Node { node, .. } if node.memory_device().is_some() => {
@@ -5713,7 +6407,9 @@ impl<'a> Files<'a> {
                 } else {
                     filesystem.lookup(&path).map_err(fs_error)?
                 };
-                if mode & 2 != 0 && !filesystem.writable(&node) {
+                if mode & 2 != 0
+                    && (!filesystem.writable(&node) || filesystem.is_path_readonly(&path))
+                {
                     return Err(-30);
                 }
                 let (_, meta) = filesystem.metadata(&node).map_err(fs_error)?;
@@ -5732,8 +6428,16 @@ impl<'a> Files<'a> {
                     return Err(-95);
                 }
                 let path = self.path(fs, space, a[1], a[0] as u32 as i32)?;
+                self.check_path_access(fs, &path, self.cred.fsuid, self.cred.fsgid, false)?;
                 let filesystem = fs.as_deref_mut().ok_or(-19)?;
                 let node = filesystem.lookup(&path).map_err(fs_error)?;
+                if filesystem.is_path_readonly(&path) {
+                    return Err(-30);
+                }
+                let (_, meta) = filesystem.metadata(&node).map_err(fs_error)?;
+                if self.cred.fsuid != 0 && self.cred.fsuid != meta.uid {
+                    return Err(-1);
+                }
                 filesystem.chmod(&node, a[2] as u32).map_err(fs_error)?;
                 self.inotify_emit(
                     filesystem,
@@ -5786,14 +6490,69 @@ impl<'a> Files<'a> {
                 self.table
                     .check_open_capacity_limited(pool, nofile)
                     .map_err(fd_error)?;
-                let path = self.path(fs, space, a[1], a[0] as u32 as i32)?;
+                let mut path = self.path(fs, space, a[1], a[0] as u32 as i32)?;
                 // Allocation may precede validation, but the normalized bytes
                 // are used only after lookup/create validates every component.
-                let stored_path = Self::canonical(&path)?;
+                let mut stored_path = Self::canonical(&path)?;
+                // Follow `/proc/self/fd/<N>` and `/proc/<pid>/fd/<N>` magic links.
+                if let Some(fd_str) = stored_path.strip_prefix(b"/proc/self/fd/").or_else(|| {
+                    stored_path.strip_prefix(b"/proc/").and_then(|rest| {
+                        let slash = rest.iter().position(|&b| b == b'/')?;
+                        let pid_bytes = &rest[..slash];
+                        if !pid_bytes.is_empty() && pid_bytes.iter().all(|b| b.is_ascii_digit()) {
+                            rest[slash + 1..].strip_prefix(b"fd/")
+                        } else {
+                            None
+                        }
+                    })
+                }) {
+                    if !fd_str.is_empty() && fd_str.iter().all(|b| b.is_ascii_digit()) {
+                        if let Some(fd_num) = core::str::from_utf8(fd_str)
+                            .ok()
+                            .and_then(|s| s.parse::<usize>().ok())
+                        {
+                            let desc = self.table.description(fd_num).map_err(|_| -2i64)?;
+                            if let Target::Node { path: target_p, .. } = &desc.object {
+                                path = target_p.clone();
+                                stored_path = Self::canonical(&path)?;
+                            }
+                        }
+                    }
+                }
                 self.check_path_access(fs, &path, self.cred.fsuid, self.cred.fsgid, false)?;
                 let is_opath = flags & O_PATH != 0;
                 let nofollow = flags & 0x20000 != 0;
                 let creat_excl = !is_opath && flags & (0x40 | 0x80) == (0x40 | 0x80);
+                // Enforce MS_NOSYMFOLLOW on mounted subtrees when following symlinks,
+                // and resolve final symlink target into `stored_path` for `realpath()`.
+                if !nofollow {
+                    let filesystem = fs.as_deref_mut().ok_or(-19)?;
+                    if let Ok(nf_node) = filesystem.lookup_nofollow(&path) {
+                        if nf_node.is_symlink() {
+                            if !is_opath && filesystem.is_path_nosymfollow(&path) {
+                                return Err(-40); // ELOOP
+                            }
+                            if let Ok(target) = filesystem.read_link(&nf_node) {
+                                let resolved = if target.starts_with(b"/") {
+                                    target
+                                } else {
+                                    let mut base = stored_path.clone();
+                                    if let Some(sl) = base.iter().rposition(|&b| b == b'/') {
+                                        base.truncate(sl + 1);
+                                    } else {
+                                        base.clear();
+                                        base.push(b'/');
+                                    }
+                                    base.extend_from_slice(&target);
+                                    base
+                                };
+                                if let Ok(c) = Self::canonical(&resolved) {
+                                    stored_path = c;
+                                }
+                            }
+                        }
+                    }
+                }
                 let mut created = false;
                 let node = if nofollow || creat_excl {
                     let lookup_res = fs.as_deref_mut().ok_or(-19)?.lookup_nofollow(&path);
@@ -5901,10 +6660,15 @@ impl<'a> Files<'a> {
                         .map(|fd| fd as i64)
                         .map_err(fd_error);
                 }
-                if flags & 3 != 0 && !filesystem.writable(&node) {
+                if flags & 3 != 0
+                    && (!filesystem.writable(&node) || filesystem.is_path_readonly(&stored_path))
+                {
                     return Err(-30);
                 }
-                if flags & 0x200 != 0 && node.memory_device().is_none() {
+                if flags & 0x200 != 0
+                    && node.memory_device().is_none()
+                    && !matches!(node, Node::Device(gensokyo::fs::vfs::DeviceKind::Loop0))
+                {
                     filesystem.truncate(&node, 0).map_err(fs_error)?;
                 }
                 if created {
@@ -5961,7 +6725,9 @@ impl<'a> Files<'a> {
                 let Target::Node { node, .. } = &description.object else {
                     return Err(-29);
                 };
-                if node.memory_device().is_some() {
+                if node.memory_device().is_some()
+                    || matches!(node, Node::Device(gensokyo::fs::vfs::DeviceKind::Loop0))
+                {
                     // Linux VFS accepts SEEK_SET through SEEK_HOLE, and
                     // null_lseek resets the position regardless of offset.
                     if a[2] as u32 > 4 {
@@ -5999,6 +6765,57 @@ impl<'a> Files<'a> {
                 if description.status_flags & 3 == 1 {
                     return Err(-9);
                 }
+                if let Target::Fanotify(inst) = &description.object {
+                    let inst = inst.clone();
+                    let event_f_flags = inst.borrow().event_f_flags;
+                    drop(description);
+                    let count = a[2].min(4096);
+                    if count < gensokyo::fanotify::FAN_EVENT_METADATA_LEN {
+                        return Err(-22);
+                    }
+                    let mut out = [0u8; 4096];
+                    let mut written = 0usize;
+                    while written + gensokyo::fanotify::FAN_EVENT_METADATA_LEN <= count {
+                        let Some(ev) = inst.borrow_mut().pop_event() else {
+                            break;
+                        };
+                        let ev_fd = if let Some(filesystem) = fs.as_deref_mut() {
+                            if let Ok(node) = filesystem.lookup(&ev.path) {
+                                let status = event_f_flags & (3 | 0x800);
+                                let cloexec = event_f_flags & 0x80000 != 0;
+                                match self.table.open_limited(
+                                    pool,
+                                    Target::Node {
+                                        node,
+                                        path: ev.path.clone(),
+                                    },
+                                    status,
+                                    cloexec,
+                                    nofile,
+                                ) {
+                                    Ok(fd) => fd as i32,
+                                    Err(_) => gensokyo::fanotify::FAN_NOFD,
+                                }
+                            } else {
+                                gensokyo::fanotify::FAN_NOFD
+                            }
+                        } else {
+                            gensokyo::fanotify::FAN_NOFD
+                        };
+                        let rec = gensokyo::fanotify::encode_metadata(ev.mask, ev_fd, ev.pid);
+                        out[written..written + rec.len()].copy_from_slice(&rec);
+                        written += rec.len();
+                    }
+                    if written == 0 {
+                        return Err(-11);
+                    }
+                    if space.check_writable(a[1], written).is_err()
+                        || space.copy_to_user(a[1], &out[..written]).is_err()
+                    {
+                        return Err(-14);
+                    }
+                    return Ok(written as i64);
+                }
                 let Target::Node { node, .. } = &description.object else {
                     return Err(if matches!(&description.object, Target::Input) {
                         -95
@@ -6014,7 +6831,9 @@ impl<'a> Files<'a> {
                 if !is_mem_dev {
                     description.offset += read as u64;
                 }
-                if self.shared.inotify_hub.borrow().has_watches() {
+                if self.shared.inotify_hub.borrow().has_watches()
+                    || self.shared.fanotify_hub.borrow().has_marks()
+                {
                     let info = if let Target::Node { node, path } = &description.object {
                         Some((node.clone(), path.clone()))
                     } else {
@@ -6046,7 +6865,9 @@ impl<'a> Files<'a> {
                     | Target::PidFd { .. }
                     | Target::Mqueue(_)
                     | Target::SignalFd(_)
-                    | Target::Inotify(_) => Err(-95),
+                    | Target::Inotify(_)
+                    | Target::Fanotify(_)
+                    | Target::AnonHandle(_) => Err(-95),
                     Target::Node { .. } => {
                         if description.status_flags & 3 == 0 {
                             return Err(-9);
@@ -6082,6 +6903,452 @@ impl<'a> Files<'a> {
                         flags & IN_CLOEXEC != 0,
                         nofile,
                     )
+                    .map(|fd| fd as i64)
+                    .map_err(fd_error)
+            }
+            crate::syscall::SYS_FANOTIFY_INIT => {
+                use gensokyo::fanotify::*;
+                let flags = a[0] as u32;
+                let event_flags = a[1] as u32;
+                if self.cred.fsuid != 0 {
+                    return Err(-1);
+                }
+                if event_flags & 3 == 3 {
+                    return Err(-22);
+                }
+                let class = flags & 0x0c;
+                if class == 0x0c {
+                    return Err(-22);
+                }
+                let fid_flags =
+                    FAN_REPORT_FID | FAN_REPORT_DIR_FID | FAN_REPORT_NAME | FAN_REPORT_TARGET_FID;
+                if (class == FAN_CLASS_CONTENT || class == FAN_CLASS_PRE_CONTENT)
+                    && (flags & fid_flags != 0)
+                {
+                    return Err(-22);
+                }
+                if (flags & FAN_REPORT_NAME != 0) && (flags & FAN_REPORT_DIR_FID == 0) {
+                    return Err(-22);
+                }
+                if (flags & FAN_REPORT_TARGET_FID != 0)
+                    && (flags & (FAN_REPORT_FID | FAN_REPORT_DIR_FID | FAN_REPORT_NAME)
+                        != (FAN_REPORT_FID | FAN_REPORT_DIR_FID | FAN_REPORT_NAME))
+                {
+                    return Err(-22);
+                }
+                if (flags & FAN_REPORT_PIDFD != 0) && (flags & FAN_REPORT_TID != 0) {
+                    return Err(-22);
+                }
+                let inst = Rc::new(RefCell::new(FanotifyInstance::new(flags, event_flags)));
+                self.shared.fanotify_hub.borrow_mut().register(&inst);
+                self.table
+                    .open_limited(
+                        pool,
+                        Target::Fanotify(inst),
+                        if flags & FAN_NONBLOCK != 0 { 0x800 } else { 0 },
+                        flags & FAN_CLOEXEC != 0,
+                        nofile,
+                    )
+                    .map(|fd| fd as i64)
+                    .map_err(fd_error)
+            }
+            crate::syscall::SYS_FANOTIFY_MARK => {
+                use gensokyo::fanotify::*;
+                let flags = a[1] as u32;
+                let mask = a[2] as u64;
+                let dirfd = a[3] as u32 as i32;
+                let pathname_ptr = a[4];
+                let inst = {
+                    let desc = self.table.description(descriptor).map_err(fd_error)?;
+                    let Target::Fanotify(inst) = &desc.object else {
+                        return Err(-22);
+                    };
+                    inst.clone()
+                };
+                let (dev, meta, is_dir) = if pathname_ptr == 0 {
+                    if dirfd == AT_FDCWD {
+                        let node = self.cwd_node.clone().ok_or(-19)?;
+                        let filesystem = fs.as_deref_mut().ok_or(-19)?;
+                        let (d, m) = filesystem.metadata(&node).map_err(fs_error)?;
+                        (d, m, node.is_directory())
+                    } else {
+                        let desc = self.table.description(dirfd as usize).map_err(fd_error)?;
+                        let Target::Node { node, .. } = &desc.object else {
+                            return Err(-22);
+                        };
+                        let node = node.clone();
+                        drop(desc);
+                        let filesystem = fs.as_deref_mut().ok_or(-19)?;
+                        let (d, m) = filesystem.metadata(&node).map_err(fs_error)?;
+                        (d, m, node.is_directory())
+                    }
+                } else {
+                    let raw = self.read_user_path(space, pathname_ptr)?;
+                    let path = self.resolve_path(fs, raw, dirfd)?;
+                    let filesystem = fs.as_deref_mut().ok_or(-19)?;
+                    let node = if flags & FAN_MARK_DONT_FOLLOW != 0 {
+                        filesystem.lookup_nofollow(&path).map_err(fs_error)?
+                    } else {
+                        filesystem.lookup(&path).map_err(fs_error)?
+                    };
+                    let (d, m) = filesystem.metadata(&node).map_err(fs_error)?;
+                    (d, m, node.is_directory())
+                };
+                if flags & FAN_MARK_ONLYDIR != 0 && !is_dir {
+                    return Err(-20);
+                }
+                let scope = if flags & FAN_MARK_MOUNT != 0 {
+                    MarkScope::Mount { dev }
+                } else if flags & FAN_MARK_FILESYSTEM != 0 {
+                    MarkScope::Filesystem { dev }
+                } else {
+                    MarkScope::Inode {
+                        dev,
+                        ino: meta.inode,
+                    }
+                };
+                inst.borrow_mut().mark(flags, mask, scope, is_dir)?;
+                Ok(0)
+            }
+            crate::syscall::SYS_USERFAULTFD => {
+                const UFFD_USER_MODE_ONLY: u32 = 1;
+                let flags = a[0] as u32;
+                if flags & !(0x80000 | 0x800 | UFFD_USER_MODE_ONLY) != 0 {
+                    return Err(-22);
+                }
+                self.table
+                    .open_limited(
+                        pool,
+                        Target::AnonHandle(2),
+                        flags & 0x800,
+                        flags & 0x80000 != 0,
+                        nofile,
+                    )
+                    .map(|fd| fd as i64)
+                    .map_err(fd_error)
+            }
+            crate::syscall::SYS_OPEN_TREE => {
+                const OPEN_TREE_CLONE: u32 = 1;
+                const OPEN_TREE_CLOEXEC: u32 = 0x80000;
+                const AT_SYMLINK_NOFOLLOW: u32 = 0x100;
+                const AT_EMPTY_PATH: u32 = 0x1000;
+                const AT_RECURSIVE: u32 = 0x8000;
+                let dirfd = a[0] as u32 as i32;
+                let flags = a[2] as u32;
+                if flags
+                    & !(OPEN_TREE_CLONE
+                        | OPEN_TREE_CLOEXEC
+                        | AT_SYMLINK_NOFOLLOW
+                        | AT_EMPTY_PATH
+                        | AT_RECURSIVE)
+                    != 0
+                {
+                    return Err(-22);
+                }
+                let raw = self.read_user_path(space, a[1])?;
+                if raw.is_empty() {
+                    if flags & AT_EMPTY_PATH == 0 {
+                        return Err(-2);
+                    }
+                } else {
+                    let path = self.resolve_path(fs, raw, dirfd)?;
+                    let filesystem = fs.as_deref_mut().ok_or(-19)?;
+                    let _ = filesystem.lookup(&path).map_err(fs_error)?;
+                }
+                self.table
+                    .open_limited(
+                        pool,
+                        Target::AnonHandle(3),
+                        0x200000,
+                        flags & OPEN_TREE_CLOEXEC != 0,
+                        nofile,
+                    )
+                    .map(|fd| fd as i64)
+                    .map_err(fd_error)
+            }
+            crate::syscall::SYS_FSOPEN => {
+                const FSOPEN_CLOEXEC: u32 = 1;
+                let flags = a[1] as u32;
+                if flags & !FSOPEN_CLOEXEC != 0 {
+                    return Err(-22);
+                }
+                let name = self.read_user_path(space, a[0])?;
+                if !matches!(
+                    name.as_slice(),
+                    b"tmpfs" | b"ext4" | b"ext2" | b"vfat" | b"proc"
+                ) {
+                    return Err(-19);
+                }
+                self.table
+                    .open_limited(
+                        pool,
+                        Target::AnonHandle(4),
+                        0,
+                        flags & FSOPEN_CLOEXEC != 0,
+                        nofile,
+                    )
+                    .map(|fd| fd as i64)
+                    .map_err(fd_error)
+            }
+            crate::syscall::SYS_FSCONFIG => {
+                // fsconfig(fd, cmd, key, value, aux)
+                let fd = a[0] as u32 as i32;
+                let cmd = a[1] as u32;
+                let key_ptr = a[2];
+                let val_ptr = a[3];
+                let aux = a[4] as u32 as i32;
+                if fd < 0 {
+                    return Err(-22);
+                }
+                let desc = self.table.description(fd as usize).map_err(|_| -22i64)?;
+                if !matches!(desc.object, Target::AnonHandle(4 | 5)) {
+                    return Err(-22);
+                }
+                drop(desc);
+                match cmd {
+                    0 => {
+                        // FSCONFIG_SET_FLAG
+                        if key_ptr == 0 || val_ptr != 0 || aux != 0 {
+                            return Err(-22);
+                        }
+                        let _ = self.read_user_path(space, key_ptr)?;
+                        Ok(0)
+                    }
+                    1 => {
+                        // FSCONFIG_SET_STRING
+                        if key_ptr == 0 || val_ptr == 0 || aux != 0 {
+                            return Err(-22);
+                        }
+                        let _ = self.read_user_path(space, key_ptr)?;
+                        let _ = self.read_user_path(space, val_ptr)?;
+                        Ok(0)
+                    }
+                    2 => {
+                        // FSCONFIG_SET_BINARY
+                        if key_ptr == 0 || val_ptr == 0 || aux <= 0 {
+                            return Err(-22);
+                        }
+                        let _ = self.read_user_path(space, key_ptr)?;
+                        space
+                            .check_readable(val_ptr, aux as usize)
+                            .map_err(|_| -14)?;
+                        Ok(0)
+                    }
+                    3 | 4 => {
+                        // FSCONFIG_SET_PATH / FSCONFIG_SET_PATH_EMPTY
+                        if key_ptr == 0 || val_ptr == 0 {
+                            return Err(-22);
+                        }
+                        if aux != AT_FDCWD {
+                            if aux < 0 {
+                                return Err(-22);
+                            }
+                            let _ = self.table.description(aux as usize).map_err(|_| -22i64)?;
+                        }
+                        let _ = self.read_user_path(space, key_ptr)?;
+                        let _ = self.read_user_path(space, val_ptr)?;
+                        Ok(0)
+                    }
+                    5 => {
+                        // FSCONFIG_SET_FD
+                        if key_ptr == 0 || val_ptr != 0 || aux < 0 {
+                            return Err(-22);
+                        }
+                        let _ = self.read_user_path(space, key_ptr)?;
+                        let _ = self.table.description(aux as usize).map_err(fd_error)?;
+                        Ok(0)
+                    }
+                    6 | 7 => {
+                        // FSCONFIG_CMD_CREATE / FSCONFIG_CMD_RECONFIGURE
+                        if key_ptr != 0 || val_ptr != 0 || aux != 0 {
+                            return Err(-22);
+                        }
+                        Ok(0)
+                    }
+                    _ => Err(-95),
+                }
+            }
+            crate::syscall::SYS_FSMOUNT => {
+                // fsmount(fs_fd, flags, attr_flags)
+                const FSMOUNT_CLOEXEC: u32 = 1;
+                let fs_fd = a[0] as u32 as i32;
+                let flags = a[1] as u32;
+                let attr_flags = a[2] as u32;
+                if fs_fd < 0 {
+                    return Err(-9);
+                }
+                if flags & !FSMOUNT_CLOEXEC != 0 || attr_flags & !0xff != 0 {
+                    return Err(-22);
+                }
+                let desc = self.table.description(fs_fd as usize).map_err(fd_error)?;
+                if !matches!(desc.object, Target::AnonHandle(4)) {
+                    return Err(-22);
+                }
+                drop(desc);
+                self.table
+                    .open_limited(
+                        pool,
+                        Target::AnonHandle(3),
+                        0,
+                        flags & FSMOUNT_CLOEXEC != 0,
+                        nofile,
+                    )
+                    .map(|fd| fd as i64)
+                    .map_err(fd_error)
+            }
+            crate::syscall::SYS_MOVE_MOUNT => {
+                // move_mount(from_dfd, from_path, to_dfd, to_path, flags)
+                let from_dfd = a[0] as u32 as i32;
+                let to_dfd = a[2] as u32 as i32;
+                let flags = a[4] as u32;
+                if flags & !0x77 != 0 {
+                    return Err(-22);
+                }
+                if a[1] == 0 || a[3] == 0 {
+                    return Err(-14);
+                }
+                let from_raw = self.read_user_path(space, a[1])?;
+                let to_raw = self.read_user_path(space, a[3])?;
+                if from_raw.is_empty() {
+                    if flags & 0x04 == 0 {
+                        return Err(-2);
+                    }
+                    if from_dfd != AT_FDCWD {
+                        let _ = self
+                            .table
+                            .description(from_dfd as usize)
+                            .map_err(fd_error)?;
+                    }
+                } else {
+                    let eff_dfd = if from_dfd != AT_FDCWD
+                        && self
+                            .table
+                            .description(from_dfd as usize)
+                            .is_ok_and(|d| matches!(d.object, Target::AnonHandle(3)))
+                    {
+                        AT_FDCWD
+                    } else {
+                        from_dfd
+                    };
+                    let from_path = self.resolve_path(fs, from_raw, eff_dfd)?;
+                    let filesystem = fs.as_deref_mut().ok_or(-19)?;
+                    let _ = filesystem.lookup(&from_path).map_err(fs_error)?;
+                }
+                if to_raw.is_empty() {
+                    if flags & 0x40 == 0 {
+                        return Err(-2);
+                    }
+                    if to_dfd != AT_FDCWD {
+                        let _ = self.table.description(to_dfd as usize).map_err(fd_error)?;
+                    }
+                } else {
+                    let target_raw = self.resolve_path(fs, to_raw, to_dfd)?;
+                    let target = Self::canonical(&target_raw)?;
+                    fs.as_deref_mut()
+                        .ok_or(-19)?
+                        .mount_tmpfs(b"tmpfs", &target, false)
+                        .map_err(fs_error)?;
+                }
+                Ok(0)
+            }
+            crate::syscall::SYS_FSPICK => {
+                const FSPICK_CLOEXEC: u32 = 0x1;
+                const FSPICK_SYMLINK_NOFOLLOW: u32 = 0x2;
+                const FSPICK_NO_AUTOMOUNT: u32 = 0x4;
+                const FSPICK_EMPTY_PATH: u32 = 0x8;
+                let dirfd = a[0] as u32 as i32;
+                let flags = a[2] as u32;
+                if flags
+                    & !(FSPICK_CLOEXEC
+                        | FSPICK_SYMLINK_NOFOLLOW
+                        | FSPICK_NO_AUTOMOUNT
+                        | FSPICK_EMPTY_PATH)
+                    != 0
+                {
+                    return Err(-22);
+                }
+                let raw = self.read_user_path(space, a[1])?;
+                if raw.is_empty() {
+                    if flags & FSPICK_EMPTY_PATH == 0 {
+                        return Err(-2);
+                    }
+                } else {
+                    let path = self.resolve_path(fs, raw, dirfd)?;
+                    let filesystem = fs.as_deref_mut().ok_or(-19)?;
+                    let _ = filesystem.lookup(&path).map_err(fs_error)?;
+                }
+                self.table
+                    .open_limited(
+                        pool,
+                        Target::AnonHandle(5),
+                        0,
+                        flags & FSPICK_CLOEXEC != 0,
+                        nofile,
+                    )
+                    .map(|fd| fd as i64)
+                    .map_err(fd_error)
+            }
+            crate::syscall::SYS_MEMFD_SECRET => {
+                let flags = a[0] as u32;
+                if flags & !0x80000 != 0 {
+                    return Err(-22);
+                }
+                self.table
+                    .open_limited(pool, Target::AnonHandle(6), 2, flags & 0x80000 != 0, nofile)
+                    .map(|fd| fd as i64)
+                    .map_err(fd_error)
+            }
+            crate::syscall::SYS_PERF_EVENT_OPEN => {
+                let attr_ptr = a[0];
+                let flags = a[4] as u32;
+                const PERF_FLAG_FD_CLOEXEC: u32 = 1 << 3;
+                if attr_ptr == 0 {
+                    return Err(-14);
+                }
+                let mut hdr = [0u8; 8];
+                space.copy_from_user(attr_ptr, &mut hdr).map_err(|_| -14)?;
+                self.table
+                    .open_limited(
+                        pool,
+                        Target::AnonHandle(7),
+                        0,
+                        flags & PERF_FLAG_FD_CLOEXEC != 0,
+                        nofile,
+                    )
+                    .map(|fd| fd as i64)
+                    .map_err(fd_error)
+            }
+            crate::syscall::SYS_IO_URING_SETUP => {
+                let entries = a[0] as u32;
+                let params_ptr = a[1];
+                if entries == 0 || entries > 32768 {
+                    return Err(-22);
+                }
+                if params_ptr == 0 {
+                    return Err(-14);
+                }
+                let mut params = [0u8; 120];
+                space
+                    .copy_from_user(params_ptr, &mut params)
+                    .map_err(|_| -14)?;
+                space.copy_to_user(params_ptr, &params).map_err(|_| -14)?;
+                self.table
+                    .open_limited(pool, Target::AnonHandle(8), 0, true, nofile)
+                    .map(|fd| fd as i64)
+                    .map_err(fd_error)
+            }
+            crate::syscall::SYS_BPF => {
+                const BPF_MAP_CREATE: u32 = 0;
+                let cmd = a[0] as u32;
+                let attr_ptr = a[1];
+                let size = a[2] as u32;
+                if cmd != BPF_MAP_CREATE || size < 16 {
+                    return Err(-22);
+                }
+                let mut attr = [0u8; 16];
+                space.copy_from_user(attr_ptr, &mut attr).map_err(|_| -14)?;
+                self.table
+                    .open_limited(pool, Target::AnonHandle(9), 0, true, nofile)
                     .map(|fd| fd as i64)
                     .map_err(fd_error)
             }
@@ -6139,6 +7406,490 @@ impl<'a> Files<'a> {
                     }
                 }
                 Ok(0)
+            }
+            crate::syscall::SYS_ADD_KEY => {
+                let key_type = self.read_user_path(space, a[0])?;
+                let desc = self.read_user_path(space, a[1])?;
+                let payload_ptr = a[2];
+                let plen = a[3];
+                let ring_id = a[4] as u32 as i32;
+                let mut payload = Vec::new();
+                if key_type == b"big_key" {
+                    if plen >= (1 << 20) {
+                        return Err(-22);
+                    }
+                    if plen > 0 {
+                        if payload_ptr == 0 {
+                            return Err(-14);
+                        }
+                        space.check_readable(payload_ptr, plen).map_err(|_| -14)?;
+                        let keep = plen.min(64);
+                        payload.resize(keep, 0);
+                        space
+                            .copy_from_user(payload_ptr, &mut payload)
+                            .map_err(|_| -14)?;
+                    }
+                } else if plen > 0 {
+                    if plen > 65536 {
+                        return Err(-22);
+                    }
+                    if payload_ptr == 0 {
+                        return Err(-14);
+                    }
+                    payload.resize(plen, 0);
+                    space
+                        .copy_from_user(payload_ptr, &mut payload)
+                        .map_err(|_| -14)?;
+                }
+                let serial = self.shared.keyring.borrow_mut().add_key(
+                    &key_type,
+                    &desc,
+                    &payload,
+                    ring_id,
+                    self.cred.fsuid,
+                    self.cred.fsgid,
+                )?;
+                Ok(serial as i64)
+            }
+            crate::syscall::SYS_REQUEST_KEY => {
+                let key_type = self.read_user_path(space, a[0])?;
+                let desc = self.read_user_path(space, a[1])?;
+                if a[2] != 0 {
+                    let _ = self.read_user_path(space, a[2])?;
+                }
+                let dest_ring = a[3] as u32 as i32;
+                let now_secs = crate::wall_clock::now().map_or(0, |(s, _)| s);
+                let serial = self
+                    .shared
+                    .keyring
+                    .borrow_mut()
+                    .request_key(&key_type, &desc, dest_ring, now_secs)?;
+                Ok(serial as i64)
+            }
+            crate::syscall::SYS_KEYCTL => {
+                use gensokyo::keyring::*;
+                let cmd = a[0] as u32 as i32;
+                match cmd {
+                    KEYCTL_GET_KEYRING_ID => {
+                        let id = a[1] as u32 as i32;
+                        let serial = self.shared.keyring.borrow().resolve_ring(id)?;
+                        Ok(serial as i64)
+                    }
+                    KEYCTL_JOIN_SESSION_KEYRING => {
+                        let name = if a[1] == 0 {
+                            None
+                        } else {
+                            Some(self.read_user_path(space, a[1])?)
+                        };
+                        let serial = self.shared.keyring.borrow_mut().join_session(
+                            name.as_deref(),
+                            self.cred.fsuid,
+                            self.cred.fsgid,
+                        )?;
+                        Ok(serial as i64)
+                    }
+                    KEYCTL_UPDATE => {
+                        let id = a[1] as u32 as i32;
+                        let ptr = a[2];
+                        let len = a[3];
+                        if len > 65536 {
+                            return Err(-22);
+                        }
+                        let mut payload = Vec::new();
+                        if len > 0 {
+                            if ptr == 0 {
+                                return Err(-14);
+                            }
+                            payload.resize(len, 0);
+                            space.copy_from_user(ptr, &mut payload).map_err(|_| -14)?;
+                        }
+                        self.shared.keyring.borrow_mut().update(id, &payload)?;
+                        Ok(0)
+                    }
+                    KEYCTL_REVOKE => {
+                        self.shared
+                            .keyring
+                            .borrow_mut()
+                            .revoke(a[1] as u32 as i32)?;
+                        Ok(0)
+                    }
+                    KEYCTL_INVALIDATE => {
+                        self.shared
+                            .keyring
+                            .borrow_mut()
+                            .invalidate(a[1] as u32 as i32)?;
+                        Ok(0)
+                    }
+                    KEYCTL_CLEAR => {
+                        self.shared.keyring.borrow_mut().clear(a[1] as u32 as i32)?;
+                        Ok(0)
+                    }
+                    KEYCTL_LINK => {
+                        self.shared
+                            .keyring
+                            .borrow_mut()
+                            .link(a[1] as u32 as i32, a[2] as u32 as i32)?;
+                        Ok(0)
+                    }
+                    KEYCTL_UNLINK => {
+                        self.shared
+                            .keyring
+                            .borrow_mut()
+                            .unlink(a[1] as u32 as i32, a[2] as u32 as i32)?;
+                        Ok(0)
+                    }
+                    KEYCTL_SEARCH => {
+                        let ring_id = a[1] as u32 as i32;
+                        let key_type = self.read_user_path(space, a[2])?;
+                        let desc = self.read_user_path(space, a[3])?;
+                        let dest_ring = a[4] as u32 as i32;
+                        let serial = self
+                            .shared
+                            .keyring
+                            .borrow_mut()
+                            .search(ring_id, &key_type, &desc, dest_ring)?;
+                        Ok(serial as i64)
+                    }
+                    KEYCTL_READ => {
+                        let id = a[1] as u32 as i32;
+                        let buf_ptr = a[2];
+                        let buf_len = a[3];
+                        let data = self.shared.keyring.borrow().read_key(id)?;
+                        if buf_ptr != 0 && buf_len > 0 {
+                            let n = data.len().min(buf_len);
+                            space.check_writable(buf_ptr, n).map_err(|_| -14)?;
+                            space.copy_to_user(buf_ptr, &data[..n]).map_err(|_| -14)?;
+                        }
+                        Ok(data.len() as i64)
+                    }
+                    KEYCTL_DESCRIBE => {
+                        let id = a[1] as u32 as i32;
+                        let buf_ptr = a[2];
+                        let buf_len = a[3];
+                        let data = self.shared.keyring.borrow().describe(id)?;
+                        if buf_ptr != 0 && buf_len > 0 {
+                            let n = data.len().min(buf_len);
+                            space.check_writable(buf_ptr, n).map_err(|_| -14)?;
+                            space.copy_to_user(buf_ptr, &data[..n]).map_err(|_| -14)?;
+                        }
+                        Ok(data.len() as i64)
+                    }
+                    KEYCTL_SETPERM => {
+                        self.shared
+                            .keyring
+                            .borrow_mut()
+                            .set_perm(a[1] as u32 as i32, a[2] as u32)?;
+                        Ok(0)
+                    }
+                    KEYCTL_CHOWN => {
+                        let _ = self
+                            .shared
+                            .keyring
+                            .borrow()
+                            .resolve_ring(a[1] as u32 as i32)?;
+                        Ok(0)
+                    }
+                    KEYCTL_SET_TIMEOUT => {
+                        let now_secs = crate::wall_clock::now().map_or(0, |(s, _)| s);
+                        self.shared.keyring.borrow_mut().set_timeout(
+                            a[1] as u32 as i32,
+                            a[2] as u32,
+                            now_secs,
+                        )?;
+                        Ok(0)
+                    }
+                    KEYCTL_SET_REQKEY_KEYRING => {
+                        let prev = self
+                            .shared
+                            .keyring
+                            .borrow_mut()
+                            .set_reqkey_default(a[1] as u32 as i32)?;
+                        Ok(prev as i64)
+                    }
+                    KEYCTL_GET_PERSISTENT => {
+                        let ring = a[2] as u32 as i32;
+                        let serial = self.shared.keyring.borrow().resolve_ring(ring)?;
+                        Ok(serial as i64)
+                    }
+                    _ => Err(-95),
+                }
+            }
+            crate::syscall::SYS_IO_SETUP => {
+                let nr_events = a[0] as u32;
+                let ctx_ptr = a[1];
+                if nr_events == 0 || nr_events > 65536 {
+                    return Err(-22);
+                }
+                if ctx_ptr == 0 {
+                    return Err(-14);
+                }
+                let mut cur = [0u8; 8];
+                space.copy_from_user(ctx_ptr, &mut cur).map_err(|_| -14)?;
+                if u64::from_le_bytes(cur) != 0 {
+                    return Err(-22);
+                }
+                let mut ctxs = self.shared.aio_ctxs.borrow_mut();
+                if ctxs.len() >= 32 {
+                    return Err(-11);
+                }
+                let n = self.shared.next_aio_id.get();
+                self.shared.next_aio_id.set(n + 1);
+                let id = 0x1000_0000u64 + n * 0x1000;
+                space.check_writable(ctx_ptr, 8).map_err(|_| -14)?;
+                space
+                    .copy_to_user(ctx_ptr, &id.to_le_bytes())
+                    .map_err(|_| -14)?;
+                ctxs.push(AioContext {
+                    id,
+                    events: alloc::collections::VecDeque::new(),
+                });
+                Ok(0)
+            }
+            crate::syscall::SYS_IO_DESTROY => {
+                let id = a[0] as u64;
+                let mut ctxs = self.shared.aio_ctxs.borrow_mut();
+                let Some(pos) = ctxs.iter().position(|c| c.id == id) else {
+                    return Err(-22);
+                };
+                ctxs.swap_remove(pos);
+                Ok(0)
+            }
+            crate::syscall::SYS_IO_SUBMIT => {
+                let id = a[0] as u64;
+                let nr = a[1] as i64;
+                let iocbpp = a[2];
+                if nr < 0 {
+                    return Err(-22);
+                }
+                if !self.shared.aio_ctxs.borrow().iter().any(|c| c.id == id) {
+                    return Err(-22);
+                }
+                if nr == 0 {
+                    return Ok(0);
+                }
+                let mut submitted = 0i64;
+                for i in 0..nr as usize {
+                    let mut ptr_raw = [0u8; 8];
+                    if space.copy_from_user(iocbpp + i * 8, &mut ptr_raw).is_err() {
+                        return if submitted > 0 {
+                            Ok(submitted)
+                        } else {
+                            Err(-14)
+                        };
+                    }
+                    let cb_ptr = u64::from_le_bytes(ptr_raw) as usize;
+                    let mut cb = [0u8; 64];
+                    if space.copy_from_user(cb_ptr, &mut cb).is_err() {
+                        return if submitted > 0 {
+                            Ok(submitted)
+                        } else {
+                            Err(-14)
+                        };
+                    }
+                    let aio_data = u64::from_le_bytes(cb[0..8].try_into().unwrap());
+                    let opcode = u16::from_le_bytes(cb[16..18].try_into().unwrap());
+                    let fildes = u32::from_le_bytes(cb[20..24].try_into().unwrap()) as i32;
+                    let buf_addr = u64::from_le_bytes(cb[24..32].try_into().unwrap()) as usize;
+                    let nbytes = u64::from_le_bytes(cb[32..40].try_into().unwrap()) as usize;
+                    let offset = i64::from_le_bytes(cb[40..48].try_into().unwrap());
+                    if fildes < 0 {
+                        return if submitted > 0 {
+                            Ok(submitted)
+                        } else {
+                            Err(-9)
+                        };
+                    }
+                    let res: i64 = match opcode {
+                        0 => {
+                            // IOCB_CMD_PREAD
+                            if offset < 0 {
+                                return if submitted > 0 {
+                                    Ok(submitted)
+                                } else {
+                                    Err(-22)
+                                };
+                            }
+                            let Ok(desc) = self.table.description(fildes as usize) else {
+                                return if submitted > 0 {
+                                    Ok(submitted)
+                                } else {
+                                    Err(-9)
+                                };
+                            };
+                            if desc.status_flags & 3 == 1 {
+                                return if submitted > 0 {
+                                    Ok(submitted)
+                                } else {
+                                    Err(-9)
+                                };
+                            }
+                            let Target::Node { node, .. } = &desc.object else {
+                                return if submitted > 0 {
+                                    Ok(submitted)
+                                } else {
+                                    Err(-22)
+                                };
+                            };
+                            let node = node.clone();
+                            drop(desc);
+                            if nbytes > 0 && space.check_writable(buf_addr, nbytes).is_err() {
+                                return if submitted > 0 {
+                                    Ok(submitted)
+                                } else {
+                                    Err(-14)
+                                };
+                            }
+                            let Some(filesystem) = fs.as_deref_mut() else {
+                                return Err(-19);
+                            };
+                            let mut tmp = alloc::vec![0u8; nbytes.min(65536)];
+                            match filesystem.read_at(&node, offset as u64, &mut tmp) {
+                                Ok(n) => {
+                                    if n > 0 && space.copy_to_user(buf_addr, &tmp[..n]).is_err() {
+                                        -14
+                                    } else {
+                                        n as i64
+                                    }
+                                }
+                                Err(e) => fs_error(e),
+                            }
+                        }
+                        1 => {
+                            // IOCB_CMD_PWRITE
+                            if offset < 0 {
+                                return if submitted > 0 {
+                                    Ok(submitted)
+                                } else {
+                                    Err(-22)
+                                };
+                            }
+                            let Ok(desc) = self.table.description(fildes as usize) else {
+                                return if submitted > 0 {
+                                    Ok(submitted)
+                                } else {
+                                    Err(-9)
+                                };
+                            };
+                            if desc.status_flags & 3 == 0 {
+                                return if submitted > 0 {
+                                    Ok(submitted)
+                                } else {
+                                    Err(-9)
+                                };
+                            }
+                            let Target::Node { node, .. } = &desc.object else {
+                                return if submitted > 0 {
+                                    Ok(submitted)
+                                } else {
+                                    Err(-22)
+                                };
+                            };
+                            let node = node.clone();
+                            drop(desc);
+                            let mut tmp = alloc::vec![0u8; nbytes.min(65536)];
+                            if !tmp.is_empty() && space.copy_from_user(buf_addr, &mut tmp).is_err()
+                            {
+                                return if submitted > 0 {
+                                    Ok(submitted)
+                                } else {
+                                    Err(-14)
+                                };
+                            }
+                            let Some(filesystem) = fs.as_deref_mut() else {
+                                return Err(-19);
+                            };
+                            match filesystem.write_at(&node, offset as u64, &tmp) {
+                                Ok(n) => n as i64,
+                                Err(e) => fs_error(e),
+                            }
+                        }
+                        2 | 3 => 0, // IOCB_CMD_FSYNC / FDSYNC
+                        _ => {
+                            return if submitted > 0 {
+                                Ok(submitted)
+                            } else {
+                                Err(-22)
+                            }
+                        }
+                    };
+                    let mut ev = [0u8; 32];
+                    ev[0..8].copy_from_slice(&aio_data.to_le_bytes());
+                    ev[8..16].copy_from_slice(&(cb_ptr as u64).to_le_bytes());
+                    ev[16..24].copy_from_slice(&res.to_le_bytes());
+                    ev[24..32].copy_from_slice(&0i64.to_le_bytes());
+                    if let Some(ctx) = self
+                        .shared
+                        .aio_ctxs
+                        .borrow_mut()
+                        .iter_mut()
+                        .find(|c| c.id == id)
+                    {
+                        if ctx.events.len() < 256 {
+                            ctx.events.push_back(ev);
+                        }
+                    }
+                    submitted += 1;
+                }
+                Ok(submitted)
+            }
+            crate::syscall::SYS_IO_CANCEL => {
+                if a[1] == 0 || a[2] == 0 {
+                    return Err(-14);
+                }
+                if space.check_readable(a[1], 64).is_err()
+                    || space.check_writable(a[2], 32).is_err()
+                {
+                    return Err(-14);
+                }
+                let id = a[0] as u64;
+                if !self.shared.aio_ctxs.borrow().iter().any(|c| c.id == id) {
+                    return Err(-22);
+                }
+                Err(-11)
+            }
+            crate::syscall::SYS_IO_GETEVENTS => {
+                let id = a[0] as u64;
+                let min_nr = a[1] as i64;
+                let nr = a[2] as i64;
+                let events_ptr = a[3];
+                let timeout_ptr = a[4];
+                if min_nr < 0 || nr < 0 || min_nr > nr {
+                    return Err(-22);
+                }
+                if timeout_ptr != 0 {
+                    let mut ts = [0u8; 16];
+                    space
+                        .copy_from_user(timeout_ptr, &mut ts)
+                        .map_err(|_| -14)?;
+                    let sec = i64::from_le_bytes(ts[0..8].try_into().unwrap());
+                    let nsec = i64::from_le_bytes(ts[8..16].try_into().unwrap());
+                    if sec < 0 || !(0..1_000_000_000).contains(&nsec) {
+                        return Err(-22);
+                    }
+                }
+                let mut ctxs = self.shared.aio_ctxs.borrow_mut();
+                let Some(ctx) = ctxs.iter_mut().find(|c| c.id == id) else {
+                    return Err(-22);
+                };
+                let mut count = 0usize;
+                while (count as i64) < nr {
+                    let Some(ev) = ctx.events.pop_front() else {
+                        break;
+                    };
+                    let dst = events_ptr + count * 32;
+                    if space.check_writable(dst, 32).is_err()
+                        || space.copy_to_user(dst, &ev).is_err()
+                    {
+                        ctx.events.push_front(ev);
+                        return if count > 0 {
+                            Ok(count as i64)
+                        } else {
+                            Err(-14)
+                        };
+                    }
+                    count += 1;
+                }
+                Ok(count as i64)
             }
             crate::syscall::SYS_READAHEAD => {
                 let offset = a[1] as i64;

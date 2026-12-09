@@ -129,7 +129,9 @@ enum State {
 }
 
 pub(crate) struct Socket {
+    domain: i32,
     local: Address,
+    unix_path: Option<alloc::vec::Vec<u8>>,
     datagram: bool,
     timeout: Option<gensokyo::time::Timespec>,
     reuse_addr: bool,
@@ -143,9 +145,11 @@ pub(crate) struct Socket {
 }
 
 impl Socket {
-    fn new(datagram: bool) -> Result<Endpoint, i64> {
+    fn new(domain: i32, datagram: bool) -> Result<Endpoint, i64> {
         Rc::try_new(RefCell::new(Self {
+            domain,
             local: Address::default(),
+            unix_path: None,
             datagram,
             timeout: None,
             reuse_addr: false,
@@ -328,6 +332,7 @@ impl Network {
 impl<'a> Files<'a> {
     pub(super) fn socket_io(
         &mut self,
+        fs: &mut Option<&mut dyn gensokyo::fs::vfs::FileSystem>,
         pool: &'a fd::OpenFiles<Target>,
         space: &mut UserAddressSpace<'_, '_>,
         request: FileRequest,
@@ -362,7 +367,7 @@ impl<'a> Files<'a> {
                 self.table
                     .open_limited(
                         pool,
-                        Target::Socket(Socket::new(datagram)?),
+                        Target::Socket(Socket::new(domain, datagram)?),
                         2 | (ty & NONBLOCK),
                         ty & CLOEXEC != 0,
                         nofile,
@@ -403,8 +408,8 @@ impl<'a> Files<'a> {
                 self.table
                     .check_open_capacity_n_limited(pool, 2, nofile)
                     .map_err(fd_error)?;
-                let left = Socket::new(false)?;
-                let right = Socket::new(false)?;
+                let left = Socket::new(1, false)?;
+                let right = Socket::new(1, false)?;
                 left.borrow_mut().state = State::Connected {
                     remote: Address::default(),
                     peer: Rc::downgrade(&right),
@@ -438,34 +443,48 @@ impl<'a> Files<'a> {
             })();
             return Some(FileOutcome::Return(result.unwrap_or_else(|e| e)));
         }
-        let dedicated = matches!(nr, 200..=210 | 242);
+        let dedicated = matches!(nr, 200..=212 | 242 | 243 | 269);
         if !dedicated && !matches!(nr, 63 | 64) {
             return None;
         }
         let (socket, nonblock) = match self.table.description(a[0] as i32 as usize) {
-            Ok(desc) => match &desc.object {
-                Target::Socket(socket) => (socket.clone(), desc.status_flags & NONBLOCK != 0),
-                _ if dedicated => return Some(FileOutcome::Return(-88)),
-                _ => return None,
-            },
+            Ok(desc) => {
+                if desc.status_flags & 0x200000 != 0 && dedicated {
+                    return Some(FileOutcome::Return(-9));
+                }
+                match &desc.object {
+                    Target::Socket(socket) => (socket.clone(), desc.status_flags & NONBLOCK != 0),
+                    _ if dedicated => return Some(FileOutcome::Return(-88)),
+                    _ => return None,
+                }
+            }
             Err(err) if dedicated => return Some(FileOutcome::Return(fd_error(err))),
             Err(_) => return None,
         };
-        let flags = if matches!(nr, 206 | 207) { a[3] } else { 0 };
-        let allowed =
-            DONTWAIT | if nr == 206 { 0x4000 } else { 0 } | if nr == 207 { PEEK } else { 0 };
-        if flags & !allowed != 0 {
-            return Some(FileOutcome::Return(-95));
+        let flags = match nr {
+            206 | 207 | 243 | 269 => a[3],
+            211 | 212 => a[2],
+            _ => 0,
+        };
+        if matches!(nr, 206 | 207) {
+            let allowed =
+                DONTWAIT | if nr == 206 { 0x4000 } else { 0 } | if nr == 207 { PEEK } else { 0 };
+            if flags & !allowed != 0 {
+                return Some(FileOutcome::Return(-95));
+            }
         }
-        let result = self.socket_request(pool, space, &socket, request, nofile);
+        let result = self.socket_request(fs, pool, space, &socket, request, nofile);
         Some(match result {
             Err(-11)
                 if !nonblock
                     && flags & DONTWAIT == 0
-                    && matches!(nr, 63 | 64 | 202 | 206 | 207 | 242) =>
+                    && flags & 0x2000 == 0
+                    && matches!(nr, 63 | 64 | 202 | 206 | 207 | 211 | 212 | 242 | 243 | 269) =>
             {
                 let timeout = socket.borrow().timeout;
-                if let Some(timeout) = timeout.filter(|_| matches!(nr, 63 | 202 | 207 | 242)) {
+                if let Some(timeout) =
+                    timeout.filter(|_| matches!(nr, 63 | 202 | 207 | 212 | 242 | 243))
+                {
                     match crate::arch::time::CLOCK.deadline(&timeout) {
                         Ok(deadline) => FileOutcome::Wait(Some(deadline)),
                         Err(_) => FileOutcome::Return(-75),
@@ -482,6 +501,7 @@ impl<'a> Files<'a> {
 
     fn socket_request(
         &mut self,
+        fs: &mut Option<&mut dyn gensokyo::fs::vfs::FileSystem>,
         pool: &'a fd::OpenFiles<Target>,
         space: &mut UserAddressSpace<'_, '_>,
         socket: &Endpoint,
@@ -491,6 +511,50 @@ impl<'a> Files<'a> {
         let a = request.args;
         match request.number {
             200 => {
+                if socket.borrow().domain == 1 && a[2] >= 2 {
+                    let mut fam = [0u8; 2];
+                    space.copy_from_user(a[1], &mut fam).map_err(|_| -14)?;
+                    if u16::from_le_bytes(fam) == 1 {
+                        // AF_UNIX bind
+                        if socket.borrow().unix_path.is_some() {
+                            return Err(-22);
+                        }
+                        if a[2] > 110 {
+                            return Err(-22);
+                        }
+                        let plen = a[2] - 2;
+                        if plen == 0 {
+                            socket.borrow_mut().unix_path = Some(alloc::vec::Vec::new());
+                            return Ok(0);
+                        }
+                        let mut raw = alloc::vec![0u8; plen];
+                        space.copy_from_user(a[1] + 2, &mut raw).map_err(|_| -14)?;
+                        if raw[0] == 0 {
+                            socket.borrow_mut().unix_path = Some(raw);
+                            return Ok(0);
+                        }
+                        let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+                        raw.truncate(end);
+                        if raw.is_empty() {
+                            return Err(-2);
+                        }
+                        let path = self.resolve_path(fs, raw, -100)?;
+                        let filesystem = fs.as_deref_mut().ok_or(-19)?;
+                        match filesystem.lookup_nofollow(&path) {
+                            Ok(_) => return Err(-98), // EADDRINUSE
+                            Err(gensokyo::fs::ext4_ro::FsError::NotFound) => {}
+                            Err(e) => return Err(crate::file::fs_error_pub(e)),
+                        }
+                        let node = filesystem
+                            .create(&path, gensokyo::fs::ramfs::Kind::File, 0o777)
+                            .map_err(crate::file::fs_error_pub)?;
+                        if let Ok((dev, meta)) = filesystem.metadata(&node) {
+                            self.record_mknod_special(dev, meta.inode, 0o140000, 0);
+                        }
+                        socket.borrow_mut().unix_path = Some(path);
+                        return Ok(0);
+                    }
+                }
                 self.network
                     .borrow_mut()
                     .bind(socket, Address::read(space, a[1], a[2])?)?;
@@ -559,6 +623,33 @@ impl<'a> Files<'a> {
                 Ok(fd as i64)
             }
             203 => {
+                if a[2] >= 2 {
+                    let mut fam = [0u8; 2];
+                    space.copy_from_user(a[1], &mut fam).map_err(|_| -14)?;
+                    if u16::from_le_bytes(fam) == 1 {
+                        // AF_UNIX connect
+                        let plen = a[2].min(110) - 2;
+                        if plen == 0 {
+                            return Err(-22);
+                        }
+                        let mut raw = alloc::vec![0u8; plen];
+                        space.copy_from_user(a[1] + 2, &mut raw).map_err(|_| -14)?;
+                        if raw[0] == 0 {
+                            return Err(-111); // ECONNREFUSED for unbound abstract socket
+                        }
+                        let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+                        raw.truncate(end);
+                        if raw.is_empty() {
+                            return Err(-2);
+                        }
+                        let path = self.resolve_path(fs, raw, -100)?;
+                        let filesystem = fs.as_deref_mut().ok_or(-19)?;
+                        match filesystem.lookup(&path) {
+                            Ok(_) => return Err(-111), // ECONNREFUSED
+                            Err(e) => return Err(crate::file::fs_error_pub(e)),
+                        }
+                    }
+                }
                 if socket.borrow().datagram {
                     if a[2] < 2 {
                         return Err(-22);
@@ -625,7 +716,7 @@ impl<'a> Files<'a> {
                     }
                     pending.try_reserve(1).map_err(|_| -12)?;
                 }
-                let accepted = Socket::new(false)?;
+                let accepted = Socket::new(2, false)?;
                 let local = network.autobind(socket, destination.ip)?;
                 {
                     let mut s = accepted.borrow_mut();
@@ -694,7 +785,7 @@ impl<'a> Files<'a> {
                         }
                         Ok(0)
                     }
-                    (1, 2 | 5 | 7 | 8 | 9 | 15 | 32 | 33) => {
+                    (1, 2 | 5 | 7 | 8 | 9 | 10 | 15 | 32 | 33) => {
                         if optlen < 4 {
                             return Err(-22);
                         }
@@ -839,8 +930,324 @@ impl<'a> Files<'a> {
                     State::Fresh | State::Listener { .. } => Err(-107),
                 }
             }
+            211 => self.sendmsg_one(space, socket, a[1], a[2]),
+            212 => Self::recvmsg_one(space, socket, a[1], a[2]),
+            269 => {
+                // sendmmsg(fd, msgvec, vlen, flags)
+                let msgvec = a[1];
+                let vlen = (a[2] as u32).min(1024) as usize;
+                let flags = a[3];
+                if vlen == 0 {
+                    return Ok(0);
+                }
+                let mut sent = 0usize;
+                for i in 0..vlen {
+                    let entry = msgvec.checked_add(i * 64).ok_or(-14i64)?;
+                    match self.sendmsg_one(space, socket, entry, flags) {
+                        Ok(n) => {
+                            space
+                                .copy_to_user(entry + 56, &(n as u32).to_le_bytes())
+                                .map_err(|_| -14)?;
+                            sent += 1;
+                        }
+                        Err(e) => {
+                            if sent > 0 {
+                                break;
+                            }
+                            return Err(e);
+                        }
+                    }
+                }
+                Ok(sent as i64)
+            }
+            243 => {
+                // recvmmsg(fd, msgvec, vlen, flags, timeout)
+                let msgvec = a[1];
+                let vlen = (a[2] as u32).min(1024) as usize;
+                let mut flags = a[3];
+                let timeout_ptr = a[4];
+                if timeout_ptr != 0 {
+                    crate::syscall::readiness_timeout(timeout_ptr, space)?;
+                }
+                if vlen == 0 {
+                    return Ok(0);
+                }
+                let mut received = 0usize;
+                for i in 0..vlen {
+                    let entry = msgvec.checked_add(i * 64).ok_or(-14i64)?;
+                    match Self::recvmsg_one(space, socket, entry, flags) {
+                        Ok(n) => {
+                            space
+                                .copy_to_user(entry + 56, &(n as u32).to_le_bytes())
+                                .map_err(|_| -14)?;
+                            received += 1;
+                            if flags & 0x10000 != 0 {
+                                // MSG_WAITFORONE: switch to non-blocking after first message.
+                                flags |= DONTWAIT;
+                            }
+                        }
+                        Err(e) => {
+                            if received > 0 {
+                                break;
+                            }
+                            return Err(e);
+                        }
+                    }
+                }
+                Ok(received as i64)
+            }
             _ => Err(-95),
         }
+    }
+
+    fn sendmsg_one(
+        &self,
+        space: &UserAddressSpace<'_, '_>,
+        socket: &Endpoint,
+        msg_ptr: usize,
+        _flags: usize,
+    ) -> Result<i64, i64> {
+        let mut hdr = [0u8; 56];
+        space.copy_from_user(msg_ptr, &mut hdr).map_err(|_| -14)?;
+        let msg_name = usize::from_le_bytes(hdr[0..8].try_into().unwrap());
+        let msg_namelen = u32::from_le_bytes(hdr[8..12].try_into().unwrap());
+        let msg_iov = usize::from_le_bytes(hdr[16..24].try_into().unwrap());
+        let msg_iovlen = usize::from_le_bytes(hdr[24..32].try_into().unwrap());
+        if (msg_namelen as i32) < 0 {
+            return Err(-22);
+        }
+        if msg_iovlen > 1024 {
+            return Err(-90);
+        }
+        let mut payload = Vec::new();
+        for i in 0..msg_iovlen {
+            let mut iov = [0u8; 16];
+            let iov_addr = msg_iov.checked_add(i * 16).ok_or(-14i64)?;
+            space.copy_from_user(iov_addr, &mut iov).map_err(|_| -14)?;
+            let base = usize::from_le_bytes(iov[0..8].try_into().unwrap());
+            let len = usize::from_le_bytes(iov[8..16].try_into().unwrap());
+            if len > isize::MAX as usize {
+                return Err(-22);
+            }
+            if len == 0 {
+                continue;
+            }
+            let new_len = payload.len().checked_add(len).ok_or(-90i64)?;
+            if new_len > STREAM_CAP {
+                return Err(-90);
+            }
+            let start = payload.len();
+            payload.try_reserve(len).map_err(|_| -12)?;
+            payload.resize(new_len, 0);
+            space
+                .copy_from_user(base, &mut payload[start..])
+                .map_err(|_| -14)?;
+        }
+        let s = socket.borrow();
+        if s.datagram {
+            let destination = if msg_name == 0 || msg_namelen == 0 {
+                match s.state {
+                    State::Datagram {
+                        peer: Some(dest), ..
+                    } => dest,
+                    _ => return Err(-89),
+                }
+            } else {
+                Address::read(space, msg_name, msg_namelen as usize)?.routed()
+            };
+            if !destination.local() {
+                return Err(-101);
+            }
+            if destination.port == 0 {
+                return Err(-22);
+            }
+            if payload.len() > 65507 {
+                return Err(-90);
+            }
+            drop(s);
+            let mut net = self.network.borrow_mut();
+            let from = net.autobind(socket, destination.ip)?;
+            let recv = net.find_datagram(destination, from);
+            drop(net);
+            let count = payload.len();
+            if let Some(receiver) = recv {
+                let mut receiver = receiver.borrow_mut();
+                if let State::Datagram { rx, .. } = &mut receiver.state {
+                    if rx.len() < QUEUE_CAP {
+                        rx.try_reserve(1).map_err(|_| -12)?;
+                        rx.push_back(Datagram {
+                            from,
+                            bytes: payload,
+                        });
+                    }
+                }
+            }
+            return Ok(count as i64);
+        }
+        if s.shut_wr {
+            return Err(-32);
+        }
+        let peer = match &s.state {
+            State::Connected { peer, .. } => peer.upgrade().ok_or(-32i64)?,
+            _ => return Err(-107),
+        };
+        drop(s);
+        let mut peer = peer.borrow_mut();
+        if peer.shut_rd {
+            return Err(-32);
+        }
+        let State::Connected { rx, .. } = &mut peer.state else {
+            return Err(-32);
+        };
+        let count = payload.len().min(STREAM_CAP - rx.len());
+        if count == 0 {
+            return if payload.is_empty() { Ok(0) } else { Err(-11) };
+        }
+        rx.try_reserve(count).map_err(|_| -12)?;
+        rx.extend(payload[..count].iter().copied());
+        Ok(count as i64)
+    }
+
+    fn recvmsg_one(
+        space: &mut UserAddressSpace<'_, '_>,
+        socket: &Endpoint,
+        msg_ptr: usize,
+        flags: usize,
+    ) -> Result<i64, i64> {
+        // MSG_OOB (0x1) -> EINVAL; MSG_ERRQUEUE (0x2000) -> EAGAIN.
+        if flags & 0x1 != 0 {
+            return Err(-22);
+        }
+        if flags & 0x2000 != 0 {
+            return Err(-11);
+        }
+        let mut hdr = [0u8; 56];
+        space.copy_from_user(msg_ptr, &mut hdr).map_err(|_| -14)?;
+        let msg_name = usize::from_le_bytes(hdr[0..8].try_into().unwrap());
+        let msg_namelen = u32::from_le_bytes(hdr[8..12].try_into().unwrap());
+        let msg_iov = usize::from_le_bytes(hdr[16..24].try_into().unwrap());
+        let msg_iovlen = usize::from_le_bytes(hdr[24..32].try_into().unwrap());
+        if (msg_namelen as i32) < 0 {
+            return Err(-22);
+        }
+        if msg_iovlen > 1024 {
+            return Err(-90);
+        }
+        if msg_name != 0 && msg_namelen > 0 {
+            let check_len = (msg_namelen as usize).min(16);
+            space.check_writable(msg_name, check_len).map_err(|_| -14)?;
+        }
+        let mut iovecs: Vec<(usize, usize)> = Vec::new();
+        iovecs.try_reserve(msg_iovlen).map_err(|_| -12)?;
+        let mut total_cap = 0usize;
+        for i in 0..msg_iovlen {
+            let mut iov = [0u8; 16];
+            let iov_addr = msg_iov.checked_add(i * 16).ok_or(-14i64)?;
+            space.copy_from_user(iov_addr, &mut iov).map_err(|_| -14)?;
+            let base = usize::from_le_bytes(iov[0..8].try_into().unwrap());
+            let len = usize::from_le_bytes(iov[8..16].try_into().unwrap());
+            if len > isize::MAX as usize {
+                return Err(-22);
+            }
+            if len != 0 {
+                space.check_writable(base, len).map_err(|_| -14)?;
+                total_cap = total_cap.saturating_add(len);
+            }
+            iovecs.push((base, len));
+        }
+        let peek = flags & PEEK != 0;
+        let mut s = socket.borrow_mut();
+        let shut_rd = s.shut_rd;
+        let (copied, from_addr) = match &mut s.state {
+            State::Datagram { rx, free_bufs, .. } => {
+                let packet = rx.front().ok_or(-11i64)?;
+                let mut pos = 0usize;
+                for &(base, len) in &iovecs {
+                    if pos >= packet.bytes.len() {
+                        break;
+                    }
+                    let chunk = len.min(packet.bytes.len() - pos);
+                    if chunk != 0 {
+                        space
+                            .copy_to_user(base, &packet.bytes[pos..pos + chunk])
+                            .map_err(|_| -14)?;
+                        pos += chunk;
+                    }
+                }
+                let from = packet.from;
+                if !peek {
+                    if let Some(pkt) = rx.pop_front() {
+                        if free_bufs.len() < DATAGRAM_POOL_CAP && pkt.bytes.capacity() <= 65536 {
+                            free_bufs.push(pkt.bytes);
+                        }
+                    }
+                }
+                (pos, Some(from))
+            }
+            State::Connected { remote, peer, rx } => {
+                if total_cap == 0 {
+                    (0, Some(*remote))
+                } else if rx.is_empty() {
+                    let peer_shut_wr = peer.upgrade().is_none_or(|p| p.borrow().shut_wr);
+                    if shut_rd || peer_shut_wr {
+                        (0, Some(*remote))
+                    } else {
+                        return Err(-11);
+                    }
+                } else {
+                    let count = total_cap.min(rx.len());
+                    let mut tmp = Vec::new();
+                    tmp.try_reserve(count).map_err(|_| -12)?;
+                    let (s1, s2) = rx.as_slices();
+                    let n1 = count.min(s1.len());
+                    tmp.extend_from_slice(&s1[..n1]);
+                    if n1 < count {
+                        tmp.extend_from_slice(&s2[..count - n1]);
+                    }
+                    let mut pos = 0usize;
+                    for &(base, len) in &iovecs {
+                        if pos >= count {
+                            break;
+                        }
+                        let chunk = len.min(count - pos);
+                        if chunk != 0 {
+                            space
+                                .copy_to_user(base, &tmp[pos..pos + chunk])
+                                .map_err(|_| -14)?;
+                            pos += chunk;
+                        }
+                    }
+                    let rem = *remote;
+                    if !peek {
+                        rx.drain(..count);
+                    }
+                    (count, Some(rem))
+                }
+            }
+            _ => return Err(-107),
+        };
+        drop(s);
+        if msg_name != 0 {
+            if let Some(addr) = from_addr {
+                let copy_len = (msg_namelen as usize).min(16);
+                if copy_len != 0 {
+                    space
+                        .copy_to_user(msg_name, &addr.bytes()[..copy_len])
+                        .map_err(|_| -14)?;
+                }
+                space
+                    .copy_to_user(msg_ptr + 8, &16u32.to_le_bytes())
+                    .map_err(|_| -14)?;
+            }
+        }
+        // Zero msg_controllen (offset 40) and msg_flags (offset 48).
+        space
+            .copy_to_user(msg_ptr + 40, &0usize.to_le_bytes())
+            .map_err(|_| -14)?;
+        space
+            .copy_to_user(msg_ptr + 48, &0i32.to_le_bytes())
+            .map_err(|_| -14)?;
+        Ok(copied as i64)
     }
 
     pub(super) fn socket_send(

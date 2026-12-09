@@ -734,6 +734,13 @@ impl SignalState {
         self.take_default_for(thread, SIGPIPE)
     }
 
+    /// Queue `sig` (e.g. SIGXFSZ) on `thread` and return `Some(sig)` if its
+    /// unblocked default disposition terminates the process immediately.
+    pub fn raise_and_take_default(&mut self, thread: &mut ThreadSignals, sig: u8) -> Option<u8> {
+        let _ = self.queue_thread_signal(thread, sig, 0);
+        self.take_default_for(thread, sig)
+    }
+
     pub fn queue_thread_signal(
         &self,
         thread: &mut ThreadSignals,

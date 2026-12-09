@@ -96,6 +96,37 @@ enum State<'pool, 'storage> {
     },
 }
 
+#[derive(Clone, Copy)]
+struct ExtraLimits {
+    fsize: gensokyo::task::resource::Limit,
+    stack: gensokyo::task::resource::Limit,
+    core: gensokyo::task::resource::Limit,
+    memlock: gensokyo::task::resource::Limit,
+}
+
+impl Default for ExtraLimits {
+    fn default() -> Self {
+        Self {
+            fsize: gensokyo::task::resource::Limit {
+                soft: u64::MAX,
+                hard: u64::MAX,
+            },
+            stack: gensokyo::task::resource::Limit {
+                soft: gensokyo::elf::USER_STACK_BYTES,
+                hard: gensokyo::elf::USER_STACK_BYTES,
+            },
+            core: gensokyo::task::resource::Limit {
+                soft: 0,
+                hard: u64::MAX,
+            },
+            memlock: gensokyo::task::resource::Limit {
+                soft: 64 * 1024,
+                hard: 64 * 1024,
+            },
+        }
+    }
+}
+
 struct Process<'pool, 'storage, 'files> {
     tgid: ProcessId,
     incarnation: usize,
@@ -112,8 +143,9 @@ struct Process<'pool, 'storage, 'files> {
     #[cfg(feature = "disk-suite")]
     posix_timers: crate::itimer::PosixTimers,
     nofile: gensokyo::task::resource::NoFile,
-    fsize_limit: gensokyo::task::resource::Limit,
-    core_limit: gensokyo::task::resource::Limit,
+    /// Lazily allocated on first mutation of RLIMIT_{FSIZE,STACK,CORE,MEMLOCK}
+    /// to keep each Process table slot compact.
+    extra_limits: Option<alloc::boxed::Box<ExtraLimits>>,
     personality: u32,
     usage: gensokyo::task::accounting::Usage,
     cred: gensokyo::task::cred::Credentials,
@@ -790,6 +822,10 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
                         .space
                         .as_ref()
                         .map_or((0, 0, 0), |s| s.memory_stats_kib());
+                    let lck_kib = process
+                        .space
+                        .as_ref()
+                        .map_or(0, |s| (s.locked_pages() as u64) * 4);
                     Some(ProcTask {
                         key: ProcKey {
                             pid: process.tgid.get(),
@@ -802,6 +838,7 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
                         session: identity.session().get(),
                         vm_kib,
                         rss_kib,
+                        lck_kib,
                         private_dirty_kib,
                         uid: [
                             process.cred.ruid,
@@ -1007,6 +1044,12 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
     }
 
     fn child_signal_interested(&self, parent_idx: usize) -> bool {
+        if self.processes[parent_idx]
+            .as_ref()
+            .is_some_and(|p| p.signals.action(SIGCHLD).handler > 1)
+        {
+            return true;
+        }
         let mut threads = self
             .threads
             .iter()
@@ -1049,6 +1092,9 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
             user_time: time(cpu.user),
             system_time: time(cpu.system),
         });
+        if process.signals.action(SIGCHLD).handler > 1 {
+            let _ = process.signals.queue_termination(SIGCHLD, child.get());
+        }
         // A child can terminate during signal delivery, after the parent's
         // slot was already scanned. Ready its waiter before another U slice.
         let now = crate::arch::time::ticks();
@@ -1087,7 +1133,10 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
         if status > 0
             && status < 128
             && gensokyo::task::signal::is_core_dump_signal(status as u8)
-            && process.core_limit.soft > 0
+            && process
+                .extra_limits
+                .as_deref()
+                .is_some_and(|limits| limits.core.soft > 0)
         {
             status |= 0x80;
         }
@@ -1306,15 +1355,21 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
                 .as_mut()
                 .expect("live file process");
             let files = process.files.as_mut().expect("live file state");
-            files.set_cred(crate::file::FsCred {
-                uid: process.cred.ruid,
-                euid: process.cred.euid,
-                fsuid: process.cred.fsuid,
-                gid: process.cred.rgid,
-                egid: process.cred.egid,
-                fsgid: process.cred.fsgid,
-                cap_sys_resource: (process.cred.cap_effective & (1u64 << 24)) != 0,
-            });
+            files.set_cred(
+                crate::file::FsCred {
+                    uid: process.cred.ruid,
+                    euid: process.cred.euid,
+                    fsuid: process.cred.fsuid,
+                    gid: process.cred.rgid,
+                    egid: process.cred.egid,
+                    fsgid: process.cred.fsgid,
+                    cap_sys_resource: (process.cred.cap_effective & (1u64 << 24)) != 0,
+                },
+                process
+                    .extra_limits
+                    .as_ref()
+                    .map_or(u64::MAX, |l| l.fsize.soft),
+            );
             let space = process.space.as_mut().expect("live space");
             if let Some(sp) = thread.context.as_ref().map(|c| c.stack_pointer()) {
                 space.set_current_sp(sp);
@@ -1548,6 +1603,26 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
                             .as_mut()
                             .expect("saved signal continuation")
                             .set_return((-32i64) as usize);
+                        thread.state = State::Ready;
+                    }
+                } else if signal == 25 {
+                    // SIGXFSZ from RLIMIT_FSIZE: terminate if default-unblocked, else return -EFBIG.
+                    let fatal = {
+                        let thread = self.threads[thread_idx].as_mut().unwrap();
+                        let process = self.processes[proc_idx].as_mut().unwrap();
+                        process
+                            .signals
+                            .raise_and_take_default(&mut thread.signals, 25)
+                    };
+                    if let Some(fatal) = fatal {
+                        self.stop_process(proc_idx, Some(thread_idx), UserEnd::Signaled(fatal));
+                    } else {
+                        let thread = self.threads[thread_idx].as_mut().unwrap();
+                        thread
+                            .context
+                            .as_mut()
+                            .expect("saved signal continuation")
+                            .set_return((-27i64) as usize);
                         thread.state = State::Ready;
                     }
                 } else {
@@ -1816,17 +1891,36 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
                 soft: gensokyo::mm::user::MAX_HEAP_BYTES as u64,
                 hard: gensokyo::mm::user::MAX_HEAP_BYTES as u64,
             },
-            3 => Limit {
-                soft: gensokyo::elf::USER_STACK_BYTES,
-                hard: gensokyo::elf::USER_STACK_BYTES,
-            },
+            3 => {
+                self.processes[target]
+                    .as_ref()
+                    .expect("rlimit target")
+                    .extra_limits
+                    .as_deref()
+                    .copied()
+                    .unwrap_or_default()
+                    .stack
+            }
             4 => {
                 self.processes[target]
                     .as_ref()
                     .expect("rlimit target")
-                    .core_limit
+                    .extra_limits
+                    .as_deref()
+                    .copied()
+                    .unwrap_or_default()
+                    .core
             }
-            8 => Limit { soft: 0, hard: 0 },
+            8 => {
+                self.processes[target]
+                    .as_ref()
+                    .expect("rlimit target")
+                    .extra_limits
+                    .as_deref()
+                    .copied()
+                    .unwrap_or_default()
+                    .memlock
+            }
             6 => Limit {
                 soft: MAX_LIVE_PROCESSES as u64,
                 hard: MAX_LIVE_PROCESSES as u64,
@@ -1840,7 +1934,11 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
                 self.processes[target]
                     .as_ref()
                     .expect("rlimit target")
-                    .fsize_limit
+                    .extra_limits
+                    .as_deref()
+                    .copied()
+                    .unwrap_or_default()
+                    .fsize
             }
             0 | 5 | 10..=15 => Limit {
                 soft: u64::MAX,
@@ -1861,22 +1959,22 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
                     .expect("rlimit target")
                     .nofile
                     .set(next)?;
-            } else if resource == 1 {
+            } else if matches!(resource, 1 | 3 | 4 | 8) {
                 if !caller_root && next.hard > old.hard {
                     return Err(-1);
                 }
-                self.processes[target]
+                let limits = self.processes[target]
                     .as_mut()
                     .expect("rlimit target")
-                    .fsize_limit = next;
-            } else if resource == 4 {
-                if !caller_root && next.hard > old.hard {
-                    return Err(-1);
+                    .extra_limits
+                    .get_or_insert_with(|| alloc::boxed::Box::new(ExtraLimits::default()));
+                match resource {
+                    1 => limits.fsize = next,
+                    3 => limits.stack = next,
+                    4 => limits.core = next,
+                    8 => limits.memlock = next,
+                    _ => unreachable!(),
                 }
-                self.processes[target]
-                    .as_mut()
-                    .expect("rlimit target")
-                    .core_limit = next;
             } else if next != old {
                 return Err(-1);
             }
@@ -2794,8 +2892,11 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
                                                 let child_nice = parent.nice;
                                                 let child_dumpable = parent.dumpable;
                                                 let child_nnp = parent.no_new_privs;
-                                                let child_fsize = parent.fsize_limit;
-                                                let child_core = parent.core_limit;
+                                                let child_extra_limits = parent
+                                                    .extra_limits
+                                                    .as_deref()
+                                                    .copied()
+                                                    .map(alloc::boxed::Box::new);
                                                 let child_personality = parent.personality;
                                                 let child_timerslack = parent.timerslack_ns;
                                                 self.processes[proc_slot] = Some(Process {
@@ -2815,8 +2916,7 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
                                                     #[cfg(feature = "disk-suite")]
                                                     posix_timers: Default::default(),
                                                     nofile: parent_nofile,
-                                                    fsize_limit: child_fsize,
-                                                    core_limit: child_core,
+                                                    extra_limits: child_extra_limits,
                                                     personality: child_personality,
                                                     usage: Default::default(),
                                                     cred: child_cred,
@@ -2980,7 +3080,7 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
                     euid,
                     egid,
                 )
-                .map_or_else(|e| e, |()| 0),
+                .unwrap_or_else(|e| e),
             _ => unreachable!("decoded shm request"),
         }
     }
@@ -3118,14 +3218,7 @@ pub fn run<'pool, 'storage>(
         #[cfg(feature = "disk-suite")]
         posix_timers: Default::default(),
         nofile: Default::default(),
-        fsize_limit: gensokyo::task::resource::Limit {
-            soft: u64::MAX,
-            hard: u64::MAX,
-        },
-        core_limit: gensokyo::task::resource::Limit {
-            soft: 0,
-            hard: u64::MAX,
-        },
+        extra_limits: None,
         personality: 0,
         usage: Default::default(),
         cred: gensokyo::task::cred::Credentials::root(),
@@ -5331,17 +5424,68 @@ pub fn run<'pool, 'storage>(
                                 gid,
                                 now_sec,
                             ),
-                            crate::syscall::SYS_SEMCTL => family.sem.semctl(
-                                a[0] as u32 as i32,
-                                a[1] as u32 as i32,
-                                a[2] as u32 as i32,
-                                a[3],
-                                is_root,
-                                uid,
-                                pid,
-                                now_sec,
-                                space,
-                            ),
+                            crate::syscall::SYS_SEMCTL => {
+                                let semid = a[0] as u32 as i32;
+                                let semnum = a[1] as u32 as i32;
+                                let cmd = a[2] as u32 as i32;
+                                let base_cmd = cmd & !0x100;
+                                let res = family.sem.semctl(
+                                    semid, semnum, cmd, a[3], is_root, uid, pid, now_sec, space,
+                                );
+                                if res >= 0 && matches!(base_cmd, 14 | 15) {
+                                    // GETNCNT (14): waiters with sem_op < 0; GETZCNT (15): sem_op == 0.
+                                    let want_zero = base_cmd == 15;
+                                    let mut waiters = 0i64;
+                                    for t in family.threads[..family.thread_high].iter().flatten() {
+                                        let State::IpcWaiting(wreq, _) = t.state else {
+                                            continue;
+                                        };
+                                        if !matches!(
+                                            wreq.number,
+                                            crate::syscall::SYS_SEMOP
+                                                | crate::syscall::SYS_SEMTIMEDOP
+                                        ) {
+                                            continue;
+                                        }
+                                        if (wreq.args[0] as u32 as i32) != semid {
+                                            continue;
+                                        }
+                                        let nsops = wreq.args[2].min(32);
+                                        let Some(wproc) = family.processes[t.proc_idx].as_ref()
+                                        else {
+                                            continue;
+                                        };
+                                        let Some(wspace) = wproc.space.as_ref() else {
+                                            continue;
+                                        };
+                                        let mut matched = false;
+                                        for si in 0..nsops {
+                                            let mut sb = [0u8; 6];
+                                            if wspace
+                                                .copy_from_user(wreq.args[1] + si * 6, &mut sb)
+                                                .is_err()
+                                            {
+                                                break;
+                                            }
+                                            let snum = u16::from_le_bytes([sb[0], sb[1]]) as i32;
+                                            let sop = i16::from_le_bytes([sb[2], sb[3]]);
+                                            if snum == semnum
+                                                && ((want_zero && sop == 0)
+                                                    || (!want_zero && sop < 0))
+                                            {
+                                                matched = true;
+                                                break;
+                                            }
+                                        }
+                                        if matched {
+                                            waiters += 1;
+                                        }
+                                    }
+                                    waiters
+                                } else {
+                                    res
+                                }
+                            }
                             crate::syscall::SYS_SEMOP | crate::syscall::SYS_SEMTIMEDOP => {
                                 let deadline = if request.number == crate::syscall::SYS_SEMTIMEDOP
                                     && a[3] != 0
@@ -5507,8 +5651,6 @@ pub fn run<'pool, 'storage>(
                         let process = family.processes[proc_idx].as_ref().expect("clock caller");
                         if clock_id != 0 {
                             -22
-                        } else if !process.cred.is_root() {
-                            -1
                         } else if ts_ptr == 0 {
                             -14
                         } else {
@@ -5521,13 +5663,97 @@ pub fn run<'pool, 'storage>(
                                 let nsec = i64::from_le_bytes(raw[8..16].try_into().unwrap());
                                 match gensokyo::time::Timespec::new(sec, nsec) {
                                     Ok(ts) => {
-                                        crate::wall_clock::set_realtime(ts);
-                                        0
+                                        if (process.cred.cap_effective & (1u64 << 25)) == 0 {
+                                            -1
+                                        } else {
+                                            crate::wall_clock::set_realtime(ts);
+                                            0
+                                        }
                                     }
                                     Err(_) => -22,
                                 }
                             }
                         }
+                    }
+                    crate::syscall::SYS_ADJTIMEX => {
+                        let process = family.processes[proc_idx]
+                            .as_mut()
+                            .expect("adjtimex caller");
+                        let has_cap = (process.cred.cap_effective & (1u64 << 25)) != 0;
+                        let space = process.space.as_mut().expect("live space");
+                        crate::syscall::adjtimex_call(a[0], has_cap, space)
+                    }
+                    crate::syscall::SYS_CLOCK_ADJTIME => {
+                        let clk = a[0] as u32 as i32;
+                        if !matches!(clk, 0 | 1 | 7 | 8 | 9 | 11) {
+                            -22
+                        } else {
+                            let process =
+                                family.processes[proc_idx].as_mut().expect("adjtime caller");
+                            let has_cap = (process.cred.cap_effective & (1u64 << 25)) != 0;
+                            let space = process.space.as_mut().expect("live space");
+                            crate::syscall::adjtimex_call(a[1], has_cap, space)
+                        }
+                    }
+                    crate::syscall::SYS_MLOCK | crate::syscall::SYS_MLOCK2 => {
+                        let onfault = if request.number == crate::syscall::SYS_MLOCK2 {
+                            let flags = a[2] as u32;
+                            if flags & !1 != 0 {
+                                Some(Err(-22i64))
+                            } else {
+                                Some(Ok(flags & 1 != 0))
+                            }
+                        } else {
+                            Some(Ok(false))
+                        };
+                        match onfault.unwrap() {
+                            Err(e) => e,
+                            Ok(onfault) => {
+                                let process =
+                                    family.processes[proc_idx].as_mut().expect("mlock caller");
+                                let is_root = (process.cred.cap_effective & (1u64 << 14)) != 0; // CAP_IPC_LOCK
+                                let limit = process
+                                    .extra_limits
+                                    .as_ref()
+                                    .map_or(8 * 1024 * 1024, |l| l.memlock.soft);
+                                let space = process.space.as_mut().expect("live space");
+                                match space.mlock_range(a[0], a[1], onfault, limit, is_root) {
+                                    Ok(()) => 0,
+                                    Err(e) => e,
+                                }
+                            }
+                        }
+                    }
+                    crate::syscall::SYS_MUNLOCK => {
+                        let process = family.processes[proc_idx].as_mut().expect("munlock caller");
+                        let space = process.space.as_mut().expect("live space");
+                        match space.munlock_range(a[0], a[1]) {
+                            Ok(()) => 0,
+                            Err(e) => e,
+                        }
+                    }
+                    crate::syscall::SYS_MLOCKALL => {
+                        let process = family.processes[proc_idx]
+                            .as_mut()
+                            .expect("mlockall caller");
+                        let is_root = (process.cred.cap_effective & (1u64 << 14)) != 0;
+                        let limit = process
+                            .extra_limits
+                            .as_ref()
+                            .map_or(8 * 1024 * 1024, |l| l.memlock.soft);
+                        let space = process.space.as_mut().expect("live space");
+                        match space.mlockall(a[0] as u32 as i32, limit, is_root) {
+                            Ok(()) => 0,
+                            Err(e) => e,
+                        }
+                    }
+                    crate::syscall::SYS_MUNLOCKALL => {
+                        let process = family.processes[proc_idx]
+                            .as_mut()
+                            .expect("munlockall caller");
+                        let space = process.space.as_mut().expect("live space");
+                        space.munlockall();
+                        0
                     }
                     crate::syscall::SYS_MEMBARRIER => family.processes[proc_idx]
                         .as_mut()
@@ -5602,9 +5828,13 @@ pub fn run<'pool, 'storage>(
                                 if space.copy_from_user(info_ptr, &mut raw).is_err() {
                                     Err(-14i64)
                                 } else {
+                                    let si_signo =
+                                        i32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
                                     let si_code =
                                         i32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]);
-                                    if si_code >= 0 {
+                                    if si_signo != sig {
+                                        Err(-22i64)
+                                    } else if si_code >= 0 {
                                         Err(-1i64)
                                     } else {
                                         Ok(())

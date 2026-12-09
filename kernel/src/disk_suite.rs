@@ -160,14 +160,18 @@ pub fn run_plan(
                                 overlay.create(path, gensokyo::fs::ramfs::Kind::Directory, mode);
                         }
                     }
-                    let etc_files: [(&[u8], &[u8]); 2] = [
+                    let etc_files: [(&[u8], &[u8]); 3] = [
                         (
                             b"/etc/passwd",
                             b"root:x:0:0:root:/root:/bin/sh\ndaemon:x:1:1:daemon:/usr/sbin:/usr/sbin/nologin\nbin:x:2:2:bin:/bin:/usr/sbin/nologin\nnobody:x:65534:65534:nobody:/nonexistent:/usr/sbin/nologin\n",
                         ),
                         (
                             b"/etc/group",
-                            b"root:x:0:\ndaemon:x:1:\nbin:x:2:\nnogroup:x:65534:\nnobody:x:65534:\n",
+                            b"root:x:0:\ndaemon:x:1:\nbin:x:2:\nsys:x:3:\nadm:x:4:\ntty:x:5:\ndisk:x:6:\nwheel:x:10:\nstaff:x:50:\nusers:x:100:\nnogroup:x:65534:\nnobody:x:65534:\n",
+                        ),
+                        (
+                            b"/etc/kconfig",
+                            b"# Gensokyo kernel config\nCONFIG_POSIX_TIMERS=y\nCONFIG_EVENTFD=y\nCONFIG_EPOLL=y\nCONFIG_SIGNALFD=y\nCONFIG_TIMERFD=y\nCONFIG_SHMEM=y\nCONFIG_TMPFS=y\nCONFIG_INOTIFY_USER=y\nCONFIG_SYSVIPC=y\nCONFIG_POSIX_MQUEUE=y\nCONFIG_FUTEX=y\nCONFIG_FUTEX_PI=y\nCONFIG_MMU=y\nCONFIG_MULTIUSER=y\nCONFIG_UNIX=y\nCONFIG_INET=y\nCONFIG_PROC_FS=y\nCONFIG_ADVISE_SYSCALLS=y\nCONFIG_MEMFD_CREATE=y\nCONFIG_FHANDLE=y\nCONFIG_NAMESPACES=y\nCONFIG_UTS_NS=y\nCONFIG_IPC_NS=y\nCONFIG_PID_NS=y\nCONFIG_USER_NS=y\nCONFIG_NET_NS=y\nCONFIG_RT_MUTEXES=y\nCONFIG_PREEMPT=y\nCONFIG_64BIT=y\n# CONFIG_SECCOMP is not set\n# CONFIG_HUGETLBFS is not set\n# CONFIG_SWAP is not set\nCONFIG_KEYS=y\nCONFIG_AIO=y\n# CONFIG_BPF_SYSCALL is not set\nCONFIG_FANOTIFY=y\n",
                         ),
                     ];
                     for (path, content) in etc_files {
@@ -369,6 +373,7 @@ fn run_batch<'a>(
             // The release runs the script from the flavor root with relative
             // argv[0]. Keep the actual ELF path absolute for disk lookup.
             options.program_name = &path[if root == b"/" { 1 } else { root.len() + 1 }..];
+            options.ltp_root = Some(root);
             crate::console::protocol(format_args!("RUN LTP CASE {}\n", Path(name)));
         }
         if let Some((directory, command)) = policy.command {

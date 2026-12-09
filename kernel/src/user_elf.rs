@@ -63,6 +63,8 @@ pub struct RunOptions<'a> {
     pub directory: &'a [u8],
     pub command: Option<gensokyo::boot_plan::Command<'a>>,
     pub library_env: Option<&'a [u8]>,
+    #[cfg(feature = "disk-suite")]
+    pub ltp_root: Option<&'a [u8]>,
     #[cfg(feature = "disk-elf")]
     pub bindings: &'a [gensokyo::fs::namespace::Binding<'a>],
     #[cfg(feature = "disk-suite")]
@@ -76,6 +78,8 @@ impl<'a> RunOptions<'a> {
             directory: b"/",
             command: None,
             library_env: None,
+            #[cfg(feature = "disk-suite")]
+            ltp_root: None,
             #[cfg(feature = "disk-elf")]
             bindings: &[],
             #[cfg(feature = "disk-suite")]
@@ -1006,7 +1010,37 @@ fn build_stack(
         );
     }
     let program_name = options.program_name;
-    if options.command.is_some() || options.library_env.is_some() {
+    #[cfg(feature = "disk-suite")]
+    let has_ltp_env = options.ltp_root.is_some();
+    #[cfg(not(feature = "disk-suite"))]
+    let has_ltp_env = false;
+    if options.command.is_some() || options.library_env.is_some() || has_ltp_env {
+        let mut envs: Vec<Vec<u8>> = Vec::new();
+        if let Some(lib) = options.library_env {
+            envs.push(lib.to_vec());
+        }
+        #[cfg(feature = "disk-suite")]
+        if let Some(root) = options.ltp_root {
+            let prefix = if root == b"/" { b"" } else { root };
+            let mut ltp_root_env = Vec::with_capacity(12 + prefix.len());
+            ltp_root_env.extend_from_slice(b"LTPROOT=");
+            ltp_root_env.extend_from_slice(prefix);
+            ltp_root_env.extend_from_slice(b"/ltp");
+            envs.push(ltp_root_env);
+
+            let mut path_env = Vec::with_capacity(48 + prefix.len() * 2);
+            path_env.extend_from_slice(b"PATH=");
+            path_env.extend_from_slice(prefix);
+            path_env.extend_from_slice(b"/ltp/testcases/bin:");
+            if !prefix.is_empty() {
+                path_env.extend_from_slice(prefix);
+                path_env.push(b':');
+            }
+            path_env.extend_from_slice(b"/bin:/usr/bin");
+            envs.push(path_env);
+            envs.push(b"KCONFIG_PATH=/etc/kconfig".to_vec());
+            envs.push(b"LTP_DEV=/dev/loop0".to_vec());
+        }
         return build_args_stack(
             space,
             program_name,
@@ -1016,7 +1050,7 @@ fn build_stack(
                     .into_iter()
                     .flat_map(|command| command.arguments()),
             ),
-            options.library_env.into_iter(),
+            envs.iter().map(Vec::as_slice),
             auxiliary,
             random,
         );

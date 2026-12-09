@@ -220,7 +220,7 @@ impl PosixTimers {
         timerid_ptr: usize,
         user: &mut UserAddressSpace<'_, '_>,
     ) -> Result<(), i64> {
-        if !matches!(clock_id, 0 | 1 | 2 | 3 | 7) {
+        if !matches!(clock_id, 0 | 1 | 2 | 3 | 7 | 8 | 9) {
             return Err(-22);
         }
         if timerid_ptr == 0 {
@@ -319,7 +319,7 @@ impl PosixTimers {
                     .max(1)
             };
             let deadline = if flags & TIMER_ABSTIME != 0 {
-                if timer.clock_id == 0 {
+                if matches!(timer.clock_id, 0 | 8) {
                     crate::wall_clock::absolute_deadline(clock, &value).map_err(|_| -22i64)?
                 } else {
                     clock.absolute_deadline(&value).map_err(|_| -22i64)?

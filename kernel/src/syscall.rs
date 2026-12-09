@@ -235,7 +235,32 @@ pub const SYS_MREMAP: usize = 216;
 pub const SYS_PREADV2: usize = 286;
 pub const SYS_PWRITEV2: usize = 287;
 pub const SYS_STATX: usize = 291;
+pub const SYS_IO_SETUP: usize = 0;
+pub const SYS_IO_DESTROY: usize = 1;
+pub const SYS_IO_SUBMIT: usize = 2;
+pub const SYS_IO_CANCEL: usize = 3;
+pub const SYS_IO_GETEVENTS: usize = 4;
+pub const SYS_ADD_KEY: usize = 217;
+pub const SYS_REQUEST_KEY: usize = 218;
+pub const SYS_KEYCTL: usize = 219;
 pub const SYS_MEMFD_CREATE: usize = 279;
+pub const SYS_PERF_EVENT_OPEN: usize = 241;
+pub const SYS_FANOTIFY_INIT: usize = 262;
+pub const SYS_FANOTIFY_MARK: usize = 263;
+pub const SYS_BPF: usize = 280;
+pub const SYS_USERFAULTFD: usize = 282;
+pub const SYS_IO_URING_SETUP: usize = 425;
+pub const SYS_ADJTIMEX: usize = 171;
+pub const SYS_CLOCK_ADJTIME: usize = 266;
+pub const SYS_RECVMMSG: usize = 243;
+pub const SYS_SENDMMSG: usize = 269;
+pub const SYS_OPEN_TREE: usize = 428;
+pub const SYS_MOVE_MOUNT: usize = 429;
+pub const SYS_FSOPEN: usize = 430;
+pub const SYS_FSCONFIG: usize = 431;
+pub const SYS_FSMOUNT: usize = 432;
+pub const SYS_FSPICK: usize = 433;
+pub const SYS_MEMFD_SECRET: usize = 447;
 pub const SYS_COPY_FILE_RANGE: usize = 285;
 pub const SYS_RENAMEAT2: usize = 276;
 pub const SYS_MKNODAT: usize = 33;
@@ -379,6 +404,7 @@ const CLONE_SYSVSEM: usize = 0x0004_0000;
 pub const CLONE_SETTLS: usize = 0x0008_0000;
 pub const CLONE_PARENT_SETTID: usize = 0x0010_0000;
 pub const CLONE_CHILD_CLEARTID: usize = 0x0020_0000;
+const CLONE_VFORK: usize = 0x0000_4000;
 const CLONE_DETACHED: usize = 0x0040_0000;
 pub const CLONE_CHILD_SETTID: usize = 0x0100_0000;
 const CLONE_NEWUSER: usize = 0x1000_0000;
@@ -451,10 +477,8 @@ const NODENAME: &str = "gensokyo";
 /// that Gensokyo is Linux or implements every syscall of that kernel. Glibc
 /// parses this field as a Linux ABI version; the actual package/build version
 /// remains explicit here and in VERSION. RISC-V glibc's LP64 baseline is 4.15.
-#[cfg(target_arch = "riscv64")]
-const RELEASE: &str = concat!("4.15.0-gensokyo-abi+", env!("CARGO_PKG_VERSION"));
-#[cfg(target_arch = "loongarch64")]
-const RELEASE: &str = concat!("5.19.0-gensokyo-abi+", env!("CARGO_PKG_VERSION"));
+/// Linux kernel release baseline advertised via `uname(2)`.
+const RELEASE: &str = concat!("6.8.0-gensokyo-abi+", env!("CARGO_PKG_VERSION"));
 /// The version of this kernel.
 ///
 /// It carries the name of the kernel and the version of the package, so the
@@ -666,25 +690,11 @@ fn dispatch_inner(request: &SyscallRequest, user: &mut UserAddressSpace<'_, '_>)
             };
             SyscallOutcome::Return(value)
         }
-        SYS_MLOCK | SYS_MUNLOCK => {
-            // All resident pages are pinned in RAM with no swap; validate range overflow.
-            let addr = request.args[0];
-            let len = request.args[1];
-            if len == 0 || addr.checked_add(len).is_some() {
-                SyscallOutcome::Return(0)
-            } else {
-                SyscallOutcome::Return(ERRNO_EINVAL)
-            }
-        }
-        SYS_MLOCK2 => {
-            let addr = request.args[0];
-            let len = request.args[1];
-            let flags = request.args[2] as u32;
-            if flags & !1 != 0 || (len != 0 && addr.checked_add(len).is_none()) {
-                SyscallOutcome::Return(ERRNO_EINVAL)
-            } else {
-                SyscallOutcome::Return(0)
-            }
+        SYS_MLOCK | SYS_MUNLOCK | SYS_MLOCK2 | SYS_MLOCKALL | SYS_MUNLOCKALL => {
+            SyscallOutcome::Thread(ThreadRequest {
+                number: request.number,
+                args: request.args,
+            })
         }
         SYS_GETCPU => {
             let cpu_ptr = request.args[0];
@@ -694,17 +704,6 @@ fn dispatch_inner(request: &SyscallRequest, user: &mut UserAddressSpace<'_, '_>)
                 || (node_ptr != 0 && user.copy_to_user(node_ptr, &zero).is_err());
             SyscallOutcome::Return(if fault { ERRNO_EFAULT } else { 0 })
         }
-        SYS_MLOCKALL => {
-            // All resident pages are already pinned in physical RAM (no swap).
-            // MCL_CURRENT=1, MCL_FUTURE=2, MCL_ONFAULT=4.
-            let flags = request.args[0] as u32 as i32;
-            if flags == 0 || (flags & !7) != 0 {
-                SyscallOutcome::Return(ERRNO_EINVAL)
-            } else {
-                SyscallOutcome::Return(0)
-            }
-        }
-        SYS_MUNLOCKALL => SyscallOutcome::Return(0),
         #[cfg(feature = "disk-suite")]
         102 | 103 => SyscallOutcome::Thread(ThreadRequest {
             number: request.number,
@@ -799,7 +798,30 @@ fn dispatch_inner(request: &SyscallRequest, user: &mut UserAddressSpace<'_, '_>)
         | SYS_VMSPLICE
         | SYS_SPLICE
         | SYS_TEE
+        | SYS_IO_SETUP
+        | SYS_IO_DESTROY
+        | SYS_IO_SUBMIT
+        | SYS_IO_CANCEL
+        | SYS_IO_GETEVENTS
+        | SYS_ADD_KEY
+        | SYS_REQUEST_KEY
+        | SYS_KEYCTL
         | SYS_MEMFD_CREATE
+        | SYS_PERF_EVENT_OPEN
+        | SYS_FANOTIFY_INIT
+        | SYS_FANOTIFY_MARK
+        | SYS_BPF
+        | SYS_USERFAULTFD
+        | SYS_IO_URING_SETUP
+        | SYS_RECVMMSG
+        | SYS_SENDMMSG
+        | SYS_OPEN_TREE
+        | SYS_MOVE_MOUNT
+        | SYS_FSOPEN
+        | SYS_FSCONFIG
+        | SYS_FSMOUNT
+        | SYS_FSPICK
+        | SYS_MEMFD_SECRET
         | SYS_COPY_FILE_RANGE
         | SYS_FSYNC
         | SYS_FDATASYNC
@@ -816,7 +838,7 @@ fn dispatch_inner(request: &SyscallRequest, user: &mut UserAddressSpace<'_, '_>)
         | SYS_LINKAT
         | SYS_READLINKAT
         | 198..=205
-        | 210
+        | 210..=212
         | SYS_POSIX_FADVISE64
         | 242
         | SYS_FACCESSAT2
@@ -898,7 +920,11 @@ fn dispatch_inner(request: &SyscallRequest, user: &mut UserAddressSpace<'_, '_>)
             let (child_tid, tls) = (request.args[3], request.args[4]);
             #[cfg(not(target_arch = "loongarch64"))]
             let (tls, child_tid) = (request.args[3], request.args[4]);
-            if (flags & !ALLOWED_FORK_TID_FLAGS) == CLONE_SIGCHLD {
+            if (flags & !(ALLOWED_FORK_TID_FLAGS | CLONE_VFORK)) == CLONE_SIGCHLD
+                || (flags & CLONE_VFORK != 0
+                    && (flags & !(ALLOWED_FORK_TID_FLAGS | CLONE_VFORK | CLONE_VM))
+                        == CLONE_SIGCHLD)
+            {
                 SyscallOutcome::Fork {
                     stack: request.args[1],
                     flags,
@@ -935,8 +961,10 @@ fn dispatch_inner(request: &SyscallRequest, user: &mut UserAddressSpace<'_, '_>)
             const WNOHANG: u32 = 1;
             const WUNTRACED: u32 = 2;
             const WCONTINUED: u32 = 8;
+            const W_ALL: u32 = 0x4000_0000;
+            const W_CLONE: u32 = 0x8000_0000;
             let options = request.args[2] as u32;
-            if options & !(WNOHANG | WUNTRACED | WCONTINUED) != 0 {
+            if options & !(WNOHANG | WUNTRACED | WCONTINUED | W_ALL | W_CLONE) != 0 {
                 return SyscallOutcome::Return(ERRNO_EINVAL);
             }
             SyscallOutcome::Wait {
@@ -946,6 +974,13 @@ fn dispatch_inner(request: &SyscallRequest, user: &mut UserAddressSpace<'_, '_>)
                 options,
             }
         }
+        SYS_ADJTIMEX | SYS_CLOCK_ADJTIME => SyscallOutcome::Thread(ThreadRequest {
+            number: request.number,
+            args: request.args,
+        }),
+        // Explicit invalid sentinel (`__LTP__NR_INVALID_SYSCALL = -1`) probed
+        // by LTP `tst_fd` when a syscall number is undefined on the target arch.
+        usize::MAX => SyscallOutcome::Return(ERRNO_ENOSYS),
         _ => {
             #[cfg(feature = "syscall-audit-detail")]
             if request.number == 103 {
@@ -1396,7 +1431,7 @@ pub(crate) fn clock_error(error: gensokyo::time::ClockError) -> i64 {
 /// including their coarse aliases, advance on the same hardware counter.
 fn clock_query(request: &SyscallRequest, user: &mut UserAddressSpace<'_, '_>) -> i64 {
     let clock_id = request.args[0] as u32 as i32;
-    if !matches!(clock_id, 0..=7) {
+    if !matches!(clock_id, 0..=9) {
         return ERRNO_EINVAL;
     }
     let tp = request.args[1];
@@ -1404,7 +1439,7 @@ fn clock_query(request: &SyscallRequest, user: &mut UserAddressSpace<'_, '_>) ->
         crate::arch::time::CLOCK
             .timebase()
             .map(|clock| clock.resolution_timespec())
-    } else if matches!(clock_id, 0 | 5) {
+    } else if matches!(clock_id, 0 | 5 | 8) {
         crate::wall_clock::now()
     } else {
         crate::arch::time::CLOCK.now_timespec_signed()
@@ -1476,6 +1511,136 @@ fn write(request: &SyscallRequest, user: &mut UserAddressSpace<'_, '_>) -> i64 {
         written += chunk;
     }
     written as i64
+}
+
+#[cfg(any(feature = "user-elf", feature = "disk-elf"))]
+use core::sync::atomic::{AtomicI32, AtomicI64};
+
+#[cfg(any(feature = "user-elf", feature = "disk-elf"))]
+static TIMEX_OFFSET: AtomicI64 = AtomicI64::new(0);
+#[cfg(any(feature = "user-elf", feature = "disk-elf"))]
+static TIMEX_FREQ: AtomicI64 = AtomicI64::new(0);
+#[cfg(any(feature = "user-elf", feature = "disk-elf"))]
+static TIMEX_MAXERROR: AtomicI64 = AtomicI64::new(500_000);
+#[cfg(any(feature = "user-elf", feature = "disk-elf"))]
+static TIMEX_ESTERROR: AtomicI64 = AtomicI64::new(500_000);
+#[cfg(any(feature = "user-elf", feature = "disk-elf"))]
+static TIMEX_STATUS: AtomicI32 = AtomicI32::new(0);
+#[cfg(any(feature = "user-elf", feature = "disk-elf"))]
+static TIMEX_CONSTANT: AtomicI64 = AtomicI64::new(2);
+#[cfg(any(feature = "user-elf", feature = "disk-elf"))]
+static TIMEX_TICK: AtomicI64 = AtomicI64::new(10_000);
+
+#[cfg(any(feature = "user-elf", feature = "disk-elf"))]
+pub fn adjtimex_call(
+    buf_ptr: usize,
+    has_cap_sys_time: bool,
+    user: &mut UserAddressSpace<'_, '_>,
+) -> i64 {
+    if buf_ptr == 0 {
+        return ERRNO_EFAULT;
+    }
+    let mut tx = [0u8; 208];
+    if user.copy_from_user(buf_ptr, &mut tx).is_err() {
+        return ERRNO_EFAULT;
+    }
+    let modes = u32::from_le_bytes(tx[0..4].try_into().unwrap());
+    const ADJ_OFFSET: u32 = 0x0001;
+    const ADJ_FREQUENCY: u32 = 0x0002;
+    const ADJ_MAXERROR: u32 = 0x0004;
+    const ADJ_ESTERROR: u32 = 0x0008;
+    const ADJ_STATUS: u32 = 0x0010;
+    const ADJ_TIMECONST: u32 = 0x0020;
+    const ADJ_SETOFFSET: u32 = 0x0100;
+    const ADJ_NANO: u32 = 0x2000;
+    const ADJ_TICK: u32 = 0x4000;
+    const ADJ_OFFSET_SINGLESHOT: u32 = 0x8001;
+    const ADJ_OFFSET_SS_READ: u32 = 0xa001;
+    if modes != 0 && modes != ADJ_OFFSET_SS_READ && !has_cap_sys_time {
+        return -1;
+    }
+    if modes == 0x8000 {
+        return ERRNO_EINVAL;
+    }
+    if modes != 0
+        && modes != ADJ_OFFSET_SINGLESHOT
+        && modes != ADJ_OFFSET_SS_READ
+        && (modes & !0x7fff != 0)
+    {
+        return ERRNO_EINVAL;
+    }
+    let offset = i64::from_le_bytes(tx[8..16].try_into().unwrap());
+    let freq = i64::from_le_bytes(tx[16..24].try_into().unwrap());
+    let maxerror = i64::from_le_bytes(tx[24..32].try_into().unwrap());
+    let esterror = i64::from_le_bytes(tx[32..40].try_into().unwrap());
+    let status = i32::from_le_bytes(tx[40..44].try_into().unwrap());
+    let constant = i64::from_le_bytes(tx[48..56].try_into().unwrap());
+    let tick = i64::from_le_bytes(tx[88..96].try_into().unwrap());
+
+    if modes & ADJ_TICK != 0 && !(9000..=11000).contains(&tick) {
+        return ERRNO_EINVAL;
+    }
+    if modes & ADJ_SETOFFSET != 0 {
+        let tv_usec = i64::from_le_bytes(tx[80..88].try_into().unwrap());
+        let limit = if modes & ADJ_NANO != 0 {
+            1_000_000_000
+        } else {
+            1_000_000
+        };
+        if !(0..limit).contains(&tv_usec) {
+            return ERRNO_EINVAL;
+        }
+    }
+    if modes & ADJ_OFFSET != 0 && modes != ADJ_OFFSET_SINGLESHOT && modes != ADJ_OFFSET_SS_READ {
+        let bound = if modes & ADJ_NANO != 0 {
+            500_000_000
+        } else {
+            500_000
+        };
+        if offset.abs() > bound {
+            return ERRNO_EINVAL;
+        }
+    }
+    if modes & ADJ_OFFSET != 0 && modes != ADJ_OFFSET_SINGLESHOT && modes != ADJ_OFFSET_SS_READ {
+        TIMEX_OFFSET.store(offset, Ordering::Relaxed);
+    }
+    if modes & ADJ_FREQUENCY != 0 {
+        // Linux clamps freq to [-32768000, 32768000] (500 ppm * 65536).
+        TIMEX_FREQ.store(freq.clamp(-32_768_000, 32_768_000), Ordering::Relaxed);
+    }
+    if modes & ADJ_MAXERROR != 0 {
+        TIMEX_MAXERROR.store(maxerror, Ordering::Relaxed);
+    }
+    if modes & ADJ_ESTERROR != 0 {
+        TIMEX_ESTERROR.store(esterror, Ordering::Relaxed);
+    }
+    if modes & ADJ_STATUS != 0 {
+        TIMEX_STATUS.store(status, Ordering::Relaxed);
+    }
+    if modes & ADJ_TIMECONST != 0 {
+        TIMEX_CONSTANT.store(constant.clamp(0, 10), Ordering::Relaxed);
+    }
+    if modes & ADJ_TICK != 0 {
+        TIMEX_TICK.store(tick, Ordering::Relaxed);
+    }
+    // Populate standard read-back fields at exact 64-bit struct __kernel_timex offsets.
+    tx[8..16].copy_from_slice(&TIMEX_OFFSET.load(Ordering::Relaxed).to_le_bytes());
+    tx[16..24].copy_from_slice(&TIMEX_FREQ.load(Ordering::Relaxed).to_le_bytes());
+    tx[24..32].copy_from_slice(&TIMEX_MAXERROR.load(Ordering::Relaxed).to_le_bytes());
+    tx[32..40].copy_from_slice(&TIMEX_ESTERROR.load(Ordering::Relaxed).to_le_bytes());
+    tx[40..44].copy_from_slice(&TIMEX_STATUS.load(Ordering::Relaxed).to_le_bytes());
+    tx[48..56].copy_from_slice(&TIMEX_CONSTANT.load(Ordering::Relaxed).to_le_bytes());
+    tx[56..64].copy_from_slice(&1i64.to_le_bytes()); // precision
+    tx[64..72].copy_from_slice(&32_768_000i64.to_le_bytes()); // tolerance
+    if let Ok((sec, nsec)) = crate::wall_clock::now() {
+        tx[72..80].copy_from_slice(&sec.to_le_bytes());
+        tx[80..88].copy_from_slice(&(nsec / 1000).to_le_bytes());
+    }
+    tx[88..96].copy_from_slice(&TIMEX_TICK.load(Ordering::Relaxed).to_le_bytes());
+    if user.check_writable(buf_ptr, tx.len()).is_err() || user.copy_to_user(buf_ptr, &tx).is_err() {
+        return ERRNO_EFAULT;
+    }
+    0 // TIME_OK
 }
 
 /// Standalone user probes have only their original console descriptors.
