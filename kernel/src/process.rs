@@ -542,6 +542,7 @@ struct Family<'pool, 'storage, 'table, 'files> {
     children: usize,
     reaped: usize,
     zombie_count: usize,
+    wait_event_dirty: bool,
     file_blocks: usize,
     futex_seq: u64,
     fork_failures: ForkFailures,
@@ -1158,6 +1159,7 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
         let child = process.tgid;
         let cpu = process.usage.own;
         self.zombie_count += 1;
+        self.wait_event_dirty = true;
         self.locks.release_pid(exiting_pid);
         self.shm
             .detach_all(&mut shm_attaches, child.get() as i32, shm_now_secs());
@@ -1584,6 +1586,12 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
                     thread.state = State::Ready;
                 } else {
                     thread.state = State::FileWaiting(request, deadline);
+                    if let Some(files) = self.processes[proc_idx]
+                        .as_ref()
+                        .and_then(|p| p.files.as_ref())
+                    {
+                        files.register_file_waiter(request, thread_idx as u16);
+                    }
                 }
             }
             crate::file::FileOutcome::Signal(signal) => {
@@ -3182,6 +3190,7 @@ pub fn run<'pool, 'storage>(
         children: 0,
         reaped: 0,
         zombie_count: 0,
+        wait_event_dirty: false,
         file_blocks: 0,
         futex_seq: 0,
         fork_failures: ForkFailures::default(),
@@ -3265,6 +3274,7 @@ pub fn run<'pool, 'storage>(
     const CALL_QUANTUM_CONTENDED: usize = 16;
     let mut completed_calls = 0usize;
     let mut fast_resume: Option<usize> = None;
+    let mut direct_io_handoffs: usize = 0;
     let mut cpu_active = false;
     let mut ready_snapshot = 1usize;
     #[cfg(feature = "disk-suite")]
@@ -3343,7 +3353,10 @@ pub fn run<'pool, 'storage>(
             if let Some(ridx) = fast_rt_selected {
                 ridx
             } else {
-                if any_child_wait {
+                direct_io_handoffs = 0;
+                gensokyo::pipe::clear_io_wake_hint();
+                if any_child_wait && family.wait_event_dirty {
+                    family.wait_event_dirty = false;
                     family.wake_waiters();
                 }
                 if family.zombie_count > 0 {
@@ -6870,6 +6883,7 @@ pub fn run<'pool, 'storage>(
                     want_continued: options & 8 != 0,
                 });
                 any_child_wait = true;
+                family.wait_event_dirty = true;
             }
         }
         if let Some(kind) = prof_evt_kind {
@@ -6912,8 +6926,75 @@ pub fn run<'pool, 'storage>(
             if current_prio == 0 && was_started {
                 cursor = index + 1;
             }
+            // O(1) direct pipe/socket handoff: when the current thread just
+            // blocked on an untimed I/O wait after waking a peer via pipe/socket
+            // I/O, dispatch that peer directly without O(N) scheduler scans.
+            if family.threads[index]
+                .as_ref()
+                .is_some_and(|t| matches!(t.state, State::FileWaiting(_, None)))
+                && rt_len == 0
+                && !any_timers
+                && !family.wait_event_dirty
+                && family.zombie_count == 0
+                && ready_snapshot <= 1
+                && direct_io_handoffs < 64
+            {
+                if let Some(target_idx) = gensokyo::pipe::take_io_wake_hint() {
+                    if target_idx != index && target_idx < family.thread_high {
+                        let candidate = family.threads[target_idx].as_ref().and_then(|t| {
+                            if let State::FileWaiting(t_req, None) = t.state {
+                                if t.signals.pending_mask() == 0 {
+                                    let p = family.processes[t.proc_idx].as_ref()?;
+                                    if p.stopped_signal.is_none()
+                                        && p.signals.pending_mask() == 0
+                                        && p.files
+                                            .as_ref()
+                                            .is_none_or(|f| f.is_file_wait_ready(t_req))
+                                    {
+                                        return Some((t.proc_idx, t_req));
+                                    }
+                                }
+                            }
+                            None
+                        });
+                        if let Some((target_proc, target_req)) = candidate {
+                            let started = crate::arch::time::ticks();
+                            family.service_file(
+                                target_idx,
+                                &open_files,
+                                &mut filesystem,
+                                target_req,
+                                None,
+                            );
+                            let delta = gensokyo::task::accounting::Cpu {
+                                user: 0,
+                                system: crate::arch::time::ticks().saturating_sub(started),
+                            };
+                            if family.threads[target_idx]
+                                .as_ref()
+                                .is_some_and(|t| matches!(t.state, State::Ready))
+                            {
+                                family.threads[target_idx]
+                                    .as_mut()
+                                    .expect("handoff thread")
+                                    .own_cpu
+                                    .add(delta);
+                                family.processes[target_proc]
+                                    .as_mut()
+                                    .expect("handoff process")
+                                    .usage
+                                    .own
+                                    .add(delta);
+                                fast_resume = Some(target_idx);
+                                direct_io_handoffs += 1;
+                                cursor = target_idx + 1;
+                            }
+                        }
+                    }
+                }
+            }
         }
-        if fast_resume.is_none() {
+        if fast_resume != Some(index) {
             if fast_continue_event {
                 user_identity_clear();
             }

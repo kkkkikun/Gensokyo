@@ -8,8 +8,37 @@
 use alloc::{rc::Rc, vec::Vec};
 use core::{
     cell::{Cell, RefCell},
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::atomic::{AtomicU16, AtomicUsize, Ordering},
 };
+
+const NO_WAITER: u16 = u16::MAX;
+static IO_WAKE_HINT: AtomicU16 = AtomicU16::new(NO_WAITER);
+
+/// Record a thread slot index that was just made potentially runnable by a
+/// pipe or socket I/O completion. Used by the scheduler for O(1) direct handoff.
+#[inline]
+pub fn record_io_wake_hint(thread_idx: u16) {
+    if thread_idx != NO_WAITER {
+        IO_WAKE_HINT.store(thread_idx, Ordering::Relaxed);
+    }
+}
+
+/// Consume the most recently recorded I/O wakeup hint, if any.
+#[inline]
+pub fn take_io_wake_hint() -> Option<usize> {
+    let v = IO_WAKE_HINT.swap(NO_WAITER, Ordering::Relaxed);
+    if v == NO_WAITER {
+        None
+    } else {
+        Some(v as usize)
+    }
+}
+
+/// Clear any stale I/O wakeup hint when returning to a full scheduler scan.
+#[inline]
+pub fn clear_io_wake_hint() {
+    IO_WAKE_HINT.store(NO_WAITER, Ordering::Relaxed);
+}
 
 pub const CAPACITY: usize = 65536;
 pub const MAX_CAPACITY: usize = 1024 * 1024;
@@ -102,6 +131,8 @@ struct Shared {
     capacity: Cell<usize>,
     readers: Cell<usize>,
     writers: Cell<usize>,
+    read_waiter: Cell<u16>,
+    write_waiter: Cell<u16>,
     inode: u64,
 }
 pub struct Endpoint {
@@ -122,6 +153,8 @@ impl FifoChannel {
             capacity: Cell::new(CAPACITY),
             readers: Cell::new(0),
             writers: Cell::new(0),
+            read_waiter: Cell::new(NO_WAITER),
+            write_waiter: Cell::new(NO_WAITER),
             inode,
         })
         .map_err(|_| Error::NoMemory)?;
@@ -161,22 +194,30 @@ pub struct Readiness {
 impl Drop for Endpoint {
     fn drop(&mut self) {
         if self.readable {
-            self.shared.readers.set(
-                self.shared
-                    .readers
-                    .get()
-                    .checked_sub(1)
-                    .expect("owned pipe reader"),
-            );
+            let next = self
+                .shared
+                .readers
+                .get()
+                .checked_sub(1)
+                .expect("owned pipe reader");
+            self.shared.readers.set(next);
+            if next == 0 {
+                let w = self.shared.write_waiter.replace(NO_WAITER);
+                record_io_wake_hint(w);
+            }
         }
         if self.writable {
-            self.shared.writers.set(
-                self.shared
-                    .writers
-                    .get()
-                    .checked_sub(1)
-                    .expect("owned pipe writer"),
-            );
+            let next = self
+                .shared
+                .writers
+                .get()
+                .checked_sub(1)
+                .expect("owned pipe writer");
+            self.shared.writers.set(next);
+            if next == 0 {
+                let r = self.shared.read_waiter.replace(NO_WAITER);
+                record_io_wake_hint(r);
+            }
         }
     }
 }
@@ -190,6 +231,8 @@ pub fn pair() -> Result<(Endpoint, Endpoint), Error> {
         capacity: Cell::new(CAPACITY),
         readers: Cell::new(1),
         writers: Cell::new(1),
+        read_waiter: Cell::new(NO_WAITER),
+        write_waiter: Cell::new(NO_WAITER),
         inode: inode as u64,
     })
     .map_err(|_| Error::NoMemory)?;
@@ -221,6 +264,12 @@ impl Endpoint {
         }
     }
 
+    pub fn set_read_waiter(&self, thread_idx: u16) {
+        self.shared.read_waiter.set(thread_idx);
+    }
+    pub fn set_write_waiter(&self, thread_idx: u16) {
+        self.shared.write_waiter.set(thread_idx);
+    }
     pub fn inode(&self) -> u64 {
         self.shared.inode
     }
@@ -319,6 +368,8 @@ impl Endpoint {
             if ring.length == 0 {
                 ring.head = 0;
             }
+            let w = self.shared.write_waiter.replace(NO_WAITER);
+            record_io_wake_hint(w);
         }
         Ok(())
     }
@@ -354,6 +405,10 @@ impl Endpoint {
             s2.copy_from_slice(&input[n1..n1 + n2]);
         }
         ring.length += count;
+        if count != 0 {
+            let r = self.shared.read_waiter.replace(NO_WAITER);
+            record_io_wake_hint(r);
+        }
         Ok(count)
     }
 
@@ -389,6 +444,10 @@ impl Endpoint {
             Ok(written) => {
                 debug_assert!(written <= count);
                 ring.length += written;
+                if written != 0 {
+                    let r = self.shared.read_waiter.replace(NO_WAITER);
+                    record_io_wake_hint(r);
+                }
                 Ok(Ok(written))
             }
             Err(err) => Ok(Err(err)),

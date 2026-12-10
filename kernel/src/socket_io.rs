@@ -14,9 +14,107 @@ const PEEK: usize = 0x2;
 const DONTWAIT: usize = 0x40;
 const LOOPBACK: u32 = 0x7f000001;
 const STREAM_CAP: usize = 1024 * 1024;
+const MIN_STREAM_ALLOC: usize = 16 * 1024;
 const QUEUE_CAP: usize = 512;
 const DATAGRAM_POOL_CAP: usize = 512;
 type Endpoint = Rc<RefCell<Socket>>;
+
+/// Power-of-two contiguous ring buffer for connected loopback streams.
+/// Replaces `VecDeque<u8>` so large `send`/`recv` transfers use slice
+/// `copy_from_slice` and O(1) head advancement instead of per-byte `extend`/`drain`.
+struct StreamRing {
+    bytes: Vec<u8>,
+    head: usize,
+    length: usize,
+}
+
+impl StreamRing {
+    const fn new() -> Self {
+        Self {
+            bytes: Vec::new(),
+            head: 0,
+            length: 0,
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.length
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.length == 0
+    }
+
+    fn ensure_capacity(&mut self, needed: usize) -> Result<(), i64> {
+        if needed <= self.bytes.len() {
+            return Ok(());
+        }
+        let target = needed
+            .next_power_of_two()
+            .clamp(MIN_STREAM_ALLOC, STREAM_CAP);
+        let mut next = Vec::new();
+        next.try_reserve_exact(target).map_err(|_| -12i64)?;
+        next.resize(target, 0);
+        if self.length > 0 {
+            let cap = self.bytes.len();
+            let first = self.length.min(cap - self.head);
+            next[..first].copy_from_slice(&self.bytes[self.head..self.head + first]);
+            if first < self.length {
+                next[first..self.length].copy_from_slice(&self.bytes[..self.length - first]);
+            }
+        }
+        self.bytes = next;
+        self.head = 0;
+        Ok(())
+    }
+
+    #[inline]
+    fn push_slice(&mut self, src: &[u8]) {
+        let count = src.len();
+        if count == 0 {
+            return;
+        }
+        let cap = self.bytes.len();
+        let tail = (self.head + self.length) & (cap - 1);
+        let first = count.min(cap - tail);
+        self.bytes[tail..tail + first].copy_from_slice(&src[..first]);
+        if first < count {
+            self.bytes[..count - first].copy_from_slice(&src[first..]);
+        }
+        self.length += count;
+    }
+
+    #[inline]
+    fn as_slices(&self) -> (&[u8], &[u8]) {
+        if self.length == 0 {
+            return (&[], &[]);
+        }
+        let cap = self.bytes.len();
+        let first = self.length.min(cap - self.head);
+        let s1 = &self.bytes[self.head..self.head + first];
+        let s2 = if first < self.length {
+            &self.bytes[..self.length - first]
+        } else {
+            &[]
+        };
+        (s1, s2)
+    }
+
+    #[inline]
+    fn discard(&mut self, count: usize) {
+        if count == 0 {
+            return;
+        }
+        let cap = self.bytes.len();
+        self.head = (self.head + count) & (cap - 1);
+        self.length -= count;
+        if self.length == 0 {
+            self.head = 0;
+        }
+    }
+}
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 struct Address {
@@ -124,7 +222,7 @@ enum State {
     Connected {
         remote: Address,
         peer: Weak<RefCell<Socket>>,
-        rx: VecDeque<u8>,
+        rx: StreamRing,
     },
 }
 
@@ -141,6 +239,8 @@ pub(crate) struct Socket {
     rcvbuf: u32,
     shut_rd: bool,
     shut_wr: bool,
+    read_waiter: u16,
+    write_waiter: u16,
     state: State,
 }
 
@@ -159,6 +259,8 @@ impl Socket {
             rcvbuf: STREAM_CAP as u32,
             shut_rd: false,
             shut_wr: false,
+            read_waiter: u16::MAX,
+            write_waiter: u16::MAX,
             state: if datagram {
                 State::Datagram {
                     peer: None,
@@ -171,6 +273,26 @@ impl Socket {
             },
         }))
         .map_err(|_| -12)
+    }
+
+    pub(super) fn set_read_waiter(&mut self, idx: u16) {
+        self.read_waiter = idx;
+    }
+
+    pub(super) fn set_write_waiter(&mut self, idx: u16) {
+        self.write_waiter = idx;
+    }
+
+    #[inline]
+    fn notify_read_waiter(&mut self) {
+        let w = core::mem::replace(&mut self.read_waiter, u16::MAX);
+        gensokyo::pipe::record_io_wake_hint(w);
+    }
+
+    #[inline]
+    fn notify_write_waiter(&mut self) {
+        let w = core::mem::replace(&mut self.write_waiter, u16::MAX);
+        gensokyo::pipe::record_io_wake_hint(w);
     }
 
     /// Fill and enqueue at most the current peer capacity. On error neither
@@ -205,8 +327,11 @@ impl Socket {
         if filled > count {
             return Err(-5);
         }
-        rx.try_reserve(filled).map_err(|_| -12)?;
-        rx.extend(buffer[..filled].iter().copied());
+        rx.ensure_capacity(rx.len() + filled)?;
+        rx.push_slice(&buffer[..filled]);
+        if filled != 0 {
+            peer.notify_read_waiter();
+        }
         Ok(filled)
     }
 
@@ -413,12 +538,12 @@ impl<'a> Files<'a> {
                 left.borrow_mut().state = State::Connected {
                     remote: Address::default(),
                     peer: Rc::downgrade(&right),
-                    rx: VecDeque::new(),
+                    rx: StreamRing::new(),
                 };
                 right.borrow_mut().state = State::Connected {
                     remote: Address::default(),
                     peer: Rc::downgrade(&left),
-                    rx: VecDeque::new(),
+                    rx: StreamRing::new(),
                 };
                 let status = 2 | (ty & NONBLOCK);
                 let ids = self
@@ -724,13 +849,13 @@ impl<'a> Files<'a> {
                     s.state = State::Connected {
                         remote: local,
                         peer: Rc::downgrade(socket),
-                        rx: VecDeque::new(),
+                        rx: StreamRing::new(),
                     };
                 }
                 socket.borrow_mut().state = State::Connected {
                     remote: destination,
                     peer: Rc::downgrade(&accepted),
-                    rx: VecDeque::new(),
+                    rx: StreamRing::new(),
                 };
                 let mut listener = listener.borrow_mut();
                 let State::Listener { pending, .. } = &mut listener.state else {
@@ -1079,6 +1204,7 @@ impl<'a> Files<'a> {
                             from,
                             bytes: payload,
                         });
+                        receiver.notify_read_waiter();
                     }
                 }
             }
@@ -1103,8 +1229,11 @@ impl<'a> Files<'a> {
         if count == 0 {
             return if payload.is_empty() { Ok(0) } else { Err(-11) };
         }
-        rx.try_reserve(count).map_err(|_| -12)?;
-        rx.extend(payload[..count].iter().copied());
+        rx.ensure_capacity(rx.len() + count)?;
+        rx.push_slice(&payload[..count]);
+        if count != 0 {
+            peer.notify_read_waiter();
+        }
         Ok(count as i64)
     }
 
@@ -1219,7 +1348,7 @@ impl<'a> Files<'a> {
                     }
                     let rem = *remote;
                     if !peek {
-                        rx.drain(..count);
+                        rx.discard(count);
                     }
                     (count, Some(rem))
                 }
@@ -1373,6 +1502,7 @@ impl<'a> Files<'a> {
                     }
                     rx.try_reserve(1).map_err(|_| -12)?;
                     rx.push_back(Datagram { from, bytes });
+                    receiver.notify_read_waiter();
                 } else if a[2] != 0 {
                     space.check_readable(a[1], a[2]).map_err(|_| -14)?;
                 }
@@ -1406,7 +1536,7 @@ impl<'a> Files<'a> {
         if want > page_rem {
             space.check_readable(a[1], want).map_err(|_| -14)?;
         }
-        rx.try_reserve(want).map_err(|_| -12)?;
+        rx.ensure_capacity(rx.len() + want)?;
         let mut copied = 0usize;
         while copied < want {
             let cursor = a[1] + copied;
@@ -1415,7 +1545,7 @@ impl<'a> Files<'a> {
                 .min(want - copied);
             match space
                 .try_with_private_read_slice(cursor, chunk, |src| {
-                    rx.extend(src);
+                    rx.push_slice(src);
                 })
                 .map_err(|_| -14)?
             {
@@ -1425,10 +1555,13 @@ impl<'a> Files<'a> {
                     space
                         .copy_from_user(cursor, &mut tmp[..chunk])
                         .map_err(|_| -14)?;
-                    rx.extend(&tmp[..chunk]);
+                    rx.push_slice(&tmp[..chunk]);
                 }
             }
             copied += chunk;
+        }
+        if copied != 0 {
+            peer.notify_read_waiter();
         }
         Ok(copied as i64)
     }
@@ -1538,7 +1671,14 @@ impl<'a> Files<'a> {
                 }
                 AddressOut::write(space, address, *remote)?;
                 if !peek {
-                    rx.drain(..count);
+                    rx.discard(count);
+                    if count != 0 {
+                        if let Some(peer_rc) = peer.upgrade() {
+                            if let Ok(mut peer_ref) = peer_rc.try_borrow_mut() {
+                                peer_ref.notify_write_waiter();
+                            }
+                        }
+                    }
                 }
                 Ok(count as i64)
             }

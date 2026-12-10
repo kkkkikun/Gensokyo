@@ -848,16 +848,17 @@ impl<'a> Files<'a> {
             let shared = flags & 3 == 1;
             // SAFETY: inactive-root boundary; zeroed anonymous data owns private
             // or reference-counted physical pool frames with no external backing.
-            unsafe {
-                space.map_region(address, a[1], permissions, replace, |_, _| {
-                    Ok(if shared {
-                        MemoryBacking::SharedAnonymous
-                    } else {
-                        MemoryBacking::Anonymous
+            if shared {
+                unsafe {
+                    space.map_region(address, a[1], permissions, replace, |_, _| {
+                        Ok(MemoryBacking::SharedAnonymous)
                     })
-                })
+                }
+                .map_err(error)?;
+            } else {
+                unsafe { space.map_anonymous_private(address, a[1], permissions, replace) }
+                    .map_err(error)?;
             }
-            .map_err(error)?;
         } else {
             let fd = a[4] as u32 as i32 as usize;
             let description = self.table.description(fd).map_err(fd_error)?;
@@ -1989,27 +1990,68 @@ impl<'a> Files<'a> {
                                 Ok(Some(Ok(n))) if n <= count => n,
                                 _ => return None,
                             }
-                        } else if request.number == 63 && count <= 1_048_576 {
+                        } else if matches!(request.number, 63 | 67) && count <= 1_048_576 {
                             a[1].checked_add(count)?;
-                            let mut done = 0usize;
-                            while done < count {
-                                let addr = a[1] + done;
-                                let chunk =
-                                    (count - done).min(PAGE_SIZE - (addr & (PAGE_SIZE - 1)));
-                                let n =
-                                    match space.try_with_private_write_slice(addr, chunk, |dst| {
-                                        filesystem.read_at(node, pos + done as u64, dst)
-                                    }) {
+                            let mut user_va = a[1];
+                            let mut faulted = false;
+                            if let Some(res) = filesystem.read_at_pages(
+                                node,
+                                pos,
+                                count,
+                                &mut |page, page_off, chunk| {
+                                    let mut copied = 0usize;
+                                    while copied < chunk {
+                                        let addr = user_va + copied;
+                                        let step = (chunk - copied)
+                                            .min(PAGE_SIZE - (addr & (PAGE_SIZE - 1)));
+                                        match space.try_with_private_write_slice(
+                                            addr,
+                                            step,
+                                            |dst| {
+                                                page.read(page_off + copied, dst);
+                                            },
+                                        ) {
+                                            Ok(Some(())) => copied += step,
+                                            _ => {
+                                                faulted = true;
+                                                return if copied > 0 {
+                                                    Ok(copied)
+                                                } else {
+                                                    Err(())
+                                                };
+                                            }
+                                        }
+                                    }
+                                    user_va += copied;
+                                    Ok(copied)
+                                },
+                            ) {
+                                match res {
+                                    Ok(n) if n > 0 || !faulted => n,
+                                    _ => return None,
+                                }
+                            } else {
+                                let mut done = 0usize;
+                                while done < count {
+                                    let addr = a[1] + done;
+                                    let chunk =
+                                        (count - done).min(PAGE_SIZE - (addr & (PAGE_SIZE - 1)));
+                                    let n = match space.try_with_private_write_slice(
+                                        addr,
+                                        chunk,
+                                        |dst| filesystem.read_at(node, pos + done as u64, dst),
+                                    ) {
                                         Ok(Some(Ok(n))) if n <= chunk => n,
                                         _ if done > 0 => break,
                                         _ => return None,
                                     };
-                                done += n;
-                                if n < chunk {
-                                    break;
+                                    done += n;
+                                    if n < chunk {
+                                        break;
+                                    }
                                 }
+                                done
                             }
-                            done
                         } else {
                             return None;
                         };
@@ -2148,27 +2190,64 @@ impl<'a> Files<'a> {
                                 Ok(Some(Ok(n))) if n <= count => n,
                                 _ => return None,
                             }
-                        } else if request.number == 64 && count <= 1_048_576 {
+                        } else if matches!(request.number, 64 | 68) && count <= 1_048_576 {
                             a[1].checked_add(count)?;
-                            let mut done = 0usize;
-                            while done < count {
-                                let addr = a[1] + done;
-                                let chunk =
-                                    (count - done).min(PAGE_SIZE - (addr & (PAGE_SIZE - 1)));
-                                let n =
-                                    match space.try_with_private_read_slice(addr, chunk, |src| {
-                                        filesystem.write_at(node, pos + done as u64, src)
-                                    }) {
+                            let mut user_va = a[1];
+                            let mut faulted = false;
+                            if let Some(res) = filesystem.write_at_pages(
+                                node,
+                                pos,
+                                count,
+                                &mut |page, page_off, chunk| {
+                                    let mut copied = 0usize;
+                                    while copied < chunk {
+                                        let addr = user_va + copied;
+                                        let step = (chunk - copied)
+                                            .min(PAGE_SIZE - (addr & (PAGE_SIZE - 1)));
+                                        match space.try_with_private_read_slice(addr, step, |src| {
+                                            page.write(page_off + copied, src);
+                                        }) {
+                                            Ok(Some(())) => copied += step,
+                                            _ => {
+                                                faulted = true;
+                                                return if copied > 0 {
+                                                    Ok(copied)
+                                                } else {
+                                                    Err(())
+                                                };
+                                            }
+                                        }
+                                    }
+                                    user_va += copied;
+                                    Ok(copied)
+                                },
+                            ) {
+                                match res {
+                                    Ok(n) if n > 0 || !faulted => n,
+                                    _ => return None,
+                                }
+                            } else {
+                                let mut done = 0usize;
+                                while done < count {
+                                    let addr = a[1] + done;
+                                    let chunk =
+                                        (count - done).min(PAGE_SIZE - (addr & (PAGE_SIZE - 1)));
+                                    let n = match space.try_with_private_read_slice(
+                                        addr,
+                                        chunk,
+                                        |src| filesystem.write_at(node, pos + done as u64, src),
+                                    ) {
                                         Ok(Some(Ok(n))) if n <= chunk => n,
                                         _ if done > 0 => break,
                                         _ => return None,
                                     };
-                                done += n;
-                                if n < chunk {
-                                    break;
+                                    done += n;
+                                    if n < chunk {
+                                        break;
+                                    }
                                 }
+                                done
                             }
-                            done
                         } else {
                             return None;
                         };
@@ -2798,6 +2877,33 @@ impl<'a> Files<'a> {
             (Target::Inotify(inst), 63) => inst.borrow().poll_events() & crate::poll::IN != 0,
             (Target::Fanotify(inst), 63) => inst.borrow().poll_events() & crate::poll::IN != 0,
             _ => true,
+        }
+    }
+
+    /// Register `thread_idx` as the waiter hint on the underlying pipe/socket
+    /// when a blocking I/O call enters `State::FileWaiting`.
+    pub fn register_file_waiter(&self, request: crate::syscall::FileRequest, thread_idx: u16) {
+        let fd = request.args[0] as u32 as i32;
+        if fd < 0 {
+            return;
+        }
+        let Ok(description) = self.table.description(fd as usize) else {
+            return;
+        };
+        match (&description.object, request.number) {
+            (Target::Pipe(pipe), 63 | 65) => pipe.set_read_waiter(thread_idx),
+            (Target::Pipe(pipe), 64 | 66) => pipe.set_write_waiter(thread_idx),
+            (Target::Socket(sock), 63 | 65 | 207) => {
+                if let Ok(mut s) = sock.try_borrow_mut() {
+                    s.set_read_waiter(thread_idx);
+                }
+            }
+            (Target::Socket(sock), 64 | 66 | 206) => {
+                if let Ok(mut s) = sock.try_borrow_mut() {
+                    s.set_write_waiter(thread_idx);
+                }
+            }
+            _ => {}
         }
     }
 
