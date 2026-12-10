@@ -36,6 +36,17 @@ SUITE_WEIGHTS: dict[str, float] = {
     "cyclictest": 15.0,
 }
 
+# Approximate performance-sensitive bonus pool per suite (excluding fixed
+# pass-threshold base points). Used for a conservative offline proxy delta.
+SUITE_BONUS_WEIGHTS: dict[str, float] = {
+    "lmbench": 60.0,
+    "iozone": 45.0,
+    "libcbench": 45.0,
+    "iperf": 10.0,
+    "netperf": 12.0,
+    "cyclictest": 6.0,
+}
+
 ALL_SUITES = ("lmbench", "iozone", "libcbench", "iperf", "netperf", "cyclictest")
 COLUMNS = ("glibc-la", "glibc-rv", "musl-la", "musl-rv")
 
@@ -429,6 +440,7 @@ def compare_snapshots(
             b_col = b_suite[col]
             c_col = c_suite[col]
             ratios: list[float] = []
+            lat_ctx_ratios: list[float] = []
             details: dict[str, Any] = {}
             for metric, b_info in b_col.items():
                 if metric not in c_col:
@@ -442,9 +454,14 @@ def compare_snapshots(
                     continue
                 speedup = (c_val / b_val) if hb else (b_val / c_val)
                 pct = (speedup - 1.0) * 100.0
-                # Exclude summary-only duplicate metrics (libcbench total_time, active_threads) from geomean
+                # Exclude summary-only duplicate metrics (libcbench total_time, active_threads) from geomean.
+                # Collapse the 8 lmbench lat_ctx_* tiers into one grouped entry so ctx switch does not
+                # dominate a third of lmbench's geomean.
                 if metric != "total_time" and not metric.endswith("_active_threads"):
-                    ratios.append(speedup)
+                    if suite == "lmbench" and metric.startswith("lat_ctx_"):
+                        lat_ctx_ratios.append(speedup)
+                    else:
+                        ratios.append(speedup)
                 entry = {
                     "base": b_val,
                     "cand": c_val,
@@ -458,6 +475,8 @@ def compare_snapshots(
                     regressions.append({"suite": suite, "col": col, "metric": metric, **entry})
                 elif pct >= regress_threshold_pct:
                     improvements.append({"suite": suite, "col": col, "metric": metric, **entry})
+            if lat_ctx_ratios:
+                ratios.append(geomean(lat_ctx_ratios))
             col_ratios[col] = geomean(ratios)
             col_details[col] = details
         suite_geomean = geomean(list(col_ratios.values()))
@@ -475,9 +494,11 @@ def compare_snapshots(
         weighted_index = 100.0 * sum(
             s["weight"] * s["geomean_speedup"] for s in suite_summaries.values()
         ) / total_weight
-        # Approximate offline point-delta proxy using observed suite point scales
+        # Conservative offline bonus-pool point-delta proxy: clamps per-suite
+        # speedup contribution to [0.5x, 2.0x] and scales only the bonus pool.
         est_delta_pts = sum(
-            s["weight"] * (s["geomean_speedup"] - 1.0) for s in suite_summaries.values()
+            SUITE_BONUS_WEIGHTS[suite] * (min(max(s["geomean_speedup"], 0.5), 2.0) - 1.0)
+            for suite, s in suite_summaries.items()
         )
     else:
         weighted_index = 100.0
@@ -508,9 +529,11 @@ def format_markdown_report(diff: dict[str, Any], base_label: str, cand_label: st
         f"- **Offline Proxy ΔScore** (official-weight heuristic, NOT official judge): "
         f"**{diff['offline_proxy_delta_pts']:+.2f} pts**"
     )
+    major_gains = sum(1 for r in diff["improvements"] if r["delta_pct"] >= 30.0)
     lines.append(
         f"- **Regressions (<= -{diff['regress_threshold_pct']:.1f}%)**: **{len(diff['regressions'])}** | "
-        f"**Improvements (>= +{diff['regress_threshold_pct']:.1f}%)**: **{len(diff['improvements'])}**"
+        f"**Improvements (>= +{diff['regress_threshold_pct']:.1f}%)**: **{len(diff['improvements'])}** "
+        f"(**>= +30%**: **{major_gains}**)"
     )
     lines.append("")
     lines.append("## Suite Summary (Geomean Speedup; >1.000x = faster)")
