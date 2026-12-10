@@ -735,6 +735,45 @@ impl RamFs {
         node.0.atime.set(self.quota.now.get());
         Ok(count)
     }
+
+    /// Batched page-level read: validates and borrows the file once, then
+    /// invokes `visit(page, page_offset, chunk_len)` across contiguous backing
+    /// pages so large multi-page reads avoid per-4KiB VFS/borrow/atime overhead.
+    pub fn read_at_pages(
+        &self,
+        node: &Handle,
+        offset: u64,
+        count: usize,
+        visit: &mut dyn FnMut(&SharedPage, usize, usize) -> core::result::Result<usize, ()>,
+    ) -> Result<usize> {
+        self.validate(node)?;
+        let contents = node.0.contents.try_borrow().map_err(|_| Error::Busy)?;
+        let Contents::File(data) = &*contents else {
+            return Err(Error::IsDirectory);
+        };
+        if offset >= data.len() as u64 || count == 0 {
+            return Ok(0);
+        }
+        let start = offset as usize;
+        let total = count.min(data.len() - start);
+        let mut done = 0usize;
+        while done < total {
+            let at = start + done;
+            let page_off = at % FRAME_SIZE;
+            let chunk = (FRAME_SIZE - page_off).min(total - done);
+            match visit(&data.pages[at / FRAME_SIZE], page_off, chunk) {
+                Ok(n) if n <= chunk => {
+                    done += n;
+                    if n < chunk {
+                        break;
+                    }
+                }
+                _ => break,
+            }
+        }
+        node.0.atime.set(self.quota.now.get());
+        Ok(done)
+    }
     fn resize(&self, data: &mut FileData, length: usize, node: &Node) -> Result<()> {
         if length > self.quota.limits.file_bytes {
             return Err(Error::TooLarge);
@@ -844,6 +883,59 @@ impl RamFs {
         node.0.mtime.set(self.quota.now.get());
         node.0.ctime.set(self.quota.now.get());
         Ok(input.len())
+    }
+
+    /// Batched page-level write: validates, borrows, and grows backing capacity
+    /// once for the full range, then invokes `visit(page, page_offset, chunk_len)`
+    /// per backing page. If `visit` stops early (e.g. unmapped user page), EOF
+    /// is trimmed back to `old_len.max(start + done)`.
+    pub fn write_at_pages(
+        &mut self,
+        node: &Handle,
+        offset: u64,
+        count: usize,
+        visit: &mut dyn FnMut(&SharedPage, usize, usize) -> core::result::Result<usize, ()>,
+    ) -> Result<usize> {
+        self.validate(node)?;
+        let mut contents = node.0.contents.try_borrow_mut().map_err(|_| Error::Busy)?;
+        let Contents::File(data) = &mut *contents else {
+            return Err(Error::IsDirectory);
+        };
+        if count == 0 {
+            return Ok(0);
+        }
+        let start = usize::try_from(offset).map_err(|_| Error::TooLarge)?;
+        let end = start.checked_add(count).ok_or(Error::TooLarge)?;
+        let old_len = data.len();
+        if end > old_len {
+            self.resize_for_write(data, start, end, &node.0)?;
+        }
+        let mut done = 0usize;
+        while done < count {
+            let at = start + done;
+            let page_off = at % FRAME_SIZE;
+            let chunk = (FRAME_SIZE - page_off).min(count - done);
+            match visit(&data.pages[at / FRAME_SIZE], page_off, chunk) {
+                Ok(n) if n <= chunk => {
+                    done += n;
+                    if n < chunk {
+                        break;
+                    }
+                }
+                _ => break,
+            }
+        }
+        if done < count {
+            let committed_len = old_len.max(start + done);
+            if committed_len < data.length {
+                data.length = committed_len;
+            }
+        }
+        if done > 0 {
+            node.0.mtime.set(self.quota.now.get());
+            node.0.ctime.set(self.quota.now.get());
+        }
+        Ok(done)
     }
     pub fn truncate(&mut self, node: &Handle, length: u64) -> Result<()> {
         self.validate(node)?;

@@ -177,6 +177,16 @@ pub trait FileSystem {
         Err(FsError::InvalidName)
     }
     fn read_at(&mut self, node: &Node, offset: u64, out: &mut [u8]) -> Result<usize, FsError>;
+    /// Optional batched page-level read for RAM-backed regular files.
+    fn read_at_pages(
+        &mut self,
+        _node: &Node,
+        _offset: u64,
+        _count: usize,
+        _visit: &mut dyn FnMut(&crate::mm::shared::SharedPage, usize, usize) -> Result<usize, ()>,
+    ) -> Option<Result<usize, FsError>> {
+        None
+    }
     fn metadata(&mut self, node: &Node) -> Result<(u64, Metadata), FsError>;
     fn statfs(&self, _node: &Node) -> Result<super::metadata::StatFs, FsError> {
         Err(FsError::Unsupported("filesystem statistics"))
@@ -217,6 +227,16 @@ pub trait FileSystem {
     }
     fn write_at(&mut self, _node: &Node, _offset: u64, _input: &[u8]) -> Result<usize, FsError> {
         Err(FsError::ReadOnly)
+    }
+    /// Optional batched page-level write for RAM-backed regular files.
+    fn write_at_pages(
+        &mut self,
+        _node: &Node,
+        _offset: u64,
+        _count: usize,
+        _visit: &mut dyn FnMut(&crate::mm::shared::SharedPage, usize, usize) -> Result<usize, ()>,
+    ) -> Option<Result<usize, FsError>> {
+        None
     }
     fn truncate(&mut self, _node: &Node, _size: u64) -> Result<(), FsError> {
         Err(FsError::ReadOnly)
@@ -508,6 +528,23 @@ impl FileSystem for MemoryVolume {
             .read_at(self.handle(node)?, offset, out)
             .map_err(ram_error)
     }
+    fn read_at_pages(
+        &mut self,
+        node: &Node,
+        offset: u64,
+        count: usize,
+        visit: &mut dyn FnMut(&crate::mm::shared::SharedPage, usize, usize) -> Result<usize, ()>,
+    ) -> Option<Result<usize, FsError>> {
+        let handle = match self.handle(node) {
+            Ok(h) => h,
+            Err(e) => return Some(Err(e)),
+        };
+        Some(
+            self.fs
+                .read_at_pages(handle, offset, count, visit)
+                .map_err(ram_error),
+        )
+    }
     fn metadata(&mut self, node: &Node) -> Result<(u64, Metadata), FsError> {
         self.fs
             .metadata(self.handle(node)?)
@@ -534,6 +571,23 @@ impl FileSystem for MemoryVolume {
     fn write_at(&mut self, node: &Node, offset: u64, input: &[u8]) -> Result<usize, FsError> {
         let handle = self.handle(node)?.clone();
         self.fs.write_at(&handle, offset, input).map_err(ram_error)
+    }
+    fn write_at_pages(
+        &mut self,
+        node: &Node,
+        offset: u64,
+        count: usize,
+        visit: &mut dyn FnMut(&crate::mm::shared::SharedPage, usize, usize) -> Result<usize, ()>,
+    ) -> Option<Result<usize, FsError>> {
+        let handle = match self.handle(node) {
+            Ok(h) => h.clone(),
+            Err(e) => return Some(Err(e)),
+        };
+        Some(
+            self.fs
+                .write_at_pages(&handle, offset, count, visit)
+                .map_err(ram_error),
+        )
     }
     fn truncate(&mut self, node: &Node, size: u64) -> Result<(), FsError> {
         let handle = self.handle(node)?.clone();
@@ -750,6 +804,19 @@ impl FileSystem for RamMount<'_> {
             self.lower.read_at(node, offset, out)
         }
     }
+    fn read_at_pages(
+        &mut self,
+        node: &Node,
+        offset: u64,
+        count: usize,
+        visit: &mut dyn FnMut(&crate::mm::shared::SharedPage, usize, usize) -> Result<usize, ()>,
+    ) -> Option<Result<usize, FsError>> {
+        if self.memory.own(node) {
+            self.memory.read_at_pages(node, offset, count, visit)
+        } else {
+            self.lower.read_at_pages(node, offset, count, visit)
+        }
+    }
     fn metadata(&mut self, node: &Node) -> Result<(u64, Metadata), FsError> {
         if self.memory.own(node) {
             self.memory.metadata(node)
@@ -807,6 +874,19 @@ impl FileSystem for RamMount<'_> {
             self.memory.write_at(node, offset, input)
         } else {
             self.lower.write_at(node, offset, input)
+        }
+    }
+    fn write_at_pages(
+        &mut self,
+        node: &Node,
+        offset: u64,
+        count: usize,
+        visit: &mut dyn FnMut(&crate::mm::shared::SharedPage, usize, usize) -> Result<usize, ()>,
+    ) -> Option<Result<usize, FsError>> {
+        if self.memory.own(node) {
+            self.memory.write_at_pages(node, offset, count, visit)
+        } else {
+            self.lower.write_at_pages(node, offset, count, visit)
         }
     }
     fn truncate(&mut self, node: &Node, size: u64) -> Result<(), FsError> {

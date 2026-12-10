@@ -617,6 +617,21 @@ impl FileSystem for RootOverlay<'_> {
             self.lower.read_at(node, offset, out)
         }
     }
+    fn read_at_pages(
+        &mut self,
+        node: &Node,
+        offset: u64,
+        count: usize,
+        visit: &mut dyn FnMut(&crate::mm::shared::SharedPage, usize, usize) -> Result<usize, ()>,
+    ) -> Option<Result<usize, FsError>> {
+        if self.own(node) {
+            self.state.memory.read_at_pages(node, offset, count, visit)
+        } else if matches!(node, Node::Fat(_)) {
+            None
+        } else {
+            self.lower.read_at_pages(node, offset, count, visit)
+        }
+    }
     fn metadata(&mut self, node: &Node) -> Result<(u64, Metadata), FsError> {
         if let Node::Fat(node) = node {
             let mount = self.state.fat.as_ref().ok_or(FsError::ForeignNode)?;
@@ -705,6 +720,19 @@ impl FileSystem for RootOverlay<'_> {
             self.state.memory.write_at(node, offset, input)
         } else {
             Err(FsError::ReadOnly)
+        }
+    }
+    fn write_at_pages(
+        &mut self,
+        node: &Node,
+        offset: u64,
+        count: usize,
+        visit: &mut dyn FnMut(&crate::mm::shared::SharedPage, usize, usize) -> Result<usize, ()>,
+    ) -> Option<Result<usize, FsError>> {
+        if self.own(node) {
+            self.state.memory.write_at_pages(node, offset, count, visit)
+        } else {
+            None
         }
     }
     fn truncate(&mut self, node: &Node, size: u64) -> Result<(), FsError> {

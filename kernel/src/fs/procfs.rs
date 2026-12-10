@@ -1383,6 +1383,34 @@ impl FileSystem for ReadOnlyProc<'_> {
             || !matches!(node, Node::Proc(_) | Node::Device(_)) && self.lower.writable(node)
     }
 
+    fn read_at_pages(
+        &mut self,
+        node: &Node,
+        offset: u64,
+        count: usize,
+        visit: &mut dyn FnMut(&crate::mm::shared::SharedPage, usize, usize) -> Result<usize, ()>,
+    ) -> Option<Result<usize, FsError>> {
+        if matches!(node, Node::Proc(_) | Node::Device(_)) {
+            None
+        } else {
+            self.lower.read_at_pages(node, offset, count, visit)
+        }
+    }
+
+    fn write_at_pages(
+        &mut self,
+        node: &Node,
+        offset: u64,
+        count: usize,
+        visit: &mut dyn FnMut(&crate::mm::shared::SharedPage, usize, usize) -> Result<usize, ()>,
+    ) -> Option<Result<usize, FsError>> {
+        if matches!(node, Node::Proc(_) | Node::Device(_)) {
+            None
+        } else {
+            self.lower.write_at_pages(node, offset, count, visit)
+        }
+    }
+
     fn write_at(&mut self, node: &Node, offset: u64, input: &[u8]) -> Result<usize, FsError> {
         if matches!(node, Node::Device(DeviceKind::Full)) {
             return Err(FsError::NoSpace);
