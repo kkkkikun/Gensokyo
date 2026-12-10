@@ -1431,24 +1431,61 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
             self.mark_tlb_dirty();
             drop(old_store);
         } else {
-            let mut unmapped_any = false;
+            const L0_MASK: usize = !((PAGE_SIZE * 512) - 1);
+            let mut l0_base = usize::MAX;
+            let mut l0_table = PhysAddr(0);
+            let mut unmapped_count = 0usize;
+            let mut unmap_lo = usize::MAX;
+            let mut unmap_hi = 0usize;
             for p in self.pages[lo..hi]
                 .iter()
                 .chain(self.heap.iter().flat_map(|h| h.pages[hlo..hhi].iter()))
             {
                 if p.mapped {
-                    self.tables
-                        .unmap(&mut self.store, VirtAddr(p.address))
-                        .map_err(UserError::Page)?;
-                    unmapped_any = true;
+                    let va = p.address;
+                    let base = va & L0_MASK;
+                    let slot = (va >> 12) & 511;
+                    if base == l0_base {
+                        self.tables
+                            .clear_l0_slot(&mut self.store, l0_table, slot)
+                            .map_err(UserError::Page)?;
+                    } else if let Ok((table, _)) =
+                        self.tables.find_l0_table(&self.store, VirtAddr(va))
+                    {
+                        l0_base = base;
+                        l0_table = table;
+                        self.tables
+                            .clear_l0_slot(&mut self.store, l0_table, slot)
+                            .map_err(UserError::Page)?;
+                    } else {
+                        self.tables
+                            .unmap(&mut self.store, VirtAddr(va))
+                            .map_err(UserError::Page)?;
+                    }
+                    unmapped_count += 1;
+                    if va < unmap_lo {
+                        unmap_lo = va;
+                    }
+                    if va > unmap_hi {
+                        unmap_hi = va;
+                    }
                 }
             }
             self.pages.drain(lo..hi);
             if let Some(h) = self.heap.as_mut() {
                 h.pages.drain(hlo..hhi);
             }
-            if unmapped_any {
-                self.mark_tlb_dirty();
+            if unmapped_count > 0 {
+                #[cfg(target_arch = "loongarch64")]
+                {
+                    self.clear_tlb_cache();
+                    self.record_va_flush(unmap_lo, unmap_hi);
+                }
+                #[cfg(not(target_arch = "loongarch64"))]
+                {
+                    let _ = (unmap_lo, unmap_hi);
+                    self.mark_tlb_dirty();
+                }
             }
         }
         // Rewind `mmap_cursor` on LIFO tail unmaps (e.g. pthread stacks) so

@@ -724,9 +724,7 @@ pub fn try_fast_signal_syscall(request: crate::syscall::SignalRequest) -> Option
                     thread_sig.discard_pending(signum as u8);
                 }
                 ctx.budget -= 1;
-                if space.take_tlb_dirty() {
-                    crate::arch::paging::flush_asid(space.asid());
-                }
+                flush_pending_tlb(space);
                 Some(rc)
             }
             135 => {
@@ -740,9 +738,7 @@ pub fn try_fast_signal_syscall(request: crate::syscall::SignalRequest) -> Option
                 let rc =
                     sig.rt_sigprocmask_for(thread_sig, space, a[0] as u32 as i32, a[1], a[2], a[3]);
                 ctx.budget -= 1;
-                if space.take_tlb_dirty() {
-                    crate::arch::paging::flush_asid(space.asid());
-                }
+                flush_pending_tlb(space);
                 Some(rc)
             }
             _ => None,
@@ -775,10 +771,28 @@ pub fn try_fast_file_syscall(request: crate::syscall::FileRequest) -> Option<i64
             ctx.allow_ipc_fast,
         )?;
         ctx.budget -= 1;
-        if space.take_tlb_dirty() {
-            crate::arch::paging::flush_asid(space.asid());
-        }
+        flush_pending_tlb(space);
         Some(value)
+    }
+}
+
+#[inline]
+fn flush_pending_tlb(space: &mut UserAddressSpace<'_, '_>) {
+    let asid = space.asid();
+    let tlb_dirty = space.take_tlb_dirty();
+    let pending_va = space.take_pending_va_flush();
+    if tlb_dirty {
+        crate::arch::paging::flush_asid(asid);
+    } else if let Some((lo, hi)) = pending_va {
+        let mut va = lo & !0x1fff;
+        let end = hi & !0x1fff;
+        loop {
+            crate::arch::paging::flush_demand_va(asid, va);
+            if va >= end {
+                break;
+            }
+            va = va.wrapping_add(0x2000);
+        }
     }
 }
 

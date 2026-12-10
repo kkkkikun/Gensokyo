@@ -2070,6 +2070,56 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
             }
             return Ok(());
         }
+        // Fast single-walk L0 path when all pages are already mapped and readable.
+        // Falls back to `check_readable` + slow loop on demand-zero or permission errors.
+        {
+            const L0_MASK: usize = !((PAGE_SIZE * 512) - 1);
+            let mut copied = 0usize;
+            let mut l0_base = usize::MAX;
+            let mut l0_table = PhysAddr(0);
+            let mut fast_ok = true;
+            while copied < len {
+                let cursor = address + copied;
+                let base = cursor & L0_MASK;
+                let slot = (cursor >> 12) & 511;
+                if base != l0_base {
+                    match self.tables.find_l0_table(&self.store, VirtAddr(cursor)) {
+                        Ok((table, _)) => {
+                            l0_base = base;
+                            l0_table = table;
+                        }
+                        Err(_) => {
+                            fast_ok = false;
+                            break;
+                        }
+                    }
+                }
+                let Ok((page_pa, perms)) =
+                    self.tables.translate_l0_slot(&self.store, l0_table, slot)
+                else {
+                    fast_ok = false;
+                    break;
+                };
+                if !perms.user || perms.device || !perms.read {
+                    fast_ok = false;
+                    break;
+                }
+                let off = cursor & (PAGE_SIZE - 1);
+                let chunk = (PAGE_SIZE - off).min(len - copied);
+                // SAFETY: validated user-readable RAM inside one 4 KiB page.
+                unsafe {
+                    phys::copy_from_identity(
+                        self.store.ram,
+                        PhysAddr(page_pa.0 + off),
+                        &mut destination[copied..copied + chunk],
+                    );
+                }
+                copied += chunk;
+            }
+            if fast_ok {
+                return Ok(());
+            }
+        }
         self.check_readable(address, len)?;
         let mut copied = 0usize;
         while copied < len {
@@ -2147,6 +2197,70 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
                 phys::copy_to_identity(self.store.ram, mapping.physical, source);
             }
             return Ok(());
+        }
+        // Fast single-walk L0 path for mapped writable transfers up to 128 KiB (33 pages):
+        // validates all pages into a stack cache before writing any byte so user memory
+        // is never partially modified if a later page is unmapped or COW.
+        {
+            const MAX_FAST_PAGES: usize = 33;
+            const L0_MASK: usize = !((PAGE_SIZE * 512) - 1);
+            let first_page = address & !(PAGE_SIZE - 1);
+            let last_page = (address + len - 1) & !(PAGE_SIZE - 1);
+            let page_count = ((last_page - first_page) >> 12) + 1;
+            if page_count <= MAX_FAST_PAGES {
+                let mut pas = [PhysAddr(0); MAX_FAST_PAGES];
+                let mut l0_base = usize::MAX;
+                let mut l0_table = PhysAddr(0);
+                let mut fast_ok = true;
+                for (i, slot_pa) in pas.iter_mut().take(page_count).enumerate() {
+                    let va = first_page + (i << 12);
+                    let base = va & L0_MASK;
+                    let slot = (va >> 12) & 511;
+                    if base != l0_base {
+                        match self.tables.find_l0_table(&self.store, VirtAddr(va)) {
+                            Ok((table, _)) => {
+                                l0_base = base;
+                                l0_table = table;
+                            }
+                            Err(_) => {
+                                fast_ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    let Ok((page_pa, perms)) =
+                        self.tables.translate_l0_slot(&self.store, l0_table, slot)
+                    else {
+                        fast_ok = false;
+                        break;
+                    };
+                    if !perms.user || perms.device || !perms.write {
+                        fast_ok = false;
+                        break;
+                    }
+                    *slot_pa = page_pa;
+                }
+                if fast_ok {
+                    let mut copied = 0usize;
+                    let mut idx = 0usize;
+                    while copied < len {
+                        let off = (address + copied) & (PAGE_SIZE - 1);
+                        let chunk = (PAGE_SIZE - off).min(len - copied);
+                        // SAFETY: every page in `pas[..page_count]` was validated as
+                        // user-writable non-COW RAM inside this address space.
+                        unsafe {
+                            phys::copy_to_identity(
+                                self.store.ram,
+                                PhysAddr(pas[idx].0 + off),
+                                &source[copied..copied + chunk],
+                            );
+                        }
+                        copied += chunk;
+                        idx += 1;
+                    }
+                    return Ok(());
+                }
+            }
         }
         self.check_writable(address, len)?;
         let mut copied = 0usize;
@@ -2367,5 +2481,115 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
     /// Free physical frames currently remaining in this space's backing pool.
     pub fn pool_free_frames(&self) -> usize {
         self.store.pool.free_frames()
+    }
+}
+
+/// Stack-resident L0 page-table cursor for contiguous multi-page user I/O.
+///
+/// Caches the most recent 2 MiB L0 page-table physical address across pages
+/// of one syscall so sequential 16 KiB–1 MiB reads/writes walk the upper
+/// page-table levels once per 2 MiB instead of once per 4 KiB page.
+pub struct UserL0Cursor {
+    l0_base: usize,
+    l0_table: PhysAddr,
+}
+
+impl Default for UserL0Cursor {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl UserL0Cursor {
+    const L0_MASK: usize = !((PAGE_SIZE * 512) - 1);
+
+    pub const fn new() -> Self {
+        Self {
+            l0_base: usize::MAX,
+            l0_table: PhysAddr(0),
+        }
+    }
+
+    #[inline]
+    pub fn with_private_read_slice<R>(
+        &mut self,
+        space: &UserAddressSpace<'_, '_>,
+        address: usize,
+        len: usize,
+        f: impl FnOnce(&[u8]) -> R,
+    ) -> Result<Option<R>, UserError> {
+        if !space.has_shared_file_pages && len > 0 && (address & (PAGE_SIZE - 1)) + len <= PAGE_SIZE
+        {
+            validate_user_range(address, len)?;
+            let base = address & Self::L0_MASK;
+            let slot = (address >> 12) & 511;
+            if base != self.l0_base {
+                if let Ok((table, _)) = space.tables.find_l0_table(&space.store, VirtAddr(address))
+                {
+                    self.l0_base = base;
+                    self.l0_table = table;
+                }
+            }
+            if base == self.l0_base {
+                if let Ok((page_pa, perms)) =
+                    space
+                        .tables
+                        .translate_l0_slot(&space.store, self.l0_table, slot)
+                {
+                    if perms.user && !perms.device && perms.read {
+                        let phys = PhysAddr(page_pa.0 + (address & (PAGE_SIZE - 1)));
+                        // SAFETY: validated single-page user-readable non-shared RAM,
+                        // sole hart with user frozen and SIE=0.
+                        return Ok(Some(unsafe {
+                            phys::with_identity_slice(space.store.ram, phys, len, f)
+                        }));
+                    }
+                }
+            }
+        }
+        self.l0_base = usize::MAX;
+        space.try_with_private_read_slice(address, len, f)
+    }
+
+    #[inline]
+    pub fn with_private_write_slice<R>(
+        &mut self,
+        space: &mut UserAddressSpace<'_, '_>,
+        address: usize,
+        len: usize,
+        f: impl FnOnce(&mut [u8]) -> R,
+    ) -> Result<Option<R>, UserError> {
+        if !space.has_shared_file_pages && len > 0 && (address & (PAGE_SIZE - 1)) + len <= PAGE_SIZE
+        {
+            validate_user_range(address, len)?;
+            let base = address & Self::L0_MASK;
+            let slot = (address >> 12) & 511;
+            if base != self.l0_base {
+                if let Ok((table, _)) = space.tables.find_l0_table(&space.store, VirtAddr(address))
+                {
+                    self.l0_base = base;
+                    self.l0_table = table;
+                }
+            }
+            if base == self.l0_base {
+                if let Ok((page_pa, perms)) =
+                    space
+                        .tables
+                        .translate_l0_slot(&space.store, self.l0_table, slot)
+                {
+                    if perms.user && !perms.device && perms.write {
+                        let phys = PhysAddr(page_pa.0 + (address & (PAGE_SIZE - 1)));
+                        // SAFETY: validated single-page exclusively writable non-shared
+                        // RAM (COW already broken since PTE is writable), sole hart with
+                        // user frozen and SIE=0.
+                        return Ok(Some(unsafe {
+                            phys::with_identity_slice_mut(space.store.ram, phys, len, f)
+                        }));
+                    }
+                }
+            }
+        }
+        self.l0_base = usize::MAX;
+        space.try_with_private_write_slice(address, len, f)
     }
 }

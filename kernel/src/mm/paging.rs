@@ -882,6 +882,35 @@ impl PageTables {
         })
     }
 
+    /// Walk the page table once for `address` and return its leaf L0 table
+    /// physical address and slot index when mapped by a 4 KiB page.
+    pub fn find_l0_table(
+        &self,
+        store: &impl TableStore,
+        address: VirtAddr,
+    ) -> Result<(PhysAddr, usize), PageError> {
+        let (table, index, level, _) = self.find(store, address)?;
+        if level != 0 {
+            return Err(PageError::InvalidTable);
+        }
+        Ok((table, index))
+    }
+
+    /// Translate one slot (`0..512`) inside an already-located L0 page table.
+    #[inline]
+    pub fn translate_l0_slot(
+        &self,
+        store: &impl TableStore,
+        l0_table: PhysAddr,
+        index: usize,
+    ) -> Result<(PhysAddr, Permissions), PageError> {
+        let entry = store.read(l0_table, index)?;
+        if entry & 1 == 0 {
+            return Err(PageError::NotMapped);
+        }
+        Ok((self.format.physical(entry), self.format.permissions(entry)))
+    }
+
     /// Return `true` only when no leaf covers any part of `[address, address + size)`.
     pub fn is_range_free(
         &self,
@@ -952,14 +981,29 @@ impl PageTables {
         store: &mut impl TableStore,
         address: VirtAddr,
     ) -> Result<Mapping, PageError> {
-        let (table, index, level, _) = self.find(store, address)?;
+        let (table, index, level, entry) = self.find(store, address)?;
         let size = 1 << (12 + 9 * level);
         if address.0 % size != 0 {
             return Err(PageError::InvalidAddress);
         }
-        let old = self.translate(store, address)?;
+        let old = Mapping {
+            physical: self.format.physical(entry),
+            size,
+            permissions: self.format.permissions(entry),
+        };
         store.write(table, index, 0)?;
         Ok(old)
+    }
+
+    /// Clear one 4 KiB slot (`0..512`) inside an already-located L0 page table.
+    #[inline]
+    pub fn clear_l0_slot(
+        &mut self,
+        store: &mut impl TableStore,
+        l0_table: PhysAddr,
+        index: usize,
+    ) -> Result<(), PageError> {
+        store.write(l0_table, index, 0)
     }
     /// Copy every leaf mapping of `source` into this tree.
     ///
