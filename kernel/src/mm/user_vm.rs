@@ -938,6 +938,103 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
         self.commit_mapped_pages(address, end, replace, old_count, fresh)
     }
 
+    /// Fast path for lazy `MAP_PRIVATE | MAP_ANONYMOUS` mappings: avoids the
+    /// 4 KiB stack zero-buffer, temporary `Vec` allocation, and page-table
+    /// visibility scan when inserting `Reserved` pages into an empty mmap hole.
+    ///
+    /// # Safety
+    /// Same inactive-root/TLB/sole-hart contract as `map_region`.
+    pub unsafe fn map_anonymous_private(
+        &mut self,
+        address: usize,
+        length: usize,
+        mut permissions: Permissions,
+        replace: bool,
+    ) -> Result<(), UserError> {
+        if self.eager_anonymous() || replace {
+            // SAFETY: caller upholds the inactive-root/TLB/sole-hart contract.
+            return unsafe {
+                self.map_region(address, length, permissions, replace, |_, _| {
+                    Ok(MemoryBacking::Anonymous)
+                })
+            };
+        }
+        let end = Self::vm_range(address, length)?;
+        self.check_restorer_overlap(address, end)?;
+        validate_user_range(address, end - address)?;
+        if length > MAX_MAP_BYTES {
+            return Err(UserError::OutOfRange);
+        }
+        if permissions.device {
+            return Err(UserError::DeviceMapping);
+        }
+        permissions.user = true;
+        if permissions.write {
+            permissions.read = true;
+        }
+        if address < MMAP_BASE || end > MMAP_END || !self.page_range_free(address, end) {
+            // SAFETY: caller upholds the inactive-root/TLB/sole-hart contract.
+            return unsafe {
+                self.map_region(address, length, permissions, replace, |_, _| {
+                    Ok(MemoryBacking::Anonymous)
+                })
+            };
+        }
+        let count = (end - address) / PAGE_SIZE;
+        if self
+            .data_pages()
+            .checked_add(count)
+            .is_none_or(|n| n > MAX_VM_PAGES)
+        {
+            return Err(UserError::OutOfMemory);
+        }
+        let overlaps_heap = self
+            .heap
+            .as_ref()
+            .is_some_and(|h| address < page_ceil(h.break_address) && end > h.start);
+        if overlaps_heap {
+            // SAFETY: caller upholds the inactive-root/TLB/sole-hart contract.
+            return unsafe {
+                self.map_region(address, length, permissions, replace, |_, _| {
+                    Ok(MemoryBacking::Anonymous)
+                })
+            };
+        }
+        if count >= 1024 {
+            self.pages
+                .try_reserve_exact(count)
+                .map_err(|_| UserError::OutOfMemory)?;
+        } else {
+            self.pages
+                .try_reserve(count)
+                .map_err(|_| UserError::OutOfMemory)?;
+        }
+        let locked = self.mlock_future && !self.mlock_future_onfault;
+        let lock_onfault = self.mlock_future && self.mlock_future_onfault;
+        let lo = self.pages.partition_point(|p| p.address < address);
+        let iter = (0..count).map(|i| UserPage {
+            address: address + i * PAGE_SIZE,
+            frame: UserFrame::Reserved,
+            permissions,
+            beyond_eof: false,
+            anonymous: true,
+            mapped: false,
+            locked,
+            lock_onfault,
+        });
+        if lo == self.pages.len() {
+            self.pages.extend(iter);
+        } else {
+            self.pages.splice(lo..lo, iter);
+        }
+        if end - address < 64 * 1024 * 1024
+            || address == self.mmap_cursor.clamp(MMAP_BASE, MMAP_END)
+        {
+            self.mmap_cursor = if end == MMAP_END { MMAP_BASE } else { end };
+        }
+        Ok(())
+    }
+
     /// Resize a contiguous private anonymous range with uniform permissions.
     /// The brk reservation, shared/file mappings and the signal restorer are
     /// excluded. A move preserves frame ownership and contents. Only the new

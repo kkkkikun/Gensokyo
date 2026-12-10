@@ -52,7 +52,7 @@ impl SharedPage {
     }
     /// No shared/mutable Rust reference into the page is ever constructed.
     /// Caller scheduling excludes hardware/device writers during this copy.
-    pub(crate) fn read(&self, offset: usize, out: &mut [u8]) {
+    pub fn read(&self, offset: usize, out: &mut [u8]) {
         assert!(offset <= FRAME_SIZE && out.len() <= FRAME_SIZE - offset);
         // SAFETY: initialized live allocation, checked bounds, disjoint output;
         // !Send/!Sync ownership and inactive-user service exclude concurrency.
@@ -64,7 +64,7 @@ impl SharedPage {
             )
         };
     }
-    pub(crate) fn write(&self, offset: usize, input: &[u8]) {
+    pub fn write(&self, offset: usize, input: &[u8]) {
         assert!(offset <= FRAME_SIZE && input.len() <= FRAME_SIZE - offset);
         // SAFETY: checked live allocation, no Rust aliases into byte storage;
         // input is a separate kernel buffer, hardware users are inactive.

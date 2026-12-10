@@ -28,6 +28,58 @@ use super::paging::{
 use super::phys::{self, IdentityRam};
 use super::PhysAddr;
 use alloc::rc::Rc;
+use core::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
+
+/// Single-hart pending VA range for targeted LA64 demand-fault `invtlb 0x5`.
+/// Stored globally instead of per `UserAddressSpace` (0 bytes per process slot).
+static PENDING_VA_ASID: AtomicU16 = AtomicU16::new(0);
+static PENDING_VA_LO: AtomicUsize = AtomicUsize::new(0);
+static PENDING_VA_HI: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(target_arch = "loongarch64")]
+#[inline]
+fn record_pending_va_flush_for(asid: u16, lo: usize, hi: usize) -> bool {
+    let cur = PENDING_VA_ASID.load(Ordering::Relaxed);
+    if cur == 0 {
+        PENDING_VA_LO.store(lo, Ordering::Relaxed);
+        PENDING_VA_HI.store(hi, Ordering::Relaxed);
+        PENDING_VA_ASID.store(asid, Ordering::Relaxed);
+        true
+    } else if cur == asid {
+        let new_lo = PENDING_VA_LO.load(Ordering::Relaxed).min(lo);
+        let new_hi = PENDING_VA_HI.load(Ordering::Relaxed).max(hi);
+        if new_hi.saturating_sub(new_lo) > 128 * 1024 {
+            PENDING_VA_ASID.store(0, Ordering::Relaxed);
+            false
+        } else {
+            PENDING_VA_LO.store(new_lo, Ordering::Relaxed);
+            PENDING_VA_HI.store(new_hi, Ordering::Relaxed);
+            true
+        }
+    } else {
+        false
+    }
+}
+
+#[inline]
+fn take_pending_va_flush_for(asid: u16) -> Option<(usize, usize)> {
+    if asid != 0 && PENDING_VA_ASID.load(Ordering::Relaxed) == asid {
+        PENDING_VA_ASID.store(0, Ordering::Relaxed);
+        Some((
+            PENDING_VA_LO.load(Ordering::Relaxed),
+            PENDING_VA_HI.load(Ordering::Relaxed),
+        ))
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn clear_pending_va_flush_for(asid: u16) {
+    if asid != 0 && PENDING_VA_ASID.load(Ordering::Relaxed) == asid {
+        PENDING_VA_ASID.store(0, Ordering::Relaxed);
+    }
+}
 use alloc::vec::Vec;
 
 #[path = "user_vm.rs"]
@@ -554,11 +606,34 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
     /// Return and clear whether any PTE in this space was mutated in place
     /// since the last TLB flush (e.g., COW downgrade or break).
     pub fn take_tlb_dirty(&mut self) -> bool {
-        core::mem::replace(&mut self.tlb_dirty, false)
+        if self.tlb_dirty {
+            self.tlb_dirty = false;
+            clear_pending_va_flush_for(self.asid);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Return and clear any pending VA range `[lo, hi]` needing targeted
+    /// demand-fault TLB invalidation (LA64 8 KiB dual-page STLB slots).
+    pub fn take_pending_va_flush(&mut self) -> Option<(usize, usize)> {
+        take_pending_va_flush_for(self.asid)
+    }
+
+    #[cfg(target_arch = "loongarch64")]
+    fn record_va_flush(&mut self, lo: usize, hi: usize) {
+        if self.tlb_dirty || self.asid == 0 {
+            return;
+        }
+        if !record_pending_va_flush_for(self.asid, lo, hi) {
+            self.tlb_dirty = true;
+        }
     }
 
     pub fn mark_tlb_dirty(&mut self) {
         self.tlb_dirty = true;
+        clear_pending_va_flush_for(self.asid);
         self.clear_tlb_cache();
     }
 
@@ -1789,11 +1864,14 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
             self.premap_lazy_window(page_va, 4, 28);
             // Sv39 never caches invalid (V=0) PTEs, so RV64 needs no flush.
             // LoongArch64 STLB caches 8 KiB dual-page entries including V=0
-            // neighbors, so mark `tlb_dirty` on LA64 to clear any negative
-            // entries across both `page_va` and fault-around neighbors.
+            // neighbors; invalidate only the mapped 8 KiB slots via `invtlb 0x5`
+            // so hot code/stack/libc STLB entries stay intact.
             #[cfg(target_arch = "loongarch64")]
             {
-                self.tlb_dirty = true;
+                self.record_va_flush(
+                    page_va.saturating_sub(4 * PAGE_SIZE),
+                    page_va.saturating_add(28 * PAGE_SIZE),
+                );
             }
             return Ok(true);
         }
@@ -1802,6 +1880,7 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
         self.tables
             .map(&mut self.store, VirtAddr(page_va), phys, PAGE_SIZE, perms)
             .map_err(UserError::Page)?;
+        let mut last_mapped_va = page_va;
         if let Some(idx) = in_pages {
             self.pages[idx].frame = UserFrame::Private(owned);
             self.pages[idx].mapped = true;
@@ -1809,11 +1888,16 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
                 self.pages[idx].locked = true;
                 self.pages[idx].lock_onfault = false;
             }
-            // Fault-around up to 7 forward contiguous Reserved anonymous pages
-            // (32 KiB cluster) to amortize page-fault traps on linear fills
-            // (e.g. malloc/memset buffers) without eagerly allocating huge
-            // sparse reservations.
-            for step in 1..8usize {
+            // Adaptive sequential fault-around: only prefault forward Reserved
+            // pages (up to 64 KiB cluster) when the immediately preceding page
+            // is already mapped (linear fill such as malloc_big/memset). Sparse
+            // touches and single-page musl pthread stacks allocate just 1 page,
+            // avoiding wasted zeroing and munmap teardown.
+            let sequential = idx > 0
+                && self.pages[idx - 1].address + PAGE_SIZE == page_va
+                && self.pages[idx - 1].mapped;
+            let limit = if sequential { 16usize } else { 1usize };
+            for step in 1..limit {
                 let next_va = page_va + step * PAGE_SIZE;
                 let Some(next) = self.pages.get(idx + step) else {
                     break;
@@ -1846,6 +1930,7 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
                 }
                 self.pages[idx + step].frame = UserFrame::Private(extra);
                 self.pages[idx + step].mapped = true;
+                last_mapped_va = next_va;
             }
         } else {
             let idx = in_heap.unwrap();
@@ -1898,12 +1983,15 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
                 let hp = &mut self.heap.as_mut().expect("heap").pages[idx + step];
                 hp.frame = UserFrame::Private(extra);
                 hp.mapped = true;
+                last_mapped_va = next_va;
             }
         }
         #[cfg(target_arch = "loongarch64")]
         {
-            self.tlb_dirty = true;
+            self.record_va_flush(page_va, last_mapped_va);
         }
+        #[cfg(not(target_arch = "loongarch64"))]
+        let _ = last_mapped_va;
         self.record_resident_peak();
         Ok(true)
     }

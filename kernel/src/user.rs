@@ -414,6 +414,7 @@ impl ActiveRoots {
             }
         };
         let tlb_dirty = unsafe { (*space).take_tlb_dirty() };
+        let pending_va_flush = unsafe { (*space).take_pending_va_flush() };
         if self.active_roots != space_roots || self.active_asid != asid {
             // SAFETY: `space_roots` shares the live kernel half and covers the
             // user slice; sole hart with interrupts disabled.
@@ -421,8 +422,20 @@ impl ActiveRoots {
             self.active_roots = space_roots;
             self.active_asid = asid;
         }
-        if tlb_dirty && !fresh_asid {
-            crate::arch::paging::flush_asid(asid);
+        if !fresh_asid {
+            if tlb_dirty {
+                crate::arch::paging::flush_asid(asid);
+            } else if let Some((lo, hi)) = pending_va_flush {
+                let mut va = lo & !0x1fff;
+                let end = hi & !0x1fff;
+                loop {
+                    crate::arch::paging::flush_demand_va(asid, va);
+                    if va >= end {
+                        break;
+                    }
+                    va = va.wrapping_add(0x2000);
+                }
+            }
         }
         // SAFETY: caller guarantees the user mappings; assembly returns here
         // when the slice yields, traps, or stops.
