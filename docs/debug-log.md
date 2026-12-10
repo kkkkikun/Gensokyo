@@ -680,3 +680,9 @@ glibc wait401 通过后仍记录 4 次 ENOSYS，实参审计确认每次均为 1
 - **惰性 `fork_cow` 下共享 `futex` 报 `-EFAULT`（`run.cLdwXlpA` `proc-stat`）**：子进程 `child_fifo1` 在未触发用户态缺页前直接调用 `SYS_futex(&shared[0])`，`futex_target` 调用 `space.mapping_at(uaddr)` 仅查硬件页表返回 `None`。新增 `UserAddressSpace::logical_mapping_at()` 回退逻辑页表后在 `run.KUBHfZeG` 全绿通过。
 - **共享内核页表子树触发 LA64 `OwnedTableStore::read` 拒绝（`run.LvKQxeaF`）**：`PageTables::share_kernel_mappings` 直接引用 `kernel_store` 的 `PGDH`/`PGDL` 不可变子树后，`OwnedTableStore::read` 的 `owns(table)` 拒绝遍历非本空间分配的内核表页，导致 `0xffffff8000000000` 校验失败。增加 `borrowed_kernel` 标记与 `FramePool::contains_frame` 允许只读遍历（`write` 仍严格要求 `owns(table)`）后在 `run.gy2tvATG` 双架构全绿。
 - **`cyclictest STRESS_P8` `T:4..7` 仍饿死（`run.ula5XyXo`）**：首版 RT 优先级调度恢复了 `T:0..3`，但每次 RT 唤醒仍遍历 `400+` `hackbench` 线程与定时器，占满单核 CPU 导致主线程无暇创建 `T:4..7`。加入 `O(RT)` 快速调度通路与 `any_timers` 门控后，`run.DBjvuQxk` 双架构 `T:0..7` 全部正常运行且 `Min` 降至 `7–15 µs`。[阶段](stages/2026-12-08-phase9-rt-scheduler-shared-kernel-pt-and-vm-fastpaths.md)
+
+## 2026-12-10 Phase 15 标尺校准、RV64 回归排查与 L0 批遍历排障
+
+- **Phase 14 官网分下降剖析与 RV64 回归证实（`run.5m7ciem2`）**：2 轮 ABBA（同侧抖动 `< 0.5%`）证实 `095bd1e` 相对 `808cead` 在 RV64 上 `iozone -5.0%`、`iperf -3.0%`（主要源于 720 行 `dispatch_fast_io` 内联多页闭包导致栈帧膨胀），且 `perf-score.py` 未合并 8 档 `lat_ctx` 权重且放大了固定门槛分。校准标尺并将多页读写 `#[inline(never)]` 移出后，`run.1FtCcT3b` 退步减半。
+- **LA64 陷内快路径遗漏 `pending_va_flush`**：Phase 14 将 LA64 缺页改为 `record_va_flush` 后，`process.rs` 陷内快速系统调用（`read`/`recvfrom`/`rt_sigaction`/`rt_sigprocmask`）仅检查 `take_tlb_dirty()`；补齐 `flush_pending_tlb` 统一冲刷。
+- **单页 UDP 退步反例（`run.yT0eAAqU`）**：将 `State::Datagram` 统一改为 `copy_from_user`/`copy_to_user` 后，1458 B 单页 UDP 跳过 2 槽软件 TLB 导致 RV64 `basic_udp`/`reverse_udp` 退步至 `-11.7% ~ -14.8%`；随即改为单页走 `try_with_private_*_slice`、多页走 L0 批遍历 `copy_*_user`。[阶段](stages/2026-12-10-phase15-l0-batch-ext4-cache-and-calibration.md)
