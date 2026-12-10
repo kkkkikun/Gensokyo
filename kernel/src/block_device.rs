@@ -158,11 +158,11 @@ fn probe_aux_fat(device: &mut BlockDevice) -> Result<Option<Partition>, FsError>
     Ok(None)
 }
 
-/// Direct-mapped read-only block cache capacity (512 × 4 KiB = 2 MiB).
+/// Direct-mapped read-only block cache capacity (4096 × 4 KiB = 16 MiB).
 /// The root ext4 image is strictly read-only, so cached blocks never go stale.
-/// Storage lives in `.bss` (NOBITS) rather than the 16 MiB kernel heap so user
-/// workloads and heap-peak probes retain the full heap budget.
-const BLOCK_CACHE_SLOTS: usize = 512;
+/// All-zero initialization keeps storage in `.bss` (NOBITS, 0 bytes on disk
+/// and 0 bytes of the 16 MiB kernel heap). Tags store `block + 1` (`0` = empty).
+const BLOCK_CACHE_SLOTS: usize = 4096;
 
 struct BlockCacheBody {
     tags: [u64; BLOCK_CACHE_SLOTS],
@@ -177,7 +177,7 @@ static BLOCK_CACHE_IN_USE: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
 static BLOCK_CACHE_DATA: StaticBlockCache =
     StaticBlockCache(core::cell::UnsafeCell::new(BlockCacheBody {
-        tags: [u64::MAX; BLOCK_CACHE_SLOTS],
+        tags: [0; BLOCK_CACHE_SLOTS],
         data: [[0u8; BLOCK_SIZE]; BLOCK_CACHE_SLOTS],
     }));
 
@@ -265,7 +265,7 @@ impl SectorDevice {
         if cache_owned {
             // SAFETY: exclusive ownership just acquired on the sole hart.
             unsafe {
-                (*BLOCK_CACHE_DATA.0.get()).tags.fill(u64::MAX);
+                (*BLOCK_CACHE_DATA.0.get()).tags.fill(0);
             }
         }
         Ok(Self {
@@ -307,10 +307,11 @@ impl BlockRead for SectorDevice {
         }
         if self.cache_owned {
             let slot = (block as usize) & (BLOCK_CACHE_SLOTS - 1);
+            let tag = block.wrapping_add(1);
             // SAFETY: `self.cache_owned` guarantees exclusive ownership of
             // `BLOCK_CACHE_DATA` on the sole hart with SIE=0.
             let cache = unsafe { &mut *BLOCK_CACHE_DATA.0.get() };
-            if cache.tags[slot] == block {
+            if tag != 0 && cache.tags[slot] == tag {
                 out.copy_from_slice(&cache.data[slot]);
                 return Ok(());
             }
@@ -318,8 +319,10 @@ impl BlockRead for SectorDevice {
             self.device
                 .read_block(first, out)
                 .map_err(|_| FsError::IoError)?;
-            cache.data[slot].copy_from_slice(out);
-            cache.tags[slot] = block;
+            if tag != 0 {
+                cache.data[slot].copy_from_slice(out);
+                cache.tags[slot] = tag;
+            }
             return Ok(());
         }
         let first = self.root_start + block * SECTORS_PER_BLOCK;

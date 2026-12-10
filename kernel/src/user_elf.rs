@@ -444,19 +444,28 @@ pub(crate) fn prepare_image<'pool, 'storage>(
             drop(bytes);
             None
         }
-        ImageSource::File { node, .. } => {
+        ImageSource::File { node, file_len } => {
             let fs = filesystem
                 .as_deref_mut()
                 .ok_or("image needs a filesystem")?;
+            const ELF_CHUNK_BYTES: usize = 16 * PAGE_SIZE as usize;
             let mut page_scratch = Vec::new();
-            page_scratch
-                .try_reserve_exact(PAGE_SIZE as usize)
-                .map_err(|_| "no image memory")?;
-            page_scratch.resize(PAGE_SIZE as usize, 0);
+            let cap = if page_scratch.try_reserve_exact(ELF_CHUNK_BYTES).is_ok() {
+                ELF_CHUNK_BYTES
+            } else {
+                page_scratch
+                    .try_reserve_exact(PAGE_SIZE as usize)
+                    .map_err(|_| "no image memory")?;
+                PAGE_SIZE as usize
+            };
+            page_scratch.resize(cap, 0);
             let mut seg_source = SegmentSource::File {
                 filesystem: fs,
                 node: &node,
+                file_len,
                 scratch: &mut page_scratch,
+                buf_offset: 0,
+                buf_len: 0,
                 nomem_error: "no image memory",
                 read_error: "image read failed",
                 short_error: "short image read",
@@ -532,18 +541,27 @@ pub(crate) fn prepare_image<'pool, 'storage>(
             let interp_scratch = match scratch.as_mut() {
                 Some(buf) => buf,
                 None => {
+                    const ELF_CHUNK_BYTES: usize = 16 * PAGE_SIZE as usize;
                     let mut page_scratch = Vec::new();
-                    page_scratch
-                        .try_reserve_exact(PAGE_SIZE as usize)
-                        .map_err(|_| "no interpreter memory")?;
-                    page_scratch.resize(PAGE_SIZE as usize, 0);
+                    let cap = if page_scratch.try_reserve_exact(ELF_CHUNK_BYTES).is_ok() {
+                        ELF_CHUNK_BYTES
+                    } else {
+                        page_scratch
+                            .try_reserve_exact(PAGE_SIZE as usize)
+                            .map_err(|_| "no interpreter memory")?;
+                        PAGE_SIZE as usize
+                    };
+                    page_scratch.resize(cap, 0);
                     scratch.insert(page_scratch)
                 }
             };
             let mut source = SegmentSource::File {
                 filesystem: fs,
                 node: &node,
+                file_len,
                 scratch: interp_scratch,
+                buf_offset: 0,
+                buf_len: 0,
                 nomem_error: "no interpreter memory",
                 read_error: "interpreter read failed",
                 short_error: "short interpreter read",
@@ -854,7 +872,10 @@ enum SegmentSource<'a> {
     File {
         filesystem: &'a mut dyn crate::file::FileSystem,
         node: &'a crate::file::Node,
+        file_len: u64,
         scratch: &'a mut [u8],
+        buf_offset: u64,
+        buf_len: usize,
         nomem_error: &'static str,
         read_error: &'static str,
         short_error: &'static str,
@@ -876,22 +897,41 @@ impl SegmentSource<'_> {
             Self::File {
                 filesystem,
                 node,
+                file_len,
                 scratch,
+                buf_offset,
+                buf_len,
                 nomem_error,
                 read_error,
                 short_error,
             } => {
-                let out = &mut scratch[..count];
+                if count > scratch.len() {
+                    return Err(short_error);
+                }
+                let hit = offset
+                    .checked_sub(*buf_offset)
+                    .and_then(|rel| usize::try_from(rel).ok())
+                    .filter(|&rel| rel.checked_add(count).is_some_and(|end| end <= *buf_len));
+                if let Some(rel) = hit {
+                    return Ok(&scratch[rel..rel + count]);
+                }
+                let avail = file_len.saturating_sub(offset);
+                let fill = scratch.len().min(avail.min(usize::MAX as u64) as usize);
+                if fill < count {
+                    return Err(short_error);
+                }
                 read_file_at(
                     *filesystem,
                     node,
                     offset,
-                    out,
+                    &mut scratch[..fill],
                     nomem_error,
                     read_error,
                     short_error,
                 )?;
-                Ok(out)
+                *buf_offset = offset;
+                *buf_len = fill;
+                Ok(&scratch[..count])
             }
         }
     }

@@ -219,6 +219,61 @@ impl Drop for Node {
 pub struct Handle(Rc<Node>);
 
 impl Handle {
+    /// Direct RAM-file read bypassing multi-layer `dyn FileSystem` vtables.
+    /// Returns `None` if the node is not a regular file or is currently borrowed.
+    #[inline]
+    pub fn fast_read_at(&self, offset: u64, out: &mut [u8]) -> Option<usize> {
+        let contents = self.0.contents.try_borrow().ok()?;
+        let Contents::File(data) = &*contents else {
+            return None;
+        };
+        let start = usize::try_from(offset).ok()?;
+        if start >= data.len() || out.is_empty() {
+            return Some(0);
+        }
+        let count = out.len().min(data.len() - start);
+        let page_off = start & (FRAME_SIZE - 1);
+        if page_off + count <= FRAME_SIZE {
+            data.pages[start / FRAME_SIZE].read(page_off, &mut out[..count]);
+        } else {
+            data.read(start, &mut out[..count]);
+        }
+        Some(count)
+    }
+
+    /// Direct RAM-file write bypassing multi-layer `dyn FileSystem` vtables
+    /// whenever no new physical page allocation or hole zeroing is needed.
+    /// Covers 100% of in-place overwrites and 3/4 of sequential 1 KiB appends.
+    #[inline]
+    pub fn fast_write_at(&self, offset: u64, input: &[u8]) -> Option<usize> {
+        let mut contents = self.0.contents.try_borrow_mut().ok()?;
+        let Contents::File(data) = &mut *contents else {
+            return None;
+        };
+        if input.is_empty() {
+            return Some(0);
+        }
+        let start = usize::try_from(offset).ok()?;
+        let end = start.checked_add(input.len())?;
+        let old_len = data.len();
+        if end > old_len {
+            if self.0.mappings.get() != 0 || start > old_len || end > data.capacity() {
+                return None;
+            }
+            data.length = end;
+        }
+        let page_off = start & (FRAME_SIZE - 1);
+        if page_off + input.len() <= FRAME_SIZE {
+            data.pages[start / FRAME_SIZE].write(page_off, input);
+        } else {
+            data.write(start, input);
+        }
+        let now = self.0.quota.now.get();
+        self.0.mtime.set(now);
+        self.0.ctime.set(now);
+        Some(input.len())
+    }
+
     /// Canonical RAM-file pages. Changing EOF is explicitly EBUSY while any
     /// lease survives (including PROT_NONE/fork/whole-EOF reservations), since
     /// this stage has no reverse-mapping invalidation. Unlink remains legal.

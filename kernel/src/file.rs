@@ -19,7 +19,7 @@ use gensokyo::fs::vfs::DeviceKind;
 pub use gensokyo::fs::vfs::{FileSystem, Node};
 use gensokyo::mm::{
     paging::PAGE_SIZE,
-    user::{validate_user_range, UserAddressSpace},
+    user::{validate_user_range, UserAddressSpace, UserL0Cursor},
 };
 
 const AT_FDCWD: i32 = -100;
@@ -1982,76 +1982,26 @@ impl<'a> Files<'a> {
                         {
                             return None;
                         }
-                        let filesystem = fs.as_deref_mut()?;
                         let got = if (a[1] & (PAGE_SIZE - 1)) + count <= PAGE_SIZE {
-                            match space.try_with_private_write_slice(a[1], count, |dst| {
-                                filesystem.read_at(node, pos, dst)
-                            }) {
-                                Ok(Some(Ok(n))) if n <= count => n,
-                                _ => return None,
-                            }
-                        } else if matches!(request.number, 63 | 67) && count <= 1_048_576 {
-                            a[1].checked_add(count)?;
-                            let mut user_va = a[1];
-                            let mut faulted = false;
-                            if let Some(res) = filesystem.read_at_pages(
-                                node,
-                                pos,
-                                count,
-                                &mut |page, page_off, chunk| {
-                                    let mut copied = 0usize;
-                                    while copied < chunk {
-                                        let addr = user_va + copied;
-                                        let step = (chunk - copied)
-                                            .min(PAGE_SIZE - (addr & (PAGE_SIZE - 1)));
-                                        match space.try_with_private_write_slice(
-                                            addr,
-                                            step,
-                                            |dst| {
-                                                page.read(page_off + copied, dst);
-                                            },
-                                        ) {
-                                            Ok(Some(())) => copied += step,
-                                            _ => {
-                                                faulted = true;
-                                                return if copied > 0 {
-                                                    Ok(copied)
-                                                } else {
-                                                    Err(())
-                                                };
-                                            }
-                                        }
-                                    }
-                                    user_va += copied;
-                                    Ok(copied)
-                                },
-                            ) {
-                                match res {
-                                    Ok(n) if n > 0 || !faulted => n,
+                            if let Node::Memory(handle) = node {
+                                match space.try_with_private_write_slice(a[1], count, |dst| {
+                                    handle.fast_read_at(pos, dst)
+                                }) {
+                                    Ok(Some(Some(n))) if n <= count => n,
                                     _ => return None,
                                 }
                             } else {
-                                let mut done = 0usize;
-                                while done < count {
-                                    let addr = a[1] + done;
-                                    let chunk =
-                                        (count - done).min(PAGE_SIZE - (addr & (PAGE_SIZE - 1)));
-                                    let n = match space.try_with_private_write_slice(
-                                        addr,
-                                        chunk,
-                                        |dst| filesystem.read_at(node, pos + done as u64, dst),
-                                    ) {
-                                        Ok(Some(Ok(n))) if n <= chunk => n,
-                                        _ if done > 0 => break,
-                                        _ => return None,
-                                    };
-                                    done += n;
-                                    if n < chunk {
-                                        break;
-                                    }
+                                let filesystem = fs.as_deref_mut()?;
+                                match space.try_with_private_write_slice(a[1], count, |dst| {
+                                    filesystem.read_at(node, pos, dst)
+                                }) {
+                                    Ok(Some(Ok(n))) if n <= count => n,
+                                    _ => return None,
                                 }
-                                done
                             }
+                        } else if matches!(request.number, 63 | 67) && count <= 1_048_576 {
+                            let filesystem = fs.as_deref_mut()?;
+                            fast_read_regular_multipage(filesystem, space, node, pos, a[1], count)?
                         } else {
                             return None;
                         };
@@ -2182,72 +2132,32 @@ impl<'a> Files<'a> {
                         if end > i64::MAX as u64 || end > self.shared.fsize_limit.get() {
                             return None;
                         }
-                        let filesystem = fs.as_deref_mut()?;
                         let got = if (a[1] & (PAGE_SIZE - 1)) + count <= PAGE_SIZE {
-                            match space.try_with_private_read_slice(a[1], count, |src| {
-                                filesystem.write_at(node, pos, src)
-                            }) {
-                                Ok(Some(Ok(n))) if n <= count => n,
-                                _ => return None,
-                            }
-                        } else if matches!(request.number, 64 | 68) && count <= 1_048_576 {
-                            a[1].checked_add(count)?;
-                            let mut user_va = a[1];
-                            let mut faulted = false;
-                            if let Some(res) = filesystem.write_at_pages(
-                                node,
-                                pos,
-                                count,
-                                &mut |page, page_off, chunk| {
-                                    let mut copied = 0usize;
-                                    while copied < chunk {
-                                        let addr = user_va + copied;
-                                        let step = (chunk - copied)
-                                            .min(PAGE_SIZE - (addr & (PAGE_SIZE - 1)));
-                                        match space.try_with_private_read_slice(addr, step, |src| {
-                                            page.write(page_off + copied, src);
-                                        }) {
-                                            Ok(Some(())) => copied += step,
-                                            _ => {
-                                                faulted = true;
-                                                return if copied > 0 {
-                                                    Ok(copied)
-                                                } else {
-                                                    Err(())
-                                                };
-                                            }
-                                        }
+                            if let Node::Memory(handle) = node {
+                                match space.try_with_private_read_slice(a[1], count, |src| {
+                                    if let Some(n) = handle.fast_write_at(pos, src) {
+                                        Ok(n)
+                                    } else {
+                                        fs.as_deref_mut()
+                                            .ok_or(FsError::IoError)?
+                                            .write_at(node, pos, src)
                                     }
-                                    user_va += copied;
-                                    Ok(copied)
-                                },
-                            ) {
-                                match res {
-                                    Ok(n) if n > 0 || !faulted => n,
+                                }) {
+                                    Ok(Some(Ok(n))) if n <= count => n,
                                     _ => return None,
                                 }
                             } else {
-                                let mut done = 0usize;
-                                while done < count {
-                                    let addr = a[1] + done;
-                                    let chunk =
-                                        (count - done).min(PAGE_SIZE - (addr & (PAGE_SIZE - 1)));
-                                    let n = match space.try_with_private_read_slice(
-                                        addr,
-                                        chunk,
-                                        |src| filesystem.write_at(node, pos + done as u64, src),
-                                    ) {
-                                        Ok(Some(Ok(n))) if n <= chunk => n,
-                                        _ if done > 0 => break,
-                                        _ => return None,
-                                    };
-                                    done += n;
-                                    if n < chunk {
-                                        break;
-                                    }
+                                let filesystem = fs.as_deref_mut()?;
+                                match space.try_with_private_read_slice(a[1], count, |src| {
+                                    filesystem.write_at(node, pos, src)
+                                }) {
+                                    Ok(Some(Ok(n))) if n <= count => n,
+                                    _ => return None,
                                 }
-                                done
                             }
+                        } else if matches!(request.number, 64 | 68) && count <= 1_048_576 {
+                            let filesystem = fs.as_deref_mut()?;
+                            fast_write_regular_multipage(filesystem, space, node, pos, a[1], count)?
                         } else {
                             return None;
                         };
@@ -8238,4 +8148,118 @@ fn format_decimal_u32(mut value: u32, out: &mut [u8; 16]) -> usize {
         out[i] = tmp[len - 1 - i];
     }
     len
+}
+
+/// Outlined multi-page regular-file read fastpath so `dispatch_fast_io` keeps
+/// a minimal prologue/stack frame on single-page and non-file syscalls.
+#[inline(never)]
+fn fast_read_regular_multipage(
+    filesystem: &mut dyn FileSystem,
+    space: &mut UserAddressSpace<'_, '_>,
+    node: &Node,
+    pos: u64,
+    user_buf: usize,
+    count: usize,
+) -> Option<usize> {
+    user_buf.checked_add(count)?;
+    let mut cursor = UserL0Cursor::new();
+    let mut user_va = user_buf;
+    let mut faulted = false;
+    if let Some(res) = filesystem.read_at_pages(node, pos, count, &mut |page, page_off, chunk| {
+        let mut copied = 0usize;
+        while copied < chunk {
+            let addr = user_va + copied;
+            let step = (chunk - copied).min(PAGE_SIZE - (addr & (PAGE_SIZE - 1)));
+            match cursor.with_private_write_slice(space, addr, step, |dst| {
+                page.read(page_off + copied, dst);
+            }) {
+                Ok(Some(())) => copied += step,
+                _ => {
+                    faulted = true;
+                    return if copied > 0 { Ok(copied) } else { Err(()) };
+                }
+            }
+        }
+        user_va += copied;
+        Ok(copied)
+    }) {
+        return match res {
+            Ok(n) if n > 0 || !faulted => Some(n),
+            _ => None,
+        };
+    }
+    let mut done = 0usize;
+    while done < count {
+        let addr = user_buf + done;
+        let chunk = (count - done).min(PAGE_SIZE - (addr & (PAGE_SIZE - 1)));
+        let n = match cursor.with_private_write_slice(space, addr, chunk, |dst| {
+            filesystem.read_at(node, pos + done as u64, dst)
+        }) {
+            Ok(Some(Ok(n))) if n <= chunk => n,
+            _ if done > 0 => break,
+            _ => return None,
+        };
+        done += n;
+        if n < chunk {
+            break;
+        }
+    }
+    Some(done)
+}
+
+/// Outlined multi-page regular-file write fastpath so `dispatch_fast_io` keeps
+/// a minimal prologue/stack frame on single-page and non-file syscalls.
+#[inline(never)]
+fn fast_write_regular_multipage(
+    filesystem: &mut dyn FileSystem,
+    space: &mut UserAddressSpace<'_, '_>,
+    node: &Node,
+    pos: u64,
+    user_buf: usize,
+    count: usize,
+) -> Option<usize> {
+    user_buf.checked_add(count)?;
+    let mut cursor = UserL0Cursor::new();
+    let mut user_va = user_buf;
+    let mut faulted = false;
+    if let Some(res) = filesystem.write_at_pages(node, pos, count, &mut |page, page_off, chunk| {
+        let mut copied = 0usize;
+        while copied < chunk {
+            let addr = user_va + copied;
+            let step = (chunk - copied).min(PAGE_SIZE - (addr & (PAGE_SIZE - 1)));
+            match cursor.with_private_read_slice(space, addr, step, |src| {
+                page.write(page_off + copied, src);
+            }) {
+                Ok(Some(())) => copied += step,
+                _ => {
+                    faulted = true;
+                    return if copied > 0 { Ok(copied) } else { Err(()) };
+                }
+            }
+        }
+        user_va += copied;
+        Ok(copied)
+    }) {
+        return match res {
+            Ok(n) if n > 0 || !faulted => Some(n),
+            _ => None,
+        };
+    }
+    let mut done = 0usize;
+    while done < count {
+        let addr = user_buf + done;
+        let chunk = (count - done).min(PAGE_SIZE - (addr & (PAGE_SIZE - 1)));
+        let n = match cursor.with_private_read_slice(space, addr, chunk, |src| {
+            filesystem.write_at(node, pos + done as u64, src)
+        }) {
+            Ok(Some(Ok(n))) if n <= chunk => n,
+            _ if done > 0 => break,
+            _ => return None,
+        };
+        done += n;
+        if n < chunk {
+            break;
+        }
+    }
+    Some(done)
 }
