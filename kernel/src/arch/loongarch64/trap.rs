@@ -9,32 +9,35 @@ use crate::user::{UserEnd, UserFault};
 #[repr(C, align(16))]
 struct TrapFrame {
     registers: [usize; 32],
-    fregisters: [u64; 32],
     era: usize,
     estat: usize,
     badv: usize,
     prmd: usize,
     crmd: usize,
     ecfg: usize,
-    fcsr: usize,
-    fcc: usize,
 }
 
 const _: () = assert!(offset_of!(TrapFrame, registers) == 0);
-const _: () = assert!(offset_of!(TrapFrame, fregisters) == 32 * 8);
-const _: () = assert!(offset_of!(TrapFrame, fcc) == 71 * 8);
-const _: () = assert!(size_of::<TrapFrame>() == 576);
+const _: () = assert!(size_of::<TrapFrame>() == 304);
 const _: () = assert!(size_of::<TrapFrame>().is_multiple_of(16));
 
 impl TrapFrame {
-    /// Snapshot the interrupted user GPRs, scalar FP state, and continuation PC.
-    const fn to_user_context(&self) -> super::user::UserContext {
+    /// Snapshot the interrupted user GPRs, deferred scalar FP state, and PC.
+    fn to_user_context(&self) -> super::user::UserContext {
+        let mut fregisters = [0u64; 32];
+        let mut fcsr = 0usize;
+        let mut fcc = 0usize;
+        // SAFETY: sole hart in PLV0 with interrupts disabled while handling a
+        // PLV3 trap; saves live FP if active or preserves from live source.
+        let fp_enabled =
+            unsafe { super::user::snapshot_user_fp(&mut fregisters, &mut fcsr, &mut fcc) };
         super::user::UserContext {
             registers: self.registers,
-            fregisters: self.fregisters,
+            fregisters,
             pc: self.era,
-            fcsr: self.fcsr,
-            fcc: self.fcc,
+            fcsr,
+            fcc,
+            fp_enabled,
         }
     }
 }
@@ -47,16 +50,12 @@ const TERMINATE: usize = 1;
 global_asm!(
     include_str!("trap.S"),
     frame_size = const size_of::<TrapFrame>(),
-    fregisters = const offset_of!(TrapFrame, fregisters),
     era = const offset_of!(TrapFrame, era),
     estat = const offset_of!(TrapFrame, estat),
     badv = const offset_of!(TrapFrame, badv),
     prmd = const offset_of!(TrapFrame, prmd),
     crmd = const offset_of!(TrapFrame, crmd),
     ecfg = const offset_of!(TrapFrame, ecfg),
-    fcsr = const offset_of!(TrapFrame, fcsr),
-    fcc = const offset_of!(TrapFrame, fcc),
-    euen_fpe = const super::user::CSR_EUEN_FPE,
     trap_stack_size = const super::user::TRAP_STACK_SIZE,
     kernel_r21 = const super::user::CONTEXT_R21_OFFSET,
     kernel_tp = const super::user::CONTEXT_TP_OFFSET,
@@ -348,12 +347,24 @@ fn handle_user_trap(frame: &mut TrapFrame) -> usize {
             }
         };
     }
+    // On-demand lazy scalar FPU activation on LoongArch64: Ecode 15 (FPD) fires
+    // on the first scalar FP instruction while EUEN.FPE == 0, restoring saved
+    // FP state (or zeroing fresh state) and retrying once.
+    if code == 15 && !super::user::user_fp_enabled() {
+        // SAFETY: sole hart in PLV0 with interrupts disabled.
+        unsafe { super::user::activate_user_fp() };
+        return RESUME;
+    }
     let fault = UserFault {
         cause: code,
         fault_address: frame.badv,
         program_counter: frame.era,
     };
     if matches!(code, 1..=7) {
+        #[cfg(any(feature = "user-elf", feature = "disk-elf"))]
+        if crate::process::try_fast_page_fault(fault) {
+            return RESUME;
+        }
         crate::user::record_process_event(crate::user::UserEvent::PageFault {
             context: frame.to_user_context(),
             fault,
@@ -367,10 +378,9 @@ fn handle_user_trap(frame: &mut TrapFrame) -> usize {
 #[no_mangle]
 extern "C" fn loongarch64_trap_handler(frame: &mut TrapFrame) -> usize {
     if frame.prmd & 3 != 0 {
-        crate::cpu::kernel();
         let result = handle_user_trap(frame);
-        if result == RESUME {
-            crate::cpu::user();
+        if result != RESUME {
+            crate::cpu::kernel();
         }
         return result;
     }

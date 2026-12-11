@@ -76,6 +76,8 @@ fn decode_context(bytes: &Bytes) -> Option<UserContext> {
         *value = get64(bytes, MCONTEXT + 256 + 8 * i);
     }
     context.fcsr = (get32(bytes, MCONTEXT + 512) & 0xff) as usize;
+    context.fp_enabled =
+        usize::from(context.fcsr != 0 || context.fregisters.iter().any(|&v| v != 0));
     Some(context)
 }
 
@@ -132,6 +134,9 @@ fn decode_context(bytes: &Bytes) -> Option<UserContext> {
         return None;
     }
     context.fcsr = fcsr as usize;
+    context.fp_enabled = usize::from(
+        context.fcsr != 0 || context.fcc != 0 || context.fregisters.iter().any(|&v| v != 0),
+    );
     Some(context)
 }
 

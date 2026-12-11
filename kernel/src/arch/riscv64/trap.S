@@ -59,90 +59,15 @@ riscv64_trap_entry:
     sd t0, {scause}(sp)
     csrr t0, stval
     sd t0, {stval}(sp)
-    # Save floating-point state only when sstatus.FS != Off (user traps).
-    # Kernel S-mode traps run with FS=Off; executing fsd/csrr fcsr with FS=Off
-    # would recurse with an illegal-instruction fault.
+    # Disable FS in S-mode only if non-zero (avoids a sstatus CSR write / TCG
+    # TB exit on the 99.9% of traps where lazy FPU has not been activated).
     ld t0, {sstatus}(sp)
     li t1, {sstatus_fs_mask}
-    and t2, t0, t1
-    beqz t2, .Lskip_fp_save
-    .option push
-    .option arch, +f, +d
-    fsd f0, {fregisters}+0*8(sp)
-    fsd f1, {fregisters}+1*8(sp)
-    fsd f2, {fregisters}+2*8(sp)
-    fsd f3, {fregisters}+3*8(sp)
-    fsd f4, {fregisters}+4*8(sp)
-    fsd f5, {fregisters}+5*8(sp)
-    fsd f6, {fregisters}+6*8(sp)
-    fsd f7, {fregisters}+7*8(sp)
-    fsd f8, {fregisters}+8*8(sp)
-    fsd f9, {fregisters}+9*8(sp)
-    fsd f10, {fregisters}+10*8(sp)
-    fsd f11, {fregisters}+11*8(sp)
-    fsd f12, {fregisters}+12*8(sp)
-    fsd f13, {fregisters}+13*8(sp)
-    fsd f14, {fregisters}+14*8(sp)
-    fsd f15, {fregisters}+15*8(sp)
-    fsd f16, {fregisters}+16*8(sp)
-    fsd f17, {fregisters}+17*8(sp)
-    fsd f18, {fregisters}+18*8(sp)
-    fsd f19, {fregisters}+19*8(sp)
-    fsd f20, {fregisters}+20*8(sp)
-    fsd f21, {fregisters}+21*8(sp)
-    fsd f22, {fregisters}+22*8(sp)
-    fsd f23, {fregisters}+23*8(sp)
-    fsd f24, {fregisters}+24*8(sp)
-    fsd f25, {fregisters}+25*8(sp)
-    fsd f26, {fregisters}+26*8(sp)
-    fsd f27, {fregisters}+27*8(sp)
-    fsd f28, {fregisters}+28*8(sp)
-    fsd f29, {fregisters}+29*8(sp)
-    fsd f30, {fregisters}+30*8(sp)
-    fsd f31, {fregisters}+31*8(sp)
-    csrr t2, fcsr
-    sd t2, {fcsr}(sp)
-    .option pop
-    # Disable FS in S-mode so kernel Rust stays strictly integer-only.
+    and t1, t0, t1
+    beqz t1, 1f
     csrc sstatus, t1
-    j .Lfp_save_done
-.Lskip_fp_save:
-    sd zero, {fregisters}+0*8(sp)
-    sd zero, {fregisters}+1*8(sp)
-    sd zero, {fregisters}+2*8(sp)
-    sd zero, {fregisters}+3*8(sp)
-    sd zero, {fregisters}+4*8(sp)
-    sd zero, {fregisters}+5*8(sp)
-    sd zero, {fregisters}+6*8(sp)
-    sd zero, {fregisters}+7*8(sp)
-    sd zero, {fregisters}+8*8(sp)
-    sd zero, {fregisters}+9*8(sp)
-    sd zero, {fregisters}+10*8(sp)
-    sd zero, {fregisters}+11*8(sp)
-    sd zero, {fregisters}+12*8(sp)
-    sd zero, {fregisters}+13*8(sp)
-    sd zero, {fregisters}+14*8(sp)
-    sd zero, {fregisters}+15*8(sp)
-    sd zero, {fregisters}+16*8(sp)
-    sd zero, {fregisters}+17*8(sp)
-    sd zero, {fregisters}+18*8(sp)
-    sd zero, {fregisters}+19*8(sp)
-    sd zero, {fregisters}+20*8(sp)
-    sd zero, {fregisters}+21*8(sp)
-    sd zero, {fregisters}+22*8(sp)
-    sd zero, {fregisters}+23*8(sp)
-    sd zero, {fregisters}+24*8(sp)
-    sd zero, {fregisters}+25*8(sp)
-    sd zero, {fregisters}+26*8(sp)
-    sd zero, {fregisters}+27*8(sp)
-    sd zero, {fregisters}+28*8(sp)
-    sd zero, {fregisters}+29*8(sp)
-    sd zero, {fregisters}+30*8(sp)
-    sd zero, {fregisters}+31*8(sp)
-    sd zero, {fcsr}(sp)
-.Lfp_save_done:
+1:
     # The origin of the trap is the privilege level in the saved status.
-    ld t0, {sstatus}(sp)
     andi t0, t0, 0x100
     bnez t0, .Lsupervisor_origin
     # User mode: the interrupted stack pointer is the user stack, which
@@ -175,15 +100,15 @@ riscv64_trap_entry:
     # Resume: restore the interrupted context and return to user mode.
     ld t1, {sepc}(sp)
     csrw sepc, t1
-    # Ensure FS != Off before fld/csrw fcsr; saved sstatus already carries the
-    # fixed U-mode policy (SPP=0, UXL=2, SIE/SPIE/SUM=0).
-    # Kernel S-mode runs with sstatus.FS=Off (integer-only riscv64imac) and
-    # never modifies hardware FP registers or fcsr. On RESUME (without thread
-    # switch), hardware f0..f31 and fcsr still hold the exact interrupted user
-    # values, so restoring sstatus alone preserves FP state and skips 32 fld +
-    # csrw fcsr instructions on every in-trap fast syscall.
+    # Only rewrite sstatus on RESUME when FS != Off (either FP was active on
+    # entry and cleared above, or handle_user_trap lazily activated FP). When
+    # FS == Off, hardware sstatus is already identical to frame.sstatus.
     ld t1, {sstatus}(sp)
+    li t2, {sstatus_fs_mask}
+    and t2, t1, t2
+    beqz t2, 2f
     csrw sstatus, t1
+2:
     # Arm the user trap stack again before returning to user mode.
     la t2, RISCV64_TRAP_STACK
     li t3, {trap_stack_size}

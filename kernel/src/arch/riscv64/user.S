@@ -76,17 +76,16 @@ riscv64_enter_user:
     # Program counter of the first entry into user mode.
     csrw sepc, a0
     # SPP=0 selects user mode. SIE and SPIE stay cleared so S-mode Rust remains
-    # non-interruptible. An enabled supervisor source can still interrupt U;
-    # the optional watchdog owns STIE around a timed run. UXL=2 selects the
-    # 64-bit user ABI. FS=Initial enables user FP/D instructions from clean
-    # zeroed registers/fcsr. SUM stays cleared so the kernel cannot reach user
-    # pages through the supervisor window; user mode's inability to touch
-    # kernel pages comes from the U bit of the kernel mappings, not from SUM.
-    li t1, {user_sstatus_initial}
+    # non-interruptible. UXL=2 selects 64-bit U-mode. FS=Off defers FP register
+    # initialization until the task actually executes its first FP instruction.
+    li t1, {user_sstatus_off}
     csrw sstatus, t1
-    zero_user_fp
-    # Reset FS back to Initial after zero_user_fp dirtied it.
-    csrw sstatus, t1
+    la t1, RISCV64_USER_FP_ENABLED
+    sd zero, 0(t1)
+    la t1, RISCV64_USER_FP_TRAPPED
+    sd zero, 0(t1)
+    la t1, RISCV64_USER_FP_SOURCE
+    sd zero, 0(t1)
     # Arm the user trap stack: while the CPU is in user mode, sscratch holds
     # the top of the private kernel trap stack.
     la t1, RISCV64_TRAP_STACK
@@ -148,9 +147,25 @@ riscv64_resume_user:
     mv t6, a0
     ld t0, {user_pc}(t6)
     csrw sepc, t0
-    # Fixed user policy, identical to fresh entry except FS=Clean matches the
-    # restored UserContext snapshot. STIE remains owned by the optional outer
-    # budget; S-mode Rust remains globally non-interruptible.
+    # Adaptive on-demand lazy FPU: cool (1) or unused (0) contexts enter with
+    # FS=Off (zero FP loads/saves/scrubs/CSR writes); hot (2) contexts (e.g.
+    # glibc pthread threads running _setjmp) eagerly restore FP with FS=Clean.
+    la t1, RISCV64_USER_FP_TRAPPED
+    sd zero, 0(t1)
+    la t1, RISCV64_USER_FP_SOURCE
+    sd t6, 0(t1)
+    ld t1, {user_fp_enabled}(t6)
+    li t2, 2
+    bgeu t1, t2, .Lresume_fp_hot
+    la t1, RISCV64_USER_FP_ENABLED
+    sd zero, 0(t1)
+    li t0, {user_sstatus_off}
+    csrw sstatus, t0
+    j .Lresume_gprs
+.Lresume_fp_hot:
+    la t1, RISCV64_USER_FP_ENABLED
+    li t2, 1
+    sd t2, 0(t1)
     li t0, {user_sstatus_clean}
     csrw sstatus, t0
     .option push
@@ -190,8 +205,8 @@ riscv64_resume_user:
     fld f30, {user_fregisters}+30*8(t6)
     fld f31, {user_fregisters}+31*8(t6)
     .option pop
-    # Reset FS back to Clean after restoring saved FP state.
     csrw sstatus, t0
+.Lresume_gprs:
     la t0, RISCV64_TRAP_STACK
     li t1, {trap_stack_size}
     add t0, t0, t1
@@ -236,11 +251,20 @@ riscv64_resume_user:
 .globl riscv64_unwind_to_kernel
 .type riscv64_unwind_to_kernel, @function
 riscv64_unwind_to_kernel:
-    # Scrub hardware user FP state before returning to the integer-only kernel
-    # so no FP register or fcsr value survives a slice exit or termination.
+    # Clear the borrowed UserContext pointer and scrub hardware user FP state
+    # only if this slice loaded live FP state.
+    la t0, RISCV64_USER_FP_SOURCE
+    sd zero, 0(t0)
+    la t0, RISCV64_USER_FP_TRAPPED
+    sd zero, 0(t0)
+    la t0, RISCV64_USER_FP_ENABLED
+    ld t1, 0(t0)
+    beqz t1, .Lunwind_fp_done
+    sd zero, 0(t0)
     li t0, {sstatus_fs_dirty}
     csrs sstatus, t0
     zero_user_fp
+.Lunwind_fp_done:
     # Restore the kernel context saved by riscv64_enter_user and return to the
     # kernel continuation point. The user root is still active here; the caller
     # restores the kernel root before it drops the user mappings.
@@ -272,3 +296,119 @@ riscv64_unwind_to_kernel:
     addi sp, sp, 128
     ret
 .size riscv64_unwind_to_kernel, . - riscv64_unwind_to_kernel
+
+.balign 4
+.globl riscv64_init_user_fp
+.type riscv64_init_user_fp, @function
+riscv64_init_user_fp:
+    li t0, {sstatus_fs_dirty}
+    csrs sstatus, t0
+    zero_user_fp
+    li t0, {sstatus_fs_mask}
+    csrc sstatus, t0
+    la t0, RISCV64_USER_FP_ENABLED
+    li t1, 1
+    sd t1, 0(t0)
+    ret
+.size riscv64_init_user_fp, . - riscv64_init_user_fp
+
+.balign 4
+.globl riscv64_restore_user_fp
+.type riscv64_restore_user_fp, @function
+# a0 = *const UserContext
+riscv64_restore_user_fp:
+    li t0, {sstatus_fs_dirty}
+    csrs sstatus, t0
+    .option push
+    .option arch, +f, +d
+    ld t1, {user_fcsr}(a0)
+    csrw fcsr, t1
+    fld f0, {user_fregisters}+0*8(a0)
+    fld f1, {user_fregisters}+1*8(a0)
+    fld f2, {user_fregisters}+2*8(a0)
+    fld f3, {user_fregisters}+3*8(a0)
+    fld f4, {user_fregisters}+4*8(a0)
+    fld f5, {user_fregisters}+5*8(a0)
+    fld f6, {user_fregisters}+6*8(a0)
+    fld f7, {user_fregisters}+7*8(a0)
+    fld f8, {user_fregisters}+8*8(a0)
+    fld f9, {user_fregisters}+9*8(a0)
+    fld f10, {user_fregisters}+10*8(a0)
+    fld f11, {user_fregisters}+11*8(a0)
+    fld f12, {user_fregisters}+12*8(a0)
+    fld f13, {user_fregisters}+13*8(a0)
+    fld f14, {user_fregisters}+14*8(a0)
+    fld f15, {user_fregisters}+15*8(a0)
+    fld f16, {user_fregisters}+16*8(a0)
+    fld f17, {user_fregisters}+17*8(a0)
+    fld f18, {user_fregisters}+18*8(a0)
+    fld f19, {user_fregisters}+19*8(a0)
+    fld f20, {user_fregisters}+20*8(a0)
+    fld f21, {user_fregisters}+21*8(a0)
+    fld f22, {user_fregisters}+22*8(a0)
+    fld f23, {user_fregisters}+23*8(a0)
+    fld f24, {user_fregisters}+24*8(a0)
+    fld f25, {user_fregisters}+25*8(a0)
+    fld f26, {user_fregisters}+26*8(a0)
+    fld f27, {user_fregisters}+27*8(a0)
+    fld f28, {user_fregisters}+28*8(a0)
+    fld f29, {user_fregisters}+29*8(a0)
+    fld f30, {user_fregisters}+30*8(a0)
+    fld f31, {user_fregisters}+31*8(a0)
+    .option pop
+    li t0, {sstatus_fs_mask}
+    csrc sstatus, t0
+    la t0, RISCV64_USER_FP_ENABLED
+    li t1, 1
+    sd t1, 0(t0)
+    ret
+.size riscv64_restore_user_fp, . - riscv64_restore_user_fp
+
+.balign 4
+.globl riscv64_save_user_fp
+.type riscv64_save_user_fp, @function
+# a0 = *mut [u64; 32], a1 = *mut usize (fcsr)
+riscv64_save_user_fp:
+    li t0, {sstatus_fs_dirty}
+    csrs sstatus, t0
+    .option push
+    .option arch, +f, +d
+    fsd f0, 0*8(a0)
+    fsd f1, 1*8(a0)
+    fsd f2, 2*8(a0)
+    fsd f3, 3*8(a0)
+    fsd f4, 4*8(a0)
+    fsd f5, 5*8(a0)
+    fsd f6, 6*8(a0)
+    fsd f7, 7*8(a0)
+    fsd f8, 8*8(a0)
+    fsd f9, 9*8(a0)
+    fsd f10, 10*8(a0)
+    fsd f11, 11*8(a0)
+    fsd f12, 12*8(a0)
+    fsd f13, 13*8(a0)
+    fsd f14, 14*8(a0)
+    fsd f15, 15*8(a0)
+    fsd f16, 16*8(a0)
+    fsd f17, 17*8(a0)
+    fsd f18, 18*8(a0)
+    fsd f19, 19*8(a0)
+    fsd f20, 20*8(a0)
+    fsd f21, 21*8(a0)
+    fsd f22, 22*8(a0)
+    fsd f23, 23*8(a0)
+    fsd f24, 24*8(a0)
+    fsd f25, 25*8(a0)
+    fsd f26, 26*8(a0)
+    fsd f27, 27*8(a0)
+    fsd f28, 28*8(a0)
+    fsd f29, 29*8(a0)
+    fsd f30, 30*8(a0)
+    fsd f31, 31*8(a0)
+    csrr t0, fcsr
+    sd t0, 0(a1)
+    .option pop
+    li t0, {sstatus_fs_mask}
+    csrc sstatus, t0
+    ret
+.size riscv64_save_user_fp, . - riscv64_save_user_fp

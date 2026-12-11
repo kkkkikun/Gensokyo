@@ -15,8 +15,8 @@ const DONTWAIT: usize = 0x40;
 const LOOPBACK: u32 = 0x7f000001;
 const STREAM_CAP: usize = 1024 * 1024;
 const MIN_STREAM_ALLOC: usize = 16 * 1024;
-const QUEUE_CAP: usize = 512;
-const DATAGRAM_POOL_CAP: usize = 512;
+const QUEUE_CAP: usize = 1024;
+const DATAGRAM_POOL_CAP: usize = 1024;
 type Endpoint = Rc<RefCell<Socket>>;
 
 /// Power-of-two contiguous ring buffer for connected loopback streams.
@@ -149,7 +149,19 @@ impl Address {
             return Err(-22);
         }
         let mut bytes = [0; 16];
-        space.copy_from_user(ptr, &mut bytes).map_err(|_| -14)?;
+        if (ptr & (gensokyo::mm::paging::PAGE_SIZE - 1)) + 16 <= gensokyo::mm::paging::PAGE_SIZE {
+            match space
+                .try_with_private_read_slice(ptr, 16, |src| {
+                    bytes.copy_from_slice(src);
+                })
+                .map_err(|_| -14i64)?
+            {
+                Some(()) => {}
+                None => space.copy_from_user(ptr, &mut bytes).map_err(|_| -14)?,
+            }
+        } else {
+            space.copy_from_user(ptr, &mut bytes).map_err(|_| -14)?;
+        }
         if u16::from_le_bytes([bytes[0], bytes[1]]) != 2 {
             return Err(-97);
         }
@@ -187,7 +199,7 @@ struct AddressOut {
 
 impl AddressOut {
     fn capture(
-        space: &UserAddressSpace<'_, '_>,
+        space: &mut UserAddressSpace<'_, '_>,
         ptr: usize,
         len_ptr: usize,
     ) -> Result<Option<Self>, i64> {
@@ -195,14 +207,38 @@ impl AddressOut {
             return Ok(None);
         }
         let mut b = [0; 4];
-        space.copy_from_user(len_ptr, &mut b).map_err(|_| -14)?;
+        let len_fast = (len_ptr & (gensokyo::mm::paging::PAGE_SIZE - 1)) + 4
+            <= gensokyo::mm::paging::PAGE_SIZE
+            && matches!(
+                space
+                    .try_with_private_write_slice(len_ptr, 4, |dst| {
+                        b.copy_from_slice(dst);
+                    })
+                    .map_err(|_| -14i64)?,
+                Some(())
+            );
+        if !len_fast {
+            space.copy_from_user(len_ptr, &mut b).map_err(|_| -14)?;
+        }
         let len = usize::try_from(i32::from_le_bytes(b))
             .map_err(|_| -22i64)?
             .min(16);
         if len != 0 {
-            space.check_writable(ptr, len).map_err(|_| -14)?;
+            let ptr_fast = (ptr & (gensokyo::mm::paging::PAGE_SIZE - 1)) + len
+                <= gensokyo::mm::paging::PAGE_SIZE
+                && matches!(
+                    space
+                        .try_with_private_write_slice(ptr, len, |_| ())
+                        .map_err(|_| -14i64)?,
+                    Some(())
+                );
+            if !ptr_fast {
+                space.check_writable(ptr, len).map_err(|_| -14)?;
+            }
         }
-        space.check_writable(len_ptr, 4).map_err(|_| -14)?;
+        if !len_fast {
+            space.check_writable(len_ptr, 4).map_err(|_| -14)?;
+        }
         Ok(Some(Self { ptr, len_ptr, len }))
     }
     fn write(
@@ -212,13 +248,39 @@ impl AddressOut {
     ) -> Result<(), i64> {
         if let Some(out) = dest {
             if out.len != 0 {
+                let raw = addr.bytes();
+                let fast = (out.ptr & (gensokyo::mm::paging::PAGE_SIZE - 1)) + out.len
+                    <= gensokyo::mm::paging::PAGE_SIZE
+                    && matches!(
+                        space
+                            .try_with_private_write_slice(out.ptr, out.len, |dst| {
+                                dst.copy_from_slice(&raw[..out.len]);
+                            })
+                            .map_err(|_| -14i64)?,
+                        Some(())
+                    );
+                if !fast {
+                    space
+                        .copy_to_user(out.ptr, &raw[..out.len])
+                        .map_err(|_| -14)?;
+                }
+            }
+            let len_bytes = 16u32.to_le_bytes();
+            let fast = (out.len_ptr & (gensokyo::mm::paging::PAGE_SIZE - 1)) + 4
+                <= gensokyo::mm::paging::PAGE_SIZE
+                && matches!(
+                    space
+                        .try_with_private_write_slice(out.len_ptr, 4, |dst| {
+                            dst.copy_from_slice(&len_bytes);
+                        })
+                        .map_err(|_| -14i64)?,
+                    Some(())
+                );
+            if !fast {
                 space
-                    .copy_to_user(out.ptr, &addr.bytes()[..out.len])
+                    .copy_to_user(out.len_ptr, &len_bytes)
                     .map_err(|_| -14)?;
             }
-            space
-                .copy_to_user(out.len_ptr, &16u32.to_le_bytes())
-                .map_err(|_| -14)?;
         }
         Ok(())
     }
@@ -305,6 +367,11 @@ impl Socket {
     }
 
     #[inline]
+    pub(super) fn has_timeout(&self) -> bool {
+        self.timeout.is_some()
+    }
+
+    #[inline]
     fn notify_read_waiter(&mut self) {
         let w = core::mem::replace(&mut self.read_waiter, u16::MAX);
         gensokyo::pipe::record_io_wake_hint(w);
@@ -315,7 +382,24 @@ impl Socket {
         let w = core::mem::replace(&mut self.write_waiter, u16::MAX);
         gensokyo::pipe::record_io_wake_hint(w);
     }
+}
 
+impl Drop for Socket {
+    fn drop(&mut self) {
+        // Wake any peer blocked on recv/send when this end closes so O(1)
+        // direct handoff can dispatch EOF/EPIPE without waiting for a full scan.
+        if let State::Connected { peer, .. } = &self.state {
+            if let Some(peer_rc) = peer.upgrade() {
+                if let Ok(mut peer_ref) = peer_rc.try_borrow_mut() {
+                    peer_ref.notify_read_waiter();
+                    peer_ref.notify_write_waiter();
+                }
+            }
+        }
+    }
+}
+
+impl Socket {
     /// Fill and enqueue at most the current peer capacity. On error neither
     /// the peer queue nor the caller's transfer position advances.
     pub(super) fn send_stream(
@@ -883,6 +967,7 @@ impl<'a> Files<'a> {
                     unreachable!("checked listener");
                 };
                 pending.push_back(accepted);
+                listener.notify_read_waiter();
                 Ok(0)
             }
             204 | 205 => {
@@ -1519,8 +1604,6 @@ impl<'a> Files<'a> {
             }
             return Ok(a[2] as i64);
         }
-        drop(s);
-        let s = socket.borrow();
         if s.shut_wr {
             return Err(-32);
         }
@@ -1543,9 +1626,25 @@ impl<'a> Files<'a> {
         rx.ensure_capacity(rx.len() + want)?;
         {
             let (s1, s2) = rx.spare_slices_mut(want);
-            space.copy_from_user(a[1], s1).map_err(|_| -14)?;
-            if !s2.is_empty() {
-                space.copy_from_user(a[1] + s1.len(), s2).map_err(|_| -14)?;
+            let copied_fast = (a[1] & (gensokyo::mm::paging::PAGE_SIZE - 1)) + want
+                <= gensokyo::mm::paging::PAGE_SIZE
+                && matches!(
+                    space
+                        .try_with_private_read_slice(a[1], want, |src| {
+                            let n1 = s1.len();
+                            s1.copy_from_slice(&src[..n1]);
+                            if !s2.is_empty() {
+                                s2.copy_from_slice(&src[n1..]);
+                            }
+                        })
+                        .map_err(|_| -14i64)?,
+                    Some(())
+                );
+            if !copied_fast {
+                space.copy_from_user(a[1], s1).map_err(|_| -14)?;
+                if !s2.is_empty() {
+                    space.copy_from_user(a[1] + s1.len(), s2).map_err(|_| -14)?;
+                }
             }
         }
         rx.advance_write(want);
@@ -1624,17 +1723,33 @@ impl<'a> Files<'a> {
                 let count = a[2].min(rx.len());
                 let (s1, s2) = rx.as_slices();
                 let n1 = count.min(s1.len());
-                if n1 == count {
-                    space.copy_to_user(a[1], &s1[..n1]).map_err(|_| -14i64)?;
-                } else {
-                    space.check_writable(a[1], count).map_err(|_| -14i64)?;
-                    if n1 != 0 {
+                let copied_fast = (a[1] & (gensokyo::mm::paging::PAGE_SIZE - 1)) + count
+                    <= gensokyo::mm::paging::PAGE_SIZE
+                    && matches!(
+                        space
+                            .try_with_private_write_slice(a[1], count, |dst| {
+                                dst[..n1].copy_from_slice(&s1[..n1]);
+                                if n1 < count {
+                                    let n2 = count - n1;
+                                    dst[n1..].copy_from_slice(&s2[..n2]);
+                                }
+                            })
+                            .map_err(|_| -14i64)?,
+                        Some(())
+                    );
+                if !copied_fast {
+                    if n1 == count {
                         space.copy_to_user(a[1], &s1[..n1]).map_err(|_| -14i64)?;
+                    } else {
+                        space.check_writable(a[1], count).map_err(|_| -14i64)?;
+                        if n1 != 0 {
+                            space.copy_to_user(a[1], &s1[..n1]).map_err(|_| -14i64)?;
+                        }
+                        let n2 = count - n1;
+                        space
+                            .copy_to_user(a[1] + n1, &s2[..n2])
+                            .map_err(|_| -14i64)?;
                     }
-                    let n2 = count - n1;
-                    space
-                        .copy_to_user(a[1] + n1, &s2[..n2])
-                        .map_err(|_| -14i64)?;
                 }
                 AddressOut::write(space, address, *remote)?;
                 if !peek {

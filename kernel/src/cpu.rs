@@ -46,6 +46,20 @@ pub fn begin() {
         used: Cpu::default(),
     });
 }
+#[cfg(any(feature = "user-elf", feature = "disk-elf"))]
+pub fn begin_user_at(now: u64) {
+    assert_eq!(PHASE.load(Relaxed), 0);
+    store(Session {
+        phase: Phase::User,
+        stamp: now,
+        used: Cpu::default(),
+    });
+}
+#[cfg(any(feature = "user-elf", feature = "disk-elf"))]
+#[inline]
+pub fn last_stamp() -> u64 {
+    STAMP.load(Relaxed)
+}
 pub fn user() {
     switch(Phase::User);
 }
@@ -54,7 +68,7 @@ pub fn kernel() {
 }
 fn switch(to: Phase) {
     let mut s = load();
-    if s.phase != Phase::Off {
+    if s.phase != Phase::Off && s.phase != to {
         s.transition(to, crate::arch::time::ticks());
         store(s);
     }
@@ -67,8 +81,12 @@ pub fn snapshot() -> Cpu {
 }
 #[cfg(any(feature = "user-elf", feature = "disk-elf"))]
 pub fn finish() -> Cpu {
+    finish_at(crate::arch::time::ticks())
+}
+#[cfg(any(feature = "user-elf", feature = "disk-elf"))]
+pub fn finish_at(now: u64) -> Cpu {
     let mut s = load();
-    s.transition(Phase::Off, crate::arch::time::ticks());
+    s.transition(Phase::Off, now);
     store(s);
     s.used
 }

@@ -1547,6 +1547,7 @@ impl<'a> Files<'a> {
         nofile: usize,
         locks_empty: bool,
         allow_ipc_fast: bool,
+        pre_wait: &mut Option<Option<u64>>,
     ) -> Option<i64> {
         let a = request.args;
         match request.number {
@@ -1874,6 +1875,12 @@ impl<'a> Files<'a> {
                 }?;
                 return Some(ready_count as i64);
             }
+            198 | 199 => {
+                return match self.socket_io(fs, pool, space, request, nofile) {
+                    Some(FileOutcome::Return(val)) => Some(val),
+                    _ => None,
+                };
+            }
             _ => {}
         }
         let fd = a[0] as u32 as i32;
@@ -1893,7 +1900,8 @@ impl<'a> Files<'a> {
                     let desc = self.table.description(descriptor).ok()?;
                     match &desc.object {
                         Target::Node { node, .. } => !matches!(node, Node::Proc(_)),
-                        Target::Pipe(_) | Target::Socket(_) => allow_ipc_fast,
+                        Target::Socket(_) => true,
+                        Target::Pipe(_) => allow_ipc_fast,
                         _ => false,
                     }
                 };
@@ -2022,6 +2030,12 @@ impl<'a> Files<'a> {
                                 .try_with_private_write_slice(a[1], count, |dst| pipe.peek(dst))
                             {
                                 Ok(Some(Ok(n))) => n,
+                                Ok(Some(Err(gensokyo::pipe::Error::WouldBlock)))
+                                    if desc.status_flags & 0x800 == 0 =>
+                                {
+                                    *pre_wait = Some(None);
+                                    return None;
+                                }
                                 _ => return None,
                             };
                             if got > 0 {
@@ -2077,9 +2091,17 @@ impl<'a> Files<'a> {
                         }
                     }
                     Target::Socket(socket) if request.number == 63 => {
+                        let nonblock = desc.status_flags & 0x800 != 0;
                         let sock = socket.clone();
                         drop(description);
-                        Self::socket_recv(space, &sock, request).ok()
+                        match Self::socket_recv(space, &sock, request) {
+                            Ok(n) => Some(n),
+                            Err(-11) if !nonblock && !sock.borrow().has_timeout() => {
+                                *pre_wait = Some(None);
+                                None
+                            }
+                            _ => None,
+                        }
                     }
                     _ => None,
                 }
@@ -2178,6 +2200,12 @@ impl<'a> Files<'a> {
                                 pipe.write(src, count <= gensokyo::pipe::PIPE_BUF)
                             }) {
                                 Ok(Some(Ok(n))) => Some(n as i64),
+                                Ok(Some(Err(gensokyo::pipe::Error::WouldBlock)))
+                                    if desc.status_flags & 0x800 == 0 =>
+                                {
+                                    *pre_wait = Some(None);
+                                    None
+                                }
                                 _ => None,
                             }
                         } else if count > gensokyo::pipe::PIPE_BUF {
@@ -2211,9 +2239,17 @@ impl<'a> Files<'a> {
                         }
                     }
                     Target::Socket(socket) if request.number == 64 => {
+                        let nonblock = desc.status_flags & 0x800 != 0;
                         let sock = socket.clone();
                         drop(description);
-                        self.socket_send(space, &sock, request).ok()
+                        match self.socket_send(space, &sock, request) {
+                            Ok(n) => Some(n),
+                            Err(-11) if !nonblock => {
+                                *pre_wait = Some(None);
+                                None
+                            }
+                            _ => None,
+                        }
                     }
                     _ => None,
                 }
@@ -2428,22 +2464,48 @@ impl<'a> Files<'a> {
             }
             206 | 207 => {
                 let _ = allow_ipc_fast;
+                let flags = a[3];
+                let allowed = 0x40
+                    | if request.number == 206 { 0x4000 } else { 0 }
+                    | if request.number == 207 { 0x2 } else { 0 };
+                if flags & !allowed != 0 {
+                    return None;
+                }
                 let description = self.table.description(descriptor).ok()?;
+                let nonblock = description.status_flags & 0x800 != 0;
                 let Target::Socket(socket) = &description.object else {
                     return None;
                 };
                 let sock = socket.clone();
                 drop(description);
-                if request.number == 206 {
-                    self.socket_send(space, &sock, request).ok()
+                let res = if request.number == 206 {
+                    self.socket_send(space, &sock, request)
                 } else {
-                    Self::socket_recv(space, &sock, request).ok()
+                    Self::socket_recv(space, &sock, request)
+                };
+                match res {
+                    Ok(n) => Some(n),
+                    Err(-11)
+                        if !nonblock
+                            && flags & 0x40 == 0
+                            && (request.number == 206 || !sock.borrow().has_timeout()) =>
+                    {
+                        *pre_wait = Some(None);
+                        None
+                    }
+                    _ => None,
                 }
             }
-            208 | 209 => match self.socket_io(&mut None, pool, space, request, nofile) {
-                Some(FileOutcome::Return(val)) => Some(val),
-                _ => None,
-            },
+            200 | 201 | 202 | 203 | 204 | 205 | 208 | 209 | 242 => {
+                match self.socket_io(fs, pool, space, request, nofile) {
+                    Some(FileOutcome::Return(val)) => Some(val),
+                    Some(FileOutcome::Wait(deadline)) => {
+                        *pre_wait = Some(deadline);
+                        None
+                    }
+                    _ => None,
+                }
+            }
             _ => None,
         }
     }
@@ -2774,7 +2836,7 @@ impl<'a> Files<'a> {
                 let r = pipe.readiness();
                 r.writable || r.error
             }
-            (Target::Socket(sock), 63 | 65 | 207) => {
+            (Target::Socket(sock), 63 | 65 | 202 | 207 | 242) => {
                 let ev = sock.borrow().events();
                 ev & (crate::poll::IN | crate::poll::HUP | crate::poll::ERR) != 0
             }
@@ -2803,7 +2865,7 @@ impl<'a> Files<'a> {
         match (&description.object, request.number) {
             (Target::Pipe(pipe), 63 | 65) => pipe.set_read_waiter(thread_idx),
             (Target::Pipe(pipe), 64 | 66) => pipe.set_write_waiter(thread_idx),
-            (Target::Socket(sock), 63 | 65 | 207) => {
+            (Target::Socket(sock), 63 | 65 | 202 | 207 | 242) => {
                 if let Ok(mut s) = sock.try_borrow_mut() {
                     s.set_read_waiter(thread_idx);
                 }

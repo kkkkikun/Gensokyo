@@ -48,6 +48,9 @@ pub struct UserContext {
     pub(crate) fcsr: usize,
     /// FCC0..FCC7 packed into bits 0..7; remaining bits are always zero.
     pub(crate) fcc: usize,
+    /// `0` when the thread has not yet touched FP (all FP state is architectural
+    /// zero); `1` when `fregisters`/`fcsr`/`fcc` hold live user FP state.
+    pub(crate) fp_enabled: usize,
 }
 
 const _: () = assert!(offset_of!(UserContext, registers) == 0);
@@ -55,7 +58,8 @@ const _: () = assert!(offset_of!(UserContext, fregisters) == 32 * 8);
 const _: () = assert!(offset_of!(UserContext, pc) == 64 * 8);
 const _: () = assert!(offset_of!(UserContext, fcsr) == 65 * 8);
 const _: () = assert!(offset_of!(UserContext, fcc) == 66 * 8);
-const _: () = assert!(size_of::<UserContext>() == 67 * 8);
+const _: () = assert!(offset_of!(UserContext, fp_enabled) == 67 * 8);
+const _: () = assert!(size_of::<UserContext>() == 68 * 8);
 
 impl UserContext {
     /// Construct a fresh zeroed user context starting at `entry` with user stack `stack`.
@@ -69,6 +73,7 @@ impl UserContext {
             pc: entry,
             fcsr: 0,
             fcc: 0,
+            fp_enabled: 0,
         }
     }
 
@@ -134,6 +139,16 @@ pub static mut LOONGARCH64_TRAP_STACK: TrapStack = TrapStack([0; TRAP_STACK_SIZE
 #[no_mangle]
 pub static mut LOONGARCH64_USER_ENTRY_CONTEXT: usize = 0;
 
+/// Non-zero while the active PLV3 slice has loaded live scalar FP state
+/// (`CSR_EUEN.FPE = 1`) that must be saved on `TERMINATE` and scrubbed on unwind.
+#[no_mangle]
+pub static mut LOONGARCH64_USER_FP_ENABLED: usize = 0;
+
+/// Live pointer to the immutable `UserContext` backing the current
+/// `loongarch64_resume_user` slice (`0` during `enter_user` or outside a slice).
+#[no_mangle]
+pub static mut LOONGARCH64_USER_FP_SOURCE: usize = 0;
+
 /// Offset of saved kernel `CRMD` inside the 128-byte continuation frame.
 pub const CONTEXT_CRMD_OFFSET: usize = 88;
 /// Offset of saved kernel `$r21` inside the 128-byte continuation frame.
@@ -160,6 +175,69 @@ unsafe extern "C" {
     fn loongarch64_enter_user(entry: usize, stack: usize, argument: usize);
     fn loongarch64_resume_user(context: *const UserContext);
     fn loongarch64_unwind_to_kernel();
+    fn loongarch64_init_user_fp();
+    fn loongarch64_restore_user_fp(context: *const UserContext);
+    fn loongarch64_save_user_fp(fregisters: *mut u64, fcsr: *mut usize, fcc: *mut usize);
+}
+
+/// Read whether the active PLV3 slice has loaded hardware scalar FP.
+#[inline]
+pub(super) fn user_fp_enabled() -> bool {
+    // SAFETY: sole hart in PLV0 with interrupts disabled.
+    unsafe { core::ptr::addr_of!(LOONGARCH64_USER_FP_ENABLED).read() != 0 }
+}
+
+/// Lazily activate scalar FP on the slice's first `FPD` trap: restores saved
+/// FP state from `LOONGARCH64_USER_FP_SOURCE` when `fp_enabled != 0`, or
+/// zeroes hardware FP registers for a fresh FP user.
+///
+/// # Safety
+/// Sole hart in PLV0 with interrupts disabled while handling a PLV3 `FPD` trap.
+pub(super) unsafe fn activate_user_fp() {
+    let src =
+        unsafe { core::ptr::addr_of!(LOONGARCH64_USER_FP_SOURCE).read() } as *const UserContext;
+    if !src.is_null() && unsafe { (*src).fp_enabled != 0 } {
+        unsafe { loongarch64_restore_user_fp(src) };
+    } else {
+        unsafe { loongarch64_init_user_fp() };
+    }
+}
+
+/// Capture the active slice's scalar FP state and return `fp_enabled` (`0`/`1`).
+///
+/// Reads hardware registers only when FP was activated during this slice;
+/// otherwise preserves any saved FP state from `LOONGARCH64_USER_FP_SOURCE`
+/// without touching `CSR_EUEN` or FP registers.
+///
+/// # Safety
+/// Sole hart in PLV0 with interrupts disabled while handling a PLV3 trap.
+pub(super) unsafe fn snapshot_user_fp(
+    fregisters: &mut [u64; 32],
+    fcsr: &mut usize,
+    fcc: &mut usize,
+) -> usize {
+    if user_fp_enabled() {
+        unsafe {
+            loongarch64_save_user_fp(
+                fregisters.as_mut_ptr(),
+                fcsr as *mut usize,
+                fcc as *mut usize,
+            )
+        };
+        return 1;
+    }
+    let src =
+        unsafe { core::ptr::addr_of!(LOONGARCH64_USER_FP_SOURCE).read() } as *const UserContext;
+    if !src.is_null() {
+        let saved = unsafe { &*src };
+        if saved.fp_enabled != 0 {
+            *fregisters = saved.fregisters;
+            *fcsr = saved.fcsr;
+            *fcc = saved.fcc;
+            return 1;
+        }
+    }
+    0
 }
 
 /// Enter PLV3 user mode at `entry` with stack `stack` and return on slice end.

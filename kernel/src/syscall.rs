@@ -730,10 +730,19 @@ fn dispatch_inner(request: &SyscallRequest, user: &mut UserAddressSpace<'_, '_>)
         }
         178 => SyscallOutcome::Return(gettid()),
         215 | SYS_MREMAP | 222 | 226 | SYS_MSYNC | SYS_MINCORE | SYS_MADVISE | SYS_SHMGET
-        | SYS_SHMCTL | SYS_SHMAT | SYS_SHMDT => SyscallOutcome::Memory(MemoryRequest {
-            number: request.number,
-            args: request.args,
-        }),
+        | SYS_SHMCTL | SYS_SHMAT | SYS_SHMDT => {
+            let mem_req = MemoryRequest {
+                number: request.number,
+                args: request.args,
+            };
+            #[cfg(any(feature = "user-elf", feature = "disk-elf"))]
+            if matches!(request.number, 215 | 222 | 226 | SYS_MADVISE) {
+                if let Some(value) = crate::process::try_fast_memory_syscall(mem_req) {
+                    return SyscallOutcome::Return(value);
+                }
+            }
+            SyscallOutcome::Memory(mem_req)
+        }
         SYS_SYNC => {
             // All writable files reside in memory-backed RAMFS; lower ext4 is read-only.
             core::sync::atomic::fence(Ordering::SeqCst);
@@ -837,10 +846,8 @@ fn dispatch_inner(request: &SyscallRequest, user: &mut UserAddressSpace<'_, '_>)
         | SYS_SYMLINKAT
         | SYS_LINKAT
         | SYS_READLINKAT
-        | 198..=205
         | 210..=212
         | SYS_POSIX_FADVISE64
-        | 242
         | SYS_FACCESSAT2
         | SYS_EPOLL_PWAIT2
         | SYS_FCHMODAT2
@@ -851,8 +858,24 @@ fn dispatch_inner(request: &SyscallRequest, user: &mut UserAddressSpace<'_, '_>)
             number: request.number,
             args: request.args,
         }),
-        56 | 57 | 62 | 63 | SYS_WRITE | SYS_READV | SYS_WRITEV | 67 | 68 | SYS_PREADV
-        | SYS_PWRITEV | SYS_PSELECT6 | SYS_PPOLL | 79 | 80 | 206 | 207 | 208 | 209 | SYS_STATX => {
+        56
+        | 57
+        | 62
+        | 63
+        | SYS_WRITE
+        | SYS_READV
+        | SYS_WRITEV
+        | 67
+        | 68
+        | SYS_PREADV
+        | SYS_PWRITEV
+        | SYS_PSELECT6
+        | SYS_PPOLL
+        | 79
+        | 80
+        | 198..=209
+        | 242
+        | SYS_STATX => {
             let file_req = FileRequest {
                 number: request.number,
                 args: request.args,

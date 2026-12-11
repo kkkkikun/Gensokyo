@@ -85,10 +85,13 @@ loongarch64_enter_user:
     la.local $t0, LOONGARCH64_USER_PRMD
     ld.d $t0, $t0, 0
     csrwr $t0, 0x1
-    # Enable hardware scalar FP only (EUEN.FPE=1; LSX/LASX remain 0) and scrub state.
-    li.d $t0, {euen_fpe}
-    csrwr $t0, 0x2
-    zero_user_fp
+    # Defer scalar FP activation (`EUEN=0`) until the task executes its first
+    # FP instruction (`FPD` exception). Hardware FP state is already scrubbed.
+    csrwr $zero, 0x2
+    la.local $t0, LOONGARCH64_USER_FP_ENABLED
+    st.d $zero, $t0, 0
+    la.local $t0, LOONGARCH64_USER_FP_SOURCE
+    st.d $zero, $t0, 0
     # Arm SAVE0 (0x30) with the top of the trusted kernel trap stack while in PLV3.
     la.local $t0, LOONGARCH64_TRAP_STACK
     li.d $t1, {trap_stack_size}
@@ -143,60 +146,13 @@ loongarch64_resume_user:
     la.local $t0, LOONGARCH64_USER_PRMD
     ld.d $t0, $t0, 0
     csrwr $t0, 0x1
-    li.d $t0, {euen_fpe}
-    csrwr $t0, 0x2
-    # All FCC slots are owned by the snapshot; t0/t1 are still scratch.
-    ld.d $t0, $r20, {user_fcc}
-    srli.d $t1, $t0, 0
-    movgr2cf $fcc0, $t1
-    srli.d $t1, $t0, 1
-    movgr2cf $fcc1, $t1
-    srli.d $t1, $t0, 2
-    movgr2cf $fcc2, $t1
-    srli.d $t1, $t0, 3
-    movgr2cf $fcc3, $t1
-    srli.d $t1, $t0, 4
-    movgr2cf $fcc4, $t1
-    srli.d $t1, $t0, 5
-    movgr2cf $fcc5, $t1
-    srli.d $t1, $t0, 6
-    movgr2cf $fcc6, $t1
-    srli.d $t1, $t0, 7
-    movgr2cf $fcc7, $t1
-    ld.d $t0, $r20, {user_fcsr}
-    movgr2fcsr $fcsr0, $t0
-    fld.d $f0, $r20, {user_fregisters}+0*8
-    fld.d $f1, $r20, {user_fregisters}+1*8
-    fld.d $f2, $r20, {user_fregisters}+2*8
-    fld.d $f3, $r20, {user_fregisters}+3*8
-    fld.d $f4, $r20, {user_fregisters}+4*8
-    fld.d $f5, $r20, {user_fregisters}+5*8
-    fld.d $f6, $r20, {user_fregisters}+6*8
-    fld.d $f7, $r20, {user_fregisters}+7*8
-    fld.d $f8, $r20, {user_fregisters}+8*8
-    fld.d $f9, $r20, {user_fregisters}+9*8
-    fld.d $f10, $r20, {user_fregisters}+10*8
-    fld.d $f11, $r20, {user_fregisters}+11*8
-    fld.d $f12, $r20, {user_fregisters}+12*8
-    fld.d $f13, $r20, {user_fregisters}+13*8
-    fld.d $f14, $r20, {user_fregisters}+14*8
-    fld.d $f15, $r20, {user_fregisters}+15*8
-    fld.d $f16, $r20, {user_fregisters}+16*8
-    fld.d $f17, $r20, {user_fregisters}+17*8
-    fld.d $f18, $r20, {user_fregisters}+18*8
-    fld.d $f19, $r20, {user_fregisters}+19*8
-    fld.d $f20, $r20, {user_fregisters}+20*8
-    fld.d $f21, $r20, {user_fregisters}+21*8
-    fld.d $f22, $r20, {user_fregisters}+22*8
-    fld.d $f23, $r20, {user_fregisters}+23*8
-    fld.d $f24, $r20, {user_fregisters}+24*8
-    fld.d $f25, $r20, {user_fregisters}+25*8
-    fld.d $f26, $r20, {user_fregisters}+26*8
-    fld.d $f27, $r20, {user_fregisters}+27*8
-    fld.d $f28, $r20, {user_fregisters}+28*8
-    fld.d $f29, $r20, {user_fregisters}+29*8
-    fld.d $f30, $r20, {user_fregisters}+30*8
-    fld.d $f31, $r20, {user_fregisters}+31*8
+    # On-demand lazy scalar FP: EUEN is already 0 in PLV0. Record `context` in
+    # LOONGARCH64_USER_FP_SOURCE and enter PLV3 with EUEN=0 so slices that run
+    # no FP instructions pay zero FP loads, saves, scrubs, or EUEN CSR writes.
+    la.local $t1, LOONGARCH64_USER_FP_ENABLED
+    st.d $zero, $t1, 0
+    la.local $t1, LOONGARCH64_USER_FP_SOURCE
+    st.d $r20, $t1, 0
     la.local $t0, LOONGARCH64_TRAP_STACK
     li.d $t1, {trap_stack_size}
     add.d $t0, $t0, $t1
@@ -242,12 +198,21 @@ loongarch64_resume_user:
 loongarch64_unwind_to_kernel:
     la.local $t0, LOONGARCH64_USER_ENTRY_CONTEXT
     ld.d $sp, $t0, 0
-    # Restore kernel CRMD, reserved $r21/$tp, scrub FP state before disabling EUEN, and clear SAVE0.
+    # Restore kernel CRMD, reserved $r21/$tp, scrub FP only if activated, and clear SAVE0.
     csrwr $zero, 0x30
+    # Clear borrowed UserContext pointer; scrub FP and reset EUEN only if this
+    # slice loaded live FP state (otherwise EUEN is already 0).
+    la.local $t0, LOONGARCH64_USER_FP_SOURCE
+    st.d $zero, $t0, 0
+    la.local $t0, LOONGARCH64_USER_FP_ENABLED
+    ld.d $t1, $t0, 0
+    beqz $t1, .Lunwind_fp_done
+    st.d $zero, $t0, 0
     li.d $t0, {euen_fpe}
     csrwr $t0, 0x2
     zero_user_fp
     csrwr $zero, 0x2
+.Lunwind_fp_done:
     ld.d $t0, $sp, {context_crmd}
     csrwr $t0, 0x0
     ld.d $r21, $sp, {context_r21}
@@ -264,4 +229,152 @@ loongarch64_unwind_to_kernel:
     ld.d $r30, $sp, 72
     ld.d $r31, $sp, 80
     addi.d $sp, $sp, 128
+    jirl $zero, $r1, 0
+
+.balign 4
+.globl loongarch64_init_user_fp
+.type loongarch64_init_user_fp, @function
+loongarch64_init_user_fp:
+    li.d $t0, {euen_fpe}
+    csrwr $t0, 0x2
+    zero_user_fp
+    csrwr $zero, 0x2
+    la.local $t0, LOONGARCH64_USER_FP_ENABLED
+    li.d $t1, 1
+    st.d $t1, $t0, 0
+    jirl $zero, $r1, 0
+
+.balign 4
+.globl loongarch64_restore_user_fp
+.type loongarch64_restore_user_fp, @function
+# $a0 ($r4) = *const UserContext
+loongarch64_restore_user_fp:
+    li.d $t0, {euen_fpe}
+    csrwr $t0, 0x2
+    ld.d $t0, $a0, {user_fcc}
+    srli.d $t1, $t0, 0
+    movgr2cf $fcc0, $t1
+    srli.d $t1, $t0, 1
+    movgr2cf $fcc1, $t1
+    srli.d $t1, $t0, 2
+    movgr2cf $fcc2, $t1
+    srli.d $t1, $t0, 3
+    movgr2cf $fcc3, $t1
+    srli.d $t1, $t0, 4
+    movgr2cf $fcc4, $t1
+    srli.d $t1, $t0, 5
+    movgr2cf $fcc5, $t1
+    srli.d $t1, $t0, 6
+    movgr2cf $fcc6, $t1
+    srli.d $t1, $t0, 7
+    movgr2cf $fcc7, $t1
+    ld.d $t0, $a0, {user_fcsr}
+    movgr2fcsr $fcsr0, $t0
+    fld.d $f0, $a0, {user_fregisters}+0*8
+    fld.d $f1, $a0, {user_fregisters}+1*8
+    fld.d $f2, $a0, {user_fregisters}+2*8
+    fld.d $f3, $a0, {user_fregisters}+3*8
+    fld.d $f4, $a0, {user_fregisters}+4*8
+    fld.d $f5, $a0, {user_fregisters}+5*8
+    fld.d $f6, $a0, {user_fregisters}+6*8
+    fld.d $f7, $a0, {user_fregisters}+7*8
+    fld.d $f8, $a0, {user_fregisters}+8*8
+    fld.d $f9, $a0, {user_fregisters}+9*8
+    fld.d $f10, $a0, {user_fregisters}+10*8
+    fld.d $f11, $a0, {user_fregisters}+11*8
+    fld.d $f12, $a0, {user_fregisters}+12*8
+    fld.d $f13, $a0, {user_fregisters}+13*8
+    fld.d $f14, $a0, {user_fregisters}+14*8
+    fld.d $f15, $a0, {user_fregisters}+15*8
+    fld.d $f16, $a0, {user_fregisters}+16*8
+    fld.d $f17, $a0, {user_fregisters}+17*8
+    fld.d $f18, $a0, {user_fregisters}+18*8
+    fld.d $f19, $a0, {user_fregisters}+19*8
+    fld.d $f20, $a0, {user_fregisters}+20*8
+    fld.d $f21, $a0, {user_fregisters}+21*8
+    fld.d $f22, $a0, {user_fregisters}+22*8
+    fld.d $f23, $a0, {user_fregisters}+23*8
+    fld.d $f24, $a0, {user_fregisters}+24*8
+    fld.d $f25, $a0, {user_fregisters}+25*8
+    fld.d $f26, $a0, {user_fregisters}+26*8
+    fld.d $f27, $a0, {user_fregisters}+27*8
+    fld.d $f28, $a0, {user_fregisters}+28*8
+    fld.d $f29, $a0, {user_fregisters}+29*8
+    fld.d $f30, $a0, {user_fregisters}+30*8
+    fld.d $f31, $a0, {user_fregisters}+31*8
+    csrwr $zero, 0x2
+    la.local $t0, LOONGARCH64_USER_FP_ENABLED
+    li.d $t1, 1
+    st.d $t1, $t0, 0
+    jirl $zero, $r1, 0
+
+.balign 4
+.globl loongarch64_save_user_fp
+.type loongarch64_save_user_fp, @function
+# $a0 ($r4) = *mut [u64; 32], $a1 ($r5) = *mut usize (fcsr), $a2 ($r6) = *mut usize (fcc)
+loongarch64_save_user_fp:
+    li.d $t0, {euen_fpe}
+    csrwr $t0, 0x2
+    fst.d $f0, $a0, 0*8
+    fst.d $f1, $a0, 1*8
+    fst.d $f2, $a0, 2*8
+    fst.d $f3, $a0, 3*8
+    fst.d $f4, $a0, 4*8
+    fst.d $f5, $a0, 5*8
+    fst.d $f6, $a0, 6*8
+    fst.d $f7, $a0, 7*8
+    fst.d $f8, $a0, 8*8
+    fst.d $f9, $a0, 9*8
+    fst.d $f10, $a0, 10*8
+    fst.d $f11, $a0, 11*8
+    fst.d $f12, $a0, 12*8
+    fst.d $f13, $a0, 13*8
+    fst.d $f14, $a0, 14*8
+    fst.d $f15, $a0, 15*8
+    fst.d $f16, $a0, 16*8
+    fst.d $f17, $a0, 17*8
+    fst.d $f18, $a0, 18*8
+    fst.d $f19, $a0, 19*8
+    fst.d $f20, $a0, 20*8
+    fst.d $f21, $a0, 21*8
+    fst.d $f22, $a0, 22*8
+    fst.d $f23, $a0, 23*8
+    fst.d $f24, $a0, 24*8
+    fst.d $f25, $a0, 25*8
+    fst.d $f26, $a0, 26*8
+    fst.d $f27, $a0, 27*8
+    fst.d $f28, $a0, 28*8
+    fst.d $f29, $a0, 29*8
+    fst.d $f30, $a0, 30*8
+    fst.d $f31, $a0, 31*8
+    movfcsr2gr $t0, $fcsr0
+    bstrpick.d $t0, $t0, 31, 0
+    st.d $t0, $a1, 0
+    move $t1, $zero
+    movcf2gr $t0, $fcc0
+    slli.d $t0, $t0, 0
+    or $t1, $t1, $t0
+    movcf2gr $t0, $fcc1
+    slli.d $t0, $t0, 1
+    or $t1, $t1, $t0
+    movcf2gr $t0, $fcc2
+    slli.d $t0, $t0, 2
+    or $t1, $t1, $t0
+    movcf2gr $t0, $fcc3
+    slli.d $t0, $t0, 3
+    or $t1, $t1, $t0
+    movcf2gr $t0, $fcc4
+    slli.d $t0, $t0, 4
+    or $t1, $t1, $t0
+    movcf2gr $t0, $fcc5
+    slli.d $t0, $t0, 5
+    or $t1, $t1, $t0
+    movcf2gr $t0, $fcc6
+    slli.d $t0, $t0, 6
+    or $t1, $t1, $t0
+    movcf2gr $t0, $fcc7
+    slli.d $t0, $t0, 7
+    or $t1, $t1, $t0
+    st.d $t1, $a2, 0
+    csrwr $zero, 0x2
     jirl $zero, $r1, 0

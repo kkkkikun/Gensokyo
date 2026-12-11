@@ -608,6 +608,8 @@ struct FastFileCtx {
     locks_empty: bool,
     budget: usize,
     allow_ipc_fast: bool,
+    single_waiter: bool,
+    pre_wait: Option<Option<u64>>,
 }
 
 struct FastFileCell(core::cell::UnsafeCell<FastFileCtx>);
@@ -627,6 +629,8 @@ static FAST_FILE_CTX: FastFileCell = FastFileCell(core::cell::UnsafeCell::new(Fa
     locks_empty: false,
     budget: 0,
     allow_ipc_fast: false,
+    single_waiter: false,
+    pre_wait: None,
 }));
 
 struct FastFileGuard;
@@ -648,6 +652,7 @@ impl FastFileGuard {
         locks_empty: bool,
         budget: usize,
         allow_ipc_fast: bool,
+        single_waiter: bool,
     ) -> Self {
         // SAFETY: sole hart, SIE=0, no nested trap touches FAST_FILE_CTX.
         unsafe {
@@ -663,6 +668,8 @@ impl FastFileGuard {
                 locks_empty,
                 budget,
                 allow_ipc_fast,
+                single_waiter,
+                pre_wait: None,
             };
         }
         Self
@@ -671,6 +678,11 @@ impl FastFileGuard {
     fn remaining_budget(&self) -> usize {
         // SAFETY: sole hart, SIE=0, guard is live.
         unsafe { (*FAST_FILE_CTX.0.get()).budget }
+    }
+
+    fn take_pre_wait(&self) -> Option<Option<u64>> {
+        // SAFETY: sole hart, SIE=0, guard is live.
+        unsafe { (*FAST_FILE_CTX.0.get()).pre_wait.take() }
     }
 }
 
@@ -688,6 +700,7 @@ impl Drop for FastFileGuard {
             ctx.thread_signals = core::ptr::null_mut();
             ctx.single_threaded = false;
             ctx.budget = 0;
+            ctx.pre_wait = None;
         }
     }
 }
@@ -754,6 +767,7 @@ pub fn try_fast_file_syscall(request: crate::syscall::FileRequest) -> Option<i64
     // is live on `run_family`'s suspended stack frame, and user mode is frozen.
     unsafe {
         let ctx = &mut *FAST_FILE_CTX.0.get();
+        ctx.pre_wait = None;
         if ctx.files.is_null() || ctx.budget == 0 {
             return None;
         }
@@ -769,10 +783,96 @@ pub fn try_fast_file_syscall(request: crate::syscall::FileRequest) -> Option<i64
             ctx.nofile,
             ctx.locks_empty,
             ctx.allow_ipc_fast,
+            &mut ctx.pre_wait,
         )?;
-        ctx.budget -= 1;
+        let cost = if ctx.single_waiter && !matches!(request.number, 206 | 207) {
+            8
+        } else {
+            1
+        };
+        ctx.budget = ctx.budget.saturating_sub(cost);
         flush_pending_tlb(space);
         Some(value)
+    }
+}
+
+/// Attempt to service non-blocking `mmap(222)` / `munmap(215)` / `mprotect(226)`
+/// / `madvise(233)` inline inside the trap handler when shadow tables are not
+/// active. Flushes any resulting TLB invalidations before resuming user mode.
+pub fn try_fast_memory_syscall(request: crate::syscall::MemoryRequest) -> Option<i64> {
+    // SAFETY: sole hart, SIE=0; pointers are non-null only while `FastFileGuard`
+    // is live on `run_family`'s suspended stack frame, and user mode is frozen.
+    unsafe {
+        let ctx = &mut *FAST_FILE_CTX.0.get();
+        if ctx.files.is_null() || ctx.space.is_null() || ctx.budget == 0 {
+            return None;
+        }
+        let space = &mut *ctx.space;
+        if space.uses_shadow_tables() {
+            return None;
+        }
+        let files = &mut *ctx.files;
+        let fs = &mut *ctx.fs;
+        let value = files.memory(fs, space, request);
+        let cost = if ctx.single_waiter && !matches!(request.number, 206 | 207) {
+            8
+        } else {
+            1
+        };
+        ctx.budget = ctx.budget.saturating_sub(cost);
+        flush_pending_tlb(space);
+        Some(value)
+    }
+}
+
+/// Attempt to resolve a COW or demand-zero/lazy-fork page fault inline inside
+/// the trap handler without unwinding back to `run_family`.
+pub fn try_fast_page_fault(fault: crate::user::UserFault) -> bool {
+    // SAFETY: sole hart, SIE=0; `ctx.space` is non-null only while `FastFileGuard`
+    // is live on `run_family`'s suspended stack frame, and user mode is frozen.
+    unsafe {
+        let ctx = &mut *FAST_FILE_CTX.0.get();
+        if ctx.space.is_null() || ctx.budget == 0 {
+            return false;
+        }
+        let (read_fault, write_fault, exec_fault) = {
+            #[cfg(target_arch = "riscv64")]
+            {
+                (fault.cause == 13, fault.cause == 15, fault.cause == 12)
+            }
+            #[cfg(target_arch = "loongarch64")]
+            {
+                (
+                    fault.cause == 1,
+                    matches!(fault.cause, 2 | 4),
+                    fault.cause == 3,
+                )
+            }
+        };
+        let space = &mut *ctx.space;
+        let cow_resolved =
+            write_fault && matches!(space.resolve_cow_fault(fault.fault_address), Ok(true));
+        let demand_resolved = !cow_resolved
+            && matches!(
+                space.resolve_demand_fault(
+                    fault.fault_address,
+                    read_fault,
+                    write_fault,
+                    exec_fault,
+                ),
+                Ok(true)
+            );
+        if cow_resolved || demand_resolved {
+            let asid = space.asid();
+            flush_pending_tlb(space);
+            if demand_resolved {
+                crate::arch::paging::flush_demand_va(asid, fault.fault_address);
+            }
+            ctx.budget -= 1;
+            true
+        } else {
+            false
+        }
     }
 }
 
@@ -2715,6 +2815,14 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
                             -14
                         } else {
                             let mut context = caller_ctx;
+                            #[cfg(target_arch = "riscv64")]
+                            if context.fp_enabled >= 1 {
+                                // Start newly spawned RV64 threads hot with 2-slice
+                                // hysteresis (`3 -> 2 -> 1`) when the process already
+                                // uses FP so glibc `set_robust_list` + `_setjmp` runs
+                                // with zero `code == 2` traps.
+                                context.fp_enabled = 3;
+                            }
                             context.set_return(0);
                             context.set_stack_pointer(stack);
                             if flags & crate::syscall::CLONE_SETTLS != 0 {
@@ -3283,11 +3391,13 @@ pub fn run<'pool, 'storage>(
     // scheduling point. Bound consecutive completed calls to avoid both
     // excessive interleaving/context switches and syscall-loop starvation.
     const CALL_QUANTUM_SOLO: usize = 1024;
-    const CALL_QUANTUM_SINGLE: usize = 64;
+    const CALL_QUANTUM_SINGLE: usize = 512;
+    const CALL_QUANTUM_PAIR: usize = 512;
     const CALL_QUANTUM_SHARED: usize = 256;
     const CALL_QUANTUM_CONTENDED: usize = 16;
     let mut completed_calls = 0usize;
     let mut fast_resume: Option<usize> = None;
+    let mut handoff_stamp: Option<u64> = None;
     let mut direct_io_handoffs: usize = 0;
     let mut cpu_active = false;
     let mut ready_snapshot = 1usize;
@@ -3296,6 +3406,8 @@ pub fn run<'pool, 'storage>(
     #[cfg(feature = "disk-suite")]
     let mut last_slice_thread: Option<usize> = None;
     let mut any_timers = false;
+    #[allow(unused_mut)]
+    let mut min_timer_deadline: Option<u64> = None;
     let mut any_waiters = false;
     let mut any_rt_waiters = false;
     let mut any_child_wait = false;
@@ -3381,16 +3493,12 @@ pub fn run<'pool, 'storage>(
                 #[cfg(feature = "disk-suite")]
                 if any_timers {
                     any_timers = false;
+                    min_timer_deadline = None;
                     for proc_i in 0..family.proc_high {
                         let mut due_sigs = [(0u8, 0i32); 8];
                         let mut due_len = 0usize;
                         if let Some(process) = family.processes[proc_i].as_mut() {
                             if process.zombie.is_none() {
-                                if process.real_timer.deadline().is_some()
-                                    || process.posix_timers.next_deadline().is_some()
-                                {
-                                    any_timers = true;
-                                }
                                 if process.real_timer.take_due(now) {
                                     process.signals.raise_alarm();
                                 }
@@ -3401,6 +3509,16 @@ pub fn run<'pool, 'storage>(
                                     } else {
                                         break;
                                     }
+                                }
+                                if let Some(dl) = process.real_timer.deadline() {
+                                    any_timers = true;
+                                    min_timer_deadline =
+                                        Some(min_timer_deadline.map_or(dl, |cur| cur.min(dl)));
+                                }
+                                if let Some(dl) = process.posix_timers.next_deadline() {
+                                    any_timers = true;
+                                    min_timer_deadline =
+                                        Some(min_timer_deadline.map_or(dl, |cur| cur.min(dl)));
                                 }
                             }
                         }
@@ -3502,7 +3620,6 @@ pub fn run<'pool, 'storage>(
                                 has_timed_waiters = true;
                             }
                             State::Waiting(_) => {
-                                any_waiters = true;
                                 any_child_wait = true;
                             }
                         }
@@ -4002,8 +4119,14 @@ pub fn run<'pool, 'storage>(
                 .expect("reserved running identity")
                 .with_tid(tid);
             gensokyo::task::current::publish(identity);
-            crate::cpu::begin();
+            if let Some(stamp) = handoff_stamp.take() {
+                crate::cpu::begin_user_at(stamp);
+            } else {
+                crate::cpu::begin();
+            }
             cpu_active = true;
+        } else {
+            handoff_stamp = None;
         }
         // SAFETY: slots do not mutate while U runs, space/files/fs/context stay
         // live, the single hart is in non-interruptible S mode, and both
@@ -4011,8 +4134,10 @@ pub fn run<'pool, 'storage>(
         // `run_family` resumes touching `family` or `filesystem`.
         let quantum_limit = if ready_snapshot > 8 {
             CALL_QUANTUM_CONTENDED
-        } else if ready_snapshot > 1 {
+        } else if ready_snapshot > 2 {
             CALL_QUANTUM_SHARED
+        } else if ready_snapshot == 2 {
+            CALL_QUANTUM_PAIR
         } else if any_waiters {
             CALL_QUANTUM_SINGLE
         } else {
@@ -4025,7 +4150,7 @@ pub fn run<'pool, 'storage>(
         };
         let locks_empty = family.locks.is_empty();
         let mut fast_fs_view = filesystem_view(&mut filesystem);
-        let (event, fast_consumed) = {
+        let (event, fast_consumed, fast_pre_wait) = {
             let fast_guard = unsafe {
                 FastFileGuard::arm(
                     files_pointer,
@@ -4039,6 +4164,7 @@ pub fn run<'pool, 'storage>(
                     locks_empty,
                     fast_budget,
                     !any_waiters,
+                    ready_snapshot <= 1 && any_waiters,
                 )
             };
             let slice_t0 = crate::perf_prof::now();
@@ -4055,7 +4181,8 @@ pub fn run<'pool, 'storage>(
             };
             crate::perf_prof::record_slice(crate::perf_prof::now().wrapping_sub(slice_t0));
             let consumed = fast_budget.saturating_sub(fast_guard.remaining_budget());
-            (ev, consumed)
+            let pre_wait = fast_guard.take_pre_wait();
+            (ev, consumed, pre_wait)
         };
         let (prof_evt_kind, prof_slow_nr) = match &event {
             UserEvent::File { request, .. } => (
@@ -5622,6 +5749,7 @@ pub fn run<'pool, 'storage>(
                             .map_or_else(|e| e, |_| 0);
                         if rc == 0 && request.number == 103 {
                             any_timers = true;
+                            min_timer_deadline = Some(0);
                         }
                         rc
                     }
@@ -5661,6 +5789,7 @@ pub fn run<'pool, 'storage>(
                             .map_or_else(|e| e, |_| 0);
                         if rc == 0 {
                             any_timers = true;
+                            min_timer_deadline = Some(0);
                         }
                         rc
                     }
@@ -6727,7 +6856,42 @@ pub fn run<'pool, 'storage>(
                 family.threads[index].as_mut().expect("poll thread").context = Some(context);
             }
             UserEvent::File { context, request } => {
-                family.service_file(index, &open_files, &mut filesystem, request, Some(context));
+                if let Some(deadline) = fast_pre_wait {
+                    let timed_out = deadline.is_some_and(|at| crate::arch::time::ticks() >= at);
+                    let thread = family.threads[index].as_mut().expect("fast wait thread");
+                    if timed_out {
+                        let timeout_err = if matches!(
+                            request.number,
+                            crate::syscall::SYS_MQ_TIMEDSEND | crate::syscall::SYS_MQ_TIMEDRECEIVE
+                        ) {
+                            -110i64
+                        } else {
+                            -11i64
+                        };
+                        let mut ctx = context;
+                        ctx.set_return(timeout_err as usize);
+                        thread.context = Some(ctx);
+                        thread.state = State::Ready;
+                    } else {
+                        family.file_blocks = family.file_blocks.saturating_add(1);
+                        thread.context = Some(context);
+                        thread.state = State::FileWaiting(request, deadline);
+                        if let Some(files) = family.processes[proc_idx]
+                            .as_ref()
+                            .and_then(|p| p.files.as_ref())
+                        {
+                            files.register_file_waiter(request, index as u16);
+                        }
+                    }
+                } else {
+                    family.service_file(
+                        index,
+                        &open_files,
+                        &mut filesystem,
+                        request,
+                        Some(context),
+                    );
+                }
             }
             UserEvent::ExitThread(code) => {
                 family.exit_thread(index, code);
@@ -6917,8 +7081,10 @@ pub fn run<'pool, 'storage>(
                 if current_prio == 0 && was_started {
                     cursor = index;
                 }
+                let timers_clear = !any_timers
+                    || min_timer_deadline.is_some_and(|dl| crate::cpu::last_stamp() < dl);
                 if fast_continue_event
-                    && !any_timers
+                    && timers_clear
                     && !any_waiters
                     && family.threads[index].as_ref().is_some_and(|t| {
                         t.signals.pending_mask() == 0
@@ -6943,15 +7109,16 @@ pub fn run<'pool, 'storage>(
             // O(1) direct pipe/socket handoff: when the current thread just
             // blocked on an untimed I/O wait after waking a peer via pipe/socket
             // I/O, dispatch that peer directly without O(N) scheduler scans.
+            let handoff_now = crate::cpu::last_stamp();
+            let timers_clear = !any_timers || min_timer_deadline.is_some_and(|dl| handoff_now < dl);
             if family.threads[index]
                 .as_ref()
                 .is_some_and(|t| matches!(t.state, State::FileWaiting(_, None)))
                 && rt_len == 0
-                && !any_timers
+                && timers_clear
                 && !family.wait_event_dirty
-                && family.zombie_count == 0
                 && ready_snapshot <= 1
-                && direct_io_handoffs < 64
+                && direct_io_handoffs < 256
             {
                 if let Some(target_idx) = gensokyo::pipe::take_io_wake_hint() {
                     if target_idx != index && target_idx < family.thread_high {
@@ -6959,20 +7126,14 @@ pub fn run<'pool, 'storage>(
                             if let State::FileWaiting(t_req, None) = t.state {
                                 if t.signals.pending_mask() == 0 {
                                     let p = family.processes[t.proc_idx].as_ref()?;
-                                    if p.stopped_signal.is_none()
-                                        && p.signals.pending_mask() == 0
-                                        && p.files
-                                            .as_ref()
-                                            .is_none_or(|f| f.is_file_wait_ready(t_req))
-                                    {
-                                        return Some((t.proc_idx, t_req));
+                                    if p.stopped_signal.is_none() && p.signals.pending_mask() == 0 {
+                                        return Some(t_req);
                                     }
                                 }
                             }
                             None
                         });
-                        if let Some((target_proc, target_req)) = candidate {
-                            let started = crate::arch::time::ticks();
+                        if let Some(target_req) = candidate {
                             family.service_file(
                                 target_idx,
                                 &open_files,
@@ -6980,26 +7141,12 @@ pub fn run<'pool, 'storage>(
                                 target_req,
                                 None,
                             );
-                            let delta = gensokyo::task::accounting::Cpu {
-                                user: 0,
-                                system: crate::arch::time::ticks().saturating_sub(started),
-                            };
                             if family.threads[target_idx]
                                 .as_ref()
                                 .is_some_and(|t| matches!(t.state, State::Ready))
                             {
-                                family.threads[target_idx]
-                                    .as_mut()
-                                    .expect("handoff thread")
-                                    .own_cpu
-                                    .add(delta);
-                                family.processes[target_proc]
-                                    .as_mut()
-                                    .expect("handoff process")
-                                    .usage
-                                    .own
-                                    .add(delta);
                                 fast_resume = Some(target_idx);
+                                handoff_stamp = Some(handoff_now);
                                 direct_io_handoffs += 1;
                                 cursor = target_idx + 1;
                             }
@@ -7013,7 +7160,11 @@ pub fn run<'pool, 'storage>(
                 user_identity_clear();
             }
             if cpu_active {
-                let delta = crate::cpu::finish();
+                let delta = if let Some(stamp) = handoff_stamp {
+                    crate::cpu::finish_at(stamp)
+                } else {
+                    crate::cpu::finish()
+                };
                 cpu_active = false;
                 if let Some(thread) = family.threads[index].as_mut() {
                     thread.own_cpu.add(delta);

@@ -9,26 +9,30 @@ use crate::user::{UserEnd, UserFault};
 #[repr(C, align(16))]
 struct TrapFrame {
     registers: [usize; 32],
-    fregisters: [u64; 32],
     sstatus: usize,
     sepc: usize,
     scause: usize,
     stval: usize,
-    fcsr: usize,
 }
 
 const _: () = assert!(offset_of!(TrapFrame, registers) == 0);
-const _: () = assert!(offset_of!(TrapFrame, fregisters) == 32 * 8);
 const _: () = assert!(size_of::<TrapFrame>().is_multiple_of(16));
 
 impl TrapFrame {
-    /// Snapshot the interrupted user registers, FP state and advanced PC.
-    const fn to_user_context(&self) -> super::user::UserContext {
+    /// Snapshot the interrupted user registers, deferred FP state, and PC.
+    fn to_user_context(&self) -> super::user::UserContext {
+        let mut fregisters = [0u64; 32];
+        let mut fcsr = 0usize;
+        // SAFETY: sole hart with SIE=0 while handling a user trap; hardware FP
+        // state is saved if dirtied, otherwise preserved from the live source.
+        let fp_enabled =
+            unsafe { super::user::snapshot_user_fp(self.sstatus, &mut fregisters, &mut fcsr) };
         super::user::UserContext {
             registers: self.registers,
-            fregisters: self.fregisters,
+            fregisters,
             pc: self.sepc,
-            fcsr: self.fcsr,
+            fcsr,
+            fp_enabled,
         }
     }
 }
@@ -41,12 +45,10 @@ const TERMINATE: usize = 1;
 global_asm!(
     include_str!("trap.S"),
     frame_size = const size_of::<TrapFrame>(),
-    fregisters = const offset_of!(TrapFrame, fregisters),
     sstatus = const offset_of!(TrapFrame, sstatus),
     sepc = const offset_of!(TrapFrame, sepc),
     scause = const offset_of!(TrapFrame, scause),
     stval = const offset_of!(TrapFrame, stval),
-    fcsr = const offset_of!(TrapFrame, fcsr),
     sstatus_fs_mask = const super::user::SSTATUS_FS_MASK,
     trap_stack_size = const super::user::TRAP_STACK_SIZE,
     kernel_gp = const super::user::CONTEXT_GP_OFFSET,
@@ -360,6 +362,16 @@ fn handle_user_trap(frame: &mut TrapFrame) -> usize {
             }
         };
     }
+    // On-demand lazy FPU activation: an illegal-instruction trap while
+    // sstatus.FS == Off restores saved FP state (or zeroes fresh state), sets
+    // FS=Clean/Initial, and retries once. A genuine illegal instruction traps
+    // again with FS != Off.
+    if !interrupt && code == 2 && (frame.sstatus & super::user::SSTATUS_FS_MASK == 0) {
+        // SAFETY: sole hart with SIE=0 while handling a U-mode trap.
+        let fs_bits = unsafe { super::user::activate_user_fp() };
+        frame.sstatus = (frame.sstatus & !super::user::SSTATUS_FS_MASK) | fs_bits;
+        return RESUME;
+    }
     // Any other exception ends the user program, not the kernel.
     let fault = UserFault {
         cause: code,
@@ -367,6 +379,10 @@ fn handle_user_trap(frame: &mut TrapFrame) -> usize {
         program_counter: frame.sepc,
     };
     if !interrupt && matches!(code, 12 | 13 | 15) {
+        #[cfg(any(feature = "user-elf", feature = "disk-elf"))]
+        if crate::process::try_fast_page_fault(fault) {
+            return RESUME;
+        }
         crate::user::record_process_event(crate::user::UserEvent::PageFault {
             context: frame.to_user_context(),
             fault,
@@ -381,10 +397,9 @@ fn handle_user_trap(frame: &mut TrapFrame) -> usize {
 extern "C" fn riscv64_trap_handler(frame: &mut TrapFrame) -> usize {
     // sstatus.SPP records the privilege level the trap came from.
     if frame.sstatus & (1 << 8) == 0 {
-        crate::cpu::kernel();
         let result = handle_user_trap(frame);
-        if result == RESUME {
-            crate::cpu::user();
+        if result != RESUME {
+            crate::cpu::kernel();
         }
         return result;
     }
