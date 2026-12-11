@@ -37,8 +37,8 @@ loongarch64_tlb_refill:
     and $t1, $t1, $t5
     bstrpick.d $t2, $t0, 29, 21
     slli.d $t2, $t2, 3
-    add.d $t1, $t1, $t2
-    ld.d $t1, $t1, 0
+    add.d $t3, $t1, $t2
+    ld.d $t1, $t3, 0
     andi $t2, $t1, 1
     beqz $t2, .Lrefill_missing
     andi $t2, $t1, 0x80
@@ -49,30 +49,73 @@ loongarch64_tlb_refill:
     add.d $t1, $t1, $t2
     ld.d $t3, $t1, 0
     ld.d $t4, $t1, 8
-    b .Lrefill_install
+    # Mark valid kernel (PLV=0) 4 KiB pairs Global (G=0x40) only when BOTH
+    # even and odd slots are valid kernel pages, so they survive ASID switches
+    # and `invtlb 0x4` without refilling while never caching G=1 invalid slots.
+    andi $t2, $t3, 0x0d
+    addi.d $t2, $t2, -1
+    bnez $t2, .Lrefill_install_4k
+    andi $t2, $t4, 0x0d
+    addi.d $t2, $t2, -1
+    bnez $t2, .Lrefill_install_4k
+    ori $t3, $t3, 0x40
+    ori $t4, $t4, 0x40
+    b .Lrefill_install_4k
 .Lrefill_block:
-    # A 2 MiB software leaf is filled as a 4 KiB TLB pair. This also handles
-    # adjacent blocks with different sizes/permissions without aliasing them.
+    # Fast path: when both even and odd 2 MiB L1 buddies are valid kernel leaves
+    # ((entry & 0x8d) == 0x81: V=1, H=0x80, PLV=0), install a Global 2 MiB MTLB
+    # pair (covering 4 MiB) so kernel RAM never thrashes the 2048-entry STLB.
+    bstrins.d $t3, $zero, 3, 3
+    ld.d $t4, $t3, 8
+    ld.d $t3, $t3, 0
+    li.d $t5, 0x8d
+    and $t2, $t3, $t5
+    addi.d $t2, $t2, -0x81
+    bnez $t2, .Lrefill_block_4k
+    and $t2, $t4, $t5
+    addi.d $t2, $t2, -0x81
+    bnez $t2, .Lrefill_block_4k
+    li.d $t2, 0x80
+    andn $t3, $t3, $t2
+    andn $t4, $t4, $t2
+    ori $t3, $t3, 0x40
+    ori $t4, $t4, 0x40
+    csrwr $t3, 0x8c
+    csrwr $t4, 0x8d
+    csrrd $t1, 0x8e
+    bstrins.d $t1, $zero, 21, 13
+    li.d $t2, 21
+    bstrins.d $t1, $t2, 5, 0
+    csrwr $t1, 0x8e
+    b .Lrefill_tlbfill
+.Lrefill_block_4k:
+    # Edge fallback: fill a single 2 MiB software leaf as a 4 KiB TLB pair so
+    # adjacent blocks with different sizes/permissions never alias.
     li.d $t2, 0x80
     andn $t1, $t1, $t2
+    andi $t2, $t1, 0x0c
+    bnez $t2, 1f
+    ori $t1, $t1, 0x40
+1:
     li.d $t2, 0x1fe000
     and $t2, $t0, $t2
     add.d $t3, $t1, $t2
     li.d $t2, 4096
     add.d $t4, $t3, $t2
-    b .Lrefill_install
+    b .Lrefill_install_4k
 .Lrefill_missing:
     # Install a matching invalid pair, then retry: hardware raises PIL/PIS/PIF
     # through EENTRY. Do not fabricate an exception code in software.
     move $t3, $zero
     move $t4, $zero
-.Lrefill_install:
+.Lrefill_install_4k:
     csrwr $t3, 0x8c
     csrwr $t4, 0x8d
     csrrd $t1, 0x8e
     li.d $t2, 12
     bstrins.d $t1, $t2, 5, 0
     csrwr $t1, 0x8e
+.Lrefill_tlbfill:
     tlbfill
     la.local $t0, LOONGARCH64_REFILL_SCRATCH
     ld.d $t1, $t0, 0
