@@ -1005,6 +1005,62 @@ impl PageTables {
     ) -> Result<(), PageError> {
         store.write(l0_table, index, 0)
     }
+
+    /// Map a single 4 KiB page and return the leaf L0 table physical address so
+    /// contiguous neighbor mappings can reuse it via [`Self::map_l0_slot`].
+    pub fn map_page_l0(
+        &mut self,
+        store: &mut impl TableStore,
+        address: VirtAddr,
+        physical: PhysAddr,
+        permissions: Permissions,
+    ) -> Result<PhysAddr, PageError> {
+        if address.0 % PAGE_SIZE != 0
+            || physical.0 % PAGE_SIZE != 0
+            || !self.format.canonical(address)
+        {
+            return Err(PageError::InvalidAddress);
+        }
+        let encoded = self.format.encode(physical, 0, permissions)?;
+        let mut table = self.root(address)?;
+        for level in (1..self.format.levels()).rev() {
+            let index = (address.0 >> (12 + 9 * level)) & 511;
+            let mut entry = store.read(table, index)?;
+            if entry & 1 == 0 {
+                entry = self.format.pointer(store.allocate_table()?)?;
+                store.write(table, index, entry)?;
+            } else if self.format.leaf(entry, level) {
+                return Err(PageError::HugeConflict);
+            }
+            table = self.format.physical(entry);
+        }
+        let index = (address.0 >> 12) & 511;
+        if store.read(table, index)? & 1 != 0 {
+            return Err(PageError::AlreadyMapped);
+        }
+        store.write(table, index, encoded)?;
+        Ok(table)
+    }
+
+    /// Map one 4 KiB slot (`0..512`) inside an already-located L0 page table.
+    #[inline]
+    pub fn map_l0_slot(
+        &mut self,
+        store: &mut impl TableStore,
+        l0_table: PhysAddr,
+        index: usize,
+        physical: PhysAddr,
+        permissions: Permissions,
+    ) -> Result<(), PageError> {
+        if physical.0 % PAGE_SIZE != 0 {
+            return Err(PageError::InvalidAddress);
+        }
+        if store.read(l0_table, index)? & 1 != 0 {
+            return Err(PageError::AlreadyMapped);
+        }
+        let encoded = self.format.encode(physical, 0, permissions)?;
+        store.write(l0_table, index, encoded)
+    }
     /// Copy every leaf mapping of `source` into this tree.
     ///
     /// The copy shares the source's physical data frames and their permission

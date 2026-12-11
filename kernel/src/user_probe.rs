@@ -492,7 +492,7 @@ fn check_thread_exit(
         let first = head + 128;
         let pending = head + 192;
         let clear = head + 256;
-        let put =
+        let mut put =
             |address: usize, value: u64| space.copy_to_user(address, &value.to_le_bytes()).unwrap();
         put(head, first as u64);
         put(head + 8, (-8i64) as u64);
@@ -589,7 +589,7 @@ fn check_vm_memory(
                     false,
                     |offset, buffer| {
                         buffer[0] = (offset / PAGE_SIZE + 41) as u8;
-                        Ok(MemoryBacking::Anonymous)
+                        Ok(MemoryBacking::FilePrivate { beyond_eof: false })
                     },
                 )
                 .expect("VM private mapping");
@@ -750,7 +750,7 @@ fn check_vm_memory(
         }
         let physical = parent.mapping_at(MMAP_BASE).unwrap().physical;
         {
-            let child = parent.fork_copy(tables, store).unwrap();
+            let mut child = parent.fork_copy(tables, store).unwrap();
             assert_eq!(child.mapping_at(MMAP_BASE).unwrap().physical, physical);
             child.copy_to_user(MMAP_BASE, b"S").unwrap();
             parent.copy_from_user(MMAP_BASE, &mut byte).unwrap();
