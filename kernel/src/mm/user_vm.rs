@@ -2378,4 +2378,91 @@ mod tests {
             assert_eq!(pool.free_frames(), baseline);
         });
     }
+
+    #[test]
+    fn cow_stream_borrow_and_install_preserves_isolation_and_frame_balance() {
+        let mut bitmap = [0u64; 1];
+        with_test_arena(48, &mut bitmap, |pool, ram, ktables, kstore| {
+            let baseline = pool.free_frames();
+            {
+                let mut sender = UserAddressSpace::new(Format::Sv39, pool, ram).unwrap();
+                sender.share_kernel_half(ktables, kstore).unwrap();
+                let mut receiver = UserAddressSpace::new(Format::Sv39, pool, ram).unwrap();
+                receiver.share_kernel_half(ktables, kstore).unwrap();
+                let va = MMAP_BASE;
+                let len = 4 * PAGE_SIZE;
+                // SAFETY: host test operates offline on `with_test_arena`.
+                unsafe {
+                    sender
+                        .map_region(va, len, Permissions::RW, false, |_, _| {
+                            Ok(MemoryBacking::Anonymous)
+                        })
+                        .unwrap();
+                    receiver
+                        .map_region(va, len, Permissions::RW, false, |_, _| {
+                            Ok(MemoryBacking::Anonymous)
+                        })
+                        .unwrap();
+                }
+                let mut payload = [0u8; 4 * PAGE_SIZE];
+                for (i, b) in payload.iter_mut().enumerate() {
+                    *b = ((i * 37) ^ (i >> 8)) as u8;
+                }
+                sender.copy_to_user(va, &payload).unwrap();
+                let _ = sender.take_tlb_dirty();
+
+                let mut queue = alloc::collections::VecDeque::new();
+                // SAFETY: `queue` drops before `pool` returns.
+                assert_eq!(
+                    unsafe { sender.try_borrow_cow_pages(va, 4, &mut queue) },
+                    Ok(true)
+                );
+                assert_eq!(queue.len(), 4);
+                assert!(sender.take_tlb_dirty());
+                // Second borrow of already-COW pages requires zero TLB flushes.
+                let mut queue2 = alloc::collections::VecDeque::new();
+                assert_eq!(
+                    unsafe { sender.try_borrow_cow_pages(va, 4, &mut queue2) },
+                    Ok(true)
+                );
+                assert!(!sender.take_tlb_dirty());
+
+                // Install into receiver (first time maps & dirties TLB).
+                assert_eq!(
+                    unsafe { receiver.try_install_cow_pages(va, &queue, 4) },
+                    Ok(true)
+                );
+                assert!(receiver.take_tlb_dirty());
+                let mut got = [0u8; 4 * PAGE_SIZE];
+                receiver.copy_from_user(va, &mut got).unwrap();
+                assert_eq!(got, payload);
+
+                // Steady-state re-install of identical COW frames does zero PTE/TLB work.
+                assert_eq!(
+                    unsafe { receiver.try_install_cow_pages(va, &queue2, 4) },
+                    Ok(true)
+                );
+                assert!(!receiver.take_tlb_dirty());
+
+                // Sender write breaks COW transparently; receiver & queued frames stay intact.
+                sender.copy_to_user(va, b"MUTATED!").unwrap();
+                let mut rx_head = [0u8; 8];
+                receiver.copy_from_user(va, &mut rx_head).unwrap();
+                assert_eq!(&rx_head, &payload[..8]);
+
+                // Receiver write breaks COW transparently too.
+                receiver.copy_to_user(va + PAGE_SIZE, b"RXWRITE!").unwrap();
+                let mut rx_p1 = [0u8; 8];
+                receiver.copy_from_user(va + PAGE_SIZE, &mut rx_p1).unwrap();
+                assert_eq!(&rx_p1, b"RXWRITE!");
+                let mut tx_p1 = [0u8; 8];
+                sender.copy_from_user(va + PAGE_SIZE, &mut tx_p1).unwrap();
+                assert_eq!(&tx_p1, &payload[PAGE_SIZE..PAGE_SIZE + 8]);
+
+                drop(queue);
+                drop(queue2);
+            }
+            assert_eq!(pool.free_frames(), baseline);
+        });
+    }
 }

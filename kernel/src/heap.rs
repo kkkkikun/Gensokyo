@@ -16,8 +16,11 @@ use gensokyo::mm::{
     FRAME_SIZE,
 };
 
+// Contest/disk-suite builds boot with 1 GiB RAM and run 400-task `glibc`
+// `hackbench` (`cyclictest` stress) with 200 socketpairs; 32 MiB leaves plenty
+// of contiguous headroom above peak task/FD/socket metadata and fragmentation.
 const HEAP_BYTES: usize = if cfg!(feature = "disk-suite") {
-    16 * 1024 * 1024
+    32 * 1024 * 1024
 } else {
     2 * 1024 * 1024
 };

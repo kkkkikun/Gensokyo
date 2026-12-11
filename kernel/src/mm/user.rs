@@ -720,6 +720,257 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
         soft_tlb_insert(self.tlb_tag.get(), page_va, pa_word);
     }
 
+    /// Return the `IdentityRam` token vouching for this space's direct-mapped RAM.
+    #[inline]
+    pub fn identity_ram(&self) -> IdentityRam {
+        *self.store.ram
+    }
+
+    /// Borrow `count` contiguous 4 KiB private/COW pages starting at page-aligned
+    /// `address` as read-only COW references for zero-copy loopback stream transfer.
+    ///
+    /// Returns `Ok(false)` without mutating anything if any page is not a
+    /// materialized readable `Private`/`Cow` page in `self.pages` or `self.heap`.
+    /// When `Private` pages are upgraded to `Cow`, their hardware PTEs are
+    /// downgraded read-only and `self.tlb_dirty` is set (caller must flush TLB
+    /// before resuming user mode).
+    ///
+    /// # Safety
+    /// Every pushed `Rc<OwnedFrames<'static, 'static>>` must be dropped before
+    /// the `FramePool` backing `self` drops (upheld for family-scoped sockets
+    /// owned inside `process::run`).
+    pub unsafe fn try_borrow_cow_pages(
+        &mut self,
+        address: usize,
+        count: usize,
+        out: &mut alloc::collections::VecDeque<Rc<OwnedFrames<'static, 'static>>>,
+    ) -> Result<bool, UserError> {
+        if count == 0 || address & (PAGE_SIZE - 1) != 0 || self.use_shadow_tables() {
+            return Ok(false);
+        }
+        let in_pages = self
+            .pages
+            .binary_search_by_key(&address, |p| p.address)
+            .ok();
+        let (use_heap, start_idx) = if let Some(idx) = in_pages {
+            (false, idx)
+        } else if let Some(idx) = self
+            .heap
+            .as_ref()
+            .and_then(|h| h.pages.binary_search_by_key(&address, |p| p.address).ok())
+        {
+            (true, idx)
+        } else {
+            return Ok(false);
+        };
+        let slice = if use_heap {
+            &self.heap.as_ref().expect("heap").pages
+        } else {
+            &self.pages
+        };
+        if start_idx + count > slice.len() {
+            return Ok(false);
+        }
+        for i in 0..count {
+            let p = &slice[start_idx + i];
+            if p.address != address + i * PAGE_SIZE
+                || !p.visible()
+                || !p.permissions.read
+                || p.beyond_eof
+                || !matches!(p.frame, UserFrame::Private(_) | UserFrame::Cow(_))
+            {
+                return Ok(false);
+            }
+        }
+        out.try_reserve(count).map_err(|_| UserError::OutOfMemory)?;
+        let pages_mut = if use_heap {
+            &mut self.heap.as_mut().expect("heap").pages[start_idx..start_idx + count]
+        } else {
+            &mut self.pages[start_idx..start_idx + count]
+        };
+        let mut downgraded = false;
+        for page in pages_mut.iter_mut() {
+            let rc: Rc<OwnedFrames<'pool, 'storage>> = match &page.frame {
+                UserFrame::Cow(rc) => Rc::clone(rc),
+                UserFrame::Private(_) => {
+                    let mut slot = Rc::<OwnedFrames<'pool, 'storage>>::try_new_uninit()
+                        .map_err(|_| UserError::OutOfMemory)?;
+                    let phys = page.frame.address().ok_or(UserError::HeapInvariant)?;
+                    if page.mapped && page.permissions.write {
+                        let ro_perms = Permissions {
+                            write: false,
+                            ..page.permissions
+                        };
+                        self.tables
+                            .remap_page(&mut self.store, VirtAddr(page.address), phys, ro_perms)
+                            .map_err(UserError::Page)?;
+                        downgraded = true;
+                    }
+                    let UserFrame::Private(owned) =
+                        core::mem::replace(&mut page.frame, UserFrame::Reserved)
+                    else {
+                        unreachable!("matched Private");
+                    };
+                    Rc::get_mut(&mut slot)
+                        .expect("unique uninit rc")
+                        .write(owned);
+                    // SAFETY: `slot` was just initialized with `owned`.
+                    let rc = unsafe { slot.assume_init() };
+                    page.frame = UserFrame::Cow(Rc::clone(&rc));
+                    rc
+                }
+                _ => unreachable!("pre-checked Private/Cow"),
+            };
+            // SAFETY: caller upholds that all pushed handles drop before `self`'s
+            // `FramePool`; `OwnedFrames` has identical layout for all lifetimes.
+            let erased: Rc<OwnedFrames<'static, 'static>> = unsafe { core::mem::transmute(rc) };
+            out.push_back(erased);
+        }
+        if downgraded {
+            self.clear_tlb_cache();
+            self.tlb_dirty = true;
+        }
+        Ok(true)
+    }
+
+    /// Install `count` incoming read-only COW frames from `pages[..count]` into
+    /// contiguous writable private/COW/reserved user pages starting at page-aligned
+    /// `address` (zero-copy loopback receive).
+    ///
+    /// Steady-state receives of the exact same COW frames into an already-mapped
+    /// buffer perform zero PTE edits, zero TLB flushes, and zero byte copies.
+    ///
+    /// # Safety
+    /// Every `Rc` in `pages[..count]` must originate from the same `FramePool`
+    /// as `self` and outlive `self` (upheld for family-scoped sockets inside
+    /// `process::run`).
+    pub unsafe fn try_install_cow_pages(
+        &mut self,
+        address: usize,
+        pages: &alloc::collections::VecDeque<Rc<OwnedFrames<'static, 'static>>>,
+        count: usize,
+    ) -> Result<bool, UserError> {
+        if count == 0
+            || count > pages.len()
+            || address & (PAGE_SIZE - 1) != 0
+            || self.use_shadow_tables()
+        {
+            return Ok(false);
+        }
+        let in_pages = self
+            .pages
+            .binary_search_by_key(&address, |p| p.address)
+            .ok();
+        let (use_heap, start_idx) = if let Some(idx) = in_pages {
+            (false, idx)
+        } else if let Some(idx) = self
+            .heap
+            .as_ref()
+            .and_then(|h| h.pages.binary_search_by_key(&address, |p| p.address).ok())
+        {
+            (true, idx)
+        } else {
+            return Ok(false);
+        };
+        let slice = if use_heap {
+            &self.heap.as_ref().expect("heap").pages
+        } else {
+            &self.pages
+        };
+        if start_idx + count > slice.len() {
+            return Ok(false);
+        }
+        for i in 0..count {
+            let p = &slice[start_idx + i];
+            if p.address != address + i * PAGE_SIZE
+                || !p.permissions.user
+                || p.permissions.device
+                || !p.permissions.write
+                || p.beyond_eof
+                || p.locked
+                || !matches!(
+                    p.frame,
+                    UserFrame::Private(_) | UserFrame::Cow(_) | UserFrame::Reserved
+                )
+            {
+                return Ok(false);
+            }
+        }
+        let mut changed = false;
+        let mut became_resident = false;
+        let pages_mut = if use_heap {
+            &mut self.heap.as_mut().expect("heap").pages[start_idx..start_idx + count]
+        } else {
+            &mut self.pages[start_idx..start_idx + count]
+        };
+        // Pass 1: install any previously unmapped pages first (may allocate L0
+        // page-table frames from `FramePool`, while dropping no active mapped
+        // frames). Pass 2 then remaps already-mapped pages with zero pool
+        // allocations so no replaced frame can be recycled before TLB flush.
+        for (i, page) in pages_mut.iter_mut().enumerate() {
+            if page.mapped {
+                continue;
+            }
+            let incoming: &Rc<OwnedFrames<'static, 'static>> = &pages[i];
+            // SAFETY: caller guarantees `incoming` belongs to `self`'s `FramePool`
+            // and outlives `self`; layout of `Rc<OwnedFrames>` is lifetime-invariant.
+            let typed: &Rc<OwnedFrames<'pool, 'storage>> =
+                unsafe { &*core::ptr::from_ref(incoming).cast() };
+            let ro_perms = Permissions {
+                write: false,
+                ..page.permissions
+            };
+            self.tables
+                .map(
+                    &mut self.store,
+                    VirtAddr(page.address),
+                    typed.address(),
+                    PAGE_SIZE,
+                    ro_perms,
+                )
+                .map_err(UserError::Page)?;
+            page.mapped = true;
+            if matches!(page.frame, UserFrame::Reserved) {
+                became_resident = true;
+            }
+            page.frame = UserFrame::Cow(Rc::clone(typed));
+            changed = true;
+        }
+        for (i, page) in pages_mut.iter_mut().enumerate() {
+            let incoming: &Rc<OwnedFrames<'static, 'static>> = &pages[i];
+            // SAFETY: as above.
+            let typed: &Rc<OwnedFrames<'pool, 'storage>> =
+                unsafe { &*core::ptr::from_ref(incoming).cast() };
+            if let UserFrame::Cow(cur) = &page.frame {
+                if Rc::ptr_eq(cur, typed) {
+                    continue;
+                }
+            }
+            let ro_perms = Permissions {
+                write: false,
+                ..page.permissions
+            };
+            self.tables
+                .remap_page(
+                    &mut self.store,
+                    VirtAddr(page.address),
+                    typed.address(),
+                    ro_perms,
+                )
+                .map_err(UserError::Page)?;
+            page.frame = UserFrame::Cow(Rc::clone(typed));
+            changed = true;
+        }
+        if changed {
+            self.clear_tlb_cache();
+            self.tlb_dirty = true;
+        }
+        if became_resident {
+            self.record_resident_peak();
+        }
+        Ok(true)
+    }
+
     pub fn uses_shadow_tables(&self) -> bool {
         self.use_shadow_tables()
     }
@@ -2314,7 +2565,7 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
                 }
                 let off = cursor & (PAGE_SIZE - 1);
                 let chunk = (PAGE_SIZE - off).min(len - copied);
-                if !self.has_shared_file_pages {
+                if !self.has_shared_file_pages && len <= 4 * PAGE_SIZE {
                     self.insert_tlb_cache(
                         cursor & !(PAGE_SIZE - 1),
                         (page_pa.0 & !(PAGE_SIZE - 1)) | usize::from(perms.write),
@@ -2496,7 +2747,7 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
                     while copied < len {
                         let off = (address + copied) & (PAGE_SIZE - 1);
                         let chunk = (PAGE_SIZE - off).min(len - copied);
-                        if !self.has_shared_file_pages {
+                        if !self.has_shared_file_pages && len <= 4 * PAGE_SIZE {
                             self.insert_tlb_cache(
                                 (address + copied) & !(PAGE_SIZE - 1),
                                 (pas[idx].0 & !(PAGE_SIZE - 1)) | 1,
@@ -2560,6 +2811,115 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
             copied += chunk;
         }
         Ok(())
+    }
+
+    /// Atomically copy two contiguous slices (`first` followed by `second`)
+    /// into `[address, address + first.len() + second.len())` in a single L0
+    /// page-table walk when mapped writable (up to 128 KiB / 33 pages), avoiding
+    /// a redundant `check_writable` full-range walk on ring-buffer wrap-around.
+    pub fn copy_to_user_pair(
+        &mut self,
+        address: usize,
+        first: &[u8],
+        second: &[u8],
+    ) -> Result<(), UserError> {
+        let n1 = first.len();
+        let n2 = second.len();
+        if n2 == 0 {
+            return self.copy_to_user(address, first);
+        }
+        if n1 == 0 {
+            return self.copy_to_user(address, second);
+        }
+        let total = n1.checked_add(n2).ok_or(UserError::OutOfRange)?;
+        validate_user_range(address, total)?;
+        const MAX_FAST_PAGES: usize = 33;
+        const L0_MASK: usize = !((PAGE_SIZE * 512) - 1);
+        let first_page = address & !(PAGE_SIZE - 1);
+        let last_page = (address + total - 1) & !(PAGE_SIZE - 1);
+        let page_count = ((last_page - first_page) >> 12) + 1;
+        if page_count <= MAX_FAST_PAGES {
+            let mut pas = [PhysAddr(0); MAX_FAST_PAGES];
+            let mut l0_base = usize::MAX;
+            let mut l0_table = PhysAddr(0);
+            let mut fast_ok = true;
+            for (i, slot_pa) in pas.iter_mut().take(page_count).enumerate() {
+                let va = first_page + (i << 12);
+                let base = va & L0_MASK;
+                let slot = (va >> 12) & 511;
+                if base != l0_base {
+                    match self.tables.find_l0_table(&self.store, VirtAddr(va)) {
+                        Ok((table, _)) => {
+                            l0_base = base;
+                            l0_table = table;
+                        }
+                        Err(_) => {
+                            fast_ok = false;
+                            break;
+                        }
+                    }
+                }
+                let Ok((page_pa, perms)) =
+                    self.tables.translate_l0_slot(&self.store, l0_table, slot)
+                else {
+                    fast_ok = false;
+                    break;
+                };
+                if !perms.user || perms.device || !perms.write {
+                    fast_ok = false;
+                    break;
+                }
+                *slot_pa = page_pa;
+            }
+            if fast_ok {
+                let mut copied = 0usize;
+                let mut idx = 0usize;
+                while copied < total {
+                    let off = (address + copied) & (PAGE_SIZE - 1);
+                    let page_rem = (PAGE_SIZE - off).min(total - copied);
+                    let dst_base = pas[idx].0 + off;
+                    if copied < n1 {
+                        let from_first = page_rem.min(n1 - copied);
+                        // SAFETY: every page in `pas[..page_count]` was validated as
+                        // user-writable non-COW RAM inside this address space.
+                        unsafe {
+                            phys::copy_to_identity(
+                                self.store.ram,
+                                PhysAddr(dst_base),
+                                &first[copied..copied + from_first],
+                            );
+                        }
+                        if from_first < page_rem {
+                            let from_second = page_rem - from_first;
+                            // SAFETY: same validated page, disjoint tail sub-slice.
+                            unsafe {
+                                phys::copy_to_identity(
+                                    self.store.ram,
+                                    PhysAddr(dst_base + from_first),
+                                    &second[..from_second],
+                                );
+                            }
+                        }
+                    } else {
+                        let s_off = copied - n1;
+                        // SAFETY: same validated page in `pas[..page_count]`.
+                        unsafe {
+                            phys::copy_to_identity(
+                                self.store.ram,
+                                PhysAddr(dst_base),
+                                &second[s_off..s_off + page_rem],
+                            );
+                        }
+                    }
+                    copied += page_rem;
+                    idx += 1;
+                }
+                return Ok(());
+            }
+        }
+        self.check_writable(address, total)?;
+        self.copy_to_user(address, first)?;
+        self.copy_to_user(address + n1, second)
     }
 
     /// Execute `f` with a direct read-only slice into a single non-file-shared

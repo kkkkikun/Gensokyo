@@ -6,7 +6,24 @@ use alloc::{
     vec::Vec,
 };
 use core::cell::RefCell;
-use gensokyo::{fd, mm::user::UserAddressSpace};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use gensokyo::{
+    fd,
+    mm::{
+        owned::OwnedFrames,
+        paging::PAGE_SIZE,
+        phys::{self, IdentityRam},
+        user::UserAddressSpace,
+    },
+};
+
+/// Monotonic generation bumped on datagram bind/disconnect so UDP `socket_send`
+/// validates its cached route without borrowing `self.network`.
+static DATAGRAM_ROUTE_GEN: AtomicU64 = AtomicU64::new(1);
+
+/// Total live kernel-heap bytes currently allocated across all `StreamRing`
+/// byte buffers. Updated on growth and in `Drop for StreamRing`.
+static STREAM_HEAP_BYTES: AtomicUsize = AtomicUsize::new(0);
 
 const NONBLOCK: u32 = 0x800;
 const CLOEXEC: u32 = 0x80000;
@@ -14,18 +31,38 @@ const PEEK: usize = 0x2;
 const DONTWAIT: usize = 0x40;
 const LOOPBACK: u32 = 0x7f000001;
 const STREAM_CAP: usize = 1024 * 1024;
-const MIN_STREAM_ALLOC: usize = 16 * 1024;
+const MIN_STREAM_ALLOC: usize = 1024;
+/// Soft ceiling on combined kernel-heap bytes across all live `StreamRing`
+/// byte buffers so multi-hundred-socket workloads (e.g. `hackbench` with 200
+/// socketpairs) apply `EAGAIN` backpressure instead of exhausting the 16 MiB
+/// kernel heap and starving `fork()`/`execve()`. Zero-copy `cow_pages` are
+/// backed by physical RAM frames and do not count against this heap budget.
+const STREAM_HEAP_BUDGET: usize = 4 * 1024 * 1024;
+const COW_MIN_BYTES: usize = 4 * PAGE_SIZE;
 const QUEUE_CAP: usize = 1024;
 const DATAGRAM_POOL_CAP: usize = 1024;
 type Endpoint = Rc<RefCell<Socket>>;
 
-/// Power-of-two contiguous ring buffer for connected loopback streams.
-/// Replaces `VecDeque<u8>` so large `send`/`recv` transfers use slice
-/// `copy_from_slice` and O(1) head advancement instead of per-byte `extend`/`drain`.
+/// Power-of-two contiguous ring buffer for connected loopback streams, paired
+/// with an optional FIFO queue of read-only COW frames for zero-copy page-aligned
+/// bulk transfers (>= 16 KiB). Invariant: `length == 0 || cow_bytes == 0`.
 struct StreamRing {
     bytes: Vec<u8>,
     head: usize,
     length: usize,
+    cow_pages: VecDeque<Rc<OwnedFrames<'static, 'static>>>,
+    cow_head_off: usize,
+    cow_bytes: usize,
+    cow_ram: Option<IdentityRam>,
+}
+
+impl Drop for StreamRing {
+    fn drop(&mut self) {
+        let cap = self.bytes.len();
+        if cap != 0 {
+            STREAM_HEAP_BYTES.fetch_sub(cap, Ordering::Relaxed);
+        }
+    }
 }
 
 impl StreamRing {
@@ -34,32 +71,114 @@ impl StreamRing {
             bytes: Vec::new(),
             head: 0,
             length: 0,
+            cow_pages: VecDeque::new(),
+            cow_head_off: 0,
+            cow_bytes: 0,
+            cow_ram: None,
         }
     }
 
     #[inline]
     fn len(&self) -> usize {
+        self.length + self.cow_bytes
+    }
+
+    #[inline]
+    fn byte_len(&self) -> usize {
         self.length
     }
 
     #[inline]
-    fn is_empty(&self) -> bool {
-        self.length == 0
+    fn has_cow(&self) -> bool {
+        self.cow_bytes != 0
     }
 
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.length == 0 && self.cow_bytes == 0
+    }
+
+    /// Preserve strict FIFO ordering when a non-COW write or `recvmsg` arrives
+    /// while zero-copy COW pages are queued: copy queued COW pages into `bytes`.
+    #[inline(never)]
+    fn materialize_cow_to_bytes(&mut self) -> Result<(), i64> {
+        if self.cow_bytes == 0 {
+            return Ok(());
+        }
+        let ram = self.cow_ram.expect("cow_ram present when cow_bytes > 0");
+        self.ensure_capacity(self.length + self.cow_bytes)?;
+        while let Some(page) = self.cow_pages.pop_front() {
+            let off = self.cow_head_off;
+            self.cow_head_off = 0;
+            let n = PAGE_SIZE - off;
+            let phys = gensokyo::mm::PhysAddr(page.address().0 + off);
+            // SAFETY: `page` is an owned live RAM frame vouchered by `ram`.
+            unsafe {
+                phys::with_identity_slice(&ram, phys, n, |src| {
+                    self.push_slice(src);
+                });
+            }
+        }
+        self.cow_bytes = 0;
+        Ok(())
+    }
+
+    #[inline]
+    fn byte_capacity_limit(&self) -> usize {
+        let used = STREAM_HEAP_BYTES.load(Ordering::Relaxed);
+        if used + STREAM_CAP <= STREAM_HEAP_BUDGET {
+            return STREAM_CAP;
+        }
+        self.byte_capacity_limit_slow(self.bytes.len(), used)
+    }
+
+    #[inline(never)]
+    fn byte_capacity_limit_slow(&self, cur: usize, used: usize) -> usize {
+        if used >= STREAM_HEAP_BUDGET {
+            return cur.max(MIN_STREAM_ALLOC);
+        }
+        let headroom = STREAM_HEAP_BUDGET - used;
+        let mut cap = cur.max(MIN_STREAM_ALLOC);
+        while cap < STREAM_CAP {
+            let next = (cap * 2).min(STREAM_CAP);
+            if next - cur > headroom {
+                break;
+            }
+            cap = next;
+        }
+        cap
+    }
+
+    #[inline]
+    fn writable_bytes(&self) -> usize {
+        if self.cow_bytes != 0 {
+            STREAM_CAP.saturating_sub(self.len())
+        } else {
+            self.byte_capacity_limit().saturating_sub(self.length)
+        }
+    }
+
+    #[inline]
     fn ensure_capacity(&mut self, needed: usize) -> Result<(), i64> {
         if needed <= self.bytes.len() {
             return Ok(());
         }
+        self.grow_capacity(needed)
+    }
+
+    #[inline(never)]
+    fn grow_capacity(&mut self, needed: usize) -> Result<(), i64> {
+        let cur = self.bytes.len();
         let target = needed
             .next_power_of_two()
             .clamp(MIN_STREAM_ALLOC, STREAM_CAP);
         let mut next = Vec::new();
-        next.try_reserve_exact(target).map_err(|_| -12i64)?;
+        if next.try_reserve_exact(target).is_err() {
+            return Err(if self.length > 0 { -11 } else { -12 });
+        }
         next.resize(target, 0);
         if self.length > 0 {
-            let cap = self.bytes.len();
-            let first = self.length.min(cap - self.head);
+            let first = self.length.min(cur - self.head);
             next[..first].copy_from_slice(&self.bytes[self.head..self.head + first]);
             if first < self.length {
                 next[first..self.length].copy_from_slice(&self.bytes[..self.length - first]);
@@ -67,6 +186,7 @@ impl StreamRing {
         }
         self.bytes = next;
         self.head = 0;
+        STREAM_HEAP_BYTES.fetch_add(target - cur, Ordering::Relaxed);
         Ok(())
     }
 
@@ -79,9 +199,9 @@ impl StreamRing {
         let cap = self.bytes.len();
         let tail = (self.head + self.length) & (cap - 1);
         let first = count.min(cap - tail);
-        self.bytes[tail..tail + first].copy_from_slice(&src[..first]);
+        gensokyo::mm::phys::fast_copy_slice(&mut self.bytes[tail..tail + first], &src[..first]);
         if first < count {
-            self.bytes[..count - first].copy_from_slice(&src[first..]);
+            gensokyo::mm::phys::fast_copy_slice(&mut self.bytes[..count - first], &src[first..]);
         }
         self.length += count;
     }
@@ -424,9 +544,17 @@ impl Socket {
         let State::Connected { rx, .. } = &mut peer.state else {
             return Err(-32);
         };
-        let count = buffer.len().min(STREAM_CAP - rx.len());
+        if buffer.is_empty() {
+            return Ok(0);
+        }
+        if rx.has_cow() {
+            rx.materialize_cow_to_bytes()?;
+        }
+        let count = buffer
+            .len()
+            .min(rx.byte_capacity_limit().saturating_sub(rx.length));
         if count == 0 {
-            return if buffer.is_empty() { Ok(0) } else { Err(-11) };
+            return Err(-11);
         }
         let filled = fill(&mut buffer[..count])?;
         if filled > count {
@@ -450,7 +578,7 @@ impl Socket {
                     let peer_ref = peer.borrow();
                     let writable = !self.shut_wr
                         && !peer_ref.shut_rd
-                        && matches!(&peer_ref.state, State::Connected { rx, .. } if rx.len() < STREAM_CAP);
+                        && matches!(&peer_ref.state, State::Connected { rx, .. } if rx.writable_bytes() > 0);
                     let readable = !rx.is_empty() || peer_ref.shut_wr || self.shut_rd;
                     (readable, writable, peer_ref.shut_wr && self.shut_wr)
                 }
@@ -468,7 +596,6 @@ impl Socket {
 pub(super) struct Network {
     bound: Vec<Weak<RefCell<Socket>>>,
     next_port: u16,
-    bound_gen: u64,
 }
 
 impl Network {
@@ -546,7 +673,7 @@ impl Network {
         self.bound.push(Rc::downgrade(socket));
         socket.borrow_mut().local = addr;
         if datagram {
-            self.bound_gen = self.bound_gen.wrapping_add(1);
+            DATAGRAM_ROUTE_GEN.fetch_add(1, Ordering::Relaxed);
         }
         Ok(addr)
     }
@@ -895,10 +1022,7 @@ impl<'a> Files<'a> {
                             *peer = None;
                             *cached_route = None;
                         }
-                        {
-                            let mut net = self.network.borrow_mut();
-                            net.bound_gen = net.bound_gen.wrapping_add(1);
-                        }
+                        DATAGRAM_ROUTE_GEN.fetch_add(1, Ordering::Relaxed);
                         return Ok(0);
                     }
                     let destination = Address::read(space, a[1], a[2])?.routed();
@@ -911,7 +1035,7 @@ impl<'a> Files<'a> {
                     {
                         let mut net = self.network.borrow_mut();
                         net.autobind(socket, destination.ip)?;
-                        net.bound_gen = net.bound_gen.wrapping_add(1);
+                        DATAGRAM_ROUTE_GEN.fetch_add(1, Ordering::Relaxed);
                     }
                     if let State::Datagram {
                         peer, cached_route, ..
@@ -1331,9 +1455,17 @@ impl<'a> Files<'a> {
         let State::Connected { rx, .. } = &mut peer.state else {
             return Err(-32);
         };
-        let count = payload.len().min(STREAM_CAP - rx.len());
+        if payload.is_empty() {
+            return Ok(0);
+        }
+        if rx.has_cow() {
+            rx.materialize_cow_to_bytes()?;
+        }
+        let count = payload
+            .len()
+            .min(rx.byte_capacity_limit().saturating_sub(rx.length));
         if count == 0 {
-            return if payload.is_empty() { Ok(0) } else { Err(-11) };
+            return Err(-11);
         }
         rx.ensure_capacity(rx.len() + count)?;
         rx.push_slice(&payload[..count]);
@@ -1430,6 +1562,9 @@ impl<'a> Files<'a> {
                         return Err(-11);
                     }
                 } else {
+                    if rx.has_cow() {
+                        rx.materialize_cow_to_bytes()?;
+                    }
                     let count = total_cap.min(rx.len());
                     let mut tmp = Vec::new();
                     tmp.try_reserve(count).map_err(|_| -12)?;
@@ -1487,7 +1622,7 @@ impl<'a> Files<'a> {
 
     pub(super) fn socket_send(
         &self,
-        space: &UserAddressSpace<'_, '_>,
+        space: &mut UserAddressSpace<'_, '_>,
         socket: &Endpoint,
         request: FileRequest,
     ) -> Result<i64, i64> {
@@ -1516,7 +1651,7 @@ impl<'a> Files<'a> {
             if a[2] > 65507 {
                 return Err(-90);
             }
-            let cur_gen = self.network.borrow().bound_gen;
+            let cur_gen = DATAGRAM_ROUTE_GEN.load(Ordering::Relaxed);
             let cached = if s.local.port != 0 {
                 let from = Address {
                     ip: if s.local.ip == 0 {
@@ -1545,7 +1680,7 @@ impl<'a> Files<'a> {
                 let mut net = self.network.borrow_mut();
                 let from = net.autobind(socket, destination.ip)?;
                 let recv = net.find_datagram(destination, from);
-                let new_gen = net.bound_gen;
+                let new_gen = DATAGRAM_ROUTE_GEN.load(Ordering::Relaxed);
                 drop(net);
                 if let Some(r) = &recv {
                     if let State::Datagram { cached_route, .. } = &mut socket.borrow_mut().state {
@@ -1573,11 +1708,9 @@ impl<'a> Files<'a> {
                         bytes.truncate(a[2]);
                     }
                     if a[2] != 0 {
-                        let ok = if (a[1] & (gensokyo::mm::paging::PAGE_SIZE - 1)) + a[2]
-                            <= gensokyo::mm::paging::PAGE_SIZE
-                        {
+                        let ok = if (a[1] & (PAGE_SIZE - 1)) + a[2] <= PAGE_SIZE {
                             match space.try_with_private_read_slice(a[1], a[2], |src| {
-                                bytes.copy_from_slice(src);
+                                gensokyo::mm::phys::fast_copy_slice(&mut bytes, src);
                             }) {
                                 Ok(Some(())) => true,
                                 Ok(None) => space.copy_from_user(a[1], &mut bytes).is_ok(),
@@ -1593,7 +1726,9 @@ impl<'a> Files<'a> {
                             return Err(-14);
                         }
                     }
-                    rx.try_reserve(1).map_err(|_| -12)?;
+                    if rx.len() == rx.capacity() {
+                        rx.try_reserve(1).map_err(|_| -12)?;
+                    }
                     rx.push_back(Datagram { from, bytes });
                     receiver.notify_read_waiter();
                 } else if a[2] != 0 {
@@ -1623,18 +1758,41 @@ impl<'a> Files<'a> {
         if want == 0 {
             return if a[2] == 0 { Ok(0) } else { Err(-11) };
         }
-        rx.ensure_capacity(rx.len() + want)?;
+        // Zero-copy COW page borrowing for page-aligned bulk loopback writes
+        // (>= 16 KiB) when no unconsumed byte tail precedes us.
+        if rx.byte_len() == 0 && (a[1] & (PAGE_SIZE - 1)) == 0 && want >= COW_MIN_BYTES {
+            if let Some(sent) = Self::socket_send_cow(space, &mut peer, a[1], want) {
+                return Ok(sent);
+            }
+        }
+        let State::Connected { rx, .. } = &mut peer.state else {
+            return Err(-32);
+        };
+        if rx.has_cow() {
+            rx.materialize_cow_to_bytes()?;
+        }
+        let cap_limit = rx.byte_capacity_limit();
+        let mut want = a[2].min(cap_limit.saturating_sub(rx.length));
+        if want == 0 {
+            return if a[2] == 0 { Ok(0) } else { Err(-11) };
+        }
+        if let Err(err) = rx.ensure_capacity(rx.length + want) {
+            let avail = rx.bytes.len().saturating_sub(rx.length);
+            if avail == 0 {
+                return Err(err);
+            }
+            want = want.min(avail);
+        }
         {
             let (s1, s2) = rx.spare_slices_mut(want);
-            let copied_fast = (a[1] & (gensokyo::mm::paging::PAGE_SIZE - 1)) + want
-                <= gensokyo::mm::paging::PAGE_SIZE
+            let copied_fast = (a[1] & (PAGE_SIZE - 1)) + want <= PAGE_SIZE
                 && matches!(
                     space
                         .try_with_private_read_slice(a[1], want, |src| {
                             let n1 = s1.len();
-                            s1.copy_from_slice(&src[..n1]);
+                            gensokyo::mm::phys::fast_copy_slice(s1, &src[..n1]);
                             if !s2.is_empty() {
-                                s2.copy_from_slice(&src[n1..]);
+                                gensokyo::mm::phys::fast_copy_slice(s2, &src[n1..]);
                             }
                         })
                         .map_err(|_| -14i64)?,
@@ -1683,7 +1841,7 @@ impl<'a> Files<'a> {
                     {
                         match space
                             .try_with_private_write_slice(a[1], count, |dst| {
-                                dst.copy_from_slice(&packet.bytes[..count]);
+                                gensokyo::mm::phys::fast_copy_slice(dst, &packet.bytes[..count]);
                             })
                             .map_err(|_| -14i64)?
                         {
@@ -1721,6 +1879,11 @@ impl<'a> Files<'a> {
                     };
                 }
                 let count = a[2].min(rx.len());
+                if rx.has_cow() {
+                    return Self::socket_recv_cow(
+                        space, rx, peer, *remote, address, a[1], count, peek,
+                    );
+                }
                 let (s1, s2) = rx.as_slices();
                 let n1 = count.min(s1.len());
                 let copied_fast = (a[1] & (gensokyo::mm::paging::PAGE_SIZE - 1)) + count
@@ -1728,10 +1891,10 @@ impl<'a> Files<'a> {
                     && matches!(
                         space
                             .try_with_private_write_slice(a[1], count, |dst| {
-                                dst[..n1].copy_from_slice(&s1[..n1]);
+                                gensokyo::mm::phys::fast_copy_slice(&mut dst[..n1], &s1[..n1]);
                                 if n1 < count {
                                     let n2 = count - n1;
-                                    dst[n1..].copy_from_slice(&s2[..n2]);
+                                    gensokyo::mm::phys::fast_copy_slice(&mut dst[n1..], &s2[..n2]);
                                 }
                             })
                             .map_err(|_| -14i64)?,
@@ -1741,13 +1904,9 @@ impl<'a> Files<'a> {
                     if n1 == count {
                         space.copy_to_user(a[1], &s1[..n1]).map_err(|_| -14i64)?;
                     } else {
-                        space.check_writable(a[1], count).map_err(|_| -14i64)?;
-                        if n1 != 0 {
-                            space.copy_to_user(a[1], &s1[..n1]).map_err(|_| -14i64)?;
-                        }
                         let n2 = count - n1;
                         space
-                            .copy_to_user(a[1] + n1, &s2[..n2])
+                            .copy_to_user_pair(a[1], &s1[..n1], &s2[..n2])
                             .map_err(|_| -14i64)?;
                     }
                 }
@@ -1766,5 +1925,114 @@ impl<'a> Files<'a> {
             }
             _ => Err(-107),
         }
+    }
+
+    #[inline(never)]
+    fn socket_send_cow(
+        space: &mut UserAddressSpace<'_, '_>,
+        peer: &mut Socket,
+        buf_addr: usize,
+        want: usize,
+    ) -> Option<i64> {
+        let State::Connected { rx, .. } = &mut peer.state else {
+            return None;
+        };
+        let page_bytes = want & !(PAGE_SIZE - 1);
+        let n_pages = page_bytes / PAGE_SIZE;
+        // SAFETY: sockets live in `open_files` inside `process::run`, which
+        // drops strictly before the backing `FramePool` drops.
+        if let Ok(true) =
+            unsafe { space.try_borrow_cow_pages(buf_addr, n_pages, &mut rx.cow_pages) }
+        {
+            rx.cow_bytes += page_bytes;
+            rx.cow_ram = Some(space.identity_ram());
+            peer.notify_read_waiter();
+            return Some(page_bytes as i64);
+        }
+        None
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn socket_recv_cow(
+        space: &mut UserAddressSpace<'_, '_>,
+        rx: &mut StreamRing,
+        peer: &Weak<RefCell<Socket>>,
+        remote: Address,
+        address: Option<AddressOut>,
+        buf_addr: usize,
+        count: usize,
+        peek: bool,
+    ) -> Result<i64, i64> {
+        // Zero-copy COW receive when receiving >= 16 KiB into a page-aligned
+        // writable private/COW/reserved user buffer.
+        if !peek
+            && rx.cow_head_off == 0
+            && (buf_addr & (PAGE_SIZE - 1)) == 0
+            && count >= COW_MIN_BYTES
+        {
+            let page_bytes = count & !(PAGE_SIZE - 1);
+            let n_pages = page_bytes / PAGE_SIZE;
+            // SAFETY: queued COW pages belong to the same family `FramePool` as
+            // `space` and outlive `space`.
+            if let Ok(true) =
+                unsafe { space.try_install_cow_pages(buf_addr, &rx.cow_pages, n_pages) }
+            {
+                AddressOut::write(space, address, remote)?;
+                for _ in 0..n_pages {
+                    rx.cow_pages.pop_front();
+                }
+                rx.cow_bytes -= page_bytes;
+                if let Some(peer_rc) = peer.upgrade() {
+                    if let Ok(mut peer_ref) = peer_rc.try_borrow_mut() {
+                        peer_ref.notify_write_waiter();
+                    }
+                }
+                return Ok(page_bytes as i64);
+            }
+        }
+        // General fallback (peek, unaligned/small buffer, mlock, etc.):
+        // copy directly from queued COW frames to user space.
+        let ram = rx.cow_ram.expect("cow_ram present when cow_bytes > 0");
+        space.check_writable(buf_addr, count).map_err(|_| -14i64)?;
+        let mut copied = 0usize;
+        let mut page_idx = 0usize;
+        let mut off = rx.cow_head_off;
+        while copied < count {
+            let chunk = (PAGE_SIZE - off).min(count - copied);
+            let phys = gensokyo::mm::PhysAddr(rx.cow_pages[page_idx].address().0 + off);
+            // SAFETY: owned live RAM frame vouchered by `ram`.
+            let res = unsafe {
+                phys::with_identity_slice(&ram, phys, chunk, |src| {
+                    space.copy_to_user(buf_addr + copied, src)
+                })
+            };
+            res.map_err(|_| -14i64)?;
+            copied += chunk;
+            off += chunk;
+            if off == PAGE_SIZE {
+                off = 0;
+                page_idx += 1;
+            }
+        }
+        AddressOut::write(space, address, remote)?;
+        if !peek {
+            for _ in 0..page_idx {
+                rx.cow_pages.pop_front();
+            }
+            rx.cow_head_off = off;
+            rx.cow_bytes -= count;
+            if rx.cow_bytes == 0 {
+                rx.cow_head_off = 0;
+            }
+            if count != 0 {
+                if let Some(peer_rc) = peer.upgrade() {
+                    if let Ok(mut peer_ref) = peer_rc.try_borrow_mut() {
+                        peer_ref.notify_write_waiter();
+                    }
+                }
+            }
+        }
+        Ok(count as i64)
     }
 }
