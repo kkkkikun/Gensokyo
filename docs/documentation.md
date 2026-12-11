@@ -1,5 +1,7 @@
 # 文档资产维护指南
 
+2026-12-10 [Phase 16 自适应按需 Lazy FPU、零 `rdtime` 快速调用、LA64 Global 2 MiB MTLB 与 `netperf` 单项冲刺](stages/2026-12-10-phase16-lazy-fpu-zero-rdtime-mtlb-and-netperf-sprint.md)收录基于 `2f5700b`（官网实测 `2638.09`）与双架构 `perf-profile`（`run.3RkC9I0Z`）的五组热路径重构、四处实测缺陷修复与全量双架构门禁/同机 A/B 实证（`run.xuF7XImX` 全 6 套件加权指数 `117.86 (+17.86%)`：**`netperf +59.0%`**、`cyclictest +45.5%`、`iozone +19.0%`、`lmbench +18.2%`、`iperf +6.5%`、`libcbench +5.7%`；`run.p15JK8CA` RV64 2 切片迟滞修复后 `libcbench +7.0%`、`netperf +58.0%`；`run.hZLmWEcX` `netperf +64.5%`、`iozone +23.0%` 零回退；`run.hCMHshXn` `pthread-check` 与双架构 FP/FCC 探针全绿）。
+
 2026-12-05 [第五阶段性能二期优化（向量/大块快路径、轻量根切换、按需预取与实时调度修复）](stages/2026-12-05-phase5-perf-round2.md)基于第四阶段官网实测（`2407.37`，LTP `12,913`）串口瓶颈，新增 `readv`/`writev`/`preadv`/`pwritev`/`statx(AT_EMPTY_PATH)` 与 64 KiB `read`/`write` 陷阱内快路径、RAMFS 顺序写免双清零与单页扩容零临时 `Vec`、双架构轻量 `paging::switch_roots`（LA64 去 `ibar 0` 与冗余 CSR 写，RV64 单 `sfence.vma`）、捕获 `SIGSEGV` 免刷 TLB、按需零页 32 KiB 集群预取及自适应时间片/实时唤醒保护；已通过本地全检与 13 项 RV64 探针及双架构分页启动回归。
 
 2026-12-04 [第四阶段性能热路径优化、按需零页与只读块缓存](stages/2026-12-04-phase4-perf-and-demand-zero.md)收录 `inotify` 零监听快路径、`.bss` 2 MiB 只读块缓存、陷阱内小栈快速 I/O、调度器定时器缓存与 `fast_resume`、RV64 陷阱恢复去浮点重载、匿名映射按需零页与环回套接字扩容；阶段 4 远端快照中整盘耗时 RV64 `2357→1574 s`、LA64 `2015→1551 s`，`iozone` 2.8–4.2×、`lmbench` 读写 5.7–7.4×、`netperf` TCP 5.8×；最终两项小修仅经本地全检与 `run.fBiNt46Q` 探针回归，全盘复测因服务器断连未执行。
