@@ -268,6 +268,7 @@ impl Thread<'_, '_> {
         Ok(())
     }
 
+    #[inline(never)]
     fn check_poll_ready(
         &mut self,
         files: &crate::file::Files<'_>,
@@ -609,6 +610,7 @@ struct FastFileCtx {
     budget: usize,
     allow_ipc_fast: bool,
     single_waiter: bool,
+    no_hooks: bool,
     pre_wait: Option<Option<u64>>,
 }
 
@@ -630,6 +632,7 @@ static FAST_FILE_CTX: FastFileCell = FastFileCell(core::cell::UnsafeCell::new(Fa
     budget: 0,
     allow_ipc_fast: false,
     single_waiter: false,
+    no_hooks: false,
     pre_wait: None,
 }));
 
@@ -653,6 +656,7 @@ impl FastFileGuard {
         budget: usize,
         allow_ipc_fast: bool,
         single_waiter: bool,
+        no_hooks: bool,
     ) -> Self {
         // SAFETY: sole hart, SIE=0, no nested trap touches FAST_FILE_CTX.
         unsafe {
@@ -669,6 +673,7 @@ impl FastFileGuard {
                 budget,
                 allow_ipc_fast,
                 single_waiter,
+                no_hooks,
                 pre_wait: None,
             };
         }
@@ -783,9 +788,10 @@ pub fn try_fast_file_syscall(request: crate::syscall::FileRequest) -> Option<i64
             ctx.nofile,
             ctx.locks_empty,
             ctx.allow_ipc_fast,
+            ctx.no_hooks,
             &mut ctx.pre_wait,
         )?;
-        let cost = if ctx.single_waiter && !matches!(request.number, 206 | 207) {
+        let cost = if ctx.single_waiter && !matches!(request.number, 72 | 206 | 207) {
             8
         } else {
             1
@@ -4149,6 +4155,9 @@ pub fn run<'pool, 'storage>(
             quantum_limit.saturating_sub(completed_calls)
         };
         let locks_empty = family.locks.is_empty();
+        // SAFETY: `files_pointer` points to the active process's `Files` while
+        // `run_family` has exclusive access before entering user mode.
+        let no_hooks = unsafe { !(*files_pointer).has_fast_io_hooks() };
         let mut fast_fs_view = filesystem_view(&mut filesystem);
         let (event, fast_consumed, fast_pre_wait) = {
             let fast_guard = unsafe {
@@ -4165,6 +4174,7 @@ pub fn run<'pool, 'storage>(
                     fast_budget,
                     !any_waiters,
                     ready_snapshot <= 1 && any_waiters,
+                    no_hooks,
                 )
             };
             let slice_t0 = crate::perf_prof::now();
@@ -6848,9 +6858,17 @@ pub fn run<'pool, 'storage>(
                 let result = {
                     let thread = family.threads[index].as_mut().expect("poll thread");
                     let process = family.processes[proc_idx].as_mut().expect("poll process");
-                    thread
+                    let r = thread
                         .start_poll(process, request)
-                        .map_or_else(|e| e, |()| 0)
+                        .map_or_else(|e| e, |()| 0);
+                    if r == 0 {
+                        if let State::Polling { fds, .. } = &thread.state {
+                            if let Some(files) = process.files.as_ref() {
+                                fds.register_waiters(files, index as u16);
+                            }
+                        }
+                    }
+                    r
                 };
                 context.set_return(result as usize);
                 family.threads[index].as_mut().expect("poll thread").context = Some(context);
@@ -7111,9 +7129,16 @@ pub fn run<'pool, 'storage>(
             // I/O, dispatch that peer directly without O(N) scheduler scans.
             let handoff_now = crate::cpu::last_stamp();
             let timers_clear = !any_timers || min_timer_deadline.is_some_and(|dl| handoff_now < dl);
-            if family.threads[index]
+            let current_blocked = family.threads[index]
                 .as_ref()
-                .is_some_and(|t| matches!(t.state, State::FileWaiting(_, None)))
+                .is_some_and(|t| match &t.state {
+                    State::FileWaiting(_, None) => true,
+                    State::Polling { timeout, .. } => {
+                        timeout.is_none_or(|to| handoff_now < to.deadline)
+                    }
+                    _ => false,
+                });
+            if current_blocked
                 && rt_len == 0
                 && timers_clear
                 && !family.wait_event_dirty
@@ -7122,25 +7147,48 @@ pub fn run<'pool, 'storage>(
             {
                 if let Some(target_idx) = gensokyo::pipe::take_io_wake_hint() {
                     if target_idx != index && target_idx < family.thread_high {
+                        enum HandoffKind {
+                            File(crate::syscall::FileRequest),
+                            Poll(usize),
+                        }
                         let candidate = family.threads[target_idx].as_ref().and_then(|t| {
-                            if let State::FileWaiting(t_req, None) = t.state {
-                                if t.signals.pending_mask() == 0 {
-                                    let p = family.processes[t.proc_idx].as_ref()?;
-                                    if p.stopped_signal.is_none() && p.signals.pending_mask() == 0 {
-                                        return Some(t_req);
+                            if t.signals.pending_mask() != 0 {
+                                return None;
+                            }
+                            let p = family.processes[t.proc_idx].as_ref()?;
+                            if p.stopped_signal.is_some() || p.signals.pending_mask() != 0 {
+                                return None;
+                            }
+                            match t.state {
+                                State::FileWaiting(t_req, None) => Some(HandoffKind::File(t_req)),
+                                State::Polling { .. } => Some(HandoffKind::Poll(t.proc_idx)),
+                                _ => None,
+                            }
+                        });
+                        if let Some(kind) = candidate {
+                            match kind {
+                                HandoffKind::File(target_req) => {
+                                    family.service_file(
+                                        target_idx,
+                                        &open_files,
+                                        &mut filesystem,
+                                        target_req,
+                                        None,
+                                    );
+                                }
+                                HandoffKind::Poll(t_proc_idx) => {
+                                    if let (Some(t), Some(p)) = (
+                                        family.threads[target_idx].as_mut(),
+                                        family.processes[t_proc_idx].as_mut(),
+                                    ) {
+                                        if let (Some(files), Some(space)) =
+                                            (p.files.as_ref(), p.space.as_mut())
+                                        {
+                                            t.check_poll_ready(files, space, handoff_now);
+                                        }
                                     }
                                 }
                             }
-                            None
-                        });
-                        if let Some(target_req) = candidate {
-                            family.service_file(
-                                target_idx,
-                                &open_files,
-                                &mut filesystem,
-                                target_req,
-                                None,
-                            );
                             if family.threads[target_idx]
                                 .as_ref()
                                 .is_some_and(|t| matches!(t.state, State::Ready))

@@ -50,6 +50,17 @@ impl ReadyFds {
             Self::Select(_) | Self::Epoll(_) => Ok(()),
         }
     }
+
+    /// Register `thread_idx` as a pipe/socket wakeup hint on every descriptor
+    /// waited on by this readiness set so peer I/O completions can trigger O(1)
+    /// direct handoffs instead of falling back to full scheduler scans.
+    pub fn register_waiters(&self, files: &Files<'_>, thread_idx: u16) {
+        match self {
+            Self::Select(select) => select.register_waiters(files, thread_idx),
+            Self::Poll(poll) => poll.register_waiters(files, thread_idx),
+            Self::Epoll(_) => {}
+        }
+    }
 }
 
 /// The descriptor table spans a fixed multiple of 64-bit ABI words. Linux
@@ -172,6 +183,21 @@ impl SelectFds {
         }
     }
 
+    fn register_waiters(&self, files: &Files<'_>, thread_idx: u16) {
+        for word in 0..FD_SET_WORDS {
+            let r = self.requested[0][word];
+            let w = self.requested[1][word];
+            let mut both = r | w;
+            while both != 0 {
+                let bit_index = both.trailing_zeros();
+                let bit = 1u64 << bit_index;
+                both &= !bit;
+                let fd = word * 64 + bit_index as usize;
+                files.register_fd_waiter(fd, r & bit != 0, w & bit != 0, thread_idx);
+            }
+        }
+    }
+
     fn write_sets(&self, space: &mut UserAddressSpace<'_, '_>) -> Result<(), i64> {
         if self.width == 0 {
             return Ok(());
@@ -254,6 +280,22 @@ impl PollFds {
             }
         };
         Ok(Self { address, entries })
+    }
+
+    fn register_waiters(&self, files: &Files<'_>, thread_idx: u16) {
+        let entries = match &self.entries {
+            Entries::Inline(entry) => entry.as_slice(),
+            Entries::Heap(entries) => entries.as_slice(),
+        };
+        for entry in entries {
+            if entry.fd >= 0 {
+                let want_r = entry.events & (IN | RDNORM) != 0;
+                let want_w = entry.events & (OUT | WRNORM) != 0;
+                if want_r || want_w {
+                    files.register_fd_waiter(entry.fd as usize, want_r, want_w, thread_idx);
+                }
+            }
+        }
     }
 
     /// No file reference or waiter survives a scan. Count entries, including

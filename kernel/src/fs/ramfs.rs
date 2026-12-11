@@ -121,11 +121,10 @@ impl FileData {
         }
     }
     fn clear(&self, mut start: usize, end: usize) {
-        const ZEROS: [u8; FRAME_SIZE] = [0; FRAME_SIZE];
         while start < end {
             let offset = start % FRAME_SIZE;
             let n = (FRAME_SIZE - offset).min(end - start);
-            self.pages[start / FRAME_SIZE].write(offset, &ZEROS[..n]);
+            self.pages[start / FRAME_SIZE].zero(offset, n);
             start += n;
         }
     }
@@ -242,8 +241,8 @@ impl Handle {
     }
 
     /// Direct RAM-file write bypassing multi-layer `dyn FileSystem` vtables
-    /// whenever no new physical page allocation or hole zeroing is needed.
-    /// Covers 100% of in-place overwrites and 3/4 of sequential 1 KiB appends.
+    /// for in-place overwrites and sequential appends (including single-page
+    /// backing growth when no holes or shared mmap leases exist).
     #[inline]
     pub fn fast_write_at(&self, offset: u64, input: &[u8]) -> Option<usize> {
         let mut contents = self.0.contents.try_borrow_mut().ok()?;
@@ -257,8 +256,26 @@ impl Handle {
         let end = start.checked_add(input.len())?;
         let old_len = data.len();
         if end > old_len {
-            if self.0.mappings.get() != 0 || start > old_len || end > data.capacity() {
+            if self.0.mappings.get() != 0 || start > old_len {
                 return None;
+            }
+            if end > data.capacity() {
+                if end > self.0.quota.limits.file_bytes {
+                    return None;
+                }
+                let new_pages = end.div_ceil(FRAME_SIZE);
+                if new_pages != data.pages.len() + 1 {
+                    return None;
+                }
+                let existing = self.0.quota.bytes.get() - data.capacity();
+                let charge = new_pages * FRAME_SIZE;
+                if charge > self.0.quota.limits.data_capacity - existing {
+                    return None;
+                }
+                data.pages.try_reserve(1).ok()?;
+                let page = self.0.quota.source.allocate()?;
+                data.pages.push(page);
+                self.0.quota.bytes.set(existing + charge);
             }
             data.length = end;
         }

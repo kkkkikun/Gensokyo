@@ -1529,13 +1529,23 @@ impl<'a> Files<'a> {
         Some(path)
     }
 
+    /// Returns true if any inotify watch, fanotify mark, or memfd seal is
+    /// currently registered in this process family. Computed once per slice in
+    /// `FastFileGuard::arm` since none of those hooks can be added in-trap.
+    #[inline]
+    pub fn has_fast_io_hooks(&self) -> bool {
+        self.shared.inotify_hub.borrow().has_watches()
+            || self.shared.fanotify_hub.borrow().has_marks()
+            || !self.shared.memfd_seals.borrow().is_empty()
+    }
+
     /// Dedicated small-stack fast path for hot, non-blocking I/O syscalls
-    /// (`openat`, `close`, `lseek`, `read`, `write`, `pread64`, `pwrite64`,
-    /// `newfstatat`, `fstat`, `statx`, `sendto`, `recvfrom`) executed inline
-    /// on the trap stack without unwinding through `UserContext` or the outer
-    /// scheduler loop. Returns `None` on any error, multi-page/shared fallback,
-    /// blocking condition, or signal so the normal `UserEvent::File` path
-    /// handles it with identical semantics.
+    /// (`lseek`, `read`, `write`, `pread64`, `pwrite64`, `sendto`, `recvfrom`,
+    /// `close`, `fstat`) executed inline on the trap stack without unwinding
+    /// through `UserContext` or the outer scheduler loop. Stack-heavy fast
+    /// paths (path lookup, `pselect6`/`ppoll`, `readv`/`writev`, socket
+    /// control) are outlined into `#[inline(never)]` helpers so hot `read`/
+    /// `write`/`lseek` keep a minimal prologue and zero large stack arrays.
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     pub fn dispatch_fast_io(
@@ -1547,333 +1557,19 @@ impl<'a> Files<'a> {
         nofile: usize,
         locks_empty: bool,
         allow_ipc_fast: bool,
+        no_hooks: bool,
         pre_wait: &mut Option<Option<u64>>,
     ) -> Option<i64> {
         let a = request.args;
         match request.number {
-            56 => {
-                // Simple existing regular-file openat (e.g. lmbench open/close).
-                const O_NONBLOCK: u32 = 0x800;
-                const O_LARGEFILE: u32 = 0x8000;
-                const O_NOATIME: u32 = 0x40000;
-                const O_CLOEXEC: u32 = 0x80000;
-                let flags = a[2] as u32;
-                if flags & 3 == 3
-                    || flags & !(3 | O_NONBLOCK | O_LARGEFILE | O_NOATIME | O_CLOEXEC) != 0
-                {
-                    return None;
-                }
-                if self.shared.inotify_hub.borrow().has_watches()
-                    || self.shared.fanotify_hub.borrow().has_marks()
-                    || !self.shared.fifos.borrow().is_empty()
-                    || !self.shared.memfd_seals.borrow().is_empty()
-                {
-                    return None;
-                }
-                let mut path_buf = [0u8; 256];
-                let path = self.fast_abs_path(space, a[1], &mut path_buf)?;
-                let filesystem = fs.as_deref_mut()?;
-                let node = filesystem.lookup(path).ok()?;
-                if !node.is_regular()
-                    || matches!(node, Node::Proc(_))
-                    || node.memory_device().is_some()
-                {
-                    return None;
-                }
-                if flags & 3 != 0 && !filesystem.writable(&node) {
-                    return None;
-                }
-                if filesystem.is_path_nosymfollow(path) {
-                    return None;
-                }
-                let mut stored_path = Vec::new();
-                stored_path.try_reserve_exact(path.len()).ok()?;
-                stored_path.extend_from_slice(path);
-                let fd = self
-                    .table
-                    .open_limited(
-                        pool,
-                        Target::Node {
-                            node,
-                            path: stored_path,
-                        },
-                        flags & !O_CLOEXEC,
-                        flags & O_CLOEXEC != 0,
-                        nofile,
-                    )
-                    .ok()?;
-                return Some(fd as i64);
-            }
-            79 => {
-                let flags = a[3] as u32;
-                if flags & !(AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT | AT_EMPTY_PATH) != 0 {
-                    return None;
-                }
-                if flags & AT_EMPTY_PATH != 0 {
-                    let first_byte = match space.try_with_private_read_slice(a[1], 1, |b| b[0]) {
-                        Ok(Some(b)) => b,
-                        _ => return None,
-                    };
-                    if first_byte == 0 {
-                        let fd = a[0] as u32 as i32;
-                        if fd < 0 {
-                            return None;
-                        }
-                        let description = self.table.description(fd as usize).ok()?;
-                        if let Target::Node { node, .. } = &description.object {
-                            if matches!(node, Node::Proc(_)) {
-                                return None;
-                            }
-                        }
-                        let (device, data) = self.stat_target(fs, &description.object).ok()?;
-                        return Self::write_stat(space, a[2], device, &data).ok();
-                    }
-                }
-                let mut path_buf = [0u8; 256];
-                let path = self.fast_abs_path(space, a[1], &mut path_buf)?;
-                let filesystem = fs.as_deref_mut()?;
-                let node = if flags & AT_SYMLINK_NOFOLLOW != 0 {
-                    filesystem.lookup_nofollow(path).ok()?
-                } else {
-                    filesystem.lookup(path).ok()?
-                };
-                if matches!(node, Node::Proc(_)) {
-                    return None;
-                }
-                let (device, data) = filesystem.metadata(&node).ok()?;
-                return Self::write_stat(space, a[2], device, &data).ok();
-            }
-            291 => {
-                let flags = a[2] as u32;
-                let mask = a[3] as u32;
-                if flags
-                    & !(AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT | AT_EMPTY_PATH | AT_STATX_SYNC_TYPE)
-                    != 0
-                    || (flags & AT_STATX_SYNC_TYPE) == AT_STATX_SYNC_TYPE
-                    || mask & STATX_RESERVED != 0
-                {
-                    return None;
-                }
-                let first_byte = match space.try_with_private_read_slice(a[1], 1, |b| b[0]) {
-                    Ok(Some(b)) => b,
-                    _ => return None,
-                };
-                if first_byte == 0 {
-                    if flags & AT_EMPTY_PATH == 0 {
-                        return None;
-                    }
-                    let fd = a[0] as u32 as i32;
-                    if fd < 0 {
-                        return None;
-                    }
-                    let description = self.table.description(fd as usize).ok()?;
-                    if let Target::Node { node, .. } = &description.object {
-                        if matches!(node, Node::Proc(_)) {
-                            return None;
-                        }
-                    }
-                    let (device, data) = self.stat_target(fs, &description.object).ok()?;
-                    return Self::write_statx(space, a[4], device, &data).ok();
-                }
-                let mut path_buf = [0u8; 256];
-                let path = self.fast_abs_path(space, a[1], &mut path_buf)?;
-                let filesystem = fs.as_deref_mut()?;
-                let node = if flags & AT_SYMLINK_NOFOLLOW != 0 {
-                    filesystem.lookup_nofollow(path).ok()?
-                } else {
-                    filesystem.lookup(path).ok()?
-                };
-                if matches!(node, Node::Proc(_)) {
-                    return None;
-                }
-                let (device, data) = filesystem.metadata(&node).ok()?;
-                return Self::write_statx(space, a[4], device, &data).ok();
+            56 | 79 | 291 => {
+                return self.dispatch_fast_path_io(pool, fs, space, request, nofile, no_hooks);
             }
             crate::syscall::SYS_PSELECT6 => {
-                // Zero-allocation in-trap fast path for immediately-ready or
-                // zero-timeout pselect6 (e.g. iperf3, lmbench Select on 100 fd's).
-                const FD_WORDS: usize = gensokyo::fd::MAX_FDS / 64;
-                const IN: u16 = 0x0001;
-                const PRI: u16 = 0x0002;
-                const OUT: u16 = 0x0004;
-                const ERR: u16 = 0x0008;
-                const HUP: u16 = 0x0010;
-                const NVAL: u16 = 0x0020;
-                const RDNORM: u16 = 0x0040;
-                const WRNORM: u16 = 0x0100;
-                const EVENTS: [u16; 3] = [IN | RDNORM | HUP | ERR, OUT | WRNORM | ERR, PRI];
-
-                let count = a[0] as u32 as i32;
-                if count < 0 {
-                    return None;
-                }
-                let usable = (count as usize).min(gensokyo::fd::MAX_FDS);
-                // Require no sigmask swap: either NULL or { sigset_ptr: NULL, size }.
-                if a[5] != 0 {
-                    let mask_ptr = match space.try_with_private_read_slice(a[5], 8, |src| {
-                        u64::from_le_bytes(src.try_into().unwrap())
-                    }) {
-                        Ok(Some(v)) => v,
-                        _ => return None,
-                    };
-                    if mask_ptr != 0 {
-                        return None;
-                    }
-                }
-                let zero_timeout = if a[4] != 0 {
-                    match space.try_with_private_read_slice(a[4], 16, |src| {
-                        let sec = i64::from_le_bytes(src[..8].try_into().unwrap());
-                        let nsec = i64::from_le_bytes(src[8..16].try_into().unwrap());
-                        (sec, nsec)
-                    }) {
-                        Ok(Some((sec, nsec))) if sec >= 0 && (0..1_000_000_000).contains(&nsec) => {
-                            sec == 0 && nsec == 0
-                        }
-                        _ => return None,
-                    }
-                } else {
-                    false
-                };
-                let words = usable.div_ceil(64);
-                let width = words * 8;
-                let mut requested = [[0u64; FD_WORDS]; 3];
-                if width > 0 {
-                    let tail_bits = usable % 64;
-                    let tail_mask = if tail_bits == 0 {
-                        u64::MAX
-                    } else {
-                        (1u64 << tail_bits) - 1
-                    };
-                    let addrs = [a[1], a[2], a[3]];
-                    for (addr, set) in addrs.into_iter().zip(&mut requested) {
-                        if addr != 0 {
-                            match space.try_with_private_read_slice(addr, width, |src| {
-                                for (wi, slot) in set.iter_mut().take(words).enumerate() {
-                                    let off = wi * 8;
-                                    let mut v =
-                                        u64::from_le_bytes(src[off..off + 8].try_into().unwrap());
-                                    if wi + 1 == words {
-                                        v &= tail_mask;
-                                    }
-                                    *slot = v;
-                                }
-                            }) {
-                                Ok(Some(())) => {}
-                                _ => return None,
-                            }
-                        }
-                    }
-                }
-                let mut ready = [[0u64; FD_WORDS]; 3];
-                let mut ready_count = 0usize;
-                for word in 0..words {
-                    let mut wanted = requested[0][word] | requested[1][word] | requested[2][word];
-                    while wanted != 0 {
-                        let bit_index = wanted.trailing_zeros();
-                        let bit = 1u64 << bit_index;
-                        wanted &= !bit;
-                        let fd_num = (word * 64 + bit_index as usize) as i32;
-                        let events = match self.poll_events(fd_num) {
-                            Ok(ev) if ev & NVAL == 0 => ev,
-                            _ => return None,
-                        };
-                        for set_idx in 0..3 {
-                            if requested[set_idx][word] & bit != 0 && events & EVENTS[set_idx] != 0
-                            {
-                                ready[set_idx][word] |= bit;
-                                ready_count += 1;
-                            }
-                        }
-                    }
-                }
-                if ready_count == 0 && !zero_timeout {
-                    return None;
-                }
-                if width > 0 {
-                    let addrs = [a[1], a[2], a[3]];
-                    for (addr, set) in addrs.into_iter().zip(&ready) {
-                        if addr != 0 {
-                            match space.try_with_private_write_slice(addr, width, |dst| {
-                                for (wi, &v) in set.iter().take(words).enumerate() {
-                                    let off = wi * 8;
-                                    dst[off..off + 8].copy_from_slice(&v.to_le_bytes());
-                                }
-                            }) {
-                                Ok(Some(())) => {}
-                                _ => return None,
-                            }
-                        }
-                    }
-                }
-                return Some(ready_count as i64);
+                return self.dispatch_fast_pselect6(space, a);
             }
             crate::syscall::SYS_PPOLL => {
-                // Zero-allocation in-trap fast path for small immediately-ready
-                // or zero-timeout ppoll.
-                const ALWAYS: u16 = 0x0008 | 0x0010 | 0x0020; // ERR | HUP | NVAL
-                let nfds = a[1] as u32 as usize;
-                if a[3] != 0 || nfds > 16 || nfds > nofile {
-                    return None;
-                }
-                let zero_timeout = if a[2] != 0 {
-                    match space.try_with_private_read_slice(a[2], 16, |src| {
-                        let sec = i64::from_le_bytes(src[..8].try_into().unwrap());
-                        let nsec = i64::from_le_bytes(src[8..16].try_into().unwrap());
-                        (sec, nsec)
-                    }) {
-                        Ok(Some((sec, nsec))) if sec >= 0 && (0..1_000_000_000).contains(&nsec) => {
-                            sec == 0 && nsec == 0
-                        }
-                        _ => return None,
-                    }
-                } else {
-                    false
-                };
-                if nfds == 0 {
-                    return if zero_timeout { Some(0) } else { None };
-                }
-                let bytes = nfds * 8;
-                let mut entries = [(0i32, 0u16, 0u16); 16];
-                match space.try_with_private_read_slice(a[0], bytes, |src| {
-                    for (i, slot) in entries[..nfds].iter_mut().enumerate() {
-                        let off = i * 8;
-                        let fd_num = i32::from_le_bytes(src[off..off + 4].try_into().unwrap());
-                        let events = u16::from_le_bytes(src[off + 4..off + 6].try_into().unwrap());
-                        *slot = (fd_num, events, 0);
-                    }
-                }) {
-                    Ok(Some(())) => {}
-                    _ => return None,
-                }
-                let mut ready_count = 0usize;
-                for slot in &mut entries[..nfds] {
-                    if slot.0 < 0 {
-                        slot.2 = 0;
-                        continue;
-                    }
-                    let ev = match self.poll_events(slot.0) {
-                        Ok(ev) => ev,
-                        Err(_) => return None,
-                    };
-                    let revents = ev & (slot.1 | ALWAYS);
-                    slot.2 = revents;
-                    if revents != 0 {
-                        ready_count += 1;
-                    }
-                }
-                if ready_count == 0 && !zero_timeout {
-                    return None;
-                }
-                match space.try_with_private_write_slice(a[0], bytes, |dst| {
-                    for (i, slot) in entries[..nfds].iter().enumerate() {
-                        let off = i * 8 + 6;
-                        dst[off..off + 2].copy_from_slice(&slot.2.to_le_bytes());
-                    }
-                }) {
-                    Ok(Some(())) => Some(ready_count as i64),
-                    _ => None,
-                }?;
-                return Some(ready_count as i64);
+                return self.dispatch_fast_ppoll(space, a, nofile);
             }
             198 | 199 => {
                 return match self.socket_io(fs, pool, space, request, nofile) {
@@ -1890,10 +1586,7 @@ impl<'a> Files<'a> {
         let descriptor = fd as usize;
         match request.number {
             57 => {
-                if !locks_empty
-                    || self.shared.inotify_hub.borrow().has_watches()
-                    || self.shared.fanotify_hub.borrow().has_marks()
-                {
+                if !locks_empty || !no_hooks {
                     return None;
                 }
                 let can_fast_close = {
@@ -1956,7 +1649,13 @@ impl<'a> Files<'a> {
                                         return None;
                                     }
                                     match space.try_with_private_write_slice(a[1], want, |dst| {
-                                        dst.fill(0);
+                                        // SAFETY: `dst` is valid writable RAM of length `want`.
+                                        unsafe {
+                                            gensokyo::mm::phys::fast_zero_bytes(
+                                                dst.as_mut_ptr(),
+                                                dst.len(),
+                                            );
+                                        }
                                     }) {
                                         Ok(Some(())) => Some(want as i64),
                                         _ => None,
@@ -1965,11 +1664,7 @@ impl<'a> Files<'a> {
                                 _ => None,
                             };
                         }
-                        if !node.is_regular()
-                            || matches!(node, Node::Proc(_))
-                            || self.shared.inotify_hub.borrow().has_watches()
-                            || self.shared.fanotify_hub.borrow().has_marks()
-                        {
+                        if !no_hooks || !node.is_regular() || matches!(node, Node::Proc(_)) {
                             return None;
                         }
                         let pos = if request.number == 67 {
@@ -2092,11 +1787,9 @@ impl<'a> Files<'a> {
                     }
                     Target::Socket(socket) if request.number == 63 => {
                         let nonblock = desc.status_flags & 0x800 != 0;
-                        let sock = socket.clone();
-                        drop(description);
-                        match Self::socket_recv(space, &sock, request) {
+                        match Self::socket_recv(space, socket, request) {
                             Ok(n) => Some(n),
-                            Err(-11) if !nonblock && !sock.borrow().has_timeout() => {
+                            Err(-11) if !nonblock && !socket.borrow().has_timeout() => {
                                 *pre_wait = Some(None);
                                 None
                             }
@@ -2129,12 +1822,10 @@ impl<'a> Files<'a> {
                             }
                             return Some(count.min(MAX_RW_COUNT) as i64);
                         }
-                        if !node.is_regular()
+                        if !no_hooks
+                            || !node.is_regular()
                             || matches!(node, Node::Proc(_))
                             || desc.status_flags & 0x400 != 0
-                            || !self.shared.memfd_seals.borrow().is_empty()
-                            || self.shared.inotify_hub.borrow().has_watches()
-                            || self.shared.fanotify_hub.borrow().has_marks()
                         {
                             return None;
                         }
@@ -2240,9 +1931,7 @@ impl<'a> Files<'a> {
                     }
                     Target::Socket(socket) if request.number == 64 => {
                         let nonblock = desc.status_flags & 0x800 != 0;
-                        let sock = socket.clone();
-                        drop(description);
-                        match self.socket_send(space, &sock, request) {
+                        match self.socket_send(space, socket, request) {
                             Ok(n) => Some(n),
                             Err(-11) if !nonblock => {
                                 *pre_wait = Some(None);
@@ -2254,203 +1943,8 @@ impl<'a> Files<'a> {
                     _ => None,
                 }
             }
-            65 | 69 => {
-                let iovcnt = a[2] as u32 as i32;
-                if !(1..=4).contains(&iovcnt) {
-                    return None;
-                }
-                let mut description = self.table.description(descriptor).ok()?;
-                if description.status_flags & 3 == 1 {
-                    return None; // O_WRONLY
-                }
-                let Target::Node { node, .. } = &description.object else {
-                    return None;
-                };
-                if node.memory_device().is_some()
-                    || !node.is_regular()
-                    || matches!(node, Node::Proc(_))
-                {
-                    return None;
-                }
-                let pos = if request.number == 69 {
-                    let off = a[3] as i64;
-                    if off < 0 {
-                        return None;
-                    }
-                    off as u64
-                } else {
-                    description.offset
-                };
-                let nvec = iovcnt as usize;
-                let iov_bytes = nvec * 16;
-                if (a[1] & (PAGE_SIZE - 1)) + iov_bytes > PAGE_SIZE {
-                    return None;
-                }
-                let mut iovs = [(0usize, 0usize); 4];
-                match space.try_with_private_read_slice(a[1], iov_bytes, |src| {
-                    for (i, slot) in iovs[..nvec].iter_mut().enumerate() {
-                        let off = i * 16;
-                        let base = usize::from_le_bytes(src[off..off + 8].try_into().unwrap());
-                        let len = usize::from_le_bytes(src[off + 8..off + 16].try_into().unwrap());
-                        *slot = (base, len);
-                    }
-                }) {
-                    Ok(Some(())) => {}
-                    _ => return None,
-                }
-                let max_total = if request.number == 65 {
-                    1_048_576
-                } else {
-                    65536
-                };
-                let mut total = 0usize;
-                for &(base, len) in &iovs[..nvec] {
-                    total = total.checked_add(len)?;
-                    if len > isize::MAX as usize || total > max_total {
-                        return None;
-                    }
-                    if len != 0 {
-                        base.checked_add(len)?;
-                        if request.number == 69 && (base & (PAGE_SIZE - 1)) + len > PAGE_SIZE {
-                            return None;
-                        }
-                    }
-                }
-                if total == 0 {
-                    return Some(0);
-                }
-                if pos
-                    .checked_add(total as u64)
-                    .is_none_or(|end| end > i64::MAX as u64)
-                {
-                    return None;
-                }
-                let filesystem = fs.as_deref_mut()?;
-                let node_clone = node.clone();
-                let mut done = 0usize;
-                'vec_read: for &(base, len) in &iovs[..nvec] {
-                    let mut off = 0usize;
-                    while off < len {
-                        let addr = base + off;
-                        let chunk = (len - off).min(PAGE_SIZE - (addr & (PAGE_SIZE - 1)));
-                        let got = match space.try_with_private_write_slice(addr, chunk, |dst| {
-                            filesystem.read_at(&node_clone, pos + done as u64, dst)
-                        }) {
-                            Ok(Some(Ok(n))) if n <= chunk => n,
-                            _ if done > 0 => break 'vec_read,
-                            _ => return None,
-                        };
-                        done += got;
-                        off += got;
-                        if got < chunk {
-                            break 'vec_read;
-                        }
-                    }
-                }
-                if request.number == 65 {
-                    description.offset = pos + done as u64;
-                }
-                Some(done as i64)
-            }
-            66 | 70 => {
-                let iovcnt = a[2] as u32 as i32;
-                if !(1..=4).contains(&iovcnt) {
-                    return None;
-                }
-                let mut description = self.table.description(descriptor).ok()?;
-                if description.status_flags & 3 == 0 {
-                    return None; // O_RDONLY
-                }
-                let Target::Node { node, .. } = &description.object else {
-                    return None;
-                };
-                if node.memory_device().is_some()
-                    || !node.is_regular()
-                    || matches!(node, Node::Proc(_))
-                    || description.status_flags & 0x400 != 0
-                    || !self.shared.memfd_seals.borrow().is_empty()
-                    || self.shared.inotify_hub.borrow().has_watches()
-                    || self.shared.fanotify_hub.borrow().has_marks()
-                {
-                    return None;
-                }
-                let pos = if request.number == 70 {
-                    let off = a[3] as i64;
-                    if off < 0 {
-                        return None;
-                    }
-                    off as u64
-                } else {
-                    description.offset
-                };
-                let nvec = iovcnt as usize;
-                let iov_bytes = nvec * 16;
-                if (a[1] & (PAGE_SIZE - 1)) + iov_bytes > PAGE_SIZE {
-                    return None;
-                }
-                let mut iovs = [(0usize, 0usize); 4];
-                match space.try_with_private_read_slice(a[1], iov_bytes, |src| {
-                    for (i, slot) in iovs[..nvec].iter_mut().enumerate() {
-                        let off = i * 16;
-                        let base = usize::from_le_bytes(src[off..off + 8].try_into().unwrap());
-                        let len = usize::from_le_bytes(src[off + 8..off + 16].try_into().unwrap());
-                        *slot = (base, len);
-                    }
-                }) {
-                    Ok(Some(())) => {}
-                    _ => return None,
-                }
-                let max_total = if request.number == 66 {
-                    1_048_576
-                } else {
-                    65536
-                };
-                let mut total = 0usize;
-                for &(base, len) in &iovs[..nvec] {
-                    total = total.checked_add(len)?;
-                    if len > isize::MAX as usize || total > max_total {
-                        return None;
-                    }
-                    if len != 0 {
-                        base.checked_add(len)?;
-                        if request.number == 70 && (base & (PAGE_SIZE - 1)) + len > PAGE_SIZE {
-                            return None;
-                        }
-                    }
-                }
-                if total == 0 {
-                    return Some(0);
-                }
-                let end = pos.checked_add(total as u64)?;
-                if end > i64::MAX as u64 {
-                    return None;
-                }
-                let filesystem = fs.as_deref_mut()?;
-                let node_clone = node.clone();
-                let mut done = 0usize;
-                'vec_write: for &(base, len) in &iovs[..nvec] {
-                    let mut off = 0usize;
-                    while off < len {
-                        let addr = base + off;
-                        let chunk = (len - off).min(PAGE_SIZE - (addr & (PAGE_SIZE - 1)));
-                        let got = match space.try_with_private_read_slice(addr, chunk, |src| {
-                            filesystem.write_at(&node_clone, pos + done as u64, src)
-                        }) {
-                            Ok(Some(Ok(n))) if n <= chunk => n,
-                            _ if done > 0 => break 'vec_write,
-                            _ => return None,
-                        };
-                        done += got;
-                        off += got;
-                        if got < chunk {
-                            break 'vec_write;
-                        }
-                    }
-                }
-                if request.number == 66 {
-                    description.offset = pos + done as u64;
-                }
-                Some(done as i64)
+            65 | 66 | 69 | 70 => {
+                self.dispatch_fast_vec_io(fs, space, descriptor, request, no_hooks)
             }
             80 => {
                 let description = self.table.description(descriptor).ok()?;
@@ -2476,19 +1970,17 @@ impl<'a> Files<'a> {
                 let Target::Socket(socket) = &description.object else {
                     return None;
                 };
-                let sock = socket.clone();
-                drop(description);
                 let res = if request.number == 206 {
-                    self.socket_send(space, &sock, request)
+                    self.socket_send(space, socket, request)
                 } else {
-                    Self::socket_recv(space, &sock, request)
+                    Self::socket_recv(space, socket, request)
                 };
                 match res {
                     Ok(n) => Some(n),
                     Err(-11)
                         if !nonblock
                             && flags & 0x40 == 0
-                            && (request.number == 206 || !sock.borrow().has_timeout()) =>
+                            && (request.number == 206 || !socket.borrow().has_timeout()) =>
                     {
                         *pre_wait = Some(None);
                         None
@@ -2508,6 +2000,646 @@ impl<'a> Files<'a> {
             }
             _ => None,
         }
+    }
+
+    #[inline(never)]
+    fn dispatch_fast_path_io(
+        &mut self,
+        pool: &'a fd::OpenFiles<Target>,
+        fs: &mut Option<&mut dyn FileSystem>,
+        space: &mut UserAddressSpace<'_, '_>,
+        request: crate::syscall::FileRequest,
+        nofile: usize,
+        no_hooks: bool,
+    ) -> Option<i64> {
+        let a = request.args;
+        match request.number {
+            56 => {
+                // Simple existing regular-file openat (e.g. lmbench open/close).
+                const O_NONBLOCK: u32 = 0x800;
+                const O_LARGEFILE: u32 = 0x8000;
+                const O_NOATIME: u32 = 0x40000;
+                const O_CLOEXEC: u32 = 0x80000;
+                let flags = a[2] as u32;
+                if flags & 3 == 3
+                    || flags & !(3 | O_NONBLOCK | O_LARGEFILE | O_NOATIME | O_CLOEXEC) != 0
+                {
+                    return None;
+                }
+                if !no_hooks || !self.shared.fifos.borrow().is_empty() {
+                    return None;
+                }
+                let mut path_buf = [0u8; 256];
+                let path = self.fast_abs_path(space, a[1], &mut path_buf)?;
+                let filesystem = fs.as_deref_mut()?;
+                let node = filesystem.lookup(path).ok()?;
+                if !node.is_regular()
+                    || matches!(node, Node::Proc(_))
+                    || node.memory_device().is_some()
+                {
+                    return None;
+                }
+                if flags & 3 != 0 && !filesystem.writable(&node) {
+                    return None;
+                }
+                if filesystem.is_path_nosymfollow(path) {
+                    return None;
+                }
+                let mut stored_path = Vec::new();
+                stored_path.try_reserve_exact(path.len()).ok()?;
+                stored_path.extend_from_slice(path);
+                let fd = self
+                    .table
+                    .open_limited(
+                        pool,
+                        Target::Node {
+                            node,
+                            path: stored_path,
+                        },
+                        flags & !O_CLOEXEC,
+                        flags & O_CLOEXEC != 0,
+                        nofile,
+                    )
+                    .ok()?;
+                Some(fd as i64)
+            }
+            79 => {
+                let flags = a[3] as u32;
+                if flags & !(AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT | AT_EMPTY_PATH) != 0 {
+                    return None;
+                }
+                if flags & AT_EMPTY_PATH != 0 {
+                    let first_byte = match space.try_with_private_read_slice(a[1], 1, |b| b[0]) {
+                        Ok(Some(b)) => b,
+                        _ => return None,
+                    };
+                    if first_byte == 0 {
+                        let fd = a[0] as u32 as i32;
+                        if fd < 0 {
+                            return None;
+                        }
+                        let description = self.table.description(fd as usize).ok()?;
+                        if let Target::Node { node, .. } = &description.object {
+                            if matches!(node, Node::Proc(_)) {
+                                return None;
+                            }
+                        }
+                        let (device, data) = self.stat_target(fs, &description.object).ok()?;
+                        return Self::write_stat(space, a[2], device, &data).ok();
+                    }
+                }
+                let mut path_buf = [0u8; 256];
+                let path = self.fast_abs_path(space, a[1], &mut path_buf)?;
+                let filesystem = fs.as_deref_mut()?;
+                let node = if flags & AT_SYMLINK_NOFOLLOW != 0 {
+                    filesystem.lookup_nofollow(path).ok()?
+                } else {
+                    filesystem.lookup(path).ok()?
+                };
+                if matches!(node, Node::Proc(_)) {
+                    return None;
+                }
+                let (device, data) = filesystem.metadata(&node).ok()?;
+                Self::write_stat(space, a[2], device, &data).ok()
+            }
+            291 => {
+                let flags = a[2] as u32;
+                let mask = a[3] as u32;
+                if flags
+                    & !(AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT | AT_EMPTY_PATH | AT_STATX_SYNC_TYPE)
+                    != 0
+                    || (flags & AT_STATX_SYNC_TYPE) == AT_STATX_SYNC_TYPE
+                    || mask & STATX_RESERVED != 0
+                {
+                    return None;
+                }
+                let first_byte = match space.try_with_private_read_slice(a[1], 1, |b| b[0]) {
+                    Ok(Some(b)) => b,
+                    _ => return None,
+                };
+                if first_byte == 0 {
+                    if flags & AT_EMPTY_PATH == 0 {
+                        return None;
+                    }
+                    let fd = a[0] as u32 as i32;
+                    if fd < 0 {
+                        return None;
+                    }
+                    let description = self.table.description(fd as usize).ok()?;
+                    if let Target::Node { node, .. } = &description.object {
+                        if matches!(node, Node::Proc(_)) {
+                            return None;
+                        }
+                    }
+                    let (device, data) = self.stat_target(fs, &description.object).ok()?;
+                    return Self::write_statx(space, a[4], device, &data).ok();
+                }
+                let mut path_buf = [0u8; 256];
+                let path = self.fast_abs_path(space, a[1], &mut path_buf)?;
+                let filesystem = fs.as_deref_mut()?;
+                let node = if flags & AT_SYMLINK_NOFOLLOW != 0 {
+                    filesystem.lookup_nofollow(path).ok()?
+                } else {
+                    filesystem.lookup(path).ok()?
+                };
+                if matches!(node, Node::Proc(_)) {
+                    return None;
+                }
+                let (device, data) = filesystem.metadata(&node).ok()?;
+                Self::write_statx(space, a[4], device, &data).ok()
+            }
+            _ => None,
+        }
+    }
+
+    #[inline(never)]
+    fn dispatch_fast_pselect6(
+        &self,
+        space: &mut UserAddressSpace<'_, '_>,
+        a: [usize; 6],
+    ) -> Option<i64> {
+        // Zero-allocation in-trap fast path for immediately-ready or
+        // zero-timeout pselect6 (e.g. iperf3, lmbench Select on 100 fd's).
+        const IN: u16 = 0x0001;
+        const PRI: u16 = 0x0002;
+        const OUT: u16 = 0x0004;
+        const ERR: u16 = 0x0008;
+        const HUP: u16 = 0x0010;
+        const NVAL: u16 = 0x0020;
+        const RDNORM: u16 = 0x0040;
+        const WRNORM: u16 = 0x0100;
+        const EVENTS: [u16; 3] = [IN | RDNORM | HUP | ERR, OUT | WRNORM | ERR, PRI];
+
+        let count = a[0] as u32 as i32;
+        if count < 0 {
+            return None;
+        }
+        let usable = (count as usize).min(gensokyo::fd::MAX_FDS);
+        // Require no sigmask swap: either NULL or { sigset_ptr: NULL, size }.
+        if a[5] != 0 {
+            let mask_ptr = match space.try_with_private_read_slice(a[5], 8, |src| {
+                u64::from_le_bytes(src.try_into().unwrap())
+            }) {
+                Ok(Some(v)) => v,
+                _ => return None,
+            };
+            if mask_ptr != 0 {
+                return None;
+            }
+        }
+        let zero_timeout = if a[4] != 0 {
+            match space.try_with_private_read_slice(a[4], 16, |src| {
+                let sec = i64::from_le_bytes(src[..8].try_into().unwrap());
+                let nsec = i64::from_le_bytes(src[8..16].try_into().unwrap());
+                (sec, nsec)
+            }) {
+                Ok(Some((sec, nsec))) if sec >= 0 && (0..1_000_000_000).contains(&nsec) => {
+                    sec == 0 && nsec == 0
+                }
+                _ => return None,
+            }
+        } else {
+            false
+        };
+        // Register-only fast path when nfds <= 64 (covers 100% of iperf3 calls);
+        // outline the wider FD_WORDS path so neither path spills registers for the other.
+        if usable > 64 {
+            return self.dispatch_fast_pselect6_wide(space, a, usable, zero_timeout);
+        }
+        let mask = if usable == 0 {
+            0u64
+        } else if usable == 64 {
+            u64::MAX
+        } else {
+            (1u64 << usable) - 1
+        };
+        let mut req_r = 0u64;
+        let mut req_w = 0u64;
+        let mut req_e = 0u64;
+        if usable != 0 {
+            if a[1] != 0 {
+                req_r = match space.try_with_private_read_slice(a[1], 8, |src| {
+                    u64::from_le_bytes(src.try_into().unwrap()) & mask
+                }) {
+                    Ok(Some(v)) => v,
+                    _ => return None,
+                };
+            }
+            if a[2] != 0 {
+                req_w = match space.try_with_private_read_slice(a[2], 8, |src| {
+                    u64::from_le_bytes(src.try_into().unwrap()) & mask
+                }) {
+                    Ok(Some(v)) => v,
+                    _ => return None,
+                };
+            }
+            if a[3] != 0 {
+                req_e = match space.try_with_private_read_slice(a[3], 8, |src| {
+                    u64::from_le_bytes(src.try_into().unwrap()) & mask
+                }) {
+                    Ok(Some(v)) => v,
+                    _ => return None,
+                };
+            }
+        }
+        let mut rdy_r = 0u64;
+        let mut rdy_w = 0u64;
+        let mut rdy_e = 0u64;
+        let mut ready_count = 0usize;
+        let mut wanted = req_r | req_w | req_e;
+        while wanted != 0 {
+            let bit_index = wanted.trailing_zeros();
+            let bit = 1u64 << bit_index;
+            wanted &= !bit;
+            let events = match self.poll_events(bit_index as i32) {
+                Ok(ev) if ev & NVAL == 0 => ev,
+                _ => return None,
+            };
+            if req_r & bit != 0 && events & EVENTS[0] != 0 {
+                rdy_r |= bit;
+                ready_count += 1;
+            }
+            if req_w & bit != 0 && events & EVENTS[1] != 0 {
+                rdy_w |= bit;
+                ready_count += 1;
+            }
+            if req_e & bit != 0 && events & EVENTS[2] != 0 {
+                rdy_e |= bit;
+                ready_count += 1;
+            }
+        }
+        if ready_count == 0 && !zero_timeout {
+            return None;
+        }
+        if usable != 0 {
+            if a[1] != 0 {
+                let b = rdy_r.to_le_bytes();
+                match space.try_with_private_write_slice(a[1], 8, |dst| dst.copy_from_slice(&b)) {
+                    Ok(Some(())) => {}
+                    _ => return None,
+                }
+            }
+            if a[2] != 0 {
+                let b = rdy_w.to_le_bytes();
+                match space.try_with_private_write_slice(a[2], 8, |dst| dst.copy_from_slice(&b)) {
+                    Ok(Some(())) => {}
+                    _ => return None,
+                }
+            }
+            if a[3] != 0 {
+                let b = rdy_e.to_le_bytes();
+                match space.try_with_private_write_slice(a[3], 8, |dst| dst.copy_from_slice(&b)) {
+                    Ok(Some(())) => {}
+                    _ => return None,
+                }
+            }
+        }
+        Some(ready_count as i64)
+    }
+
+    #[inline(never)]
+    fn dispatch_fast_pselect6_wide(
+        &self,
+        space: &mut UserAddressSpace<'_, '_>,
+        a: [usize; 6],
+        usable: usize,
+        zero_timeout: bool,
+    ) -> Option<i64> {
+        const FD_WORDS: usize = gensokyo::fd::MAX_FDS / 64;
+        const IN: u16 = 0x0001;
+        const PRI: u16 = 0x0002;
+        const OUT: u16 = 0x0004;
+        const ERR: u16 = 0x0008;
+        const HUP: u16 = 0x0010;
+        const NVAL: u16 = 0x0020;
+        const RDNORM: u16 = 0x0040;
+        const WRNORM: u16 = 0x0100;
+        const EVENTS: [u16; 3] = [IN | RDNORM | HUP | ERR, OUT | WRNORM | ERR, PRI];
+        let words = usable.div_ceil(64);
+        let width = words * 8;
+        let mut requested = [[0u64; FD_WORDS]; 3];
+        let tail_bits = usable % 64;
+        let tail_mask = if tail_bits == 0 {
+            u64::MAX
+        } else {
+            (1u64 << tail_bits) - 1
+        };
+        let addrs = [a[1], a[2], a[3]];
+        for (addr, set) in addrs.into_iter().zip(&mut requested) {
+            if addr != 0 {
+                match space.try_with_private_read_slice(addr, width, |src| {
+                    for (wi, slot) in set.iter_mut().take(words).enumerate() {
+                        let off = wi * 8;
+                        let mut v = u64::from_le_bytes(src[off..off + 8].try_into().unwrap());
+                        if wi + 1 == words {
+                            v &= tail_mask;
+                        }
+                        *slot = v;
+                    }
+                }) {
+                    Ok(Some(())) => {}
+                    _ => return None,
+                }
+            }
+        }
+        let mut ready = [[0u64; FD_WORDS]; 3];
+        let mut ready_count = 0usize;
+        for word in 0..words {
+            let mut wanted = requested[0][word] | requested[1][word] | requested[2][word];
+            while wanted != 0 {
+                let bit_index = wanted.trailing_zeros();
+                let bit = 1u64 << bit_index;
+                wanted &= !bit;
+                let fd_num = (word * 64 + bit_index as usize) as i32;
+                let events = match self.poll_events(fd_num) {
+                    Ok(ev) if ev & NVAL == 0 => ev,
+                    _ => return None,
+                };
+                for set_idx in 0..3 {
+                    if requested[set_idx][word] & bit != 0 && events & EVENTS[set_idx] != 0 {
+                        ready[set_idx][word] |= bit;
+                        ready_count += 1;
+                    }
+                }
+            }
+        }
+        if ready_count == 0 && !zero_timeout {
+            return None;
+        }
+        for (addr, set) in addrs.into_iter().zip(&ready) {
+            if addr != 0 {
+                match space.try_with_private_write_slice(addr, width, |dst| {
+                    for (wi, &v) in set.iter().take(words).enumerate() {
+                        let off = wi * 8;
+                        dst[off..off + 8].copy_from_slice(&v.to_le_bytes());
+                    }
+                }) {
+                    Ok(Some(())) => {}
+                    _ => return None,
+                }
+            }
+        }
+        Some(ready_count as i64)
+    }
+
+    #[inline(never)]
+    fn dispatch_fast_ppoll(
+        &self,
+        space: &mut UserAddressSpace<'_, '_>,
+        a: [usize; 6],
+        nofile: usize,
+    ) -> Option<i64> {
+        // Zero-allocation in-trap fast path for small immediately-ready
+        // or zero-timeout ppoll.
+        const ALWAYS: u16 = 0x0008 | 0x0010 | 0x0020; // ERR | HUP | NVAL
+        let nfds = a[1] as u32 as usize;
+        if a[3] != 0 || nfds > 16 || nfds > nofile {
+            return None;
+        }
+        let zero_timeout = if a[2] != 0 {
+            match space.try_with_private_read_slice(a[2], 16, |src| {
+                let sec = i64::from_le_bytes(src[..8].try_into().unwrap());
+                let nsec = i64::from_le_bytes(src[8..16].try_into().unwrap());
+                (sec, nsec)
+            }) {
+                Ok(Some((sec, nsec))) if sec >= 0 && (0..1_000_000_000).contains(&nsec) => {
+                    sec == 0 && nsec == 0
+                }
+                _ => return None,
+            }
+        } else {
+            false
+        };
+        if nfds == 0 {
+            return if zero_timeout { Some(0) } else { None };
+        }
+        let bytes = nfds * 8;
+        let mut entries = [(0i32, 0u16, 0u16); 16];
+        match space.try_with_private_read_slice(a[0], bytes, |src| {
+            for (i, slot) in entries[..nfds].iter_mut().enumerate() {
+                let off = i * 8;
+                let fd_num = i32::from_le_bytes(src[off..off + 4].try_into().unwrap());
+                let events = u16::from_le_bytes(src[off + 4..off + 6].try_into().unwrap());
+                *slot = (fd_num, events, 0);
+            }
+        }) {
+            Ok(Some(())) => {}
+            _ => return None,
+        }
+        let mut ready_count = 0usize;
+        for slot in &mut entries[..nfds] {
+            if slot.0 < 0 {
+                slot.2 = 0;
+                continue;
+            }
+            let ev = match self.poll_events(slot.0) {
+                Ok(ev) => ev,
+                Err(_) => return None,
+            };
+            let revents = ev & (slot.1 | ALWAYS);
+            slot.2 = revents;
+            if revents != 0 {
+                ready_count += 1;
+            }
+        }
+        if ready_count == 0 && !zero_timeout {
+            return None;
+        }
+        match space.try_with_private_write_slice(a[0], bytes, |dst| {
+            for (i, slot) in entries[..nfds].iter().enumerate() {
+                let off = i * 8 + 6;
+                dst[off..off + 2].copy_from_slice(&slot.2.to_le_bytes());
+            }
+        }) {
+            Ok(Some(())) => Some(ready_count as i64),
+            _ => None,
+        }
+    }
+
+    #[inline(never)]
+    fn dispatch_fast_vec_io(
+        &self,
+        fs: &mut Option<&mut dyn FileSystem>,
+        space: &mut UserAddressSpace<'_, '_>,
+        descriptor: usize,
+        request: crate::syscall::FileRequest,
+        no_hooks: bool,
+    ) -> Option<i64> {
+        let a = request.args;
+        let iovcnt = a[2] as u32 as i32;
+        if !(1..=4).contains(&iovcnt) {
+            return None;
+        }
+        let is_write = matches!(request.number, 66 | 70);
+        let is_pos = matches!(request.number, 69 | 70);
+        let mut description = self.table.description(descriptor).ok()?;
+        if is_write {
+            if description.status_flags & 3 == 0 {
+                return None; // O_RDONLY
+            }
+        } else if description.status_flags & 3 == 1 {
+            return None; // O_WRONLY
+        }
+        let Target::Node { node, .. } = &description.object else {
+            return None;
+        };
+        if !no_hooks
+            || node.memory_device().is_some()
+            || !node.is_regular()
+            || matches!(node, Node::Proc(_))
+            || (is_write && description.status_flags & 0x400 != 0)
+        {
+            return None;
+        }
+        let pos = if is_pos {
+            let off = a[3] as i64;
+            if off < 0 {
+                return None;
+            }
+            off as u64
+        } else {
+            description.offset
+        };
+        let nvec = iovcnt as usize;
+        let iov_bytes = nvec * 16;
+        if (a[1] & (PAGE_SIZE - 1)) + iov_bytes > PAGE_SIZE {
+            return None;
+        }
+        let mut iovs = [(0usize, 0usize); 4];
+        match space.try_with_private_read_slice(a[1], iov_bytes, |src| {
+            for (i, slot) in iovs[..nvec].iter_mut().enumerate() {
+                let off = i * 16;
+                let base = usize::from_le_bytes(src[off..off + 8].try_into().unwrap());
+                let len = usize::from_le_bytes(src[off + 8..off + 16].try_into().unwrap());
+                *slot = (base, len);
+            }
+        }) {
+            Ok(Some(())) => {}
+            _ => return None,
+        }
+        let max_total = if is_pos { 65536 } else { 1_048_576 };
+        let mut total = 0usize;
+        for &(base, len) in &iovs[..nvec] {
+            total = total.checked_add(len)?;
+            if len > isize::MAX as usize || total > max_total {
+                return None;
+            }
+            if len != 0 {
+                base.checked_add(len)?;
+                if is_pos && (base & (PAGE_SIZE - 1)) + len > PAGE_SIZE {
+                    return None;
+                }
+            }
+        }
+        if total == 0 {
+            return Some(0);
+        }
+        let end = pos.checked_add(total as u64)?;
+        if end > i64::MAX as u64 || (is_write && end > self.shared.fsize_limit.get()) {
+            return None;
+        }
+        let mut done = 0usize;
+        if let Node::Memory(handle) = node {
+            // Direct RAM-file fast path bypassing `dyn FileSystem` vtables and
+            // `node.clone()` (critical for musl stdio `fread`/`fwrite` in iozone).
+            if is_write {
+                'mem_write: for &(base, len) in &iovs[..nvec] {
+                    let mut off = 0usize;
+                    while off < len {
+                        let addr = base + off;
+                        let chunk = (len - off).min(PAGE_SIZE - (addr & (PAGE_SIZE - 1)));
+                        let got = match space.try_with_private_read_slice(addr, chunk, |src| {
+                            if let Some(n) = handle.fast_write_at(pos + done as u64, src) {
+                                Ok(n)
+                            } else {
+                                fs.as_deref_mut().ok_or(FsError::IoError)?.write_at(
+                                    node,
+                                    pos + done as u64,
+                                    src,
+                                )
+                            }
+                        }) {
+                            Ok(Some(Ok(n))) if n <= chunk => n,
+                            _ if done > 0 => break 'mem_write,
+                            _ => return None,
+                        };
+                        done += got;
+                        off += got;
+                        if got < chunk {
+                            break 'mem_write;
+                        }
+                    }
+                }
+            } else {
+                'mem_read: for &(base, len) in &iovs[..nvec] {
+                    let mut off = 0usize;
+                    while off < len {
+                        let addr = base + off;
+                        let chunk = (len - off).min(PAGE_SIZE - (addr & (PAGE_SIZE - 1)));
+                        let got = match space.try_with_private_write_slice(addr, chunk, |dst| {
+                            handle.fast_read_at(pos + done as u64, dst)
+                        }) {
+                            Ok(Some(Some(n))) if n <= chunk => n,
+                            _ if done > 0 => break 'mem_read,
+                            _ => return None,
+                        };
+                        done += got;
+                        off += got;
+                        if got < chunk {
+                            break 'mem_read;
+                        }
+                    }
+                }
+            }
+        } else {
+            let filesystem = fs.as_deref_mut()?;
+            let node_clone = node.clone();
+            if is_write {
+                'vec_write: for &(base, len) in &iovs[..nvec] {
+                    let mut off = 0usize;
+                    while off < len {
+                        let addr = base + off;
+                        let chunk = (len - off).min(PAGE_SIZE - (addr & (PAGE_SIZE - 1)));
+                        let got = match space.try_with_private_read_slice(addr, chunk, |src| {
+                            filesystem.write_at(&node_clone, pos + done as u64, src)
+                        }) {
+                            Ok(Some(Ok(n))) if n <= chunk => n,
+                            _ if done > 0 => break 'vec_write,
+                            _ => return None,
+                        };
+                        done += got;
+                        off += got;
+                        if got < chunk {
+                            break 'vec_write;
+                        }
+                    }
+                }
+            } else {
+                'vec_read: for &(base, len) in &iovs[..nvec] {
+                    let mut off = 0usize;
+                    while off < len {
+                        let addr = base + off;
+                        let chunk = (len - off).min(PAGE_SIZE - (addr & (PAGE_SIZE - 1)));
+                        let got = match space.try_with_private_write_slice(addr, chunk, |dst| {
+                            filesystem.read_at(&node_clone, pos + done as u64, dst)
+                        }) {
+                            Ok(Some(Ok(n))) if n <= chunk => n,
+                            _ if done > 0 => break 'vec_read,
+                            _ => return None,
+                        };
+                        done += got;
+                        off += got;
+                        if got < chunk {
+                            break 'vec_read;
+                        }
+                    }
+                }
+            }
+        }
+        if !is_pos {
+            description.offset = pos + done as u64;
+        }
+        Some(done as i64)
     }
 
     pub fn dispatch(
@@ -2854,6 +2986,39 @@ impl<'a> Files<'a> {
 
     /// Register `thread_idx` as the waiter hint on the underlying pipe/socket
     /// when a blocking I/O call enters `State::FileWaiting`.
+    pub fn register_fd_waiter(
+        &self,
+        fd: usize,
+        want_read: bool,
+        want_write: bool,
+        thread_idx: u16,
+    ) {
+        let Ok(description) = self.table.description(fd) else {
+            return;
+        };
+        match &description.object {
+            Target::Pipe(pipe) => {
+                if want_read {
+                    pipe.set_read_waiter(thread_idx);
+                }
+                if want_write {
+                    pipe.set_write_waiter(thread_idx);
+                }
+            }
+            Target::Socket(sock) => {
+                if let Ok(mut s) = sock.try_borrow_mut() {
+                    if want_read {
+                        s.set_read_waiter(thread_idx);
+                    }
+                    if want_write {
+                        s.set_write_waiter(thread_idx);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
     pub fn register_file_waiter(&self, request: crate::syscall::FileRequest, thread_idx: u16) {
         let fd = request.args[0] as u32 as i32;
         if fd < 0 {
