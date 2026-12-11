@@ -79,6 +79,453 @@ pub unsafe fn write_u64(ram: &IdentityRam, address: PhysAddr, value: u64) {
     unsafe { (phys_to_virt(address) as *mut u64).write_volatile(value) };
 }
 
+/// Fast non-overlapping byte copy using 128-byte unrolled 64-bit loops on
+/// RV64/LA64 for `len >= 64` to cut QEMU TCG loop/branch overhead by 16x vs
+/// `compiler_builtins`'s 8-byte loop. Small copies (`< 64` bytes) stay inline
+/// with zero prologue/spill overhead on 1-4 byte pipe/socket hot paths.
+///
+/// # Safety
+/// `src` must be valid for reads of `len` bytes, `dst` must be valid for writes
+/// of `len` bytes, and `[src, src + len)` must not overlap `[dst, dst + len)`.
+#[inline(always)]
+pub unsafe fn fast_copy_nonoverlapping(src: *const u8, dst: *mut u8, len: usize) {
+    #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+    if len >= 64 {
+        // SAFETY: caller upholds copy_nonoverlapping preconditions for `len >= 64`.
+        unsafe { fast_copy_large(src, dst, len) };
+        return;
+    }
+    // SAFETY: caller upholds copy_nonoverlapping preconditions.
+    unsafe { core::ptr::copy_nonoverlapping(src, dst, len) };
+}
+
+#[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+#[inline(never)]
+unsafe fn fast_copy_large(src: *const u8, dst: *mut u8, len: usize) {
+    let mut s = src;
+    let mut d = dst;
+    let mut rem = len;
+    let coalign = (s as usize) ^ (d as usize);
+    if coalign & 7 == 0 {
+        // Align both pointers to 8 bytes before wide unrolled loads/stores.
+        let lead = (8usize.wrapping_sub(d as usize)) & 7;
+        if lead != 0 {
+            let mut i = 0;
+            while i < lead {
+                // SAFETY: caller guarantees valid disjoint range of `len >= 64 > lead`.
+                unsafe { *d.add(i) = *s.add(i) };
+                i += 1;
+            }
+            // SAFETY: `lead < 8 <= rem`.
+            s = unsafe { s.add(lead) };
+            d = unsafe { d.add(lead) };
+            rem -= lead;
+        }
+        let bulk = rem & !127;
+        if bulk != 0 {
+            // SAFETY: `s` and `d` are 8-byte aligned, non-overlapping, and cover `bulk` bytes.
+            unsafe { copy_aligned_128(s, d, bulk) };
+            // SAFETY: `bulk <= rem`.
+            s = unsafe { s.add(bulk) };
+            d = unsafe { d.add(bulk) };
+            rem -= bulk;
+        }
+        while rem >= 8 {
+            // SAFETY: `s` and `d` remain 8-byte aligned with `rem >= 8` bytes left.
+            unsafe {
+                *(d as *mut u64) = *(s as *const u64);
+                s = s.add(8);
+                d = d.add(8);
+            }
+            rem -= 8;
+        }
+        while rem != 0 {
+            // SAFETY: `rem > 0` within the original validated range.
+            unsafe {
+                *d = *s;
+                s = s.add(1);
+                d = d.add(1);
+            }
+            rem -= 1;
+        }
+        return;
+    }
+    // LoongArch64 supports unaligned 64-bit ld.d/st.d natively in hardware;
+    // RV64 uses a strictly 4-byte-aligned 64-byte lw/sw loop when coaligned
+    // mod 4 (e.g. 1460-byte UDP datagrams).
+    #[cfg(target_arch = "loongarch64")]
+    {
+        let bulk = rem & !127;
+        if bulk != 0 {
+            // SAFETY: LA64 hardware handles unaligned ld.d/st.d; ranges are valid & disjoint.
+            unsafe { copy_aligned_128(s, d, bulk) };
+            // SAFETY: `bulk <= rem`.
+            s = unsafe { s.add(bulk) };
+            d = unsafe { d.add(bulk) };
+            rem -= bulk;
+        }
+        if rem != 0 {
+            // SAFETY: remaining tail within caller's disjoint range.
+            unsafe { core::ptr::copy_nonoverlapping(s, d, rem) };
+        }
+    }
+    #[cfg(target_arch = "riscv64")]
+    {
+        if coalign & 3 == 0 {
+            let lead = (4usize.wrapping_sub(d as usize)) & 3;
+            if lead != 0 {
+                let mut i = 0;
+                while i < lead {
+                    // SAFETY: `lead < 4 <= rem`.
+                    unsafe { *d.add(i) = *s.add(i) };
+                    i += 1;
+                }
+                // SAFETY: `lead < 4 <= rem`.
+                s = unsafe { s.add(lead) };
+                d = unsafe { d.add(lead) };
+                rem -= lead;
+            }
+            let bulk = rem & !63;
+            if bulk != 0 {
+                // SAFETY: `s` and `d` are 4-byte aligned, non-overlapping, and cover `bulk` bytes.
+                unsafe { copy_aligned4_64(s, d, bulk) };
+                // SAFETY: `bulk <= rem`.
+                s = unsafe { s.add(bulk) };
+                d = unsafe { d.add(bulk) };
+                rem -= bulk;
+            }
+            while rem >= 4 {
+                // SAFETY: 4-byte aligned with `rem >= 4`.
+                unsafe {
+                    *(d as *mut u32) = *(s as *const u32);
+                    s = s.add(4);
+                    d = d.add(4);
+                }
+                rem -= 4;
+            }
+            while rem != 0 {
+                // SAFETY: `rem > 0` within caller's disjoint range.
+                unsafe {
+                    *d = *s;
+                    s = s.add(1);
+                    d = d.add(1);
+                }
+                rem -= 1;
+            }
+            return;
+        }
+        // SAFETY: caller upholds copy_nonoverlapping preconditions.
+        unsafe { core::ptr::copy_nonoverlapping(s, d, rem) };
+    }
+}
+
+/// Safe slice wrapper around [`fast_copy_nonoverlapping`].
+#[inline(always)]
+pub fn fast_copy_slice(dst: &mut [u8], src: &[u8]) {
+    assert_eq!(dst.len(), src.len());
+    // SAFETY: Rust `&mut [u8]` and `&[u8]` are valid, equal-length, and disjoint.
+    unsafe { fast_copy_nonoverlapping(src.as_ptr(), dst.as_mut_ptr(), src.len()) };
+}
+
+/// Fast byte zeroing using a 128-byte unrolled 64-bit zero-store loop on
+/// RV64/LA64 (32 iterations for a 4 KiB page instead of 512).
+///
+/// # Safety
+/// `dst` must be valid for writes of `len` bytes.
+#[inline(always)]
+pub unsafe fn fast_zero_bytes(dst: *mut u8, len: usize) {
+    #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+    if len >= 64 {
+        // SAFETY: caller guarantees writable range of `len >= 64` bytes.
+        unsafe { fast_zero_large(dst, len) };
+        return;
+    }
+    // SAFETY: caller guarantees writable range of `len` bytes.
+    unsafe { core::ptr::write_bytes(dst, 0, len) };
+}
+
+#[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+#[inline(never)]
+unsafe fn fast_zero_large(dst: *mut u8, len: usize) {
+    let mut d = dst;
+    let mut rem = len;
+    let lead = (8usize.wrapping_sub(d as usize)) & 7;
+    if lead != 0 {
+        let mut i = 0;
+        while i < lead {
+            // SAFETY: `lead < 8 <= rem`.
+            unsafe { *d.add(i) = 0 };
+            i += 1;
+        }
+        // SAFETY: `lead < 8 <= rem`.
+        d = unsafe { d.add(lead) };
+        rem -= lead;
+    }
+    let bulk = rem & !127;
+    if bulk != 0 {
+        // SAFETY: `d` is 8-byte aligned and valid for `bulk` writable bytes.
+        unsafe { zero_aligned_128(d, bulk) };
+        // SAFETY: `bulk <= rem`.
+        d = unsafe { d.add(bulk) };
+        rem -= bulk;
+    }
+    while rem >= 8 {
+        // SAFETY: `d` is 8-byte aligned with `rem >= 8`.
+        unsafe {
+            *(d as *mut u64) = 0;
+            d = d.add(8);
+        }
+        rem -= 8;
+    }
+    while rem != 0 {
+        // SAFETY: `rem > 0` within caller's writable range.
+        unsafe {
+            *d = 0;
+            d = d.add(1);
+        }
+        rem -= 1;
+    }
+}
+
+#[cfg(target_arch = "riscv64")]
+#[inline(never)]
+unsafe fn copy_aligned_128(src: *const u8, dst: *mut u8, bulk: usize) {
+    debug_assert!(bulk != 0 && bulk % 128 == 0);
+    // SAFETY: caller guarantees 8-byte aligned, non-overlapping ranges of `bulk` bytes.
+    // 16 x 8B loads/stores per branch using 4 temp GPRs (no stack spills) prevents
+    // LLVM LoopIdiomRecognize from reverting to compiler_builtins's 8B/iter loop.
+    let end = unsafe { dst.add(bulk) };
+    unsafe {
+        core::arch::asm!(
+            "1:",
+            "ld {r0}, 0({s})",
+            "ld {r1}, 8({s})",
+            "ld {r2}, 16({s})",
+            "ld {r3}, 24({s})",
+            "sd {r0}, 0({d})",
+            "sd {r1}, 8({d})",
+            "sd {r2}, 16({d})",
+            "sd {r3}, 24({d})",
+            "ld {r0}, 32({s})",
+            "ld {r1}, 40({s})",
+            "ld {r2}, 48({s})",
+            "ld {r3}, 56({s})",
+            "sd {r0}, 32({d})",
+            "sd {r1}, 40({d})",
+            "sd {r2}, 48({d})",
+            "sd {r3}, 56({d})",
+            "ld {r0}, 64({s})",
+            "ld {r1}, 72({s})",
+            "ld {r2}, 80({s})",
+            "ld {r3}, 88({s})",
+            "sd {r0}, 64({d})",
+            "sd {r1}, 72({d})",
+            "sd {r2}, 80({d})",
+            "sd {r3}, 88({d})",
+            "ld {r0}, 96({s})",
+            "ld {r1}, 104({s})",
+            "ld {r2}, 112({s})",
+            "ld {r3}, 120({s})",
+            "sd {r0}, 96({d})",
+            "sd {r1}, 104({d})",
+            "sd {r2}, 112({d})",
+            "sd {r3}, 120({d})",
+            "addi {s}, {s}, 128",
+            "addi {d}, {d}, 128",
+            "bltu {d}, {end}, 1b",
+            s = inout(reg) src => _,
+            d = inout(reg) dst => _,
+            end = in(reg) end,
+            r0 = out(reg) _,
+            r1 = out(reg) _,
+            r2 = out(reg) _,
+            r3 = out(reg) _,
+            options(nostack),
+        );
+    }
+}
+
+#[cfg(target_arch = "riscv64")]
+#[inline(never)]
+unsafe fn copy_aligned4_64(src: *const u8, dst: *mut u8, bulk: usize) {
+    debug_assert!(bulk != 0 && bulk % 64 == 0);
+    // SAFETY: caller guarantees 4-byte aligned, non-overlapping ranges of `bulk` bytes.
+    let end = unsafe { dst.add(bulk) };
+    unsafe {
+        core::arch::asm!(
+            "1:",
+            "lw {r0}, 0({s})",
+            "lw {r1}, 4({s})",
+            "lw {r2}, 8({s})",
+            "lw {r3}, 12({s})",
+            "sw {r0}, 0({d})",
+            "sw {r1}, 4({d})",
+            "sw {r2}, 8({d})",
+            "sw {r3}, 12({d})",
+            "lw {r0}, 16({s})",
+            "lw {r1}, 20({s})",
+            "lw {r2}, 24({s})",
+            "lw {r3}, 28({s})",
+            "sw {r0}, 16({d})",
+            "sw {r1}, 20({d})",
+            "sw {r2}, 24({d})",
+            "sw {r3}, 28({d})",
+            "lw {r0}, 32({s})",
+            "lw {r1}, 36({s})",
+            "lw {r2}, 40({s})",
+            "lw {r3}, 44({s})",
+            "sw {r0}, 32({d})",
+            "sw {r1}, 36({d})",
+            "sw {r2}, 40({d})",
+            "sw {r3}, 44({d})",
+            "lw {r0}, 48({s})",
+            "lw {r1}, 52({s})",
+            "lw {r2}, 56({s})",
+            "lw {r3}, 60({s})",
+            "sw {r0}, 48({d})",
+            "sw {r1}, 52({d})",
+            "sw {r2}, 56({d})",
+            "sw {r3}, 60({d})",
+            "addi {s}, {s}, 64",
+            "addi {d}, {d}, 64",
+            "bltu {d}, {end}, 1b",
+            s = inout(reg) src => _,
+            d = inout(reg) dst => _,
+            end = in(reg) end,
+            r0 = out(reg) _,
+            r1 = out(reg) _,
+            r2 = out(reg) _,
+            r3 = out(reg) _,
+            options(nostack),
+        );
+    }
+}
+
+#[cfg(target_arch = "riscv64")]
+#[inline(never)]
+unsafe fn zero_aligned_128(dst: *mut u8, bulk: usize) {
+    debug_assert!(bulk != 0 && bulk % 128 == 0);
+    // SAFETY: caller guarantees 8-byte aligned writable range of `bulk` bytes.
+    let end = unsafe { dst.add(bulk) };
+    unsafe {
+        core::arch::asm!(
+            "1:",
+            "sd zero, 0({d})",
+            "sd zero, 8({d})",
+            "sd zero, 16({d})",
+            "sd zero, 24({d})",
+            "sd zero, 32({d})",
+            "sd zero, 40({d})",
+            "sd zero, 48({d})",
+            "sd zero, 56({d})",
+            "sd zero, 64({d})",
+            "sd zero, 72({d})",
+            "sd zero, 80({d})",
+            "sd zero, 88({d})",
+            "sd zero, 96({d})",
+            "sd zero, 104({d})",
+            "sd zero, 112({d})",
+            "sd zero, 120({d})",
+            "addi {d}, {d}, 128",
+            "bltu {d}, {end}, 1b",
+            d = inout(reg) dst => _,
+            end = in(reg) end,
+            options(nostack),
+        );
+    }
+}
+
+#[cfg(target_arch = "loongarch64")]
+#[inline(never)]
+unsafe fn copy_aligned_128(src: *const u8, dst: *mut u8, bulk: usize) {
+    debug_assert!(bulk != 0 && bulk % 128 == 0);
+    // SAFETY: caller guarantees non-overlapping ranges of `bulk` bytes; LA64
+    // natively supports both aligned and unaligned `ld.d`/`st.d`.
+    let end = unsafe { dst.add(bulk) };
+    unsafe {
+        core::arch::asm!(
+            "1:",
+            "ld.d {r0}, {s}, 0",
+            "ld.d {r1}, {s}, 8",
+            "ld.d {r2}, {s}, 16",
+            "ld.d {r3}, {s}, 24",
+            "st.d {r0}, {d}, 0",
+            "st.d {r1}, {d}, 8",
+            "st.d {r2}, {d}, 16",
+            "st.d {r3}, {d}, 24",
+            "ld.d {r0}, {s}, 32",
+            "ld.d {r1}, {s}, 40",
+            "ld.d {r2}, {s}, 48",
+            "ld.d {r3}, {s}, 56",
+            "st.d {r0}, {d}, 32",
+            "st.d {r1}, {d}, 40",
+            "st.d {r2}, {d}, 48",
+            "st.d {r3}, {d}, 56",
+            "ld.d {r0}, {s}, 64",
+            "ld.d {r1}, {s}, 72",
+            "ld.d {r2}, {s}, 80",
+            "ld.d {r3}, {s}, 88",
+            "st.d {r0}, {d}, 64",
+            "st.d {r1}, {d}, 72",
+            "st.d {r2}, {d}, 80",
+            "st.d {r3}, {d}, 88",
+            "ld.d {r0}, {s}, 96",
+            "ld.d {r1}, {s}, 104",
+            "ld.d {r2}, {s}, 112",
+            "ld.d {r3}, {s}, 120",
+            "st.d {r0}, {d}, 96",
+            "st.d {r1}, {d}, 104",
+            "st.d {r2}, {d}, 112",
+            "st.d {r3}, {d}, 120",
+            "addi.d {s}, {s}, 128",
+            "addi.d {d}, {d}, 128",
+            "bltu {d}, {end}, 1b",
+            s = inout(reg) src => _,
+            d = inout(reg) dst => _,
+            end = in(reg) end,
+            r0 = out(reg) _,
+            r1 = out(reg) _,
+            r2 = out(reg) _,
+            r3 = out(reg) _,
+            options(nostack),
+        );
+    }
+}
+
+#[cfg(target_arch = "loongarch64")]
+#[inline(never)]
+unsafe fn zero_aligned_128(dst: *mut u8, bulk: usize) {
+    debug_assert!(bulk != 0 && bulk % 128 == 0);
+    // SAFETY: caller guarantees 8-byte aligned writable range of `bulk` bytes.
+    let end = unsafe { dst.add(bulk) };
+    unsafe {
+        core::arch::asm!(
+            "1:",
+            "st.d $zero, {d}, 0",
+            "st.d $zero, {d}, 8",
+            "st.d $zero, {d}, 16",
+            "st.d $zero, {d}, 24",
+            "st.d $zero, {d}, 32",
+            "st.d $zero, {d}, 40",
+            "st.d $zero, {d}, 48",
+            "st.d $zero, {d}, 56",
+            "st.d $zero, {d}, 64",
+            "st.d $zero, {d}, 72",
+            "st.d $zero, {d}, 80",
+            "st.d $zero, {d}, 88",
+            "st.d $zero, {d}, 96",
+            "st.d $zero, {d}, 104",
+            "st.d $zero, {d}, 112",
+            "st.d $zero, {d}, 120",
+            "addi.d {d}, {d}, 128",
+            "bltu {d}, {end}, 1b",
+            d = inout(reg) dst => _,
+            end = in(reg) end,
+            options(nostack),
+        );
+    }
+}
+
 /// Zero `count` bytes of mapped physical RAM.
 ///
 /// # Safety
@@ -89,7 +536,7 @@ pub unsafe fn zero_identity(ram: &IdentityRam, address: PhysAddr, count: usize) 
     let _ = ram;
     // SAFETY: the caller guarantees writable, exclusively owned mapped RAM
     // for the whole range.
-    unsafe { core::ptr::write_bytes(phys_to_virt(address) as *mut u8, 0, count) };
+    unsafe { fast_zero_bytes(phys_to_virt(address) as *mut u8, count) };
 }
 
 /// Copy `source` into mapped physical RAM.
@@ -103,7 +550,7 @@ pub unsafe fn copy_to_identity(ram: &IdentityRam, destination: PhysAddr, source:
     // SAFETY: the caller guarantees a writable, exclusively owned destination
     // that does not overlap the source.
     unsafe {
-        core::ptr::copy_nonoverlapping(
+        fast_copy_nonoverlapping(
             source.as_ptr(),
             phys_to_virt(destination) as *mut u8,
             source.len(),
@@ -122,7 +569,7 @@ pub unsafe fn copy_from_identity(ram: &IdentityRam, source: PhysAddr, destinatio
     // SAFETY: the caller guarantees readable mapped RAM for the whole range;
     // the copy keeps the two ranges disjoint.
     unsafe {
-        core::ptr::copy_nonoverlapping(
+        fast_copy_nonoverlapping(
             phys_to_virt(source) as *const u8,
             destination.as_mut_ptr(),
             destination.len(),
@@ -145,7 +592,7 @@ pub unsafe fn copy_identity(
     // SAFETY: the caller proves ownership, initialization, mapping, length
     // and non-overlap. No user virtual pointer is dereferenced here.
     unsafe {
-        core::ptr::copy_nonoverlapping(
+        fast_copy_nonoverlapping(
             phys_to_virt(source) as *const u8,
             phys_to_virt(destination) as *mut u8,
             length,
@@ -189,4 +636,39 @@ pub unsafe fn with_identity_slice_mut<R>(
     let slice =
         unsafe { core::slice::from_raw_parts_mut(phys_to_virt(destination) as *mut u8, length) };
     f(slice)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fast_copy_and_zero_handle_all_alignments_and_lengths() {
+        let mut src = [0u8; 600];
+        for (i, b) in src.iter_mut().enumerate() {
+            *b = ((i * 73 + 19) & 0xff) as u8;
+        }
+        let mut dst = [0xAAu8; 600];
+        for s_off in 0..8 {
+            for d_off in 0..8 {
+                for &len in &[0, 1, 7, 8, 15, 63, 64, 65, 127, 128, 129, 255, 256, 513] {
+                    dst.fill(0xAA);
+                    fast_copy_slice(&mut dst[d_off..d_off + len], &src[s_off..s_off + len]);
+                    assert_eq!(&dst[d_off..d_off + len], &src[s_off..s_off + len]);
+                    assert!(dst[..d_off].iter().all(|&b| b == 0xAA));
+                    assert!(dst[d_off + len..].iter().all(|&b| b == 0xAA));
+                }
+            }
+        }
+        for d_off in 0..8 {
+            for &len in &[0, 1, 7, 63, 64, 127, 128, 129, 257, 512] {
+                dst.fill(0x55);
+                // SAFETY: valid writable sub-slice inside `dst`.
+                unsafe { fast_zero_bytes(dst.as_mut_ptr().add(d_off), len) };
+                assert!(dst[d_off..d_off + len].iter().all(|&b| b == 0));
+                assert!(dst[..d_off].iter().all(|&b| b == 0x55));
+                assert!(dst[d_off + len..].iter().all(|&b| b == 0x55));
+            }
+        }
+    }
 }

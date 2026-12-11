@@ -57,7 +57,7 @@ impl SharedPage {
         // SAFETY: initialized live allocation, checked bounds, disjoint output;
         // !Send/!Sync ownership and inactive-user service exclude concurrency.
         unsafe {
-            core::ptr::copy_nonoverlapping(
+            phys::fast_copy_nonoverlapping(
                 self.bytes.as_ptr().cast::<u8>().add(offset),
                 out.as_mut_ptr(),
                 out.len(),
@@ -69,12 +69,18 @@ impl SharedPage {
         // SAFETY: checked live allocation, no Rust aliases into byte storage;
         // input is a separate kernel buffer, hardware users are inactive.
         unsafe {
-            core::ptr::copy_nonoverlapping(
+            phys::fast_copy_nonoverlapping(
                 input.as_ptr(),
                 self.bytes.as_ptr().cast::<u8>().add(offset),
                 input.len(),
             )
         };
+    }
+    pub fn zero(&self, offset: usize, len: usize) {
+        assert!(offset <= FRAME_SIZE && len <= FRAME_SIZE - offset);
+        // SAFETY: checked live allocation, no Rust aliases into byte storage;
+        // hardware users are inactive on the sole hart.
+        unsafe { phys::fast_zero_bytes(self.bytes.as_ptr().cast::<u8>().add(offset), len) };
     }
     /// # Safety
     /// Keep an owner alive for every installed leaf and invalidate its TLB

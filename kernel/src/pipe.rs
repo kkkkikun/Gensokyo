@@ -325,9 +325,9 @@ impl Endpoint {
         let (s1, s2) = ring.readable_slices(out.len());
         let n1 = s1.len();
         let n2 = s2.len();
-        out[..n1].copy_from_slice(s1);
+        crate::mm::phys::fast_copy_slice(&mut out[..n1], s1);
         if n2 != 0 {
-            out[n1..n1 + n2].copy_from_slice(s2);
+            crate::mm::phys::fast_copy_slice(&mut out[n1..n1 + n2], s2);
         }
         Ok(n1 + n2)
     }
@@ -400,9 +400,9 @@ impl Endpoint {
         let (s1, s2) = ring.writable_slices_mut(count);
         let n1 = s1.len();
         let n2 = s2.len();
-        s1.copy_from_slice(&input[..n1]);
+        crate::mm::phys::fast_copy_slice(s1, &input[..n1]);
         if n2 != 0 {
-            s2.copy_from_slice(&input[n1..n1 + n2]);
+            crate::mm::phys::fast_copy_slice(s2, &input[n1..n1 + n2]);
         }
         ring.length += count;
         if count != 0 {
