@@ -79,7 +79,7 @@ impl Clock {
     /// A clock without a frequency has no deadline, and a duration that does
     /// not fit into the counter is refused.
     pub fn deadline(&self, duration: &Timespec) -> Result<u64, SleepError> {
-        let frequency = self.frequency.load(Ordering::Acquire);
+        let frequency = self.frequency.load(Ordering::Relaxed);
         if frequency == 0 {
             return Err(SleepError::NoTimebase);
         }
@@ -101,7 +101,8 @@ impl Clock {
 
     /// The clock of the kernel with its frequency and its origin.
     pub(crate) fn timebase(&self) -> Result<Timebase, ClockError> {
-        let frequency = self.frequency.load(Ordering::Acquire);
+        // Sole hart, started once during boot with Release before user mode.
+        let frequency = self.frequency.load(Ordering::Relaxed);
         let origin = self.origin_ticks.load(Ordering::Relaxed);
         Timebase::new(frequency, origin)
     }

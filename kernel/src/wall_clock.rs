@@ -20,7 +20,9 @@ pub fn initialize(tick: u64, timestamp: Timespec) {
 }
 
 fn anchor() -> Option<RealtimeAnchor> {
-    let seconds = SECONDS.load(Ordering::Acquire);
+    // Sole hart with interrupts disabled in kernel mode: Relaxed loads avoid
+    // a fence/dbar barrier on every `clock_gettime(CLOCK_REALTIME)` call.
+    let seconds = SECONDS.load(Ordering::Relaxed);
     let timestamp = Timespec::new(seconds, NANOS.load(Ordering::Relaxed)).ok()?;
     Some(RealtimeAnchor::new(TICK.load(Ordering::Relaxed), timestamp))
 }

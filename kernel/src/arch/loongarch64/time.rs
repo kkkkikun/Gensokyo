@@ -71,7 +71,7 @@ impl Clock {
     }
 
     pub fn deadline(&self, duration: &Timespec) -> Result<u64, SleepError> {
-        let frequency = self.frequency.load(Ordering::Acquire);
+        let frequency = self.frequency.load(Ordering::Relaxed);
         if frequency == 0 {
             return Err(SleepError::NoTimebase);
         }
@@ -91,7 +91,8 @@ impl Clock {
     }
 
     pub(crate) fn timebase(&self) -> Result<Timebase, ClockError> {
-        let frequency = self.frequency.load(Ordering::Acquire);
+        // Sole hart, started once during boot with Release before user mode.
+        let frequency = self.frequency.load(Ordering::Relaxed);
         let origin = self.origin_ticks.load(Ordering::Relaxed);
         Timebase::new(frequency, origin)
     }

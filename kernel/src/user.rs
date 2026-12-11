@@ -136,13 +136,17 @@ static USER_SPACE_BORROWED: AtomicBool = AtomicBool::new(false);
 pub(crate) unsafe fn dispatch_user_syscall(
     request: &crate::syscall::SyscallRequest,
 ) -> Option<crate::syscall::SyscallOutcome> {
-    if USER_SPACE_BORROWED.swap(true, Ordering::Acquire) {
+    // Sole hart with interrupts disabled (caller safety contract): relaxed
+    // load/store prevents reentrant aliasing without an atomic RMW / barrier
+    // on every fast syscall.
+    if USER_SPACE_BORROWED.load(Ordering::Relaxed) {
         // A borrow is already live, so the call would alias it.
         return None;
     }
+    USER_SPACE_BORROWED.store(true, Ordering::Relaxed);
     let pointer = ACTIVE_USER_SPACE.load(Ordering::Relaxed);
     if pointer.is_null() {
-        USER_SPACE_BORROWED.store(false, Ordering::Release);
+        USER_SPACE_BORROWED.store(false, Ordering::Relaxed);
         return None;
     }
     // SAFETY: the pointer was installed by `set_active_user_space` for the
@@ -151,7 +155,7 @@ pub(crate) unsafe fn dispatch_user_syscall(
     // borrow exists and that the pool outlives the space.
     let space = unsafe { &mut *(pointer as *mut UserAddressSpace<'static, 'static>) };
     let outcome = crate::syscall::dispatch(request, space);
-    USER_SPACE_BORROWED.store(false, Ordering::Release);
+    USER_SPACE_BORROWED.store(false, Ordering::Relaxed);
     Some(outcome)
 }
 

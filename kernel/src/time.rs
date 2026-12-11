@@ -193,17 +193,31 @@ impl Timebase {
 
     /// Convert counter ticks to `(seconds, subsecond_units)` using `unit_per_second`
     /// (`MICROSECONDS_PER_SECOND` or `NANOSECONDS_PER_SECOND`).
-    fn elapsed(&self, ticks: u64, unit_per_second: u128) -> Result<(u64, u64), ClockError> {
+    #[inline]
+    fn elapsed(&self, ticks: u64, unit_per_second: u64) -> Result<(u64, u64), ClockError> {
         let elapsed = ticks
             .checked_sub(self.origin_ticks)
             .ok_or(ClockError::CounterWentBackwards)?;
-        let frequency = u128::from(self.frequency);
-        let elapsed = u128::from(elapsed);
-        let seconds = elapsed / frequency;
-        let rest = elapsed % frequency;
-        let subsecond = rest * unit_per_second / frequency;
-        let seconds = u64::try_from(seconds).map_err(|_| ClockError::Overflow)?;
-        let subsecond = u64::try_from(subsecond).map_err(|_| ClockError::Overflow)?;
+        let freq = self.frequency;
+        let seconds = elapsed / freq;
+        let rest = elapsed % freq;
+        // Fast 64-bit conversion for standard QEMU timebases (10 MHz RV64,
+        // 100 MHz LA64) and any frequency where `rest * unit_per_second` fits
+        // in `u64` (true whenever `freq <= 1_000_000_000`, since `rest < freq`).
+        // Avoids 128-bit `__udivti3` / `__umodti3` software division calls.
+        let subsecond = if freq == 100_000_000 && unit_per_second == 1_000_000_000 {
+            rest * 10
+        } else if freq == 10_000_000 && unit_per_second == 1_000_000_000 {
+            rest * 100
+        } else if freq == 100_000_000 && unit_per_second == 1_000_000 {
+            rest / 100
+        } else if freq == 10_000_000 && unit_per_second == 1_000_000 {
+            rest / 10
+        } else if let Some(scaled) = rest.checked_mul(unit_per_second) {
+            scaled / freq
+        } else {
+            ((u128::from(rest) * u128::from(unit_per_second)) / u128::from(freq)) as u64
+        };
         Ok((seconds, subsecond))
     }
 
@@ -212,7 +226,7 @@ impl Timebase {
     /// The whole computation uses a wide integer, so a counter that runs fast
     /// and a long time cannot overflow the multiplication.
     pub fn now(&self, ticks: u64) -> Result<(u64, u64), ClockError> {
-        self.elapsed(ticks, MICROSECONDS_PER_SECOND)
+        self.elapsed(ticks, MICROSECONDS_PER_SECOND as u64)
     }
 
     /// The seconds and microseconds since the counter origin, in the signed
@@ -229,7 +243,7 @@ impl Timebase {
 
     /// The seconds and the nanoseconds since boot, in signed `timespec` form.
     pub fn now_timespec_signed(&self, ticks: u64) -> Result<(i64, i64), ClockError> {
-        let (seconds, nanoseconds) = self.elapsed(ticks, NANOSECONDS_PER_SECOND)?;
+        let (seconds, nanoseconds) = self.elapsed(ticks, NANOSECONDS_PER_SECOND as u64)?;
         let seconds = i64::try_from(seconds).map_err(|_| ClockError::Overflow)?;
         let nanoseconds = i64::try_from(nanoseconds).map_err(|_| ClockError::Overflow)?;
         Ok((seconds, nanoseconds))
@@ -262,13 +276,21 @@ impl RealtimeAnchor {
             origin_ticks: self.tick,
             ..clock
         };
-        let (seconds, nanos) = anchored.elapsed(ticks, NANOSECONDS_PER_SECOND)?;
-        let unix = self.timestamp.total_nanoseconds()
-            + u128::from(seconds) * NANOSECONDS_PER_SECOND
-            + u128::from(nanos);
-        let seconds =
-            i64::try_from(unix / NANOSECONDS_PER_SECOND).map_err(|_| ClockError::Overflow)?;
-        Ok((seconds, (unix % NANOSECONDS_PER_SECOND) as i64))
+        let (seconds, nanos) = anchored.elapsed(ticks, NANOSECONDS_PER_SECOND as u64)?;
+        let base_secs = self.timestamp.seconds() as u64;
+        let base_nanos = self.timestamp.nanoseconds() as u64;
+        let ns_sum = base_nanos + nanos;
+        let (carry, out_nanos) = if ns_sum >= NANOSECONDS_PER_SECOND as u64 {
+            (1u64, ns_sum - NANOSECONDS_PER_SECOND as u64)
+        } else {
+            (0u64, ns_sum)
+        };
+        let total_secs = base_secs
+            .checked_add(seconds)
+            .and_then(|s| s.checked_add(carry))
+            .ok_or(ClockError::Overflow)?;
+        let out_secs = i64::try_from(total_secs).map_err(|_| ClockError::Overflow)?;
+        Ok((out_secs, out_nanos as i64))
     }
 
     /// A deadline at or before the RTC sample has already expired. For a

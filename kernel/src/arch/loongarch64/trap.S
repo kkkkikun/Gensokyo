@@ -88,14 +88,18 @@ loongarch64_trap_entry:
     move $a0, $sp
     bl loongarch64_trap_handler
     bnez $a0, .Lterminate
-    # Resume PLV3 user mode: restore ERA, reinstall user PRMD, restore EUEN
-    # (hardware FP state was never touched by PLV0 soft-float Rust), re-arm
-    # SAVE0, and restore GPRs ($sp last).
+    # Resume PLV3 user mode: restore ERA, reinstall user PRMD only if changed
+    # (on PLV3 syscalls PRMD already equals LOONGARCH64_USER_PRMD, avoiding a
+    # redundant CSR write / TCG TB exit), restore EUEN if active, re-arm SAVE0,
+    # and restore GPRs ($sp last).
     ld.d $t0, $sp, {era}
     csrwr $t0, 0x6
+    ld.d $t1, $sp, {prmd}
     la.local $t0, LOONGARCH64_USER_PRMD
     ld.d $t0, $t0, 0
+    beq $t0, $t1, 3f
     csrwr $t0, 0x1
+3:
     la.local $t0, LOONGARCH64_USER_FP_ENABLED
     ld.d $t0, $t0, 0
     beqz $t0, 2f

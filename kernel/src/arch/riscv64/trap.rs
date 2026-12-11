@@ -245,11 +245,6 @@ fn handle_user_trap(frame: &mut TrapFrame) -> usize {
         USER_TRAP_SP.store(frame.registers[2], core::sync::atomic::Ordering::Relaxed);
     }
     if !interrupt && code == 8 {
-        #[cfg(feature = "disk-suite")]
-        if let Some(outcome) = super::watchdog::expired() {
-            crate::user::record_outcome(outcome);
-            return TERMINATE;
-        }
         // Environment call from user mode: a0..a5 carry the arguments and a7
         // carries the call number.
         let request = SyscallRequest {
@@ -270,13 +265,31 @@ fn handle_user_trap(frame: &mut TrapFrame) -> usize {
             crate::println!("Gensokyo: user system call without a user address space");
             crate::arch::shutdown(true);
         };
-        // A polling syscall may have reached the budget while SIE stayed
-        // disabled. Only unwind after dispatch released its exclusive borrow.
+        // Hardware STIE preempts U-mode immediately on `sret` if the watchdog
+        // expired during a fast syscall, so normal `Return(v != -4)` skips the
+        // costly `csrr time` (QEMU TCG helper) except on a 256-call safety
+        // stride. Slow syscalls and internal `-4` budget interruptions always
+        // check synchronously after releasing the user-space borrow.
         #[cfg(feature = "disk-suite")]
-        if let Some(outcome) = super::watchdog::expired() {
-            crate::println!("Gensokyo: watchdog syscall boundary: {:?}", outcome);
-            crate::user::record_outcome(outcome);
-            return TERMINATE;
+        {
+            static FAST_WATCHDOG_STRIDE: core::sync::atomic::AtomicU8 =
+                core::sync::atomic::AtomicU8::new(0);
+            let check_watchdog = match outcome {
+                SyscallOutcome::Return(value) if value != -4 => {
+                    let tick = FAST_WATCHDOG_STRIDE.load(core::sync::atomic::Ordering::Relaxed);
+                    FAST_WATCHDOG_STRIDE
+                        .store(tick.wrapping_add(1), core::sync::atomic::Ordering::Relaxed);
+                    tick == 0
+                }
+                _ => true,
+            };
+            if check_watchdog {
+                if let Some(outcome) = super::watchdog::expired() {
+                    crate::println!("Gensokyo: watchdog syscall boundary: {:?}", outcome);
+                    crate::user::record_outcome(outcome);
+                    return TERMINATE;
+                }
+            }
         }
         return match outcome {
             SyscallOutcome::Return(value) => {
