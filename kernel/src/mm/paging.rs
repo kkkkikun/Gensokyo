@@ -1061,6 +1061,43 @@ impl PageTables {
         let encoded = self.format.encode(physical, 0, permissions)?;
         store.write(l0_table, index, encoded)
     }
+
+    /// Replace one existing 4 KiB leaf and return its L0 table physical address
+    /// so contiguous COW downgrades can update neighbor slots via [`Self::remap_l0_slot`].
+    pub fn remap_page_l0(
+        &mut self,
+        store: &mut impl TableStore,
+        address: VirtAddr,
+        physical: PhysAddr,
+        permissions: Permissions,
+    ) -> Result<PhysAddr, PageError> {
+        if address.0 % PAGE_SIZE != 0 {
+            return Err(PageError::InvalidAddress);
+        }
+        let (table, index, level, _) = self.find(store, address)?;
+        if level != 0 {
+            return Err(PageError::HugeConflict);
+        }
+        store.write(table, index, self.format.encode(physical, 0, permissions)?)?;
+        Ok(table)
+    }
+
+    /// Replace one 4 KiB slot (`0..512`) inside an already-located L0 page table.
+    #[inline]
+    pub fn remap_l0_slot(
+        &mut self,
+        store: &mut impl TableStore,
+        l0_table: PhysAddr,
+        index: usize,
+        physical: PhysAddr,
+        permissions: Permissions,
+    ) -> Result<(), PageError> {
+        if physical.0 % PAGE_SIZE != 0 {
+            return Err(PageError::InvalidAddress);
+        }
+        let encoded = self.format.encode(physical, 0, permissions)?;
+        store.write(l0_table, index, encoded)
+    }
     /// Copy every leaf mapping of `source` into this tree.
     ///
     /// The copy shares the source's physical data frames and their permission

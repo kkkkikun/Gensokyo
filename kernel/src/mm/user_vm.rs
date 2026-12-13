@@ -704,17 +704,23 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
                     continue;
                 }
             }
-            if let Some(conflict) = (cursor..end)
-                .step_by(PAGE_SIZE)
-                .find(|&a| self.mapping_at(a).is_some())
-            {
-                cursor = conflict
-                    .checked_add(PAGE_SIZE)?
-                    .checked_next_multiple_of(align)?;
-                while self.pages.get(idx).is_some_and(|p| p.address < cursor) {
-                    idx += 1;
+            // `[MMAP_BASE, MMAP_END)` never contains kernel or unowned mappings
+            // once `self.pages` and `self.heap` have been checked, avoiding a
+            // 16,384-page hardware page-table walk on 64 MiB glibc arena mmaps.
+            let skip_pt_scan = !self.eager_anonymous() && cursor >= MMAP_BASE && end <= MMAP_END;
+            if !skip_pt_scan {
+                if let Some(conflict) = (cursor..end)
+                    .step_by(PAGE_SIZE)
+                    .find(|&a| self.mapping_at(a).is_some())
+                {
+                    cursor = conflict
+                        .checked_add(PAGE_SIZE)?
+                        .checked_next_multiple_of(align)?;
+                    while self.pages.get(idx).is_some_and(|p| p.address < cursor) {
+                        idx += 1;
+                    }
+                    continue;
                 }
-                continue;
             }
             return Some(cursor);
         }

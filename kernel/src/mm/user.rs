@@ -204,6 +204,9 @@ struct OwnedTableStore<'pool, 'storage> {
     pool: &'pool FramePool<'storage>,
     ram: &'pool IdentityRam,
     pages: Vec<OwnedFrames<'pool, 'storage>>,
+    /// Single-entry cache of the most recently validated owned table frame so
+    /// contiguous L0 page-table loops avoid O(N) linear scans in `owns()`.
+    last_owned: core::cell::Cell<PhysAddr>,
     /// True once immutable kernel page-table subtrees above `USER_VA_END` have
     /// been shared into this space; permits read-only traversal of kernel
     /// table frames in `pool` while `write` still strictly requires `owns()`.
@@ -218,14 +221,24 @@ impl<'pool, 'storage> OwnedTableStore<'pool, 'storage> {
             pool,
             ram,
             pages: Vec::new(),
+            last_owned: core::cell::Cell::new(PhysAddr(usize::MAX)),
             borrowed_kernel: false,
             #[cfg(feature = "user-probe")]
             allocation_budget: None,
         }
     }
 
+    #[inline]
     fn owns(&self, table: PhysAddr) -> bool {
-        self.pages.iter().any(|page| page.address() == table)
+        if self.last_owned.get() == table {
+            return true;
+        }
+        if self.pages.iter().any(|page| page.address() == table) {
+            self.last_owned.set(table);
+            true
+        } else {
+            false
+        }
     }
 
     fn can_read(&self, table: PhysAddr) -> bool {
@@ -1305,6 +1318,60 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
         Ok(child)
     }
 
+    /// Cold path: promote a `UserFrame::Private` page to shared `Cow` and
+    /// downgrade its parent PTE to read-only using an L0 table cache across
+    /// contiguous 2 MiB ranges.
+    #[inline(never)]
+    fn promote_private_cow_page(
+        page: &mut UserPage<'pool, 'storage>,
+        tables: &mut PageTables,
+        store: &mut OwnedTableStore<'pool, 'storage>,
+        tlb_dirty: &mut bool,
+        l0_cache: &mut (usize, PhysAddr),
+    ) -> Result<Rc<OwnedFrames<'pool, 'storage>>, UserError> {
+        const L0_MASK: usize = !((PAGE_SIZE * 512) - 1);
+        let mut slot = Rc::<OwnedFrames<'pool, 'storage>>::try_new_uninit()
+            .map_err(|_| UserError::OutOfMemory)?;
+        let phys = page.frame.address().ok_or(UserError::HeapInvariant)?;
+        if page.mapped && page.visible() && page.permissions.write {
+            let ro_perms = Permissions {
+                write: false,
+                ..page.permissions
+            };
+            let va = page.address;
+            let base = va & L0_MASK;
+            if base == l0_cache.0 {
+                tables
+                    .remap_l0_slot(store, l0_cache.1, (va >> 12) & 511, phys, ro_perms)
+                    .map_err(UserError::Page)?;
+            } else {
+                let tbl = tables
+                    .remap_page_l0(store, VirtAddr(va), phys, ro_perms)
+                    .map_err(UserError::Page)?;
+                *l0_cache = (base, tbl);
+            }
+            *tlb_dirty = true;
+        }
+        let UserFrame::Private(owned) = core::mem::replace(&mut page.frame, UserFrame::Reserved)
+        else {
+            unreachable!("matched Private");
+        };
+        Rc::get_mut(&mut slot)
+            .expect("unique uninit rc")
+            .write(owned);
+        // SAFETY: `slot` was just initialized with `owned`.
+        let rc = unsafe { slot.assume_init() };
+        page.frame = UserFrame::Cow(Rc::clone(&rc));
+        Ok(rc)
+    }
+
+    #[inline(never)]
+    fn clone_shared_file_page(
+        shared: &crate::fs::ramfs::SharedFilePage,
+    ) -> crate::fs::ramfs::SharedFilePage {
+        shared.clone()
+    }
+
     /// Upgrade one private page to shared `Cow` (downgrading parent PTE if
     /// writable) and return the child's `(frame, effective_pte_permissions)`.
     fn share_cow_page(
@@ -1312,42 +1379,158 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
         tables: &mut PageTables,
         store: &mut OwnedTableStore<'pool, 'storage>,
         tlb_dirty: &mut bool,
+        l0_cache: &mut (usize, PhysAddr),
     ) -> Result<(UserFrame<'pool, 'storage>, Permissions), UserError> {
         let ro_perms = Permissions {
             write: false,
             ..page.permissions
         };
         match &page.frame {
-            UserFrame::Shared(shared) => Ok((UserFrame::Shared(shared.clone()), page.permissions)),
+            UserFrame::Shared(shared) => Ok((
+                UserFrame::Shared(Self::clone_shared_file_page(shared)),
+                page.permissions,
+            )),
             UserFrame::SharedAnon(shared) => {
-                Ok((UserFrame::SharedAnon(shared.clone()), page.permissions))
+                Ok((UserFrame::SharedAnon(Rc::clone(shared)), page.permissions))
             }
             UserFrame::Reserved => Ok((UserFrame::Reserved, page.permissions)),
             UserFrame::Cow(rc) => Ok((UserFrame::Cow(Rc::clone(rc)), ro_perms)),
             UserFrame::Private(_) => {
-                let mut slot = Rc::<OwnedFrames<'pool, 'storage>>::try_new_uninit()
-                    .map_err(|_| UserError::OutOfMemory)?;
-                let phys = page.frame.address().ok_or(UserError::HeapInvariant)?;
-                if page.mapped && page.visible() && page.permissions.write {
-                    tables
-                        .remap_page(store, VirtAddr(page.address), phys, ro_perms)
-                        .map_err(UserError::Page)?;
-                    *tlb_dirty = true;
-                }
-                let UserFrame::Private(owned) =
-                    core::mem::replace(&mut page.frame, UserFrame::Reserved)
-                else {
-                    unreachable!("matched Private");
-                };
-                Rc::get_mut(&mut slot)
-                    .expect("unique uninit rc")
-                    .write(owned);
-                // SAFETY: `slot` was just initialized with `owned`.
-                let rc = unsafe { slot.assume_init() };
-                page.frame = UserFrame::Cow(Rc::clone(&rc));
+                let rc = Self::promote_private_cow_page(page, tables, store, tlb_dirty, l0_cache)?;
                 Ok((UserFrame::Cow(rc), ro_perms))
             }
         }
+    }
+
+    /// Fast lazy-fork (`!eager`) slice clone: inlines `Reserved`, `Cow`, and
+    /// `SharedAnon` directly into `dst.spare_capacity_mut()` so untouched
+    /// demand-zero ranges execute without per-page function calls or `memcpy`.
+    fn fork_cow_lazy_slice(
+        src: &mut [UserPage<'pool, 'storage>],
+        dst: &mut Vec<UserPage<'pool, 'storage>>,
+        tables: &mut PageTables,
+        store: &mut OwnedTableStore<'pool, 'storage>,
+        tlb_dirty: &mut bool,
+        l0_cache: &mut (usize, PhysAddr),
+        resident: &mut usize,
+    ) -> Result<(), UserError> {
+        dst.try_reserve_exact(src.len())
+            .map_err(|_| UserError::OutOfMemory)?;
+        let base_len = dst.len();
+        let spare_ptr = dst.spare_capacity_mut().as_mut_ptr();
+        // Commit `written` initialized slots even on early OOM error so every
+        // cloned `Rc`/`SharedFilePage` is dropped cleanly with zero leaks.
+        struct CommitLen<'a, 'p, 's> {
+            vec: &'a mut Vec<UserPage<'p, 's>>,
+            base: usize,
+            written: usize,
+        }
+        impl Drop for CommitLen<'_, '_, '_> {
+            fn drop(&mut self) {
+                // SAFETY: caller initializes slots `base..base + self.written`
+                // strictly sequentially before incrementing `self.written`.
+                unsafe {
+                    self.vec.set_len(self.base + self.written);
+                }
+            }
+        }
+        let mut guard = CommitLen {
+            vec: dst,
+            base: base_len,
+            written: 0,
+        };
+        for page in src.iter_mut() {
+            let perms = page.permissions;
+            if !perms.user || perms.device {
+                return Err(UserError::HeapInvariant);
+            }
+            let address = page.address;
+            let beyond_eof = page.beyond_eof;
+            let anonymous = page.anonymous;
+            // SAFETY: `guard.written < src.len() <= spare.len()`.
+            let slot = unsafe { &mut *spare_ptr.add(guard.written) };
+            match &page.frame {
+                UserFrame::Reserved => {
+                    if !anonymous || beyond_eof || page.visible() {
+                        return Err(UserError::HeapInvariant);
+                    }
+                    slot.write(UserPage {
+                        address,
+                        frame: UserFrame::Reserved,
+                        permissions: perms,
+                        beyond_eof: false,
+                        anonymous: true,
+                        mapped: false,
+                        locked: false,
+                        lock_onfault: false,
+                    });
+                }
+                UserFrame::Cow(rc) => {
+                    if !beyond_eof {
+                        *resident += 1;
+                    }
+                    slot.write(UserPage {
+                        address,
+                        frame: UserFrame::Cow(Rc::clone(rc)),
+                        permissions: perms,
+                        beyond_eof,
+                        anonymous,
+                        mapped: false,
+                        locked: false,
+                        lock_onfault: false,
+                    });
+                }
+                UserFrame::SharedAnon(rc) => {
+                    if !beyond_eof {
+                        *resident += 1;
+                    }
+                    slot.write(UserPage {
+                        address,
+                        frame: UserFrame::SharedAnon(Rc::clone(rc)),
+                        permissions: perms,
+                        beyond_eof,
+                        anonymous,
+                        mapped: false,
+                        locked: false,
+                        lock_onfault: false,
+                    });
+                }
+                UserFrame::Shared(shared) => {
+                    if !beyond_eof {
+                        *resident += 1;
+                    }
+                    slot.write(UserPage {
+                        address,
+                        frame: UserFrame::Shared(Self::clone_shared_file_page(shared)),
+                        permissions: perms,
+                        beyond_eof,
+                        anonymous,
+                        mapped: false,
+                        locked: false,
+                        lock_onfault: false,
+                    });
+                }
+                UserFrame::Private(_) => {
+                    let rc =
+                        Self::promote_private_cow_page(page, tables, store, tlb_dirty, l0_cache)?;
+                    if !beyond_eof {
+                        *resident += 1;
+                    }
+                    slot.write(UserPage {
+                        address,
+                        frame: UserFrame::Cow(rc),
+                        permissions: perms,
+                        beyond_eof,
+                        anonymous,
+                        mapped: false,
+                        locked: false,
+                        lock_onfault: false,
+                    });
+                }
+            }
+            guard.written += 1;
+        }
+        Ok(())
     }
 
     /// Clone this address space using Copy-on-Write for private frames.
@@ -1369,11 +1552,46 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
         let mut child = Self::new(self.tables.format(), self.store.pool, self.store.ram)?;
         child.share_kernel_half(kernel_tables, kernel_store)?;
         child.has_shared_file_pages = self.has_shared_file_pages;
+        let eager = self.eager_anonymous();
+        let mut resident = 0usize;
+        let mut l0_cache = (usize::MAX, PhysAddr(0));
+        if !eager && cfg!(not(any(test, feature = "user-probe"))) {
+            Self::fork_cow_lazy_slice(
+                &mut self.pages,
+                &mut child.pages,
+                &mut self.tables,
+                &mut self.store,
+                &mut self.tlb_dirty,
+                &mut l0_cache,
+                &mut resident,
+            )?;
+            if let Some((h_start, h_limit, h_brk)) = self
+                .heap
+                .as_ref()
+                .map(|h| (h.start, h.limit, h.break_address))
+            {
+                child.set_heap(h_start, h_limit)?;
+                let parent_heap_pages = &mut self.heap.as_mut().expect("parent heap").pages;
+                let child_heap = child.heap.as_mut().expect("child heap");
+                Self::fork_cow_lazy_slice(
+                    parent_heap_pages,
+                    &mut child_heap.pages,
+                    &mut self.tables,
+                    &mut self.store,
+                    &mut self.tlb_dirty,
+                    &mut l0_cache,
+                    &mut resident,
+                )?;
+                child_heap.break_address = h_brk;
+            }
+            child.signal_restorer = self.signal_restorer;
+            child.peak_resident_pages = resident;
+            return Ok(child);
+        }
         child
             .pages
             .try_reserve_exact(self.pages.len())
             .map_err(|_| UserError::OutOfMemory)?;
-        let eager = self.eager_anonymous();
         for idx in 0..self.pages.len() {
             self.verify_owned_page(&self.pages[idx])?;
             let (frame, pte_perms) = Self::share_cow_page(
@@ -1381,8 +1599,12 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
                 &mut self.tables,
                 &mut self.store,
                 &mut self.tlb_dirty,
+                &mut l0_cache,
             )?;
             let page = &self.pages[idx];
+            if !page.beyond_eof && !matches!(frame, UserFrame::Reserved) {
+                resident += 1;
+            }
             let child_mapped = if eager {
                 child.publish_owned_page(
                     page.address,
@@ -1431,6 +1653,7 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
                     &mut self.tables,
                     &mut self.store,
                     &mut self.tlb_dirty,
+                    &mut l0_cache,
                 )?;
                 let (va, perms, beyond_eof, anonymous) = (
                     page.address,
@@ -1438,6 +1661,9 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
                     page.beyond_eof,
                     page.anonymous,
                 );
+                if !beyond_eof && !matches!(frame, UserFrame::Reserved) {
+                    resident += 1;
+                }
                 let child_mapped = if eager {
                     child.publish_owned_page(va, frame.address(), pte_perms, beyond_eof)?;
                     !beyond_eof
@@ -1469,7 +1695,7 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
                 .break_address = heap_start.2;
         }
         child.signal_restorer = self.signal_restorer;
-        child.record_resident_peak();
+        child.peak_resident_pages = resident;
         Ok(child)
     }
 
@@ -2920,6 +3146,101 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
         self.check_writable(address, total)?;
         self.copy_to_user(address, first)?;
         self.copy_to_user(address + n1, second)
+    }
+
+    /// Current monotonic software-TLB invalidation tag for this address space.
+    /// Incremented whenever any PTE is removed, downgraded, or remapped.
+    #[inline(always)]
+    pub fn tlb_tag(&self) -> u64 {
+        self.tlb_tag.get()
+    }
+
+    /// Resolve a single-page readable non-shared user buffer `[address, address + len)`
+    /// to its kernel direct-map page virtual address (`| 1` when also exclusively
+    /// writable). Returns `None` on page crossing, `MAP_SHARED` file pages,
+    /// unmaterialized demand-zero pages, or fault/permission errors so callers
+    /// fall back to the full slice path.
+    #[inline(never)]
+    pub fn resolve_private_read_page(&self, address: usize, len: usize) -> Option<usize> {
+        if len == 0 || (address & (PAGE_SIZE - 1)) + len > PAGE_SIZE {
+            return None;
+        }
+        validate_user_range(address, len).ok()?;
+        let page_va = address & !(PAGE_SIZE - 1);
+        if let Some(pa_word) = self.lookup_tlb_cache(page_va) {
+            let page_pa = PhysAddr(pa_word & !(PAGE_SIZE - 1));
+            return Some(phys::phys_to_virt(page_pa) | (pa_word & 1));
+        }
+        if self.has_shared_file_pages
+            && self
+                .owned_page(page_va)
+                .is_some_and(|p| matches!(p.frame, UserFrame::Shared(_)))
+        {
+            return None;
+        }
+        let mapping = self.translate_user(address).ok()?;
+        if !mapping.permissions.user || mapping.permissions.device || !mapping.permissions.read {
+            return None;
+        }
+        let page_pa = PhysAddr(mapping.physical.0 & !(PAGE_SIZE - 1));
+        let writable = usize::from(mapping.permissions.write);
+        self.insert_tlb_cache(page_va, page_pa.0 | writable);
+        Some(phys::phys_to_virt(page_pa) | writable)
+    }
+
+    /// Resolve a single-page exclusively writable non-shared user buffer
+    /// `[address, address + len)` to its kernel direct-map page virtual address
+    /// (`| 1`), breaking COW or demand-faulting only if needed. Returns `None`
+    /// on page crossing, `MAP_SHARED` file pages, or errors.
+    #[inline(never)]
+    pub fn resolve_private_write_page(&mut self, address: usize, len: usize) -> Option<usize> {
+        if len == 0 || (address & (PAGE_SIZE - 1)) + len > PAGE_SIZE {
+            return None;
+        }
+        validate_user_range(address, len).ok()?;
+        let page_va = address & !(PAGE_SIZE - 1);
+        if let Some(pa_word) = self.lookup_tlb_cache(page_va) {
+            if pa_word & 1 != 0 {
+                let page_pa = PhysAddr(pa_word & !(PAGE_SIZE - 1));
+                return Some(phys::phys_to_virt(page_pa) | 1);
+            }
+        }
+        if self.has_shared_file_pages
+            && self
+                .owned_page(page_va)
+                .is_some_and(|p| matches!(p.frame, UserFrame::Shared(_)))
+        {
+            return None;
+        }
+        let mut mapping = match self.translate_user(address) {
+            Ok(m) => m,
+            Err(UserError::NotMapped)
+                if matches!(
+                    self.resolve_demand_fault(address, false, true, false),
+                    Ok(true)
+                ) =>
+            {
+                self.translate_user(address).ok()?
+            }
+            Err(UserError::NotMapped) if self.is_stack_growable(address) => {
+                self.grow_stack_page(address).ok()?;
+                self.tlb_dirty = true;
+                self.translate_user(address).ok()?
+            }
+            Err(_) => return None,
+        };
+        if !mapping.permissions.user || mapping.permissions.device {
+            return None;
+        }
+        if !mapping.permissions.write {
+            if !self.resolve_cow_fault(address).ok()? {
+                return None;
+            }
+            mapping = self.translate_user(address).ok()?;
+        }
+        let page_pa = PhysAddr(mapping.physical.0 & !(PAGE_SIZE - 1));
+        self.insert_tlb_cache(page_va, page_pa.0 | 1);
+        Some(phys::phys_to_virt(page_pa) | 1)
     }
 
     /// Execute `f` with a direct read-only slice into a single non-file-shared

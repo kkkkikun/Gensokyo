@@ -99,9 +99,106 @@ pub unsafe fn fast_copy_nonoverlapping(src: *const u8, dst: *mut u8, len: usize)
     unsafe { core::ptr::copy_nonoverlapping(src, dst, len) };
 }
 
-#[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+#[cfg(target_arch = "loongarch64")]
 #[inline(never)]
 unsafe fn fast_copy_large(src: *const u8, dst: *mut u8, len: usize) {
+    // LoongArch64 supports unaligned 64-bit ld.d/st.d natively in hardware,
+    // so every copy (`len >= 64`, aligned or unaligned including UDP datagrams
+    // and odd-offset musl readv) completes in this leaf without spilling.
+    let mut s = src;
+    let mut d = dst;
+    let mut rem = len;
+    let bulk256 = rem & !255;
+    if bulk256 != 0 {
+        // SAFETY: LA64 hardware handles unaligned ld.d/st.d; ranges are valid & disjoint.
+        unsafe { copy_aligned_256(s, d, bulk256) };
+        // SAFETY: `bulk256 <= rem`.
+        s = unsafe { s.add(bulk256) };
+        d = unsafe { d.add(bulk256) };
+        rem -= bulk256;
+    }
+    if rem >= 128 {
+        // SAFETY: LA64 hardware handles unaligned ld.d/st.d; 128B valid & disjoint.
+        unsafe { copy_aligned_128(s, d, 128) };
+        // SAFETY: `128 <= rem`.
+        s = unsafe { s.add(128) };
+        d = unsafe { d.add(128) };
+        rem -= 128;
+    }
+    while rem >= 8 {
+        // SAFETY: LA64 hardware handles unaligned ld.d/st.d with `rem >= 8`.
+        unsafe {
+            (d as *mut u64).write_unaligned((s as *const u64).read_unaligned());
+            s = s.add(8);
+            d = d.add(8);
+        }
+        rem -= 8;
+    }
+    while rem != 0 {
+        // SAFETY: `rem > 0` within the original validated range.
+        unsafe {
+            *d = *s;
+            s = s.add(1);
+            d = d.add(1);
+        }
+        rem -= 1;
+    }
+}
+
+#[cfg(target_arch = "riscv64")]
+#[inline(never)]
+unsafe fn fast_copy_large(src: *const u8, dst: *mut u8, len: usize) {
+    // Leaf fast path for any 8B-aligned non-overlapping copy (`len >= 64`),
+    // covering both 128B-multiple benchmarks and cross-page 4 KiB glibc stdio
+    // chunks with zero callee-saved spills.
+    if (((src as usize) | (dst as usize)) & 7) == 0 {
+        let mut s = src;
+        let mut d = dst;
+        let mut rem = len;
+        let bulk256 = rem & !255;
+        if bulk256 != 0 {
+            // SAFETY: 8-byte aligned, non-overlapping ranges of `bulk256` bytes.
+            unsafe { copy_aligned_256(s, d, bulk256) };
+            // SAFETY: `bulk256 <= rem`.
+            s = unsafe { s.add(bulk256) };
+            d = unsafe { d.add(bulk256) };
+            rem -= bulk256;
+        }
+        if rem >= 128 {
+            // SAFETY: 8-byte aligned, non-overlapping 128-byte chunk.
+            unsafe { copy_aligned_128(s, d, 128) };
+            // SAFETY: `128 <= rem`.
+            s = unsafe { s.add(128) };
+            d = unsafe { d.add(128) };
+            rem -= 128;
+        }
+        while rem >= 8 {
+            // SAFETY: 8-byte aligned with `rem >= 8` bytes remaining.
+            unsafe {
+                *(d as *mut u64) = *(s as *const u64);
+                s = s.add(8);
+                d = d.add(8);
+            }
+            rem -= 8;
+        }
+        while rem != 0 {
+            // SAFETY: `rem > 0` within the original validated range.
+            unsafe {
+                *d = *s;
+                s = s.add(1);
+                d = d.add(1);
+            }
+            rem -= 1;
+        }
+        return;
+    }
+    // SAFETY: same non-overlapping preconditions forwarded to cold general helper.
+    unsafe { fast_copy_general(src, dst, len) };
+}
+
+#[cfg(target_arch = "riscv64")]
+#[inline(never)]
+unsafe fn fast_copy_general(src: *const u8, dst: *mut u8, len: usize) {
     let mut s = src;
     let mut d = dst;
     let mut rem = len;
@@ -120,6 +217,15 @@ unsafe fn fast_copy_large(src: *const u8, dst: *mut u8, len: usize) {
             s = unsafe { s.add(lead) };
             d = unsafe { d.add(lead) };
             rem -= lead;
+        }
+        let bulk256 = rem & !255;
+        if bulk256 != 0 {
+            // SAFETY: `s` and `d` are 8-byte aligned, non-overlapping, and cover `bulk256` bytes.
+            unsafe { copy_aligned_256(s, d, bulk256) };
+            // SAFETY: `bulk256 <= rem`.
+            s = unsafe { s.add(bulk256) };
+            d = unsafe { d.add(bulk256) };
+            rem -= bulk256;
         }
         let bulk = rem & !127;
         if bulk != 0 {
@@ -150,72 +256,135 @@ unsafe fn fast_copy_large(src: *const u8, dst: *mut u8, len: usize) {
         }
         return;
     }
-    // LoongArch64 supports unaligned 64-bit ld.d/st.d natively in hardware;
     // RV64 uses a strictly 4-byte-aligned 64-byte lw/sw loop when coaligned
-    // mod 4 (e.g. 1460-byte UDP datagrams).
-    #[cfg(target_arch = "loongarch64")]
-    {
-        let bulk = rem & !127;
+    // mod 4 (e.g. 1460-byte UDP datagrams) and shift-merged aligned 64-bit
+    // loads/stores otherwise (e.g. musl stdio 1023-byte unaligned readv).
+    if coalign & 3 == 0 {
+        let lead = (4usize.wrapping_sub(d as usize)) & 3;
+        if lead != 0 {
+            let mut i = 0;
+            while i < lead {
+                // SAFETY: `lead < 4 <= rem`.
+                unsafe { *d.add(i) = *s.add(i) };
+                i += 1;
+            }
+            // SAFETY: `lead < 4 <= rem`.
+            s = unsafe { s.add(lead) };
+            d = unsafe { d.add(lead) };
+            rem -= lead;
+        }
+        let bulk = rem & !63;
         if bulk != 0 {
-            // SAFETY: LA64 hardware handles unaligned ld.d/st.d; ranges are valid & disjoint.
-            unsafe { copy_aligned_128(s, d, bulk) };
+            // SAFETY: `s` and `d` are 4-byte aligned, non-overlapping, and cover `bulk` bytes.
+            unsafe { copy_aligned4_64(s, d, bulk) };
             // SAFETY: `bulk <= rem`.
             s = unsafe { s.add(bulk) };
             d = unsafe { d.add(bulk) };
             rem -= bulk;
         }
-        if rem != 0 {
-            // SAFETY: remaining tail within caller's disjoint range.
-            unsafe { core::ptr::copy_nonoverlapping(s, d, rem) };
+        while rem >= 4 {
+            // SAFETY: 4-byte aligned with `rem >= 4`.
+            unsafe {
+                *(d as *mut u32) = *(s as *const u32);
+                s = s.add(4);
+                d = d.add(4);
+            }
+            rem -= 4;
         }
+        while rem != 0 {
+            // SAFETY: `rem > 0` within caller's disjoint range.
+            unsafe {
+                *d = *s;
+                s = s.add(1);
+                d = d.add(1);
+            }
+            rem -= 1;
+        }
+        return;
     }
-    #[cfg(target_arch = "riscv64")]
-    {
-        if coalign & 3 == 0 {
-            let lead = (4usize.wrapping_sub(d as usize)) & 3;
-            if lead != 0 {
-                let mut i = 0;
-                while i < lead {
-                    // SAFETY: `lead < 4 <= rem`.
-                    unsafe { *d.add(i) = *s.add(i) };
-                    i += 1;
-                }
-                // SAFETY: `lead < 4 <= rem`.
-                s = unsafe { s.add(lead) };
-                d = unsafe { d.add(lead) };
-                rem -= lead;
-            }
-            let bulk = rem & !63;
-            if bulk != 0 {
-                // SAFETY: `s` and `d` are 4-byte aligned, non-overlapping, and cover `bulk` bytes.
-                unsafe { copy_aligned4_64(s, d, bulk) };
-                // SAFETY: `bulk <= rem`.
-                s = unsafe { s.add(bulk) };
-                d = unsafe { d.add(bulk) };
-                rem -= bulk;
-            }
-            while rem >= 4 {
-                // SAFETY: 4-byte aligned with `rem >= 4`.
-                unsafe {
-                    *(d as *mut u32) = *(s as *const u32);
-                    s = s.add(4);
-                    d = d.add(4);
-                }
-                rem -= 4;
-            }
-            while rem != 0 {
-                // SAFETY: `rem > 0` within caller's disjoint range.
-                unsafe {
-                    *d = *s;
-                    s = s.add(1);
-                    d = d.add(1);
-                }
-                rem -= 1;
-            }
-            return;
+    // SAFETY: `rem >= 64 >= 16`, non-overlapping, `coalign & 7 != 0`.
+    unsafe { copy_unaligned_shift_64(s, d, rem) };
+}
+
+/// Copy `len >= 16` non-coaligned bytes on little-endian targets using strictly
+/// 8-byte aligned loads/stores and bit-shift merging (64 bytes per iteration).
+/// Never reads past the aligned 8-byte words covering `[s, s + rem)`.
+#[cfg(any(test, target_arch = "riscv64"))]
+#[inline(never)]
+unsafe fn copy_unaligned_shift_64(mut s: *const u8, mut d: *mut u8, mut rem: usize) {
+    let lead = (8usize.wrapping_sub(d as usize)) & 7;
+    if lead != 0 {
+        let mut i = 0;
+        while i < lead {
+            // SAFETY: `rem >= 16 > lead`; valid disjoint range.
+            unsafe { *d.add(i) = *s.add(i) };
+            i += 1;
         }
-        // SAFETY: caller upholds copy_nonoverlapping preconditions.
-        unsafe { core::ptr::copy_nonoverlapping(s, d, rem) };
+        // SAFETY: `lead < 8 < rem`.
+        s = unsafe { s.add(lead) };
+        d = unsafe { d.add(lead) };
+        rem -= lead;
+    }
+    let s_off = (s as usize) & 7;
+    debug_assert!(s_off != 0 && rem >= 8);
+    let sh_r = s_off * 8;
+    let sh_l = 64 - sh_r;
+    // SAFETY: rounding `s` down to 8 bytes stays within the same 8B word (and
+    // same 4 KiB page) as `*s`.
+    let mut s_base = unsafe { s.sub(s_off) } as *const u64;
+    let mut d64 = d as *mut u64;
+    // SAFETY: aligned word containing `*s`.
+    let mut prev = unsafe { *s_base };
+    while rem >= 64 {
+        // SAFETY: `rem >= 64` and `s_off in 1..=7` guarantees `s + 63` lies in
+        // `s_base.add(8)` (`s_base + 64..=70`), so reading `s_base.add(1..=8)`
+        // never crosses beyond the aligned word containing the last source byte.
+        unsafe {
+            let w1 = *s_base.add(1);
+            *d64 = (prev >> sh_r) | (w1 << sh_l);
+            let w2 = *s_base.add(2);
+            *d64.add(1) = (w1 >> sh_r) | (w2 << sh_l);
+            let w3 = *s_base.add(3);
+            *d64.add(2) = (w2 >> sh_r) | (w3 << sh_l);
+            let w4 = *s_base.add(4);
+            *d64.add(3) = (w3 >> sh_r) | (w4 << sh_l);
+            let w5 = *s_base.add(5);
+            *d64.add(4) = (w4 >> sh_r) | (w5 << sh_l);
+            let w6 = *s_base.add(6);
+            *d64.add(5) = (w5 >> sh_r) | (w6 << sh_l);
+            let w7 = *s_base.add(7);
+            *d64.add(6) = (w6 >> sh_r) | (w7 << sh_l);
+            let w8 = *s_base.add(8);
+            *d64.add(7) = (w7 >> sh_r) | (w8 << sh_l);
+            prev = w8;
+            s_base = s_base.add(8);
+            d64 = d64.add(8);
+        }
+        rem -= 64;
+    }
+    while rem >= 8 {
+        // SAFETY: `rem >= 8` and `s_off in 1..=7` guarantees `s + 7` lies in `s_base.add(1)`.
+        unsafe {
+            let cur = *s_base.add(1);
+            *d64 = (prev >> sh_r) | (cur << sh_l);
+            prev = cur;
+            s_base = s_base.add(1);
+            d64 = d64.add(1);
+        }
+        rem -= 8;
+    }
+    if rem != 0 {
+        // SAFETY: remaining `rem < 8` bytes lie inside caller's disjoint ranges.
+        let mut s_tail = unsafe { (s_base as *const u8).add(s_off) };
+        let mut d_tail = d64 as *mut u8;
+        while rem != 0 {
+            unsafe {
+                *d_tail = *s_tail;
+                s_tail = s_tail.add(1);
+                d_tail = d_tail.add(1);
+            }
+            rem -= 1;
+        }
     }
 }
 
@@ -288,7 +457,97 @@ unsafe fn fast_zero_large(dst: *mut u8, len: usize) {
 }
 
 #[cfg(target_arch = "riscv64")]
-#[inline(never)]
+#[inline(always)]
+unsafe fn copy_aligned_256(src: *const u8, dst: *mut u8, bulk: usize) {
+    debug_assert!(bulk != 0 && bulk % 256 == 0);
+    // SAFETY: caller guarantees 8-byte aligned, non-overlapping ranges of `bulk` bytes.
+    // 32 x 8B loads/stores per branch (4 iterations per 1 KiB) keeps the whole
+    // loop body inside one QEMU TCG translation block using only 4 temp GPRs.
+    let end = unsafe { dst.add(bulk) };
+    unsafe {
+        core::arch::asm!(
+            "1:",
+            "ld {r0}, 0({s})",
+            "ld {r1}, 8({s})",
+            "ld {r2}, 16({s})",
+            "ld {r3}, 24({s})",
+            "sd {r0}, 0({d})",
+            "sd {r1}, 8({d})",
+            "sd {r2}, 16({d})",
+            "sd {r3}, 24({d})",
+            "ld {r0}, 32({s})",
+            "ld {r1}, 40({s})",
+            "ld {r2}, 48({s})",
+            "ld {r3}, 56({s})",
+            "sd {r0}, 32({d})",
+            "sd {r1}, 40({d})",
+            "sd {r2}, 48({d})",
+            "sd {r3}, 56({d})",
+            "ld {r0}, 64({s})",
+            "ld {r1}, 72({s})",
+            "ld {r2}, 80({s})",
+            "ld {r3}, 88({s})",
+            "sd {r0}, 64({d})",
+            "sd {r1}, 72({d})",
+            "sd {r2}, 80({d})",
+            "sd {r3}, 88({d})",
+            "ld {r0}, 96({s})",
+            "ld {r1}, 104({s})",
+            "ld {r2}, 112({s})",
+            "ld {r3}, 120({s})",
+            "sd {r0}, 96({d})",
+            "sd {r1}, 104({d})",
+            "sd {r2}, 112({d})",
+            "sd {r3}, 120({d})",
+            "ld {r0}, 128({s})",
+            "ld {r1}, 136({s})",
+            "ld {r2}, 144({s})",
+            "ld {r3}, 152({s})",
+            "sd {r0}, 128({d})",
+            "sd {r1}, 136({d})",
+            "sd {r2}, 144({d})",
+            "sd {r3}, 152({d})",
+            "ld {r0}, 160({s})",
+            "ld {r1}, 168({s})",
+            "ld {r2}, 176({s})",
+            "ld {r3}, 184({s})",
+            "sd {r0}, 160({d})",
+            "sd {r1}, 168({d})",
+            "sd {r2}, 176({d})",
+            "sd {r3}, 184({d})",
+            "ld {r0}, 192({s})",
+            "ld {r1}, 200({s})",
+            "ld {r2}, 208({s})",
+            "ld {r3}, 216({s})",
+            "sd {r0}, 192({d})",
+            "sd {r1}, 200({d})",
+            "sd {r2}, 208({d})",
+            "sd {r3}, 216({d})",
+            "ld {r0}, 224({s})",
+            "ld {r1}, 232({s})",
+            "ld {r2}, 240({s})",
+            "ld {r3}, 248({s})",
+            "sd {r0}, 224({d})",
+            "sd {r1}, 232({d})",
+            "sd {r2}, 240({d})",
+            "sd {r3}, 248({d})",
+            "addi {s}, {s}, 256",
+            "addi {d}, {d}, 256",
+            "bltu {d}, {end}, 1b",
+            s = inout(reg) src => _,
+            d = inout(reg) dst => _,
+            end = in(reg) end,
+            r0 = out(reg) _,
+            r1 = out(reg) _,
+            r2 = out(reg) _,
+            r3 = out(reg) _,
+            options(nostack),
+        );
+    }
+}
+
+#[cfg(target_arch = "riscv64")]
+#[inline(always)]
 unsafe fn copy_aligned_128(src: *const u8, dst: *mut u8, bulk: usize) {
     debug_assert!(bulk != 0 && bulk % 128 == 0);
     // SAFETY: caller guarantees 8-byte aligned, non-overlapping ranges of `bulk` bytes.
@@ -436,7 +695,96 @@ unsafe fn zero_aligned_128(dst: *mut u8, bulk: usize) {
 }
 
 #[cfg(target_arch = "loongarch64")]
-#[inline(never)]
+#[inline(always)]
+unsafe fn copy_aligned_256(src: *const u8, dst: *mut u8, bulk: usize) {
+    debug_assert!(bulk != 0 && bulk % 256 == 0);
+    // SAFETY: caller guarantees non-overlapping ranges of `bulk` bytes; LA64
+    // natively supports both aligned and unaligned `ld.d`/`st.d`.
+    let end = unsafe { dst.add(bulk) };
+    unsafe {
+        core::arch::asm!(
+            "1:",
+            "ld.d {r0}, {s}, 0",
+            "ld.d {r1}, {s}, 8",
+            "ld.d {r2}, {s}, 16",
+            "ld.d {r3}, {s}, 24",
+            "st.d {r0}, {d}, 0",
+            "st.d {r1}, {d}, 8",
+            "st.d {r2}, {d}, 16",
+            "st.d {r3}, {d}, 24",
+            "ld.d {r0}, {s}, 32",
+            "ld.d {r1}, {s}, 40",
+            "ld.d {r2}, {s}, 48",
+            "ld.d {r3}, {s}, 56",
+            "st.d {r0}, {d}, 32",
+            "st.d {r1}, {d}, 40",
+            "st.d {r2}, {d}, 48",
+            "st.d {r3}, {d}, 56",
+            "ld.d {r0}, {s}, 64",
+            "ld.d {r1}, {s}, 72",
+            "ld.d {r2}, {s}, 80",
+            "ld.d {r3}, {s}, 88",
+            "st.d {r0}, {d}, 64",
+            "st.d {r1}, {d}, 72",
+            "st.d {r2}, {d}, 80",
+            "st.d {r3}, {d}, 88",
+            "ld.d {r0}, {s}, 96",
+            "ld.d {r1}, {s}, 104",
+            "ld.d {r2}, {s}, 112",
+            "ld.d {r3}, {s}, 120",
+            "st.d {r0}, {d}, 96",
+            "st.d {r1}, {d}, 104",
+            "st.d {r2}, {d}, 112",
+            "st.d {r3}, {d}, 120",
+            "ld.d {r0}, {s}, 128",
+            "ld.d {r1}, {s}, 136",
+            "ld.d {r2}, {s}, 144",
+            "ld.d {r3}, {s}, 152",
+            "st.d {r0}, {d}, 128",
+            "st.d {r1}, {d}, 136",
+            "st.d {r2}, {d}, 144",
+            "st.d {r3}, {d}, 152",
+            "ld.d {r0}, {s}, 160",
+            "ld.d {r1}, {s}, 168",
+            "ld.d {r2}, {s}, 176",
+            "ld.d {r3}, {s}, 184",
+            "st.d {r0}, {d}, 160",
+            "st.d {r1}, {d}, 168",
+            "st.d {r2}, {d}, 176",
+            "st.d {r3}, {d}, 184",
+            "ld.d {r0}, {s}, 192",
+            "ld.d {r1}, {s}, 200",
+            "ld.d {r2}, {s}, 208",
+            "ld.d {r3}, {s}, 216",
+            "st.d {r0}, {d}, 192",
+            "st.d {r1}, {d}, 200",
+            "st.d {r2}, {d}, 208",
+            "st.d {r3}, {d}, 216",
+            "ld.d {r0}, {s}, 224",
+            "ld.d {r1}, {s}, 232",
+            "ld.d {r2}, {s}, 240",
+            "ld.d {r3}, {s}, 248",
+            "st.d {r0}, {d}, 224",
+            "st.d {r1}, {d}, 232",
+            "st.d {r2}, {d}, 240",
+            "st.d {r3}, {d}, 248",
+            "addi.d {s}, {s}, 256",
+            "addi.d {d}, {d}, 256",
+            "bltu {d}, {end}, 1b",
+            s = inout(reg) src => _,
+            d = inout(reg) dst => _,
+            end = in(reg) end,
+            r0 = out(reg) _,
+            r1 = out(reg) _,
+            r2 = out(reg) _,
+            r3 = out(reg) _,
+            options(nostack),
+        );
+    }
+}
+
+#[cfg(target_arch = "loongarch64")]
+#[inline(always)]
 unsafe fn copy_aligned_128(src: *const u8, dst: *mut u8, bulk: usize) {
     debug_assert!(bulk != 0 && bulk % 128 == 0);
     // SAFETY: caller guarantees non-overlapping ranges of `bulk` bytes; LA64
@@ -657,6 +1005,20 @@ mod tests {
                     assert_eq!(&dst[d_off..d_off + len], &src[s_off..s_off + len]);
                     assert!(dst[..d_off].iter().all(|&b| b == 0xAA));
                     assert!(dst[d_off + len..].iter().all(|&b| b == 0xAA));
+                    if s_off != d_off && len >= 16 {
+                        dst.fill(0xCC);
+                        // SAFETY: disjoint slices inside `src`/`dst`, `len >= 16`, non-coaligned.
+                        unsafe {
+                            copy_unaligned_shift_64(
+                                src.as_ptr().add(s_off),
+                                dst.as_mut_ptr().add(d_off),
+                                len,
+                            );
+                        }
+                        assert_eq!(&dst[d_off..d_off + len], &src[s_off..s_off + len]);
+                        assert!(dst[..d_off].iter().all(|&b| b == 0xCC));
+                        assert!(dst[d_off + len..].iter().all(|&b| b == 0xCC));
+                    }
                 }
             }
         }

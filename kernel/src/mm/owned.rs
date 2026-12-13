@@ -48,6 +48,43 @@ impl<'storage> FramePool<'storage> {
             },
         })
     }
+
+    /// Allocate up to `count` single frames under a single allocator borrow,
+    /// handing each RAII [`OwnedFrames`] handle to `push`.
+    pub fn allocate_batch<'pool, F>(&'pool self, count: usize, mut push: F) -> usize
+    where
+        F: FnMut(OwnedFrames<'pool, 'storage>),
+    {
+        let mut addrs = [PhysAddr(0); 16];
+        let mut total = 0usize;
+        while total < count {
+            let step = (count - total).min(addrs.len());
+            let got = self
+                .allocator
+                .borrow_mut()
+                .allocate_batch(&mut addrs[..step]);
+            let mut handles: [Option<OwnedFrames<'_, 'storage>>; 16] = [const { None }; 16];
+            for (slot, &addr) in handles[..got].iter_mut().zip(&addrs[..got]) {
+                *slot = Some(OwnedFrames {
+                    pool: self,
+                    range: FrameRange {
+                        start: addr,
+                        count: 1,
+                    },
+                });
+            }
+            for slot in &mut handles[..got] {
+                if let Some(frame) = slot.take() {
+                    push(frame);
+                }
+            }
+            total += got;
+            if got < step {
+                break;
+            }
+        }
+        total
+    }
     pub fn allocate_contiguous(
         &self,
         count: usize,

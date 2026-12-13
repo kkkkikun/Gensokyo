@@ -127,6 +127,52 @@ impl<'a> FrameAllocator<'a> {
         }
     }
 
+    /// Allocate up to `out.len()` single physical frames in one bitmap scan,
+    /// amortizing borrow/cursor overhead on sequential RAM-file growth.
+    pub fn allocate_batch(&mut self, out: &mut [PhysAddr]) -> usize {
+        let want = out.len().min(self.total - self.allocated);
+        if want == 0 {
+            return 0;
+        }
+        let words = self.total.div_ceil(64);
+        let mut word_idx = self.cursor / 64;
+        let mut start_bit = self.cursor % 64;
+        let mut got = 0usize;
+        let mut last_index = self.cursor;
+        while got < want {
+            let valid_bits = (self.total - word_idx * 64).min(64);
+            let valid_mask = if valid_bits == 64 {
+                u64::MAX
+            } else {
+                (1u64 << valid_bits) - 1
+            };
+            let mut free = (!self.bitmap[word_idx]) & valid_mask & (!0u64 << start_bit);
+            while free != 0 && got < want {
+                let bit = free.trailing_zeros() as usize;
+                free &= free - 1;
+                self.bitmap[word_idx] |= 1u64 << bit;
+                let index = word_idx * 64 + bit;
+                out[got] = PhysAddr(self.address_at(index));
+                got += 1;
+                last_index = index;
+            }
+            if got < want {
+                word_idx += 1;
+                if word_idx == words {
+                    word_idx = 0;
+                }
+                start_bit = 0;
+            }
+        }
+        self.allocated += got;
+        self.cursor = if last_index + 1 < self.total {
+            last_index + 1
+        } else {
+            0
+        };
+        got
+    }
+
     /// Allocate one physically contiguous run without crossing a RAM hole.
     /// Count is nonzero; alignment is a power-of-two number of frames.
     /// Failure leaves all allocation bits and counts unchanged.
