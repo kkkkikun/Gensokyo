@@ -812,7 +812,9 @@ impl<'a> Files<'a> {
         if request.number == 226 {
             // SAFETY: same inactive-root/exclusive-space contract as above.
             unsafe { space.protect_region(a[0], a[1], permissions) }.map_err(error)?;
-            crate::arch::paging::flush_instructions();
+            if permissions.execute {
+                crate::arch::paging::flush_instructions();
+            }
             return Ok(0);
         }
         if request.number != 222 {
@@ -912,7 +914,9 @@ impl<'a> Files<'a> {
                         })
                     }
                     .map_err(error)?;
-                    crate::arch::paging::flush_instructions();
+                    if permissions.execute {
+                        crate::arch::paging::flush_instructions();
+                    }
                     return Ok(address as i64);
                 }
                 // Immutable read-only lower files (ext4/FAT32) have no writers;
@@ -943,7 +947,9 @@ impl<'a> Files<'a> {
             }
             .map_err(error)?;
         }
-        crate::arch::paging::flush_instructions();
+        if permissions.execute {
+            crate::arch::paging::flush_instructions();
+        }
         Ok(address as i64)
     }
     pub fn initial(
@@ -1015,17 +1021,26 @@ impl<'a> Files<'a> {
         space: &mut UserAddressSpace<'_, '_>,
         address: usize,
     ) -> Result<Vec<u8>, i64> {
+        const PAGE: usize = gensokyo::mm::paging::PAGE_SIZE;
         let mut raw = Vec::new();
-        raw.try_reserve_exact(4096).map_err(|_| -12)?;
-        for offset in 0..4096 {
-            let mut byte = [0];
+        let mut buf = [0u8; 256];
+        let mut offset = 0usize;
+        while offset < 4096 {
+            let addr = address.checked_add(offset).ok_or(-14)?;
+            // Stay strictly inside one user page so reading ahead never crosses
+            // onto an unmapped following page past a NUL terminator.
+            let take = buf.len().min(PAGE - (addr & (PAGE - 1))).min(4096 - offset);
             space
-                .copy_from_user(address.checked_add(offset).ok_or(-14)?, &mut byte)
+                .copy_from_user(addr, &mut buf[..take])
                 .map_err(|_| -14)?;
-            if byte[0] == 0 {
+            if let Some(nul) = buf[..take].iter().position(|&b| b == 0) {
+                raw.try_reserve_exact(nul).map_err(|_| -12)?;
+                raw.extend_from_slice(&buf[..nul]);
                 return Ok(raw);
             }
-            raw.push(byte[0]);
+            raw.try_reserve(take).map_err(|_| -12)?;
+            raw.extend_from_slice(&buf[..take]);
+            offset += take;
         }
         Err(-36)
     }
@@ -1537,6 +1552,22 @@ impl<'a> Files<'a> {
         self.shared.inotify_hub.borrow().has_watches()
             || self.shared.fanotify_hub.borrow().has_marks()
             || !self.shared.memfd_seals.borrow().is_empty()
+    }
+
+    /// Current `RLIMIT_FSIZE` soft limit cached for express file writes.
+    #[inline(always)]
+    pub fn fsize_limit(&self) -> u64 {
+        self.shared.fsize_limit.get()
+    }
+
+    /// Direct pointer to the open description for `fd` without a `RefMut` guard.
+    ///
+    /// # Safety
+    /// Same sole-hart SIE=0 non-reentrant contract as `fd::Table::raw_description_ptr`.
+    #[inline]
+    pub unsafe fn raw_description_ptr(&self, fd: usize) -> Option<*mut fd::Description<Target>> {
+        // SAFETY: forwarded from caller.
+        unsafe { self.table.raw_description_ptr(fd) }
     }
 
     /// Dedicated small-stack fast path for hot, non-blocking I/O syscalls
@@ -2517,7 +2548,13 @@ impl<'a> Files<'a> {
             Ok(Some(())) => {}
             _ => return None,
         }
-        let max_total = if is_pos { 65536 } else { 1_048_576 };
+        let max_total = if !is_write && !is_pos {
+            4096
+        } else if is_pos {
+            65536
+        } else {
+            1_048_576
+        };
         let mut total = 0usize;
         for &(base, len) in &iovs[..nvec] {
             total = total.checked_add(len)?;
@@ -2526,7 +2563,7 @@ impl<'a> Files<'a> {
             }
             if len != 0 {
                 base.checked_add(len)?;
-                if is_pos && (base & (PAGE_SIZE - 1)) + len > PAGE_SIZE {
+                if (base & (PAGE_SIZE - 1)) + len > PAGE_SIZE {
                     return None;
                 }
             }

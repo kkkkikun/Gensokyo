@@ -238,7 +238,8 @@ loongarch64_init_user_fp:
     li.d $t0, {euen_fpe}
     csrwr $t0, 0x2
     zero_user_fp
-    csrwr $zero, 0x2
+    # Leave EUEN.FPE=1 active for the returning PLV3 slice (PLV0 kernel is
+    # compiled soft-float; unwind_to_kernel clears EUEN=0 on slice end).
     la.local $t0, LOONGARCH64_USER_FP_ENABLED
     li.d $t1, 1
     st.d $t1, $t0, 0
@@ -302,7 +303,7 @@ loongarch64_restore_user_fp:
     fld.d $f29, $a0, {user_fregisters}+29*8
     fld.d $f30, $a0, {user_fregisters}+30*8
     fld.d $f31, $a0, {user_fregisters}+31*8
-    csrwr $zero, 0x2
+    # Leave EUEN.FPE=1 active for the returning PLV3 slice; unwind clears EUEN=0.
     la.local $t0, LOONGARCH64_USER_FP_ENABLED
     li.d $t1, 1
     st.d $t1, $t0, 0

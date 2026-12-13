@@ -607,11 +607,21 @@ struct FastFileCtx {
     single_threaded: bool,
     nofile: usize,
     locks_empty: bool,
-    budget: usize,
     allow_ipc_fast: bool,
     single_waiter: bool,
     no_hooks: bool,
+    /// Per-call budget charge for heavier non-RAM/socket/memory/slow syscalls
+    /// under `CALL_QUANTUM_SHARED` (`ready_snapshot in 3..=8`), keeping 64-call
+    /// fairness for UDP/pipe/cyclictest while regular RAM-file express I/O uses 1.
+    shared_heavy_cost: usize,
     pre_wait: Option<Option<u64>>,
+    /// Rust-side companion pointers for `crate::user::EXPRESS_ASM_CTX`.
+    cached_desc: *mut gensokyo::fd::Description<crate::file::Target>,
+    cached_ram_node: *const gensokyo::fs::ramfs::RawFileNode,
+    /// Secondary user data page slot (LRU partner to `EXPRESS_ASM_CTX.user_va_page`)
+    /// so cross-page 4 KiB glibc stdio and 2-iov musl readv/writev hit 100%.
+    cached_user2_va_page: usize,
+    cached_user2_pa_rw: usize,
 }
 
 struct FastFileCell(core::cell::UnsafeCell<FastFileCtx>);
@@ -629,12 +639,62 @@ static FAST_FILE_CTX: FastFileCell = FastFileCell(core::cell::UnsafeCell::new(Fa
     single_threaded: false,
     nofile: 0,
     locks_empty: false,
-    budget: 0,
     allow_ipc_fast: false,
     single_waiter: false,
     no_hooks: false,
+    shared_heavy_cost: 1,
     pre_wait: None,
+    cached_desc: core::ptr::null_mut(),
+    cached_ram_node: core::ptr::null(),
+    cached_user2_va_page: usize::MAX,
+    cached_user2_pa_rw: 0,
 }));
+
+#[inline(always)]
+unsafe fn invalidate_express_cached_fd(
+    ctx: &mut FastFileCtx,
+    asm: &mut crate::user::ExpressAsmCtx,
+) {
+    asm.cached_fd = crate::user::EXPRESS_INVALID_FD;
+    asm.desc_offset_ptr = core::ptr::null_mut();
+    asm.file_ptrs = core::ptr::null();
+    asm.file_len_ptr = core::ptr::null_mut();
+    asm.file_cap = 0;
+    asm.mtime_synced = 0;
+    ctx.cached_desc = core::ptr::null_mut();
+    ctx.cached_ram_node = core::ptr::null();
+}
+
+#[inline(always)]
+unsafe fn invalidate_express_fd(ctx: &mut FastFileCtx, asm: &mut crate::user::ExpressAsmCtx) {
+    asm.non_ram_fd_mask = 0;
+    unsafe { invalidate_express_cached_fd(ctx, asm) };
+}
+
+#[inline(always)]
+unsafe fn invalidate_express_user_pages(
+    ctx: &mut FastFileCtx,
+    asm: &mut crate::user::ExpressAsmCtx,
+) {
+    asm.user_va_page = usize::MAX;
+    asm.user_pa_rw = 0;
+    asm.iov_va_page = usize::MAX;
+    asm.iov_pa = 0;
+    ctx.cached_user2_va_page = usize::MAX;
+    ctx.cached_user2_pa_rw = 0;
+}
+
+/// Clear cached user-page direct-map translations after an in-trap `brk` shrink
+/// or rollback unmaps pages from the active user address space.
+#[inline]
+pub fn invalidate_express_user_pages_global() {
+    // SAFETY: sole hart, S/PLV0 interrupts masked; no concurrent trap access.
+    unsafe {
+        let ctx = &mut *FAST_FILE_CTX.0.get();
+        let asm = &mut *crate::user::EXPRESS_ASM_CTX.0.get();
+        invalidate_express_user_pages(ctx, asm);
+    }
+}
 
 struct FastFileGuard;
 
@@ -657,8 +717,25 @@ impl FastFileGuard {
         allow_ipc_fast: bool,
         single_waiter: bool,
         no_hooks: bool,
+        shared_heavy_cost: usize,
     ) -> Self {
-        // SAFETY: sole hart, SIE=0, no nested trap touches FAST_FILE_CTX.
+        // SAFETY: sole hart, SIE=0, no nested trap touches FAST_FILE_CTX or EXPRESS_ASM_CTX.
+        let fsize_limit = unsafe { (*files).fsize_limit() };
+        #[cfg(feature = "disk-suite")]
+        let fatal_alarm = crate::arch::watchdog::has_fatal_alarm();
+        #[cfg(not(feature = "disk-suite"))]
+        let fatal_alarm = false;
+        let asm_enabled = u8::from(
+            !files.is_null()
+                && no_hooks
+                && budget > 0
+                && !fatal_alarm
+                && cfg!(all(
+                    any(feature = "user-elf", feature = "disk-elf"),
+                    not(feature = "user-probe"),
+                    not(feature = "perf-profile")
+                )),
+        );
         unsafe {
             *FAST_FILE_CTX.0.get() = FastFileCtx {
                 files: files.cast(),
@@ -670,19 +747,40 @@ impl FastFileGuard {
                 single_threaded,
                 nofile,
                 locks_empty,
-                budget,
                 allow_ipc_fast,
                 single_waiter,
                 no_hooks,
+                shared_heavy_cost,
                 pre_wait: None,
+                cached_desc: core::ptr::null_mut(),
+                cached_ram_node: core::ptr::null(),
+                cached_user2_va_page: usize::MAX,
+                cached_user2_pa_rw: 0,
             };
+            let asm = &mut *crate::user::EXPRESS_ASM_CTX.0.get();
+            asm.cached_fd = crate::user::EXPRESS_INVALID_FD;
+            asm.desc_offset_ptr = core::ptr::null_mut();
+            asm.file_ptrs = core::ptr::null();
+            asm.file_len_ptr = core::ptr::null_mut();
+            asm.file_cap = 0;
+            asm.user_va_page = usize::MAX;
+            asm.user_pa_rw = 0;
+            asm.iov_va_page = usize::MAX;
+            asm.iov_pa = 0;
+            asm.non_ram_fd_mask = 0;
+            asm.budget = budget;
+            asm.budget_step = if single_waiter { 8 } else { 1 };
+            asm.fsize_limit = fsize_limit;
+            asm.cached_flags = 0;
+            asm.enabled = asm_enabled;
+            asm.mtime_synced = 0;
         }
         Self
     }
 
     fn remaining_budget(&self) -> usize {
         // SAFETY: sole hart, SIE=0, guard is live.
-        unsafe { (*FAST_FILE_CTX.0.get()).budget }
+        unsafe { (*crate::user::EXPRESS_ASM_CTX.0.get()).budget }
     }
 
     fn take_pre_wait(&self) -> Option<Option<u64>> {
@@ -697,6 +795,7 @@ impl Drop for FastFileGuard {
         // `run_family` resumes touching `family` or `filesystem`.
         unsafe {
             let ctx = &mut *FAST_FILE_CTX.0.get();
+            let asm = &mut *crate::user::EXPRESS_ASM_CTX.0.get();
             ctx.files = core::ptr::null_mut();
             ctx.pool = core::ptr::null();
             ctx.fs = core::ptr::null_mut();
@@ -704,9 +803,913 @@ impl Drop for FastFileGuard {
             ctx.signals = core::ptr::null_mut();
             ctx.thread_signals = core::ptr::null_mut();
             ctx.single_threaded = false;
-            ctx.budget = 0;
+            ctx.shared_heavy_cost = 1;
             ctx.pre_wait = None;
+            asm.enabled = 0;
+            asm.budget = 0;
+            invalidate_express_fd(ctx, asm);
+            invalidate_express_user_pages(ctx, asm);
         }
+    }
+}
+
+/// Two-register ABI return value for the assembly express syscall entry
+/// (`a0`/`$r4` = syscall return value, `a1`/`$r5` = 1 if handled, 0 to fall back).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ExpressResult {
+    pub val: i64,
+    pub ok: usize,
+}
+
+impl ExpressResult {
+    pub const FALLBACK: Self = Self { val: 0, ok: 0 };
+
+    #[inline(always)]
+    const fn handled(val: i64) -> Self {
+        Self { val, ok: 1 }
+    }
+}
+
+#[inline(never)]
+unsafe fn populate_express_fd_cache(
+    ctx: &mut FastFileCtx,
+    asm: &mut crate::user::ExpressAsmCtx,
+    fd: usize,
+) -> bool {
+    let files = unsafe { &*ctx.files };
+    let Some(desc_ptr) = (unsafe { files.raw_description_ptr(fd) }) else {
+        if fd < 64 {
+            asm.non_ram_fd_mask |= 1u64 << fd;
+        }
+        return false;
+    };
+    let desc = unsafe { &mut *desc_ptr };
+    let crate::file::Target::Node { node, .. } = &desc.object else {
+        if fd < 64 {
+            asm.non_ram_fd_mask |= 1u64 << fd;
+        }
+        return false;
+    };
+    let crate::file::Node::Memory(handle) = node else {
+        if fd < 64 {
+            asm.non_ram_fd_mask |= 1u64 << fd;
+        }
+        return false;
+    };
+    let Some(raw_node) = handle.raw_file_node() else {
+        if fd < 64 {
+            asm.non_ram_fd_mask |= 1u64 << fd;
+        }
+        return false;
+    };
+    let (file_ptrs, file_len_ptr, file_cap, mtime_synced) =
+        unsafe { gensokyo::fs::ramfs::RawFileNode::express_meta(raw_node) };
+    if file_len_ptr.is_null() {
+        if fd < 64 {
+            asm.non_ram_fd_mask |= 1u64 << fd;
+        }
+        return false;
+    }
+    ctx.cached_desc = desc_ptr;
+    ctx.cached_ram_node = raw_node;
+    asm.cached_fd = fd;
+    asm.desc_offset_ptr = &mut desc.offset as *mut u64;
+    asm.file_ptrs = file_ptrs;
+    asm.file_len_ptr = file_len_ptr;
+    asm.file_cap = file_cap;
+    asm.cached_flags = desc.status_flags;
+    asm.mtime_synced = u8::from(mtime_synced);
+    true
+}
+
+#[inline(always)]
+unsafe fn refresh_express_file_meta(ctx: &FastFileCtx, asm: &mut crate::user::ExpressAsmCtx) {
+    let (file_ptrs, file_len_ptr, file_cap, mtime_synced) =
+        unsafe { gensokyo::fs::ramfs::RawFileNode::express_meta(ctx.cached_ram_node) };
+    asm.file_ptrs = file_ptrs;
+    asm.file_len_ptr = file_len_ptr;
+    asm.file_cap = file_cap;
+    asm.mtime_synced = u8::from(mtime_synced);
+}
+
+#[inline(always)]
+fn lookup_cached_read_page(
+    ctx: &FastFileCtx,
+    asm: &crate::user::ExpressAsmCtx,
+    addr: usize,
+) -> Option<*const u8> {
+    const PAGE: usize = gensokyo::mm::paging::PAGE_SIZE;
+    let page_va = addr & !(PAGE - 1);
+    if page_va == asm.user_va_page {
+        return Some(((asm.user_pa_rw & !(PAGE - 1)) + (addr & (PAGE - 1))) as *const u8);
+    }
+    if page_va == ctx.cached_user2_va_page {
+        return Some(((ctx.cached_user2_pa_rw & !(PAGE - 1)) + (addr & (PAGE - 1))) as *const u8);
+    }
+    None
+}
+
+#[inline(always)]
+fn lookup_cached_write_page(
+    ctx: &FastFileCtx,
+    asm: &crate::user::ExpressAsmCtx,
+    addr: usize,
+) -> Option<*mut u8> {
+    const PAGE: usize = gensokyo::mm::paging::PAGE_SIZE;
+    let page_va = addr & !(PAGE - 1);
+    if page_va == asm.user_va_page && (asm.user_pa_rw & 1) != 0 {
+        return Some(((asm.user_pa_rw & !(PAGE - 1)) + (addr & (PAGE - 1))) as *mut u8);
+    }
+    if page_va == ctx.cached_user2_va_page && (ctx.cached_user2_pa_rw & 1) != 0 {
+        return Some(((ctx.cached_user2_pa_rw & !(PAGE - 1)) + (addr & (PAGE - 1))) as *mut u8);
+    }
+    None
+}
+
+#[inline(never)]
+unsafe fn resolve_express_read_slow(
+    ctx: &mut FastFileCtx,
+    asm: &mut crate::user::ExpressAsmCtx,
+    space: &UserAddressSpace<'_, '_>,
+    addr: usize,
+    len: usize,
+) -> Option<*const u8> {
+    const PAGE: usize = gensokyo::mm::paging::PAGE_SIZE;
+    let pa_rw = space.resolve_private_read_page(addr, len)?;
+    let page_va = addr & !(PAGE - 1);
+    if asm.user_va_page != usize::MAX && asm.user_va_page != page_va {
+        ctx.cached_user2_va_page = asm.user_va_page;
+        ctx.cached_user2_pa_rw = asm.user_pa_rw;
+    }
+    asm.user_va_page = page_va;
+    asm.user_pa_rw = pa_rw;
+    Some(((pa_rw & !(PAGE - 1)) + (addr & (PAGE - 1))) as *const u8)
+}
+
+#[inline(never)]
+unsafe fn resolve_express_write_slow(
+    ctx: &mut FastFileCtx,
+    asm: &mut crate::user::ExpressAsmCtx,
+    space: &mut UserAddressSpace<'_, '_>,
+    addr: usize,
+    len: usize,
+) -> Option<*mut u8> {
+    const PAGE: usize = gensokyo::mm::paging::PAGE_SIZE;
+    let tag_before = space.tlb_tag();
+    let pa_rw = space.resolve_private_write_page(addr, len)?;
+    flush_pending_tlb(space);
+    let page_va = addr & !(PAGE - 1);
+    if space.tlb_tag() != tag_before {
+        // COW break replaced a page frame; drop secondary/iov caches if stale.
+        if ctx.cached_user2_va_page == page_va {
+            ctx.cached_user2_va_page = usize::MAX;
+        }
+        if asm.iov_va_page == page_va {
+            asm.iov_va_page = usize::MAX;
+        }
+    }
+    if asm.user_va_page != usize::MAX && asm.user_va_page != page_va {
+        ctx.cached_user2_va_page = asm.user_va_page;
+        ctx.cached_user2_pa_rw = asm.user_pa_rw;
+    }
+    asm.user_va_page = page_va;
+    asm.user_pa_rw = pa_rw;
+    Some(((pa_rw & !(PAGE - 1)) + (addr & (PAGE - 1))) as *mut u8)
+}
+
+#[inline(never)]
+unsafe fn resolve_express_iov_slow(
+    asm: &mut crate::user::ExpressAsmCtx,
+    space: &UserAddressSpace<'_, '_>,
+    addr: usize,
+    len: usize,
+) -> Option<*const u8> {
+    const PAGE: usize = gensokyo::mm::paging::PAGE_SIZE;
+    let pa_rw = space.resolve_private_read_page(addr, len)?;
+    let page_va = addr & !(PAGE - 1);
+    let pa_page = pa_rw & !(PAGE - 1);
+    asm.iov_va_page = page_va;
+    asm.iov_pa = pa_page;
+    Some((pa_page + (addr & (PAGE - 1))) as *const u8)
+}
+
+/// Cold fallback for multi-file-page or >4 KiB cross-page express reads.
+#[inline(never)]
+unsafe fn express_read_cross_multi(
+    ctx: &mut FastFileCtx,
+    asm: &mut crate::user::ExpressAsmCtx,
+    space: &mut UserAddressSpace<'_, '_>,
+    pos: u64,
+    buf: usize,
+    count: usize,
+) -> Option<usize> {
+    const PAGE: usize = gensokyo::mm::paging::PAGE_SIZE;
+    let mut segs = [(core::ptr::null_mut::<u8>(), 0usize); 3];
+    let mut nsegs = 0usize;
+    let mut off = 0usize;
+    while off < count {
+        let addr = buf + off;
+        let chunk = (count - off).min(PAGE - (addr & (PAGE - 1)));
+        let dst = match lookup_cached_write_page(ctx, asm, addr) {
+            Some(p) => p,
+            None => unsafe { resolve_express_write_slow(ctx, asm, space, addr, chunk)? },
+        };
+        segs[nsegs] = (dst, chunk);
+        nsegs += 1;
+        off += chunk;
+    }
+    let raw_node = ctx.cached_ram_node;
+    let mut done = 0usize;
+    for &(dst, chunk) in &segs[..nsegs] {
+        let got = match unsafe {
+            gensokyo::fs::ramfs::RawFileNode::express_read_at(
+                raw_node,
+                pos + done as u64,
+                dst,
+                chunk,
+            )
+        } {
+            Some(n) if n <= chunk => n,
+            _ if done > 0 => break,
+            _ => return None,
+        };
+        done += got;
+        if got < chunk {
+            break;
+        }
+    }
+    Some(done)
+}
+
+/// Outlined cross-page express read (`count <= 8192`, e.g. glibc 4 KiB
+/// unaligned stdio buffers) on a cached regular RAM file using 2-slot LRU cache.
+/// Pre-resolves every touched user page before copying any byte so a trailing
+/// guard page faults cleanly without partially modifying earlier bytes.
+#[inline(never)]
+unsafe fn express_read_cross(
+    ctx: &mut FastFileCtx,
+    asm: &mut crate::user::ExpressAsmCtx,
+    space: &mut UserAddressSpace<'_, '_>,
+    pos: u64,
+    buf: usize,
+    count: usize,
+) -> Option<usize> {
+    const PAGE: usize = gensokyo::mm::paging::PAGE_SIZE;
+    if count > 8192 || buf.checked_add(count).is_none() {
+        return None;
+    }
+    // Lean 2-user-page / 1-file-page fast path (100% of glibc 4 KiB fread/freread).
+    let file_off = (pos as usize) & (PAGE - 1);
+    let file_len = unsafe { *asm.file_len_ptr } as u64;
+    if count <= PAGE && file_off + count <= PAGE && pos + count as u64 <= file_len {
+        let c0 = PAGE - (buf & (PAGE - 1));
+        let c1 = count - c0;
+        let d0 = match lookup_cached_write_page(ctx, asm, buf) {
+            Some(p) => p,
+            None => unsafe { resolve_express_write_slow(ctx, asm, space, buf, c0)? },
+        };
+        let d1 = match lookup_cached_write_page(ctx, asm, buf + c0) {
+            Some(p) => p,
+            None => unsafe { resolve_express_write_slow(ctx, asm, space, buf + c0, c1)? },
+        };
+        let page_ptr = unsafe { *asm.file_ptrs.add((pos as usize) >> 12) };
+        unsafe {
+            gensokyo::mm::phys::fast_copy_nonoverlapping(page_ptr.add(file_off), d0, c0);
+            gensokyo::mm::phys::fast_copy_nonoverlapping(page_ptr.add(file_off + c0), d1, c1);
+        }
+        return Some(count);
+    }
+    unsafe { express_read_cross_multi(ctx, asm, space, pos, buf, count) }
+}
+
+/// Cold fallback for multi-file-page, growing, or >4 KiB cross-page express writes.
+#[inline(never)]
+unsafe fn express_write_cross_multi(
+    ctx: &mut FastFileCtx,
+    asm: &mut crate::user::ExpressAsmCtx,
+    space: &UserAddressSpace<'_, '_>,
+    pos: u64,
+    buf: usize,
+    count: usize,
+) -> Option<usize> {
+    const PAGE: usize = gensokyo::mm::paging::PAGE_SIZE;
+    let mut segs = [(core::ptr::null::<u8>(), 0usize); 3];
+    let mut nsegs = 0usize;
+    let mut off = 0usize;
+    while off < count {
+        let addr = buf + off;
+        let chunk = (count - off).min(PAGE - (addr & (PAGE - 1)));
+        let src = match lookup_cached_read_page(ctx, asm, addr) {
+            Some(p) => p,
+            None => unsafe { resolve_express_read_slow(ctx, asm, space, addr, chunk)? },
+        };
+        segs[nsegs] = (src, chunk);
+        nsegs += 1;
+        off += chunk;
+    }
+    let raw_node = ctx.cached_ram_node;
+    let mut done = 0usize;
+    for &(src, chunk) in &segs[..nsegs] {
+        let got = match unsafe {
+            gensokyo::fs::ramfs::RawFileNode::express_write_at(
+                raw_node,
+                pos + done as u64,
+                src,
+                chunk,
+            )
+        } {
+            Some(n) if n <= chunk => n,
+            _ if done > 0 => break,
+            _ => {
+                unsafe { refresh_express_file_meta(ctx, asm) };
+                return None;
+            }
+        };
+        done += got;
+        if got < chunk {
+            break;
+        }
+    }
+    if done > 0 && ((pos + done as u64) as usize > asm.file_cap || asm.mtime_synced == 0) {
+        unsafe { refresh_express_file_meta(ctx, asm) };
+    }
+    Some(done)
+}
+
+/// Outlined cross-page express write (`count <= 8192`, e.g. glibc 4 KiB
+/// unaligned stdio buffers) on a cached regular RAM file using 2-slot LRU cache.
+/// Pre-resolves every touched user page before mutating file contents.
+#[inline(never)]
+unsafe fn express_write_cross(
+    ctx: &mut FastFileCtx,
+    asm: &mut crate::user::ExpressAsmCtx,
+    space: &UserAddressSpace<'_, '_>,
+    pos: u64,
+    buf: usize,
+    count: usize,
+) -> Option<usize> {
+    const PAGE: usize = gensokyo::mm::paging::PAGE_SIZE;
+    if count > 8192 || buf.checked_add(count).is_none() {
+        return None;
+    }
+    // Lean 2-user-page / 1-file-page fast path (100% of glibc 4 KiB frewrite
+    // and 15/16 of sequential fwrite after batch growth).
+    let file_off = (pos as usize) & (PAGE - 1);
+    let end = pos as usize + count;
+    if count <= PAGE && file_off + count <= PAGE && asm.mtime_synced != 0 {
+        let file_len = unsafe { *asm.file_len_ptr };
+        let direct_ok = end <= file_len || (pos as usize == file_len && end <= asm.file_cap);
+        if direct_ok {
+            let c0 = PAGE - (buf & (PAGE - 1));
+            let c1 = count - c0;
+            let s0 = match lookup_cached_read_page(ctx, asm, buf) {
+                Some(p) => p,
+                None => unsafe { resolve_express_read_slow(ctx, asm, space, buf, c0)? },
+            };
+            let s1 = match lookup_cached_read_page(ctx, asm, buf + c0) {
+                Some(p) => p,
+                None => unsafe { resolve_express_read_slow(ctx, asm, space, buf + c0, c1)? },
+            };
+            if end > file_len {
+                unsafe { *asm.file_len_ptr = end };
+            }
+            let page_ptr = unsafe { *asm.file_ptrs.add((pos as usize) >> 12) };
+            unsafe {
+                gensokyo::mm::phys::fast_copy_nonoverlapping(s0, page_ptr.add(file_off), c0);
+                gensokyo::mm::phys::fast_copy_nonoverlapping(s1, page_ptr.add(file_off + c0), c1);
+            }
+            return Some(count);
+        }
+    }
+    unsafe { express_write_cross_multi(ctx, asm, space, pos, buf, count) }
+}
+
+/// Outlined express `readv`/`writev`/`preadv`/`pwritev` on a cached regular RAM
+/// file with a dedicated 3-slot user page cache (`iov` stack + 2 data pages)
+/// and a streamlined 2-iov fast path for musl `fread`/`fwrite`.
+#[inline(never)]
+unsafe fn express_vec_io(
+    ctx: &mut FastFileCtx,
+    asm: &mut crate::user::ExpressAsmCtx,
+    space: &mut UserAddressSpace<'_, '_>,
+    nr: usize,
+    iov_ptr: usize,
+    iovcnt_arg: usize,
+    off_arg: usize,
+) -> Option<i64> {
+    const PAGE: usize = gensokyo::mm::paging::PAGE_SIZE;
+    let iovcnt = iovcnt_arg as u32 as i32;
+    if !(1..=4).contains(&iovcnt) {
+        return None;
+    }
+    let is_write = matches!(nr, 66 | 70);
+    let is_pos = matches!(nr, 69 | 70);
+    if is_write {
+        if asm.cached_flags & 3 == 0 || asm.cached_flags & 0x400 != 0 {
+            return None;
+        }
+    } else if asm.cached_flags & 3 == 1 {
+        return None;
+    }
+    let pos = if is_pos {
+        let off = off_arg as i64;
+        if off < 0 {
+            return None;
+        }
+        off as u64
+    } else {
+        unsafe { (*ctx.cached_desc).offset }
+    };
+    let nvec = iovcnt as usize;
+    let iov_bytes = nvec * 16;
+    if (iov_ptr & (PAGE - 1)) + iov_bytes > PAGE {
+        return None;
+    }
+    let iov_page = iov_ptr & !(PAGE - 1);
+    let iov_src = if iov_page == asm.iov_va_page {
+        (asm.iov_pa + (iov_ptr & (PAGE - 1))) as *const u8
+    } else {
+        unsafe { resolve_express_iov_slow(asm, space, iov_ptr, iov_bytes)? }
+    };
+    // Streamlined 2-iov musl stdio fast path (`iov[0].len == 0`, single-page `iov[1]`):
+    // serves cross-file-page musl `readv` and growing musl `writev` without iov array loop.
+    if nvec == 2 && !is_pos {
+        let (len0, base1, len1) = unsafe {
+            (
+                core::ptr::read_unaligned(iov_src.add(8) as *const usize),
+                core::ptr::read_unaligned(iov_src.add(16) as *const usize),
+                core::ptr::read_unaligned(iov_src.add(24) as *const usize),
+            )
+        };
+        if len0 == 0
+            && len1 != 0
+            && len1 <= PAGE
+            && base1.checked_add(len1).is_some()
+            && (base1 & (PAGE - 1)) + len1 <= PAGE
+        {
+            let end = pos.checked_add(len1 as u64)?;
+            if end > i64::MAX as u64 || (is_write && end > asm.fsize_limit) {
+                return None;
+            }
+            let raw_node = ctx.cached_ram_node;
+            let got = if is_write {
+                let src = match lookup_cached_read_page(ctx, asm, base1) {
+                    Some(p) => p,
+                    None => unsafe { resolve_express_read_slow(ctx, asm, space, base1, len1)? },
+                };
+                let Some(n) = (unsafe {
+                    gensokyo::fs::ramfs::RawFileNode::express_write_at(raw_node, pos, src, len1)
+                }) else {
+                    unsafe { refresh_express_file_meta(ctx, asm) };
+                    return None;
+                };
+                if (pos + n as u64) as usize > asm.file_cap || asm.mtime_synced == 0 {
+                    unsafe { refresh_express_file_meta(ctx, asm) };
+                }
+                n
+            } else if pos >= unsafe { *asm.file_len_ptr } as u64 {
+                0
+            } else {
+                let dst = match lookup_cached_write_page(ctx, asm, base1) {
+                    Some(p) => p,
+                    None => unsafe { resolve_express_write_slow(ctx, asm, space, base1, len1)? },
+                };
+                unsafe {
+                    gensokyo::fs::ramfs::RawFileNode::express_read_at(raw_node, pos, dst, len1)?
+                }
+            };
+            unsafe { (*ctx.cached_desc).offset = pos + got as u64 };
+            return Some(got as i64);
+        }
+    }
+    let mut iovs = [(0usize, 0usize); 4];
+    let mut total = 0usize;
+    // Preserve bounded 4096-byte short-readv contract on `readv`; larger reads
+    // fall back to `read_vector_file`.
+    let max_total = if !is_write && !is_pos {
+        4096
+    } else if is_pos {
+        65536
+    } else {
+        1_048_576
+    };
+    for (i, slot) in iovs[..nvec].iter_mut().enumerate() {
+        // SAFETY: `iov_src` points to validated readable user memory of `nvec * 16` bytes.
+        let (base, len) = unsafe {
+            let p = iov_src.add(i * 16);
+            let b = core::ptr::read_unaligned(p as *const usize);
+            let l = core::ptr::read_unaligned(p.add(8) as *const usize);
+            (b, l)
+        };
+        total = total.checked_add(len)?;
+        if len > isize::MAX as usize || total > max_total {
+            return None;
+        }
+        if len != 0 {
+            base.checked_add(len)?;
+            if is_pos && (base & (PAGE - 1)) + len > PAGE {
+                return None;
+            }
+        }
+        *slot = (base, len);
+    }
+    if total == 0 {
+        return Some(0);
+    }
+    let end = pos.checked_add(total as u64)?;
+    if end > i64::MAX as u64 || (is_write && end > asm.fsize_limit) {
+        return None;
+    }
+    let mut done = 0usize;
+    let raw_node = ctx.cached_ram_node;
+    if is_write {
+        'w: for &(base, len) in &iovs[..nvec] {
+            if len == 0 {
+                continue;
+            }
+            if (base & (PAGE - 1)) + len <= PAGE {
+                let src = match lookup_cached_read_page(ctx, asm, base) {
+                    Some(p) => p,
+                    None => {
+                        match unsafe { resolve_express_read_slow(ctx, asm, space, base, len) } {
+                            Some(p) => p,
+                            None if done > 0 => break 'w,
+                            None => return None,
+                        }
+                    }
+                };
+                let got = match unsafe {
+                    gensokyo::fs::ramfs::RawFileNode::express_write_at(
+                        raw_node,
+                        pos + done as u64,
+                        src,
+                        len,
+                    )
+                } {
+                    Some(n) if n <= len => n,
+                    _ if done > 0 => break 'w,
+                    _ => {
+                        unsafe { refresh_express_file_meta(ctx, asm) };
+                        return None;
+                    }
+                };
+                done += got;
+                if got < len {
+                    break 'w;
+                }
+                continue;
+            }
+            if len > PAGE {
+                if done > 0 {
+                    break 'w;
+                }
+                return None;
+            }
+            // Cross-page write vector (<= 4 KiB, 2 pages): validate both pages
+            // before mutating file contents.
+            let c0 = PAGE - (base & (PAGE - 1));
+            let c1 = len - c0;
+            let s0 = match lookup_cached_read_page(ctx, asm, base) {
+                Some(p) => p,
+                None => match unsafe { resolve_express_read_slow(ctx, asm, space, base, c0) } {
+                    Some(p) => p,
+                    None if done > 0 => break 'w,
+                    None => return None,
+                },
+            };
+            let s1 = match lookup_cached_read_page(ctx, asm, base + c0) {
+                Some(p) => p,
+                None => {
+                    match unsafe { resolve_express_read_slow(ctx, asm, space, base + c0, c1) } {
+                        Some(p) => p,
+                        None if done > 0 => break 'w,
+                        None => return None,
+                    }
+                }
+            };
+            for &(src, chunk) in &[(s0, c0), (s1, c1)] {
+                let got = match unsafe {
+                    gensokyo::fs::ramfs::RawFileNode::express_write_at(
+                        raw_node,
+                        pos + done as u64,
+                        src,
+                        chunk,
+                    )
+                } {
+                    Some(n) if n <= chunk => n,
+                    _ if done > 0 => break 'w,
+                    _ => {
+                        unsafe { refresh_express_file_meta(ctx, asm) };
+                        return None;
+                    }
+                };
+                done += got;
+                if got < chunk {
+                    break 'w;
+                }
+            }
+        }
+        if done > 0 && ((pos + done as u64) as usize > asm.file_cap || asm.mtime_synced == 0) {
+            unsafe { refresh_express_file_meta(ctx, asm) };
+        }
+    } else {
+        'r: for &(base, len) in &iovs[..nvec] {
+            if len == 0 {
+                continue;
+            }
+            // EOF ignores unmapped vector pointers (Linux/readv-probe contract).
+            if pos + done as u64 >= unsafe { *asm.file_len_ptr } as u64 {
+                break 'r;
+            }
+            if (base & (PAGE - 1)) + len <= PAGE {
+                let dst = match lookup_cached_write_page(ctx, asm, base) {
+                    Some(p) => p,
+                    None => {
+                        match unsafe { resolve_express_write_slow(ctx, asm, space, base, len) } {
+                            Some(p) => p,
+                            None if done > 0 => break 'r,
+                            None => return None,
+                        }
+                    }
+                };
+                let got = match unsafe {
+                    gensokyo::fs::ramfs::RawFileNode::express_read_at(
+                        raw_node,
+                        pos + done as u64,
+                        dst,
+                        len,
+                    )
+                } {
+                    Some(n) if n <= len => n,
+                    _ if done > 0 => break 'r,
+                    _ => return None,
+                };
+                done += got;
+                if got < len {
+                    break 'r;
+                }
+                continue;
+            }
+            if len > PAGE {
+                if done > 0 {
+                    break 'r;
+                }
+                return None;
+            }
+            // Cross-page read vector (<= 4 KiB, 2 pages): pre-validate BOTH
+            // pages before copying any byte so a trailing guard page leaves
+            // the first page completely untouched (readv-probe contract).
+            let c0 = PAGE - (base & (PAGE - 1));
+            let c1 = len - c0;
+            let d0 = match lookup_cached_write_page(ctx, asm, base) {
+                Some(p) => p,
+                None => match unsafe { resolve_express_write_slow(ctx, asm, space, base, c0) } {
+                    Some(p) => p,
+                    None if done > 0 => break 'r,
+                    None => return None,
+                },
+            };
+            let d1 = match lookup_cached_write_page(ctx, asm, base + c0) {
+                Some(p) => p,
+                None => {
+                    match unsafe { resolve_express_write_slow(ctx, asm, space, base + c0, c1) } {
+                        Some(p) => p,
+                        None if done > 0 => break 'r,
+                        None => return None,
+                    }
+                }
+            };
+            for &(dst, chunk) in &[(d0, c0), (d1, c1)] {
+                let got = match unsafe {
+                    gensokyo::fs::ramfs::RawFileNode::express_read_at(
+                        raw_node,
+                        pos + done as u64,
+                        dst,
+                        chunk,
+                    )
+                } {
+                    Some(n) if n <= chunk => n,
+                    _ if done > 0 => break 'r,
+                    _ => return None,
+                };
+                done += got;
+                if got < chunk {
+                    break 'r;
+                }
+            }
+        }
+    }
+    if !is_pos {
+        unsafe { (*ctx.cached_desc).offset = pos + done as u64 };
+    }
+    Some(done as i64)
+}
+
+#[inline(never)]
+unsafe fn express_lseek_rust(ctx: &mut FastFileCtx, a1: usize, a2: usize) -> Option<i64> {
+    let off = a1 as i64;
+    let next = match a2 as u32 {
+        0 => {
+            if off < 0 {
+                return None;
+            }
+            off
+        }
+        1 => {
+            let cur = unsafe { (*ctx.cached_desc).offset };
+            if cur > i64::MAX as u64 {
+                return None;
+            }
+            let n = (cur as i64).checked_add(off)?;
+            if n < 0 {
+                return None;
+            }
+            n
+        }
+        2 => {
+            let len = unsafe { gensokyo::fs::ramfs::RawFileNode::express_len(ctx.cached_ram_node) };
+            let n = (len as i64).checked_add(off)?;
+            if n < 0 {
+                return None;
+            }
+            n
+        }
+        _ => return None,
+    };
+    unsafe { (*ctx.cached_desc).offset = next as u64 };
+    Some(next)
+}
+
+#[inline(never)]
+unsafe fn express_read_rust(
+    ctx: &mut FastFileCtx,
+    asm: &mut crate::user::ExpressAsmCtx,
+    a1: usize,
+    a2: usize,
+    a3: usize,
+    nr: usize,
+) -> Option<i64> {
+    const PAGE: usize = gensokyo::mm::paging::PAGE_SIZE;
+    if asm.cached_flags & 3 == 1 {
+        return None;
+    }
+    let count = a2;
+    if count == 0 {
+        if nr == 67 && (a3 as i64) < 0 {
+            return None;
+        }
+        return Some(0);
+    }
+    let pos = if nr == 67 {
+        let off = a3 as i64;
+        if off < 0 {
+            return None;
+        }
+        off as u64
+    } else {
+        unsafe { (*ctx.cached_desc).offset }
+    };
+    if pos
+        .checked_add(count as u64)
+        .is_none_or(|end| end > i64::MAX as u64)
+    {
+        return None;
+    }
+    let space = unsafe { &mut *ctx.space };
+    let got = if (a1 & (PAGE - 1)) + count <= PAGE {
+        let dst = match lookup_cached_write_page(ctx, asm, a1) {
+            Some(p) => p,
+            None => unsafe { resolve_express_write_slow(ctx, asm, space, a1, count)? },
+        };
+        unsafe {
+            gensokyo::fs::ramfs::RawFileNode::express_read_at(ctx.cached_ram_node, pos, dst, count)?
+        }
+    } else {
+        unsafe { express_read_cross(ctx, asm, space, pos, a1, count)? }
+    };
+    if nr == 63 {
+        unsafe { (*ctx.cached_desc).offset = pos + got as u64 };
+    }
+    Some(got as i64)
+}
+
+#[inline(never)]
+unsafe fn express_write_rust(
+    ctx: &mut FastFileCtx,
+    asm: &mut crate::user::ExpressAsmCtx,
+    a1: usize,
+    a2: usize,
+    a3: usize,
+    nr: usize,
+) -> Option<i64> {
+    const PAGE: usize = gensokyo::mm::paging::PAGE_SIZE;
+    if asm.cached_flags & 3 == 0 || asm.cached_flags & 0x400 != 0 {
+        return None;
+    }
+    let count = a2;
+    if count == 0 {
+        if nr == 68 && (a3 as i64) < 0 {
+            return None;
+        }
+        return Some(0);
+    }
+    let pos = if nr == 68 {
+        let off = a3 as i64;
+        if off < 0 {
+            return None;
+        }
+        off as u64
+    } else {
+        unsafe { (*ctx.cached_desc).offset }
+    };
+    let end = pos.checked_add(count as u64)?;
+    if end > i64::MAX as u64 || end > asm.fsize_limit {
+        return None;
+    }
+    let space = unsafe { &*ctx.space };
+    let got = if (a1 & (PAGE - 1)) + count <= PAGE {
+        let src = match lookup_cached_read_page(ctx, asm, a1) {
+            Some(p) => p,
+            None => unsafe { resolve_express_read_slow(ctx, asm, space, a1, count)? },
+        };
+        let Some(n) = (unsafe {
+            gensokyo::fs::ramfs::RawFileNode::express_write_at(ctx.cached_ram_node, pos, src, count)
+        }) else {
+            unsafe { refresh_express_file_meta(ctx, asm) };
+            return None;
+        };
+        if (pos + n as u64) as usize > asm.file_cap || asm.mtime_synced == 0 {
+            unsafe { refresh_express_file_meta(ctx, asm) };
+        }
+        n
+    } else {
+        unsafe { express_write_cross(ctx, asm, space, pos, a1, count)? }
+    };
+    if nr == 64 {
+        unsafe { (*ctx.cached_desc).offset = pos + got as u64 };
+    }
+    Some(got as i64)
+}
+
+/// Rust express syscall entry invoked from `trap.S` on pure-asm cache misses,
+/// file growth, cross-page/unaligned buffers, `readv`/`writev`, or `perf-profile`.
+///
+/// Uses direct branches to outlined handlers (no jump table, minimal prologue).
+#[inline(always)]
+pub fn try_express_io(a0: usize, a1: usize, a2: usize, a3: usize, nr: usize) -> ExpressResult {
+    // SAFETY: sole hart, SIE=0; pointers in `FAST_FILE_CTX` and `EXPRESS_ASM_CTX`
+    // are non-null only while `FastFileGuard` is live on `run_family`'s stack.
+    unsafe {
+        let asm = &mut *crate::user::EXPRESS_ASM_CTX.0.get();
+        #[cfg(feature = "disk-suite")]
+        {
+            let next_stride = asm.watchdog_stride.wrapping_add(1);
+            asm.watchdog_stride = next_stride;
+            if next_stride == 0 || crate::arch::watchdog::has_fatal_alarm() {
+                return ExpressResult::FALLBACK;
+            }
+        }
+        let prof_t0 = crate::perf_prof::now();
+        let ctx = &mut *FAST_FILE_CTX.0.get();
+        if ctx.files.is_null() || asm.budget == 0 || !ctx.no_hooks {
+            return ExpressResult::FALLBACK;
+        }
+        let fd_i32 = a0 as u32 as i32;
+        if fd_i32 < 0 {
+            return ExpressResult::FALLBACK;
+        }
+        let fd = fd_i32 as usize;
+        if fd != asm.cached_fd && !populate_express_fd_cache(ctx, asm, fd) {
+            return ExpressResult::FALLBACK;
+        }
+        let val = if nr == 65 || nr == 66 || nr == 69 || nr == 70 {
+            let space = &mut *ctx.space;
+            let Some(n) = express_vec_io(ctx, asm, space, nr, a1, a2, a3) else {
+                return ExpressResult::FALLBACK;
+            };
+            n
+        } else if nr == 63 || nr == 67 {
+            let Some(n) = express_read_rust(ctx, asm, a1, a2, a3, nr) else {
+                return ExpressResult::FALLBACK;
+            };
+            n
+        } else if nr == 64 || nr == 68 {
+            let Some(n) = express_write_rust(ctx, asm, a1, a2, a3, nr) else {
+                return ExpressResult::FALLBACK;
+            };
+            n
+        } else if nr == 62 {
+            let Some(n) = express_lseek_rust(ctx, a1, a2) else {
+                return ExpressResult::FALLBACK;
+            };
+            n
+        } else {
+            return ExpressResult::FALLBACK;
+        };
+        asm.budget = asm.budget.saturating_sub(asm.budget_step);
+        crate::perf_prof::record_fast_syscall(nr, crate::perf_prof::now().wrapping_sub(prof_t0));
+        ExpressResult::handled(val)
     }
 }
 
@@ -718,7 +1721,8 @@ pub fn try_fast_signal_syscall(request: crate::syscall::SignalRequest) -> Option
     // is live on `run_family`'s suspended stack frame, and user mode is frozen.
     unsafe {
         let ctx = &mut *FAST_FILE_CTX.0.get();
-        if ctx.signals.is_null() || ctx.thread_signals.is_null() || ctx.budget == 0 {
+        let asm = &mut *crate::user::EXPRESS_ASM_CTX.0.get();
+        if ctx.signals.is_null() || ctx.thread_signals.is_null() || asm.budget == 0 {
             return None;
         }
         let sig = &mut *ctx.signals;
@@ -741,7 +1745,7 @@ pub fn try_fast_signal_syscall(request: crate::syscall::SignalRequest) -> Option
                 {
                     thread_sig.discard_pending(signum as u8);
                 }
-                ctx.budget -= 1;
+                asm.budget = asm.budget.saturating_sub(ctx.shared_heavy_cost);
                 flush_pending_tlb(space);
                 Some(rc)
             }
@@ -755,7 +1759,7 @@ pub fn try_fast_signal_syscall(request: crate::syscall::SignalRequest) -> Option
                 }
                 let rc =
                     sig.rt_sigprocmask_for(thread_sig, space, a[0] as u32 as i32, a[1], a[2], a[3]);
-                ctx.budget -= 1;
+                asm.budget = asm.budget.saturating_sub(ctx.shared_heavy_cost);
                 flush_pending_tlb(space);
                 Some(rc)
             }
@@ -772,14 +1776,25 @@ pub fn try_fast_file_syscall(request: crate::syscall::FileRequest) -> Option<i64
     // is live on `run_family`'s suspended stack frame, and user mode is frozen.
     unsafe {
         let ctx = &mut *FAST_FILE_CTX.0.get();
+        let asm = &mut *crate::user::EXPRESS_ASM_CTX.0.get();
         ctx.pre_wait = None;
-        if ctx.files.is_null() || ctx.budget == 0 {
+        if ctx.files.is_null() || asm.budget == 0 {
             return None;
         }
         let files = &mut *ctx.files;
         let pool = &*ctx.pool;
         let fs = &mut *ctx.fs;
         let space = &mut *ctx.space;
+        if matches!(request.number, 23 | 24 | 25 | 46 | 47 | 56 | 57 | 198 | 199) {
+            invalidate_express_fd(ctx, asm);
+        } else if matches!(request.number, 64 | 66 | 68 | 70)
+            && asm.cached_fd != crate::user::EXPRESS_INVALID_FD
+        {
+            // Fallback regular-file write (e.g. >8 KiB or O_APPEND) may grow
+            // and reallocate `FileData::ptrs`; drop cached RAM pointers while
+            // preserving `non_ram_fd_mask`.
+            invalidate_express_cached_fd(ctx, asm);
+        }
         let value = files.dispatch_fast_io(
             pool,
             fs,
@@ -794,9 +1809,9 @@ pub fn try_fast_file_syscall(request: crate::syscall::FileRequest) -> Option<i64
         let cost = if ctx.single_waiter && !matches!(request.number, 72 | 206 | 207) {
             8
         } else {
-            1
+            ctx.shared_heavy_cost
         };
-        ctx.budget = ctx.budget.saturating_sub(cost);
+        asm.budget = asm.budget.saturating_sub(cost);
         flush_pending_tlb(space);
         Some(value)
     }
@@ -810,7 +1825,8 @@ pub fn try_fast_memory_syscall(request: crate::syscall::MemoryRequest) -> Option
     // is live on `run_family`'s suspended stack frame, and user mode is frozen.
     unsafe {
         let ctx = &mut *FAST_FILE_CTX.0.get();
-        if ctx.files.is_null() || ctx.space.is_null() || ctx.budget == 0 {
+        let asm = &mut *crate::user::EXPRESS_ASM_CTX.0.get();
+        if ctx.files.is_null() || ctx.space.is_null() || asm.budget == 0 {
             return None;
         }
         let space = &mut *ctx.space;
@@ -819,13 +1835,15 @@ pub fn try_fast_memory_syscall(request: crate::syscall::MemoryRequest) -> Option
         }
         let files = &mut *ctx.files;
         let fs = &mut *ctx.fs;
+        invalidate_express_fd(ctx, asm);
+        invalidate_express_user_pages(ctx, asm);
         let value = files.memory(fs, space, request);
         let cost = if ctx.single_waiter && !matches!(request.number, 206 | 207) {
             8
         } else {
-            1
+            ctx.shared_heavy_cost
         };
-        ctx.budget = ctx.budget.saturating_sub(cost);
+        asm.budget = asm.budget.saturating_sub(cost);
         flush_pending_tlb(space);
         Some(value)
     }
@@ -838,7 +1856,8 @@ pub fn try_fast_page_fault(fault: crate::user::UserFault) -> bool {
     // is live on `run_family`'s suspended stack frame, and user mode is frozen.
     unsafe {
         let ctx = &mut *FAST_FILE_CTX.0.get();
-        if ctx.space.is_null() || ctx.budget == 0 {
+        let asm = &mut *crate::user::EXPRESS_ASM_CTX.0.get();
+        if ctx.space.is_null() || asm.budget == 0 {
             return false;
         }
         let (read_fault, write_fault, exec_fault) = {
@@ -869,12 +1888,15 @@ pub fn try_fast_page_fault(fault: crate::user::UserFault) -> bool {
                 Ok(true)
             );
         if cow_resolved || demand_resolved {
+            // A COW break replaces the backing physical frame for `fault_address`;
+            // clear cached user-page translations so express I/O never uses the old frame.
+            invalidate_express_user_pages(ctx, asm);
             let asid = space.asid();
             flush_pending_tlb(space);
             if demand_resolved {
                 crate::arch::paging::flush_demand_va(asid, fault.fault_address);
             }
-            ctx.budget -= 1;
+            asm.budget = asm.budget.saturating_sub(ctx.shared_heavy_cost);
             true
         } else {
             false
@@ -2999,7 +4021,6 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
                                                 {
                                                     thread.set_tid_address(child_tid);
                                                 }
-                                                crate::arch::paging::flush_instructions();
                                                 let free_after = space.pool_free_frames();
                                                 let incarnation = self.children + 1;
                                                 let parent_comm = parent.comm;
@@ -3185,7 +4206,10 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
                 };
                 match result {
                     Ok(addr) => {
-                        crate::arch::paging::flush_instructions();
+                        // Only synchronize I-cache when SHM_EXEC (0o100000) is requested.
+                        if (a[2] & 0o100000) != 0 {
+                            crate::arch::paging::flush_instructions();
+                        }
                         addr as i64
                     }
                     Err(e) => e,
@@ -3198,10 +4222,7 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
                         .shmdt(space, &mut process.shm_attaches, a[0], pid, now)
                 };
                 match result {
-                    Ok(()) => {
-                        crate::arch::paging::flush_instructions();
-                        0
-                    }
+                    Ok(()) => 0,
                     Err(e) => e,
                 }
             }
@@ -3396,10 +4417,10 @@ pub fn run<'pool, 'storage>(
     // A syscall event is an ownership boundary, not necessarily a voluntary
     // scheduling point. Bound consecutive completed calls to avoid both
     // excessive interleaving/context switches and syscall-loop starvation.
-    const CALL_QUANTUM_SOLO: usize = 1024;
+    const CALL_QUANTUM_SOLO: usize = 4096;
     const CALL_QUANTUM_SINGLE: usize = 512;
     const CALL_QUANTUM_PAIR: usize = 512;
-    const CALL_QUANTUM_SHARED: usize = 256;
+    const CALL_QUANTUM_SHARED: usize = 896;
     const CALL_QUANTUM_CONTENDED: usize = 16;
     let mut completed_calls = 0usize;
     let mut fast_resume: Option<usize> = None;
@@ -4158,6 +5179,15 @@ pub fn run<'pool, 'storage>(
         // SAFETY: `files_pointer` points to the active process's `Files` while
         // `run_family` has exclusive access before entering user mode.
         let no_hooks = unsafe { !(*files_pointer).has_fast_io_hooks() };
+        // Regular RAM-file express I/O (~0.8 us/call) charges 1 unit under
+        // `CALL_QUANTUM_SHARED`, while heavier socket/pipe/memory/slow syscalls
+        // charge 14 units (`896 / 14 = 64` calls) so `iperf -P 4` and `cyclictest`
+        // keep 64-call fairness without throttling `iozone -t 4`.
+        let shared_heavy_cost = if ready_snapshot > 2 && ready_snapshot <= 8 {
+            14
+        } else {
+            1
+        };
         let mut fast_fs_view = filesystem_view(&mut filesystem);
         let (event, fast_consumed, fast_pre_wait) = {
             let fast_guard = unsafe {
@@ -4175,6 +5205,7 @@ pub fn run<'pool, 'storage>(
                     !any_waiters,
                     ready_snapshot <= 1 && any_waiters,
                     no_hooks,
+                    shared_heavy_cost,
                 )
             };
             let slice_t0 = crate::perf_prof::now();
@@ -7094,7 +8125,7 @@ pub fn run<'pool, 'storage>(
                 .as_ref()
                 .is_some_and(|thread| matches!(thread.state, State::Ready))
         {
-            completed_calls += 1 + fast_consumed;
+            completed_calls += shared_heavy_cost + fast_consumed;
             if completed_calls < quantum_limit {
                 if current_prio == 0 && was_started {
                     cursor = index;

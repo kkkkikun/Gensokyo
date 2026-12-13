@@ -251,6 +251,24 @@ impl<'a, T> Table<'a, T> {
             .description())
     }
 
+    /// Return a direct pointer to the open `Description<T>` slot for `fd`
+    /// without constructing a `RefMut` guard (used by the sole-hart SIE=0
+    /// express I/O cache).
+    ///
+    /// # Safety
+    /// Caller must run on the sole hart with SIE=0, hold no active `RefCell`
+    /// borrow on `OpenFiles`, and discard/invalidate the returned pointer before
+    /// any `close`/`open`/`dup` or any `RefCell` borrow on `OpenFiles`.
+    /// `OpenFiles::slots` has fixed capacity `MAX_OPEN_FILES` and never reallocates.
+    #[inline]
+    pub unsafe fn raw_description_ptr(&self, fd: usize) -> Option<*mut Description<T>> {
+        let handle = &self.slots.get(fd)?.as_ref()?.handle;
+        // SAFETY: sole hart, SIE=0, no active RefCell borrow on `pool.slots`,
+        // and `handle.index` is a valid live slot in the fixed-capacity Vec.
+        let slots = unsafe { &mut *handle.pool.slots.as_ptr() };
+        slots[handle.index].as_mut().map(|d| d as *mut _)
+    }
+
     pub fn close(&mut self, fd: usize) -> Result<(), Error> {
         let slot = self.slots.get_mut(fd).ok_or(Error::BadFd)?;
         drop(slot.take().ok_or(Error::BadFd)?);

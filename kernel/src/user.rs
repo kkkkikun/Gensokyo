@@ -88,6 +88,77 @@ pub struct UserFault {
     pub program_counter: usize,
 }
 
+/// Shared single-hart context read directly by `trap.S` for the pure-assembly
+/// express regular-RAM-file fast path (`lseek`, single-page aligned `read`/
+/// `pread64`/`write`/`pwrite64`) and shared with Rust fast-syscall handlers.
+///
+/// Field offsets are passed to `global_asm!` via `core::mem::offset_of!`.
+/// `enabled` stays `0` outside live `FastFileGuard` slices (and under
+/// `user-probe` / `perf-profile` builds), so non-elf and profiling runs never
+/// enter the pure-assembly fast lane.
+#[repr(C)]
+#[allow(dead_code)]
+pub struct ExpressAsmCtx {
+    pub cached_fd: usize,
+    pub desc_offset_ptr: *mut u64,
+    pub file_ptrs: *const *mut u8,
+    pub file_len_ptr: *mut usize,
+    pub file_cap: usize,
+    pub user_va_page: usize,
+    pub user_pa_rw: usize,
+    pub iov_va_page: usize,
+    pub iov_pa: usize,
+    pub non_ram_fd_mask: u64,
+    pub budget: usize,
+    pub budget_step: usize,
+    pub fsize_limit: u64,
+    pub cached_flags: u32,
+    pub enabled: u8,
+    pub mtime_synced: u8,
+    pub watchdog_stride: u8,
+    pub _pad: u8,
+}
+
+#[allow(dead_code)]
+pub struct ExpressAsmCell(pub core::cell::UnsafeCell<ExpressAsmCtx>);
+
+// SAFETY: accessed exclusively on the sole hart with S/PLV0 interrupts masked
+// (`SIE=0` / `CRMD.IE=0`); never accessed concurrently from another hart or
+// nested trap.
+unsafe impl Sync for ExpressAsmCell {}
+
+/// Sentinel stored in `ExpressAsmCtx::cached_fd` when no regular RAM-file fd
+/// is cached. Any 32-bit `sext.w` / `slli.w` sign-extended user fd has bits
+/// `63..=32` equal to all `0` or all `1`, so `1 << 32` (`0x1_0000_0000`) is
+/// mathematically unreachable for every valid or negative user fd (including
+/// `fd = -1`, which sign-extends to `usize::MAX`).
+#[allow(dead_code)]
+pub const EXPRESS_INVALID_FD: usize = 1usize << 32;
+
+#[no_mangle]
+#[allow(dead_code)]
+pub static EXPRESS_ASM_CTX: ExpressAsmCell =
+    ExpressAsmCell(core::cell::UnsafeCell::new(ExpressAsmCtx {
+        cached_fd: EXPRESS_INVALID_FD,
+        desc_offset_ptr: core::ptr::null_mut(),
+        file_ptrs: core::ptr::null(),
+        file_len_ptr: core::ptr::null_mut(),
+        file_cap: 0,
+        user_va_page: usize::MAX,
+        user_pa_rw: 0,
+        iov_va_page: usize::MAX,
+        iov_pa: 0,
+        non_ram_fd_mask: 0,
+        budget: 0,
+        budget_step: 1,
+        fsize_limit: u64::MAX,
+        cached_flags: 0,
+        enabled: 0,
+        mtime_synced: 0,
+        watchdog_stride: 0,
+        _pad: 0,
+    }));
+
 /// The user address space that is currently running.
 ///
 /// The pointer is installed by the runner for the duration of one user slice

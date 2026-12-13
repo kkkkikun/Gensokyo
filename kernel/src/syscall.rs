@@ -1107,6 +1107,8 @@ fn brk(request: &SyscallRequest, user: &mut UserAddressSpace<'_, '_>) -> i64 {
         || user.uses_shadow_tables()
         || matches!(change, Ok(HeapChange::RolledBack { .. }) | Err(_));
     if need_flush {
+        #[cfg(any(feature = "user-elf", feature = "disk-elf"))]
+        crate::process::invalidate_express_user_pages_global();
         crate::arch::paging::flush_asid(user.asid());
         // SAFETY: the cache was just invalidated for this address space's ASID
         // (or globally when asid == 0), so no stale entry can reach a retired

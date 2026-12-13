@@ -37,10 +37,47 @@ impl TrapFrame {
     }
 }
 
-/// Resume the interrupted context after a trap.
+/// Resume the interrupted context after a trap (hardware `sstatus` unchanged).
 const RESUME: usize = 0;
 /// End the user program and return to the kernel continuation point.
 const TERMINATE: usize = 1;
+/// Resume after writing `frame.sstatus` back to hardware (lazy FP activation).
+const RESUME_WITH_SSTATUS: usize = 2;
+
+#[repr(C)]
+struct ExpressReturn {
+    val: i64,
+    ok: usize,
+}
+
+#[no_mangle]
+extern "C" fn riscv64_express_io(
+    a0: usize,
+    a1: usize,
+    a2: usize,
+    a3: usize,
+    nr: usize,
+) -> ExpressReturn {
+    #[cfg(all(
+        any(feature = "user-elf", feature = "disk-elf"),
+        not(feature = "user-probe")
+    ))]
+    {
+        let res = crate::process::try_express_io(a0, a1, a2, a3, nr);
+        ExpressReturn {
+            val: res.val,
+            ok: res.ok,
+        }
+    }
+    #[cfg(not(all(
+        any(feature = "user-elf", feature = "disk-elf"),
+        not(feature = "user-probe")
+    )))]
+    {
+        let _ = (a0, a1, a2, a3, nr);
+        ExpressReturn { val: 0, ok: 0 }
+    }
+}
 
 global_asm!(
     include_str!("trap.S"),
@@ -49,10 +86,26 @@ global_asm!(
     sepc = const offset_of!(TrapFrame, sepc),
     scause = const offset_of!(TrapFrame, scause),
     stval = const offset_of!(TrapFrame, stval),
-    sstatus_fs_mask = const super::user::SSTATUS_FS_MASK,
     trap_stack_size = const super::user::TRAP_STACK_SIZE,
     kernel_gp = const super::user::CONTEXT_GP_OFFSET,
     kernel_tp = const super::user::CONTEXT_TP_OFFSET,
+    ctx_cached_fd = const offset_of!(crate::user::ExpressAsmCtx, cached_fd),
+    ctx_desc_offset_ptr = const offset_of!(crate::user::ExpressAsmCtx, desc_offset_ptr),
+    ctx_file_ptrs = const offset_of!(crate::user::ExpressAsmCtx, file_ptrs),
+    ctx_file_len_ptr = const offset_of!(crate::user::ExpressAsmCtx, file_len_ptr),
+    ctx_file_cap = const offset_of!(crate::user::ExpressAsmCtx, file_cap),
+    ctx_user_va_page = const offset_of!(crate::user::ExpressAsmCtx, user_va_page),
+    ctx_user_pa_rw = const offset_of!(crate::user::ExpressAsmCtx, user_pa_rw),
+    ctx_iov_va_page = const offset_of!(crate::user::ExpressAsmCtx, iov_va_page),
+    ctx_iov_pa = const offset_of!(crate::user::ExpressAsmCtx, iov_pa),
+    ctx_non_ram_fd_mask = const offset_of!(crate::user::ExpressAsmCtx, non_ram_fd_mask),
+    ctx_budget = const offset_of!(crate::user::ExpressAsmCtx, budget),
+    ctx_budget_step = const offset_of!(crate::user::ExpressAsmCtx, budget_step),
+    ctx_fsize_limit = const offset_of!(crate::user::ExpressAsmCtx, fsize_limit),
+    ctx_flags = const offset_of!(crate::user::ExpressAsmCtx, cached_flags),
+    ctx_enabled = const offset_of!(crate::user::ExpressAsmCtx, enabled),
+    ctx_mtime_synced = const offset_of!(crate::user::ExpressAsmCtx, mtime_synced),
+    ctx_stride = const offset_of!(crate::user::ExpressAsmCtx, watchdog_stride),
 );
 
 unsafe extern "C" {
@@ -383,7 +436,7 @@ fn handle_user_trap(frame: &mut TrapFrame) -> usize {
         // SAFETY: sole hart with SIE=0 while handling a U-mode trap.
         let fs_bits = unsafe { super::user::activate_user_fp() };
         frame.sstatus = (frame.sstatus & !super::user::SSTATUS_FS_MASK) | fs_bits;
-        return RESUME;
+        return RESUME_WITH_SSTATUS;
     }
     // Any other exception ends the user program, not the kernel.
     let fault = UserFault {
@@ -411,7 +464,7 @@ extern "C" fn riscv64_trap_handler(frame: &mut TrapFrame) -> usize {
     // sstatus.SPP records the privilege level the trap came from.
     if frame.sstatus & (1 << 8) == 0 {
         let result = handle_user_trap(frame);
-        if result != RESUME {
+        if result == TERMINATE {
             crate::cpu::kernel();
         }
         return result;

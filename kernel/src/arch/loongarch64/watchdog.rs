@@ -160,6 +160,12 @@ pub fn current_fatal_alarm_due() -> bool {
     alarm != 0 && super::time::ticks() >= alarm
 }
 
+/// Fast non-timer check for whether a fatal `SIGALRM` deadline is armed.
+#[inline(always)]
+pub fn has_fatal_alarm() -> bool {
+    CURRENT_FATAL_ALARM.load(Ordering::Relaxed) != 0
+}
+
 pub enum TimerInterrupt {
     BudgetExpired(UserEnd),
     PollAlarms,
