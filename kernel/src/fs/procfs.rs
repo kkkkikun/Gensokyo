@@ -1388,7 +1388,7 @@ impl FileSystem for ReadOnlyProc<'_> {
         node: &Node,
         offset: u64,
         count: usize,
-        visit: &mut dyn FnMut(&crate::mm::shared::SharedPage, usize, usize) -> Result<usize, ()>,
+        visit: &mut dyn FnMut(crate::mm::shared::PageView, usize, usize) -> Result<usize, ()>,
     ) -> Option<Result<usize, FsError>> {
         if matches!(node, Node::Proc(_) | Node::Device(_)) {
             None
@@ -1402,7 +1402,7 @@ impl FileSystem for ReadOnlyProc<'_> {
         node: &Node,
         offset: u64,
         count: usize,
-        visit: &mut dyn FnMut(&crate::mm::shared::SharedPage, usize, usize) -> Result<usize, ()>,
+        visit: &mut dyn FnMut(crate::mm::shared::PageView, usize, usize) -> Result<usize, ()>,
     ) -> Option<Result<usize, FsError>> {
         if matches!(node, Node::Proc(_) | Node::Device(_)) {
             None

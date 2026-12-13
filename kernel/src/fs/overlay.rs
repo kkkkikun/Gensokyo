@@ -109,128 +109,228 @@ impl<'a> RootOverlay<'a> {
         }
         valid(path)?;
         let trailing_slash = path.len() > 1 && path.ends_with(b"/");
-        let mut parts: Vec<&[u8]> = Vec::new();
-        for part in path.split(|&b| b == b'/').skip(1) {
-            if !part.is_empty() {
-                parts.try_reserve(1).map_err(|_| FsError::NoMemory)?;
-                parts.push(part);
+        // Zero-alloc fast path for clean canonical paths (no `//`, `.`, `..`,
+        // trailing `/`, symlinks handled via fallback, <= 64 components).
+        if !trailing_slash && path.len() > 1 {
+            let mut clean = true;
+            let mut nparts = 0usize;
+            for part in path[1..].split(|&b| b == b'/') {
+                if part.is_empty() || part == b"." || part == b".." || part.len() > 255 {
+                    clean = false;
+                    break;
+                }
+                nparts += 1;
+                if nparts > 64 {
+                    clean = false;
+                    break;
+                }
+            }
+            if clean && nparts > 0 {
+                let (mut current, root_key) = self.lower_root()?;
+                let mut at_root = true;
+                let mut prefix_end = 0usize;
+                for (idx, part) in path[1..].split(|&b| b == b'/').enumerate() {
+                    if !current.is_directory() {
+                        return Err(FsError::NotDirectory);
+                    }
+                    prefix_end += 1 + part.len();
+                    let logical = &path[..prefix_end];
+                    let mut node = if let Node::Fat(directory) = &current {
+                        let mount = self.state.fat.as_ref().ok_or(FsError::ForeignNode)?;
+                        let disk = self.lower.partition_disk().ok_or(FsError::ForeignNode)?;
+                        Node::Fat(mount.volume.child(disk, directory, part)?)
+                    } else if self.own(&current) {
+                        let Node::Memory(handle) = &current else {
+                            unreachable!()
+                        };
+                        self.state
+                            .memory
+                            .fs
+                            .lookup(handle, part)
+                            .map(Node::Memory)
+                            .map_err(super::vfs::ram_error)?
+                    } else if let Some(shadow) = if at_root {
+                        self.shadow_for_key(root_key)
+                    } else {
+                        self.shadow(&current)?
+                    } {
+                        match self.state.memory.fs.lookup(&shadow, part) {
+                            Ok(node) => Node::Memory(node),
+                            Err(super::ramfs::Error::NotFound) => self.lower.lookup(logical)?,
+                            Err(error) => return Err(super::vfs::ram_error(error)),
+                        }
+                    } else {
+                        self.lower.lookup(logical)?
+                    };
+                    let is_last = idx + 1 == nparts;
+                    if node.is_symlink() && (!is_last || follow_final) {
+                        return self.resolve_path_slow(path, follow_final, depth);
+                    }
+                    if node.is_directory() && !matches!(node, Node::Fat(_)) {
+                        if let Some(mountpoint) = self.state.fat.as_ref().map(|m| m.mountpoint) {
+                            if self.identity(&node)? == mountpoint {
+                                let mount =
+                                    self.state.fat.as_ref().expect("mount remains borrowed");
+                                node = Node::Fat(mount.volume.root_node());
+                            }
+                        }
+                    }
+                    current = node;
+                    at_root = false;
+                }
+                return Ok(current);
             }
         }
-        let mut logical = Vec::new();
-        logical
-            .try_reserve_exact(path.len().max(1))
-            .map_err(|_| FsError::NoMemory)?;
-        logical.push(b'/');
-        let (root, root_key) = self.lower_root()?;
-        let mut stack = Vec::new();
-        stack.try_reserve_exact(65).map_err(|_| FsError::NoMemory)?;
-        stack.push((root, 1));
-        let mut count = 0;
-        for (idx, &part) in parts.iter().enumerate() {
-            let current = &stack.last().expect("root entry").0;
-            if !current.is_directory() {
-                return Err(FsError::NotDirectory);
+        self.resolve_path_slow(path, follow_final, depth)
+    }
+
+    #[inline(never)]
+    fn resolve_path_slow(
+        &mut self,
+        initial_path: &[u8],
+        follow_final: bool,
+        mut depth: usize,
+    ) -> Result<Node, FsError> {
+        let mut owned_path: Option<Vec<u8>> = None;
+        loop {
+            if depth > 40 {
+                return Err(FsError::Loop);
             }
-            count += 1;
-            if count > 64 {
-                return Err(FsError::InvalidPath("component count"));
-            }
-            if part == b"." {
-                continue;
-            }
-            if part == b".." {
-                if stack.len() > 1 {
-                    stack.pop();
+            // Iterative symlink expansion keeps stack usage O(1) across 40-deep
+            // `ELOOP` chains even when invoked on the 32 KiB fast-syscall trap stack.
+            let next_target: Vec<u8> = 'step: {
+                let path: &[u8] = owned_path.as_deref().unwrap_or(initial_path);
+                valid(path)?;
+                let trailing_slash = path.len() > 1 && path.ends_with(b"/");
+                let mut parts: Vec<&[u8]> = Vec::new();
+                for part in path.split(|&b| b == b'/').skip(1) {
+                    if !part.is_empty() {
+                        parts.try_reserve(1).map_err(|_| FsError::NoMemory)?;
+                        parts.push(part);
+                    }
                 }
-                logical.truncate(stack.last().unwrap().1);
-                continue;
-            }
-            if part.len() > 255 {
-                return Err(FsError::InvalidPath("component length"));
-            }
-            let parent_len = logical.len();
-            if logical.len() > 1 {
+                let mut logical = Vec::new();
+                logical
+                    .try_reserve_exact(path.len().max(1))
+                    .map_err(|_| FsError::NoMemory)?;
                 logical.push(b'/');
-            }
-            logical.extend_from_slice(part);
-            let mut node = if let Node::Fat(directory) = current {
-                let mount = self.state.fat.as_ref().ok_or(FsError::ForeignNode)?;
-                let disk = self.lower.partition_disk().ok_or(FsError::ForeignNode)?;
-                Node::Fat(mount.volume.child(disk, directory, part)?)
-            } else if self.own(current) {
-                let Node::Memory(handle) = current else {
-                    unreachable!()
-                };
-                self.state
-                    .memory
-                    .fs
-                    .lookup(handle, part)
-                    .map(Node::Memory)
-                    .map_err(super::vfs::ram_error)?
-            } else if let Some(shadow) = if stack.len() == 1 {
-                self.shadow_for_key(root_key)
-            } else {
-                self.shadow(current)?
-            } {
-                match self.state.memory.fs.lookup(&shadow, part) {
-                    Ok(node) => Node::Memory(node),
-                    Err(super::ramfs::Error::NotFound) => self.lower.lookup(&logical)?,
-                    Err(error) => return Err(super::vfs::ram_error(error)),
+                let (root, root_key) = self.lower_root()?;
+                let mut stack = Vec::new();
+                stack.try_reserve_exact(65).map_err(|_| FsError::NoMemory)?;
+                stack.push((root, 1));
+                let mut count = 0;
+                for (idx, &part) in parts.iter().enumerate() {
+                    let current = &stack.last().expect("root entry").0;
+                    if !current.is_directory() {
+                        return Err(FsError::NotDirectory);
+                    }
+                    count += 1;
+                    if count > 64 {
+                        return Err(FsError::InvalidPath("component count"));
+                    }
+                    if part == b"." {
+                        continue;
+                    }
+                    if part == b".." {
+                        if stack.len() > 1 {
+                            stack.pop();
+                        }
+                        logical.truncate(stack.last().unwrap().1);
+                        continue;
+                    }
+                    if part.len() > 255 {
+                        return Err(FsError::InvalidPath("component length"));
+                    }
+                    let parent_len = logical.len();
+                    if logical.len() > 1 {
+                        logical.push(b'/');
+                    }
+                    logical.extend_from_slice(part);
+                    let mut node = if let Node::Fat(directory) = current {
+                        let mount = self.state.fat.as_ref().ok_or(FsError::ForeignNode)?;
+                        let disk = self.lower.partition_disk().ok_or(FsError::ForeignNode)?;
+                        Node::Fat(mount.volume.child(disk, directory, part)?)
+                    } else if self.own(current) {
+                        let Node::Memory(handle) = current else {
+                            unreachable!()
+                        };
+                        self.state
+                            .memory
+                            .fs
+                            .lookup(handle, part)
+                            .map(Node::Memory)
+                            .map_err(super::vfs::ram_error)?
+                    } else if let Some(shadow) = if stack.len() == 1 {
+                        self.shadow_for_key(root_key)
+                    } else {
+                        self.shadow(current)?
+                    } {
+                        match self.state.memory.fs.lookup(&shadow, part) {
+                            Ok(node) => Node::Memory(node),
+                            Err(super::ramfs::Error::NotFound) => self.lower.lookup(&logical)?,
+                            Err(error) => return Err(super::vfs::ram_error(error)),
+                        }
+                    } else {
+                        self.lower.lookup(&logical)?
+                    };
+                    let is_last = idx + 1 == parts.len();
+                    if node.is_symlink() && (!is_last || follow_final || trailing_slash) {
+                        let target = self.read_link(&node)?;
+                        let mut next = Vec::new();
+                        if target.starts_with(b"/") {
+                            next.try_reserve(target.len())
+                                .map_err(|_| FsError::NoMemory)?;
+                            next.extend_from_slice(&target);
+                        } else {
+                            let parent_slice = &logical[..parent_len];
+                            let extra = usize::from(parent_slice != b"/") + target.len();
+                            next.try_reserve(parent_slice.len() + extra)
+                                .map_err(|_| FsError::NoMemory)?;
+                            next.extend_from_slice(parent_slice);
+                            if parent_slice != b"/" {
+                                next.push(b'/');
+                            }
+                            next.extend_from_slice(&target);
+                        }
+                        for &rem in &parts[idx + 1..] {
+                            next.try_reserve(1 + rem.len())
+                                .map_err(|_| FsError::NoMemory)?;
+                            if !next.ends_with(b"/") {
+                                next.push(b'/');
+                            }
+                            next.extend_from_slice(rem);
+                        }
+                        if trailing_slash && !next.ends_with(b"/") {
+                            next.try_reserve(1).map_err(|_| FsError::NoMemory)?;
+                            next.push(b'/');
+                        }
+                        if next.len() > 4096 {
+                            return Err(FsError::InvalidPath("symlink path length"));
+                        }
+                        break 'step next;
+                    }
+                    if node.is_directory() && !matches!(node, Node::Fat(_)) {
+                        if let Some(mountpoint) =
+                            self.state.fat.as_ref().map(|mount| mount.mountpoint)
+                        {
+                            if self.identity(&node)? == mountpoint {
+                                let mount =
+                                    self.state.fat.as_ref().expect("mount remains borrowed");
+                                node = Node::Fat(mount.volume.root_node());
+                            }
+                        }
+                    }
+                    stack.push((node, logical.len()));
                 }
-            } else {
-                self.lower.lookup(&logical)?
+                let result = stack.pop().unwrap().0;
+                if trailing_slash && !result.is_directory() {
+                    return Err(FsError::NotDirectory);
+                }
+                return Ok(result);
             };
-            let is_last = idx + 1 == parts.len();
-            if node.is_symlink() && (!is_last || follow_final || trailing_slash) {
-                let target = self.read_link(&node)?;
-                let mut next = Vec::new();
-                if target.starts_with(b"/") {
-                    next.try_reserve(target.len())
-                        .map_err(|_| FsError::NoMemory)?;
-                    next.extend_from_slice(&target);
-                } else {
-                    let parent_slice = &logical[..parent_len];
-                    let extra = usize::from(parent_slice != b"/") + target.len();
-                    next.try_reserve(parent_slice.len() + extra)
-                        .map_err(|_| FsError::NoMemory)?;
-                    next.extend_from_slice(parent_slice);
-                    if parent_slice != b"/" {
-                        next.push(b'/');
-                    }
-                    next.extend_from_slice(&target);
-                }
-                for &rem in &parts[idx + 1..] {
-                    next.try_reserve(1 + rem.len())
-                        .map_err(|_| FsError::NoMemory)?;
-                    if !next.ends_with(b"/") {
-                        next.push(b'/');
-                    }
-                    next.extend_from_slice(rem);
-                }
-                if trailing_slash && !next.ends_with(b"/") {
-                    next.try_reserve(1).map_err(|_| FsError::NoMemory)?;
-                    next.push(b'/');
-                }
-                if next.len() > 4096 {
-                    return Err(FsError::InvalidPath("symlink path length"));
-                }
-                return self.resolve_path(&next, follow_final, depth + 1);
-            }
-            if node.is_directory() && !matches!(node, Node::Fat(_)) {
-                if let Some(mountpoint) = self.state.fat.as_ref().map(|mount| mount.mountpoint) {
-                    if self.identity(&node)? == mountpoint {
-                        let mount = self.state.fat.as_ref().expect("mount remains borrowed");
-                        node = Node::Fat(mount.volume.root_node());
-                    }
-                }
-            }
-            stack.push((node, logical.len()));
+            owned_path = Some(next_target);
+            depth += 1;
         }
-        let result = stack.pop().unwrap().0;
-        if trailing_slash && !result.is_directory() {
-            return Err(FsError::NotDirectory);
-        }
-        Ok(result)
     }
 
     fn own(&self, node: &Node) -> bool {
@@ -622,7 +722,7 @@ impl FileSystem for RootOverlay<'_> {
         node: &Node,
         offset: u64,
         count: usize,
-        visit: &mut dyn FnMut(&crate::mm::shared::SharedPage, usize, usize) -> Result<usize, ()>,
+        visit: &mut dyn FnMut(crate::mm::shared::PageView, usize, usize) -> Result<usize, ()>,
     ) -> Option<Result<usize, FsError>> {
         if self.own(node) {
             self.state.memory.read_at_pages(node, offset, count, visit)
@@ -727,7 +827,7 @@ impl FileSystem for RootOverlay<'_> {
         node: &Node,
         offset: u64,
         count: usize,
-        visit: &mut dyn FnMut(&crate::mm::shared::SharedPage, usize, usize) -> Result<usize, ()>,
+        visit: &mut dyn FnMut(crate::mm::shared::PageView, usize, usize) -> Result<usize, ()>,
     ) -> Option<Result<usize, FsError>> {
         if self.own(node) {
             self.state.memory.write_at_pages(node, offset, count, visit)

@@ -1428,6 +1428,62 @@ fn lookup_indexed_directory<D: BlockRead>(
     found.ok_or(FsError::NotFound)
 }
 
+fn lookup_linear_directory<D: BlockRead>(
+    device: &mut D,
+    superblock: &Superblock,
+    inode: &Inode,
+    name: &[u8],
+) -> Result<u32, FsError> {
+    if !inode.is_directory() {
+        return Err(FsError::Corrupt("the inode of a directory"));
+    }
+    if inode.size == 0 {
+        return Err(FsError::NotFound);
+    }
+    if inode.size % BLOCK_SIZE as u64 != 0 {
+        return Err(FsError::Corrupt("the size of a directory"));
+    }
+    let blocks = inode.size / BLOCK_SIZE as u64;
+    if blocks > MAX_DIRECTORY_BLOCKS {
+        return Err(FsError::TooLarge);
+    }
+    let extents = read_extents(inode, superblock.blocks_count, device.block_count())?;
+    let covered = dense_directory(&extents)?;
+    if covered < blocks {
+        return Err(FsError::Corrupt("the extents of a directory"));
+    }
+    let mut found: Option<u32> = None;
+    let mut buffer = [0u8; BLOCK_SIZE];
+    for extent in &extents.items[..extents.count] {
+        for index in 0..extent.length as u64 {
+            let logical = extent.logical as u64 + index;
+            if logical >= blocks {
+                break;
+            }
+            let physical = extent
+                .physical
+                .checked_add(index)
+                .ok_or(FsError::Overflow)?;
+            if physical >= device.block_count() || physical >= superblock.blocks_count {
+                return Err(FsError::OutsideDevice);
+            }
+            device.read_block(physical, &mut buffer)?;
+            visit_directory_block(
+                &buffer,
+                superblock.inodes_count,
+                superblock.declares_metadata_csum(),
+                |number, _, entry| {
+                    if found.is_none() && entry == name {
+                        found = Some(number);
+                    }
+                    Ok(())
+                },
+            )?;
+        }
+    }
+    found.ok_or(FsError::NotFound)
+}
+
 pub(super) fn lookup_directory_entry<D: BlockRead>(
     device: &mut D,
     superblock: &Superblock,
@@ -1440,11 +1496,7 @@ pub(super) fn lookup_directory_entry<D: BlockRead>(
     if inode.flags & FLAGS_INDEX != 0 {
         lookup_indexed_directory(device, superblock, inode, name)
     } else {
-        read_directory(device, superblock, inode)?
-            .iter()
-            .find(|entry| entry.name() == name)
-            .map(DirEntry::inode)
-            .ok_or(FsError::NotFound)
+        lookup_linear_directory(device, superblock, inode, name)
     }
 }
 

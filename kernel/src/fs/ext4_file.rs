@@ -166,12 +166,80 @@ impl Node {
     }
 }
 
+const DENTRY_CACHE_SLOTS: usize = 128;
+const DENTRY_MAX_NAME: usize = 48;
+const META_CACHE_SLOTS: usize = 32;
+
+#[derive(Clone, Copy)]
+struct DentrySlot {
+    owner: usize,
+    dir_ino: u32,
+    name_len: u8,
+    /// 0 = empty, 1 = positive (`node` valid), 2 = negative (`NotFound`).
+    state: u8,
+    name: [u8; DENTRY_MAX_NAME],
+    node: Node,
+}
+
+impl DentrySlot {
+    const EMPTY: Self = Self {
+        owner: 0,
+        dir_ino: 0,
+        name_len: 0,
+        state: 0,
+        name: [0; DENTRY_MAX_NAME],
+        node: Node {
+            owner: 0,
+            number: 0,
+            mode: 0,
+            size: 0,
+        },
+    };
+}
+
+#[derive(Clone, Copy)]
+struct MetaSlot {
+    owner: usize,
+    ino: u32,
+    meta: super::metadata::Metadata,
+}
+
+#[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+struct KernelExt4Cache {
+    dentries: core::cell::UnsafeCell<[DentrySlot; DENTRY_CACHE_SLOTS]>,
+    metas: core::cell::UnsafeCell<[Option<MetaSlot>; META_CACHE_SLOTS]>,
+}
+
+// SAFETY: accessed solely on the single hart in S/PLV0 with interrupts masked;
+// every entry is tagged with the monotonic `ReadOnlyVolume::identity` (`>= 1`),
+// preventing aliasing across volumes while keeping kernel heap peak untouched.
+#[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+unsafe impl Sync for KernelExt4Cache {}
+
+#[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+static KERNEL_EXT4_CACHE: KernelExt4Cache = KernelExt4Cache {
+    dentries: core::cell::UnsafeCell::new([DentrySlot::EMPTY; DENTRY_CACHE_SLOTS]),
+    metas: core::cell::UnsafeCell::new([None; META_CACHE_SLOTS]),
+};
+
+#[inline]
+fn dentry_slot_index(dir_ino: u32, name: &[u8]) -> usize {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ u64::from(dir_ino);
+    for &b in name {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x100_0000_01b3);
+    }
+    (h as usize) & (DENTRY_CACHE_SLOTS - 1)
+}
+
 /// A file system that is read and never written.
 ///
 /// The volume owns the device and the superblock that was checked when the
 /// volume was opened. Every read of the volume goes through these two, so
 /// that the geometry of the file system is the one that was validated and
-/// not the one that a caller names.
+/// not the one that a caller names. Because the volume is strictly immutable,
+/// bounded positive/negative dentry and inode-metadata caches avoid repeated
+/// directory scans on hot `openat`/`stat`/`unlinkat` lookups.
 pub struct ReadOnlyVolume<D> {
     /// The identity of the volume.
     identity: usize,
@@ -179,14 +247,112 @@ pub struct ReadOnlyVolume<D> {
     device: D,
     /// The superblock that was checked when the volume was opened.
     superblock: Superblock,
+    root_cache: Option<Node>,
+    #[cfg(not(any(target_arch = "riscv64", target_arch = "loongarch64")))]
+    dentry_cache: alloc::boxed::Box<[DentrySlot]>,
+    #[cfg(not(any(target_arch = "riscv64", target_arch = "loongarch64")))]
+    meta_cache: alloc::boxed::Box<[Option<MetaSlot>]>,
 }
 
 impl<D: BlockRead> ReadOnlyVolume<D> {
-    /// Re-read real inode metadata after validating this node's volume.
-    /// No cached mode/size substitutes for metadata from the owned device.
+    #[inline]
+    fn meta_lookup(&self, ino: u32) -> Option<super::metadata::Metadata> {
+        let slot = (ino as usize) & (META_CACHE_SLOTS - 1);
+        #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+        let entry = {
+            // SAFETY: sole hart in non-interruptible kernel mode; no concurrent borrows.
+            unsafe { (*KERNEL_EXT4_CACHE.metas.get())[slot] }
+        };
+        #[cfg(not(any(target_arch = "riscv64", target_arch = "loongarch64")))]
+        let entry = self.meta_cache.get(slot).copied().flatten();
+        entry
+            .filter(|e| e.owner == self.identity && e.ino == ino)
+            .map(|e| e.meta)
+    }
+
+    #[inline]
+    fn meta_store(&mut self, ino: u32, meta: super::metadata::Metadata) {
+        let slot = (ino as usize) & (META_CACHE_SLOTS - 1);
+        let entry = Some(MetaSlot {
+            owner: self.identity,
+            ino,
+            meta,
+        });
+        #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+        {
+            // SAFETY: sole hart in non-interruptible kernel mode; exclusive `&mut self`.
+            unsafe { (*KERNEL_EXT4_CACHE.metas.get())[slot] = entry };
+        }
+        #[cfg(not(any(target_arch = "riscv64", target_arch = "loongarch64")))]
+        if let Some(cell) = self.meta_cache.get_mut(slot) {
+            *cell = entry;
+        }
+    }
+
+    #[inline]
+    fn dentry_lookup(
+        &self,
+        idx: usize,
+        dir_ino: u32,
+        name: &[u8],
+    ) -> Option<Result<Node, FsError>> {
+        #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+        let entry = {
+            // SAFETY: sole hart in non-interruptible kernel mode; copied by value.
+            unsafe { (*KERNEL_EXT4_CACHE.dentries.get())[idx] }
+        };
+        #[cfg(not(any(target_arch = "riscv64", target_arch = "loongarch64")))]
+        let entry = *self.dentry_cache.get(idx)?;
+        if entry.state != 0
+            && entry.owner == self.identity
+            && entry.dir_ino == dir_ino
+            && entry.name_len as usize == name.len()
+            && &entry.name[..name.len()] == name
+        {
+            Some(if entry.state == 1 {
+                Ok(entry.node)
+            } else {
+                Err(FsError::NotFound)
+            })
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn dentry_store(&mut self, idx: usize, dir_ino: u32, name: &[u8], found: Option<Node>) {
+        let mut slot = DentrySlot::EMPTY;
+        slot.owner = self.identity;
+        slot.dir_ino = dir_ino;
+        slot.name_len = name.len() as u8;
+        slot.name[..name.len()].copy_from_slice(name);
+        if let Some(node) = found {
+            slot.node = node;
+            slot.state = 1;
+        } else {
+            slot.state = 2;
+        }
+        #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+        {
+            // SAFETY: sole hart in non-interruptible kernel mode; exclusive `&mut self`.
+            unsafe { (*KERNEL_EXT4_CACHE.dentries.get())[idx] = slot };
+        }
+        #[cfg(not(any(target_arch = "riscv64", target_arch = "loongarch64")))]
+        if let Some(cell) = self.dentry_cache.get_mut(idx) {
+            *cell = slot;
+        }
+    }
+
+    /// Read immutable inode metadata after validating this node's volume.
     pub fn metadata(&mut self, node: &Node) -> Result<super::metadata::Metadata, FsError> {
         self.check_owner(node)?;
-        read_inode(&mut self.device, &self.superblock, node.number())?.metadata()
+        let ino = node.number();
+        if let Some(meta) = self.meta_lookup(ino) {
+            return Ok(meta);
+        }
+        let meta = read_inode(&mut self.device, &self.superblock, ino)?.metadata()?;
+        self.meta_store(ino, meta);
+        Ok(meta)
     }
     pub(super) fn statfs(&self, node: &Node) -> Result<super::metadata::StatFs, FsError> {
         self.check_owner(node)?;
@@ -223,10 +389,27 @@ impl<D: BlockRead> ReadOnlyVolume<D> {
     pub fn open(mut device: D) -> Result<Self, FsError> {
         let superblock = read_superblock(&mut device)?;
         let identity = VOLUME_IDENTITIES.take()?;
+        #[cfg(not(any(target_arch = "riscv64", target_arch = "loongarch64")))]
+        let (dentry_cache, meta_cache) = {
+            let mut dentries = Vec::new();
+            if dentries.try_reserve_exact(DENTRY_CACHE_SLOTS).is_ok() {
+                dentries.resize(DENTRY_CACHE_SLOTS, DentrySlot::EMPTY);
+            }
+            let mut metas = Vec::new();
+            if metas.try_reserve_exact(META_CACHE_SLOTS).is_ok() {
+                metas.resize(META_CACHE_SLOTS, None);
+            }
+            (dentries.into_boxed_slice(), metas.into_boxed_slice())
+        };
         Ok(ReadOnlyVolume {
             identity,
             device,
             superblock,
+            root_cache: None,
+            #[cfg(not(any(target_arch = "riscv64", target_arch = "loongarch64")))]
+            dentry_cache,
+            #[cfg(not(any(target_arch = "riscv64", target_arch = "loongarch64")))]
+            meta_cache,
         })
     }
 
@@ -257,10 +440,14 @@ impl<D: BlockRead> ReadOnlyVolume<D> {
     /// root is not a directory is broken, and the volume says so here and not
     /// only in a lookup of a path.
     pub fn root(&mut self) -> Result<Node, FsError> {
+        if let Some(root) = self.root_cache {
+            return Ok(root);
+        }
         let node = self.read_node(ROOT_INODE)?;
         if !node.is_directory() {
             return Err(FsError::Corrupt("the root directory"));
         }
+        self.root_cache = Some(node);
         Ok(node)
     }
 
@@ -397,7 +584,10 @@ impl<D: BlockRead> ReadOnlyVolume<D> {
                 self.device.read_block(physical, &mut buffer)?;
             }
             let take = core::cmp::min(BLOCK_SIZE - inside, length - done);
-            out[done..done + take].copy_from_slice(&buffer[inside..inside + take]);
+            crate::mm::phys::fast_copy_slice(
+                &mut out[done..done + take],
+                &buffer[inside..inside + take],
+            );
             done += take;
         }
         Ok(length)
@@ -432,9 +622,34 @@ impl<D: BlockRead> ReadOnlyVolume<D> {
     /// Find the file of a directory that a name names.
     fn find(&mut self, directory: &Node, name: &[u8]) -> Result<Node, FsError> {
         self.check_owner(directory)?;
-        let dir = read_inode(&mut self.device, &self.superblock, directory.number())?;
-        let found = lookup_directory_entry(&mut self.device, &self.superblock, &dir, name)?;
-        self.read_node(found)
+        let dir_ino = directory.number();
+        let cacheable = name.len() <= DENTRY_MAX_NAME;
+        let slot = if cacheable {
+            let idx = dentry_slot_index(dir_ino, name);
+            if let Some(hit) = self.dentry_lookup(idx, dir_ino, name) {
+                return hit;
+            }
+            idx
+        } else {
+            0
+        };
+        let dir = read_inode(&mut self.device, &self.superblock, dir_ino)?;
+        match lookup_directory_entry(&mut self.device, &self.superblock, &dir, name) {
+            Ok(found) => {
+                let node = self.read_node(found)?;
+                if cacheable {
+                    self.dentry_store(slot, dir_ino, name, Some(node));
+                }
+                Ok(node)
+            }
+            Err(FsError::NotFound) => {
+                if cacheable {
+                    self.dentry_store(slot, dir_ino, name, None);
+                }
+                Err(FsError::NotFound)
+            }
+            Err(err) => Err(err),
+        }
     }
 
     /// The parent of a directory.

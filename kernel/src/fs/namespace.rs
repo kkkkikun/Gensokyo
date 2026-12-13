@@ -127,6 +127,24 @@ impl<'a, 'config, D: BlockRead> ReadOnlyNamespace<'a, 'config, D> {
     }
 
     pub fn lookup(&mut self, path: &[u8]) -> Result<Node, FsError> {
+        // Fast zero-alloc path: a canonical path that neither matches nor
+        // traverses any active binding resolves identically in one volume lookup.
+        if canonical(path) {
+            let mut hits_binding = false;
+            for (i, binding) in self.bindings.iter().enumerate() {
+                if self.targets[i].is_some()
+                    && (path == binding.at
+                        || (path.starts_with(binding.at)
+                            && path.get(binding.at.len()) == Some(&b'/')))
+                {
+                    hits_binding = true;
+                    break;
+                }
+            }
+            if !hits_binding {
+                return self.volume.lookup(path);
+            }
+        }
         let components = super::ext4_file::split_path(path)?;
         let mut logical = Vec::new();
         logical

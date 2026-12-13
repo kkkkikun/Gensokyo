@@ -312,7 +312,7 @@ impl BlockRead for SectorDevice {
             // `BLOCK_CACHE_DATA` on the sole hart with SIE=0.
             let cache = unsafe { &mut *BLOCK_CACHE_DATA.0.get() };
             if tag != 0 && cache.tags[slot] == tag {
-                out.copy_from_slice(&cache.data[slot]);
+                gensokyo::mm::phys::fast_copy_slice(out, &cache.data[slot]);
                 return Ok(());
             }
             let first = self.root_start + block * SECTORS_PER_BLOCK;
@@ -320,7 +320,7 @@ impl BlockRead for SectorDevice {
                 .read_block(first, out)
                 .map_err(|_| FsError::IoError)?;
             if tag != 0 {
-                cache.data[slot].copy_from_slice(out);
+                gensokyo::mm::phys::fast_copy_slice(&mut cache.data[slot], out);
                 cache.tags[slot] = tag;
             }
             return Ok(());

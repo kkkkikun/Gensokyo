@@ -183,7 +183,7 @@ pub trait FileSystem {
         _node: &Node,
         _offset: u64,
         _count: usize,
-        _visit: &mut dyn FnMut(&crate::mm::shared::SharedPage, usize, usize) -> Result<usize, ()>,
+        _visit: &mut dyn FnMut(crate::mm::shared::PageView, usize, usize) -> Result<usize, ()>,
     ) -> Option<Result<usize, FsError>> {
         None
     }
@@ -234,7 +234,7 @@ pub trait FileSystem {
         _node: &Node,
         _offset: u64,
         _count: usize,
-        _visit: &mut dyn FnMut(&crate::mm::shared::SharedPage, usize, usize) -> Result<usize, ()>,
+        _visit: &mut dyn FnMut(crate::mm::shared::PageView, usize, usize) -> Result<usize, ()>,
     ) -> Option<Result<usize, FsError>> {
         None
     }
@@ -533,7 +533,7 @@ impl FileSystem for MemoryVolume {
         node: &Node,
         offset: u64,
         count: usize,
-        visit: &mut dyn FnMut(&crate::mm::shared::SharedPage, usize, usize) -> Result<usize, ()>,
+        visit: &mut dyn FnMut(crate::mm::shared::PageView, usize, usize) -> Result<usize, ()>,
     ) -> Option<Result<usize, FsError>> {
         let handle = match self.handle(node) {
             Ok(h) => h,
@@ -577,7 +577,7 @@ impl FileSystem for MemoryVolume {
         node: &Node,
         offset: u64,
         count: usize,
-        visit: &mut dyn FnMut(&crate::mm::shared::SharedPage, usize, usize) -> Result<usize, ()>,
+        visit: &mut dyn FnMut(crate::mm::shared::PageView, usize, usize) -> Result<usize, ()>,
     ) -> Option<Result<usize, FsError>> {
         let handle = match self.handle(node) {
             Ok(h) => h.clone(),
@@ -809,7 +809,7 @@ impl FileSystem for RamMount<'_> {
         node: &Node,
         offset: u64,
         count: usize,
-        visit: &mut dyn FnMut(&crate::mm::shared::SharedPage, usize, usize) -> Result<usize, ()>,
+        visit: &mut dyn FnMut(crate::mm::shared::PageView, usize, usize) -> Result<usize, ()>,
     ) -> Option<Result<usize, FsError>> {
         if self.memory.own(node) {
             self.memory.read_at_pages(node, offset, count, visit)
@@ -881,7 +881,7 @@ impl FileSystem for RamMount<'_> {
         node: &Node,
         offset: u64,
         count: usize,
-        visit: &mut dyn FnMut(&crate::mm::shared::SharedPage, usize, usize) -> Result<usize, ()>,
+        visit: &mut dyn FnMut(crate::mm::shared::PageView, usize, usize) -> Result<usize, ()>,
     ) -> Option<Result<usize, FsError>> {
         if self.memory.own(node) {
             self.memory.write_at_pages(node, offset, count, visit)
