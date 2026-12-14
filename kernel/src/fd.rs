@@ -147,15 +147,27 @@ impl<'a, T> Table<'a, T> {
         count: usize,
         limit: usize,
     ) -> Result<(), Error> {
-        if self.slots[..limit.min(MAX_FDS)]
+        let limit = limit.min(MAX_FDS);
+        let initialized = limit.min(self.slots.len());
+        let needed = count.saturating_sub(limit - initialized);
+        if self.slots[..initialized]
             .iter()
             .filter(|s| s.is_none())
+            .take(needed)
             .count()
-            < count
+            < needed
         {
             return Err(Error::TableFull);
         }
-        if pool.slots.borrow().iter().filter(|s| s.is_none()).count() < count {
+        if pool
+            .slots
+            .borrow()
+            .iter()
+            .filter(|s| s.is_none())
+            .take(count)
+            .count()
+            < count
+        {
             return Err(Error::OpenFilesFull);
         }
         Ok(())
@@ -166,13 +178,38 @@ impl<'a, T> Table<'a, T> {
         slots
             .try_reserve_exact(MAX_FDS)
             .map_err(|_| Error::NoMemory)?;
-        slots.resize_with(MAX_FDS, || None);
+        // Reserve up front so publishing an fd never allocates. The tail past
+        // len is implicitly free and costs nothing at fork, exec or drop.
         Ok(Self { slots })
     }
 
     #[cfg(test)]
     pub fn new() -> Self {
         Self::try_new().expect("test fd table")
+    }
+
+    fn vacant(&self, minimum: usize, limit: usize) -> Result<usize, Error> {
+        let end = limit.min(MAX_FDS).min(self.slots.len());
+        if minimum < end {
+            if let Some(i) = self.slots[minimum..end].iter().position(Option::is_none) {
+                return Ok(minimum + i);
+            }
+        }
+        let next = minimum.max(self.slots.len());
+        (next < limit.min(MAX_FDS))
+            .then_some(next)
+            .ok_or(Error::TableFull)
+    }
+
+    fn install(&mut self, fd: usize, handle: Handle<'a, T>, close_on_exec: bool) {
+        debug_assert!(fd < MAX_FDS && self.slots.capacity() >= MAX_FDS);
+        if fd >= self.slots.len() {
+            self.slots.resize_with(fd + 1, || None);
+        }
+        self.slots[fd] = Some(Descriptor {
+            handle,
+            close_on_exec,
+        });
     }
 
     /// Trusted bootstrap convenience; user operations use open_limited.
@@ -193,17 +230,9 @@ impl<'a, T> Table<'a, T> {
         cloexec: bool,
         limit: usize,
     ) -> Result<usize, Error> {
-        let fd = self
-            .slots
-            .iter()
-            .take(limit.min(MAX_FDS))
-            .position(Option::is_none)
-            .ok_or(Error::TableFull)?;
+        let fd = self.vacant(0, limit)?;
         let handle = pool.open(object, flags)?;
-        self.slots[fd] = Some(Descriptor {
-            handle,
-            close_on_exec: cloexec,
-        });
+        self.install(fd, handle, cloexec);
         Ok(fd)
     }
 
@@ -315,20 +344,9 @@ impl<'a, T> Table<'a, T> {
         if minimum >= limit {
             return Err(Error::InvalidMinimum);
         }
-        let fd = self
-            .slots
-            .iter()
-            .enumerate()
-            .take(limit)
-            .skip(minimum)
-            .find(|(_, slot)| slot.is_none())
-            .map(|(fd, _)| fd)
-            .ok_or(Error::TableFull)?;
+        let fd = self.vacant(minimum, limit)?;
         let handle = original.handle.duplicate()?;
-        self.slots[fd] = Some(Descriptor {
-            handle,
-            close_on_exec: cloexec,
-        });
+        self.install(fd, handle, cloexec);
         Ok(fd)
     }
     /// Duplicate descriptor `old` from another process's table (`pidfd_getfd`).
@@ -345,19 +363,9 @@ impl<'a, T> Table<'a, T> {
             .and_then(Option::as_ref)
             .ok_or(Error::BadFd)?;
         let limit = limit.min(MAX_FDS);
-        let fd = self
-            .slots
-            .iter()
-            .enumerate()
-            .take(limit)
-            .find(|(_, slot)| slot.is_none())
-            .map(|(fd, _)| fd)
-            .ok_or(Error::TableFull)?;
+        let fd = self.vacant(0, limit)?;
         let handle = original.handle.duplicate()?;
-        self.slots[fd] = Some(Descriptor {
-            handle,
-            close_on_exec: cloexec,
-        });
+        self.install(fd, handle, cloexec);
         Ok(fd)
     }
 
@@ -401,15 +409,13 @@ impl<'a, T> Table<'a, T> {
             return Err(Error::BadFd);
         }
         let handle = original.handle.duplicate()?;
-        self.slots[new] = Some(Descriptor {
-            handle,
-            close_on_exec: cloexec,
-        });
+        self.install(new, handle, cloexec);
         Ok(new)
     }
 
     pub fn fork_copy(&self) -> Result<Self, Error> {
         let mut child = Self::try_new()?;
+        child.slots.resize_with(self.slots.len(), || None);
         for (source, target) in self.slots.iter().zip(child.slots.iter_mut()) {
             if let Some(source) = source {
                 *target = Some(Descriptor {
@@ -433,6 +439,30 @@ impl<'a, T> Table<'a, T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sparse_tail_survives_dup_fork_and_exec() {
+        let pool = OpenFiles::new().unwrap();
+        let mut table = Table::new();
+        assert!(table.slots.is_empty());
+        table.open(&pool, 42, 0, false).unwrap();
+        let last = MAX_FDS - 1;
+        assert_eq!(table.duplicate_from(0, last, true), Ok(last));
+        assert_eq!(
+            table.check_open_capacity_n_limited(&pool, 2, 2),
+            Err(Error::TableFull)
+        );
+        let mut child = table.fork_copy().unwrap();
+        child.close_exec();
+        assert_eq!(child.close(last), Err(Error::BadFd));
+        assert_eq!(table.close_on_exec(last), Ok(true));
+        assert_eq!(
+            child.duplicate_from_other_limited(&table, last, false, 2),
+            Ok(1)
+        );
+        assert_eq!(child.duplicate_limited(0, 2), Err(Error::TableFull));
+        assert_eq!(pool.live_descriptions(), 1);
+    }
 
     #[test]
     fn lowered_bound_is_a_number_boundary_not_a_count_and_preserves_high_fds() {

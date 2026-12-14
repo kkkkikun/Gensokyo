@@ -106,6 +106,10 @@ impl SignalInfo {
         }
     }
 
+    pub fn user_kill(number: u8, sender: u32) -> Self {
+        Self::from_sender(number, sender, false)
+    }
+
     pub fn fault(number: u8, fault_address: usize) -> Self {
         Self {
             number,

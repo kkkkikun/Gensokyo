@@ -101,6 +101,28 @@ pub fn flush_asid(asid: u16) {
     }
 }
 
+/// Invalidate TLB entries for one VA in one ASID (or all entries if ASIDs are unavailable).
+#[allow(dead_code)]
+#[inline]
+pub fn flush_va(asid: u16, va: usize) {
+    let max = ASID_MASK.load(Ordering::Relaxed);
+    if max != 0 && asid != 0 {
+        let tag = (asid & max) as usize;
+        // SAFETY: sole hart with SIE=0; invalidates only `(va, asid)`.
+        unsafe {
+            asm!(
+                "sfence.vma {va}, {asid}",
+                va = in(reg) va,
+                asid = in(reg) tag,
+                options(nostack)
+            )
+        };
+    } else {
+        // SAFETY: sole hart with SIE=0; invalidates only `va` globally.
+        unsafe { asm!("sfence.vma {va}, zero", va = in(reg) va, options(nostack)) };
+    }
+}
+
 /// Invalidate a single VA in one ASID after a V=0 -> V=1 demand-fault fill.
 /// Sv39 hardware never caches invalid PTEs, so no `sfence.vma` is required.
 #[allow(dead_code)]

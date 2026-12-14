@@ -25,6 +25,18 @@ pub enum EventKind {
     Yielded = 11,
 }
 
+/// Successful bytes on the connected socket_send path and the disposition
+/// of queued COW payloads. Peeks and failed copies do not consume payload.
+#[cfg(feature = "perf-profile")]
+#[derive(Clone, Copy)]
+pub enum StreamBytes {
+    Borrowed,
+    Copied,
+    Installed,
+    Fallback,
+    Materialized,
+}
+
 #[cfg(feature = "perf-profile")]
 mod inner {
     use super::EventKind;
@@ -49,6 +61,7 @@ mod inner {
     ];
 
     struct Counters {
+        stream: [u64; 5],
         start_ticks: u64,
         slice_ticks: u64,
         slice_calls: u64,
@@ -65,6 +78,7 @@ mod inner {
     impl Counters {
         const fn new() -> Self {
             Self {
+                stream: [0; 5],
                 start_ticks: 0,
                 slice_ticks: 0,
                 slice_calls: 0,
@@ -89,6 +103,13 @@ mod inner {
     #[inline(always)]
     pub fn now() -> u64 {
         crate::arch::time::ticks()
+    }
+
+    pub fn record_stream(kind: super::StreamBytes, bytes: usize) {
+        // SAFETY: interrupts are disabled on the sole hart. This borrow ends
+        // before returning to socket code. No calls into reset/dump occur here.
+        let slot = unsafe { &mut (*PROF.0.get()).stream[kind as usize] };
+        *slot = slot.saturating_add(bytes as u64);
     }
 
     pub fn reset() {
@@ -337,6 +358,17 @@ mod inner {
                 avg10 % 10,
             );
         }
+        if c.stream != [0; 5] {
+            let [borrowed, copied, installed, fallback, materialized] = c.stream;
+            crate::println!(
+                "  stream bytes: borrowed={} copied={} installed={} fallback={} materialized={}",
+                borrowed,
+                copied,
+                installed,
+                fallback,
+                materialized
+            );
+        }
         crate::println!("Gensokyo: PERF_PROFILE_END {}", label);
     }
 }
@@ -370,3 +402,6 @@ pub use inner::{
     dump, now, record_event, record_fast_syscall, record_sched, record_slice, record_slow_syscall,
     reset,
 };
+
+#[cfg(feature = "perf-profile")]
+pub use inner::record_stream;

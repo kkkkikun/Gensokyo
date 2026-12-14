@@ -36,9 +36,19 @@ static PENDING_VA_ASID: AtomicU16 = AtomicU16::new(0);
 static PENDING_VA_LO: AtomicUsize = AtomicUsize::new(0);
 static PENDING_VA_HI: AtomicUsize = AtomicUsize::new(0);
 
-#[cfg(target_arch = "loongarch64")]
+#[cfg(any(target_arch = "loongarch64", target_arch = "riscv64"))]
 #[inline]
 fn record_pending_va_flush_for(asid: u16, lo: usize, hi: usize) -> bool {
+    // At most 4 × 8 KiB dual-page STLB slots (`invtlb 0x5`). Beyond 32 KiB,
+    // a single ASID-wide `invtlb 0x4` is dramatically faster on QEMU TCG
+    // than looping dozens of `invtlb 0x5` scans.
+    const MAX_TARGETED_VA_FLUSH: usize = 32 * 1024;
+    if hi.saturating_sub(lo) > MAX_TARGETED_VA_FLUSH {
+        if PENDING_VA_ASID.load(Ordering::Relaxed) == asid {
+            PENDING_VA_ASID.store(0, Ordering::Relaxed);
+        }
+        return false;
+    }
     let cur = PENDING_VA_ASID.load(Ordering::Relaxed);
     if cur == 0 {
         PENDING_VA_LO.store(lo, Ordering::Relaxed);
@@ -48,7 +58,7 @@ fn record_pending_va_flush_for(asid: u16, lo: usize, hi: usize) -> bool {
     } else if cur == asid {
         let new_lo = PENDING_VA_LO.load(Ordering::Relaxed).min(lo);
         let new_hi = PENDING_VA_HI.load(Ordering::Relaxed).max(hi);
-        if new_hi.saturating_sub(new_lo) > 128 * 1024 {
+        if new_hi.saturating_sub(new_lo) > MAX_TARGETED_VA_FLUSH {
             PENDING_VA_ASID.store(0, Ordering::Relaxed);
             false
         } else {
@@ -684,6 +694,12 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
         self.peak_resident_pages
     }
 
+    /// Return the already-installed signal restorer trampoline VA, if any.
+    #[inline]
+    pub fn signal_restorer(&self) -> Option<usize> {
+        self.signal_restorer
+    }
+
     /// Return and clear whether any PTE in this space was mutated in place
     /// since the last TLB flush (e.g., COW downgrade or break).
     pub fn take_tlb_dirty(&mut self) -> bool {
@@ -702,8 +718,8 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
         take_pending_va_flush_for(self.asid)
     }
 
-    #[cfg(target_arch = "loongarch64")]
-    fn record_va_flush(&mut self, lo: usize, hi: usize) {
+    #[cfg(any(target_arch = "loongarch64", target_arch = "riscv64"))]
+    pub(super) fn record_va_flush(&mut self, lo: usize, hi: usize) {
         if self.tlb_dirty || self.asid == 0 {
             return;
         }
@@ -1020,6 +1036,11 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
     }
 
     fn record_resident_peak(&mut self) {
+        // Even counting reserved and beyond-EOF slots, the current working
+        // set cannot beat the old peak. Avoid scanning on repeated map cycles.
+        if self.data_pages() <= self.peak_resident_pages {
+            return;
+        }
         let resident = self
             .pages
             .iter()
@@ -1070,6 +1091,105 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
         policy: UserPagePolicy,
     ) -> Result<PhysAddr, UserError> {
         self.map_private_zeroed_page(address, permissions, policy, false)
+    }
+
+    /// Map a contiguous ELF loadable segment `[first_page, last_page)` in one
+    /// batch, allocating unzeroed frames, reusing leaf L0 page tables across
+    /// 2 MiB spans, and invoking `fill(page_va, phys)` to initialize each page.
+    ///
+    /// Caller must initialize all `PAGE_SIZE` bytes of each frame in `fill`
+    /// (zeroing any uncovered leading/trailing BSS bytes) before returning `Ok`.
+    pub fn map_segment_pages<E>(
+        &mut self,
+        first_page: usize,
+        last_page: usize,
+        permissions: Permissions,
+        policy: UserPagePolicy,
+        mut fill: impl FnMut(usize, PhysAddr) -> Result<(), E>,
+    ) -> Result<(), Result<UserError, E>> {
+        if first_page >= last_page || first_page % PAGE_SIZE != 0 || last_page % PAGE_SIZE != 0 {
+            return Err(Ok(UserError::OutOfRange));
+        }
+        let length = last_page - first_page;
+        validate_user_range(first_page, length).map_err(Ok)?;
+        if permissions.device {
+            return Err(Ok(UserError::DeviceMapping));
+        }
+        if permissions.write && permissions.execute && policy == UserPagePolicy::Strict {
+            return Err(Ok(UserError::Page(PageError::InvalidPermissions)));
+        }
+        let page_count = length / PAGE_SIZE;
+        let insert_pos = self.pages.partition_point(|p| p.address < first_page);
+        if self
+            .pages
+            .get(insert_pos)
+            .is_some_and(|p| p.address < last_page)
+        {
+            return Err(Ok(UserError::AlreadyMapped));
+        }
+        if !self
+            .tables
+            .is_range_free(&self.store, VirtAddr(first_page), length)
+            .map_err(|e| Ok(UserError::Page(e)))?
+        {
+            return Err(Ok(UserError::AlreadyMapped));
+        }
+        self.pages
+            .try_reserve(page_count)
+            .map_err(|_| Ok(UserError::OutOfMemory))?;
+        let user_permissions = Permissions {
+            user: true,
+            ..permissions
+        };
+        let append_tail = insert_pos == self.pages.len();
+        const L0_MASK: usize = !((PAGE_SIZE * 512) - 1);
+        let mut l0_base = usize::MAX;
+        let mut l0_table = PhysAddr(0);
+        let mut va = first_page;
+        while va < last_page {
+            let owned = self.allocate_user_frame_uninit().map_err(Ok)?;
+            let phys = owned.address();
+            if let Err(err) = fill(va, phys) {
+                return Err(Err(err));
+            }
+            let base = va & L0_MASK;
+            if base == l0_base {
+                self.tables
+                    .map_l0_slot(
+                        &mut self.store,
+                        l0_table,
+                        (va >> 12) & 511,
+                        phys,
+                        user_permissions,
+                    )
+                    .map_err(|e| Ok(UserError::Page(e)))?;
+            } else {
+                let tbl = self
+                    .tables
+                    .map_page_l0(&mut self.store, VirtAddr(va), phys, user_permissions)
+                    .map_err(|e| Ok(UserError::Page(e)))?;
+                l0_base = base;
+                l0_table = tbl;
+            }
+            let page = UserPage {
+                address: va,
+                frame: UserFrame::Private(owned),
+                permissions: user_permissions,
+                beyond_eof: false,
+                anonymous: false,
+                mapped: true,
+                locked: self.mlock_future,
+                lock_onfault: false,
+            };
+            if append_tail {
+                self.pages.push(page);
+            } else {
+                Self::insert_page_sorted(&mut self.pages, page);
+            }
+            va += PAGE_SIZE;
+        }
+        self.record_resident_peak();
+        Ok(())
     }
 
     fn map_private_zeroed_page(
@@ -1777,7 +1897,19 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
             let owned = Rc::into_inner(rc).expect("unique cow rc");
             page.frame = UserFrame::Private(owned);
             page.mapped = true;
-            self.tlb_dirty = true;
+            #[cfg(any(target_arch = "loongarch64", target_arch = "riscv64"))]
+            {
+                if was_mapped {
+                    self.record_va_flush(page_va, page_va);
+                } else {
+                    #[cfg(target_arch = "loongarch64")]
+                    self.record_va_flush(page_va, page_va);
+                }
+            }
+            #[cfg(not(any(target_arch = "loongarch64", target_arch = "riscv64")))]
+            {
+                self.tlb_dirty = true;
+            }
             self.clear_tlb_cache();
             return Ok(true);
         }
@@ -1810,12 +1942,20 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
         };
         page.frame = UserFrame::Private(owned);
         page.mapped = true;
-        self.tlb_dirty = true;
-        self.clear_tlb_cache();
-        #[cfg(target_arch = "loongarch64")]
+        #[cfg(any(target_arch = "loongarch64", target_arch = "riscv64"))]
+        {
+            if was_mapped {
+                self.record_va_flush(page_va, page_va);
+            } else {
+                #[cfg(target_arch = "loongarch64")]
+                self.record_va_flush(page_va, page_va);
+            }
+        }
+        #[cfg(not(any(target_arch = "loongarch64", target_arch = "riscv64")))]
         {
             self.tlb_dirty = true;
         }
+        self.clear_tlb_cache();
         self.record_resident_peak();
         Ok(true)
     }
@@ -1941,6 +2081,7 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
                 break_address: current,
             });
         }
+        let mut may_add_frames = false;
         if address > current {
             let first = page_ceil(current);
             let last = page_ceil(address);
@@ -1963,6 +2104,7 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
                 let locked = self.mlock_future && !self.mlock_future_onfault;
                 let lock_onfault = self.mlock_future && self.mlock_future_onfault;
                 if locked {
+                    may_add_frames = needed != 0;
                     while cursor < last {
                         if let Err(error) = self.map_heap_page(cursor) {
                             self.unmap_heap_pages(first, cursor)?;
@@ -1993,6 +2135,7 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
                     }
                 }
             } else {
+                may_add_frames = needed != 0;
                 while cursor < last {
                     if let Err(error) = self.map_heap_page(cursor) {
                         // The attempt is rolled back: the pages of this attempt
@@ -2023,7 +2166,9 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
         if let Some(heap) = self.heap.as_mut() {
             heap.break_address = address;
         }
-        if address > current {
+        // Extending with Reserved slots adds no resident pages. The fault
+        // handler updates the peak after installing all prefaulted frames.
+        if may_add_frames {
             self.record_resident_peak();
         }
         Ok(HeapChange::Changed {
@@ -2296,13 +2441,19 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
 
     /// Eagerly install hardware PTEs for a contiguous window `[-back_pages, +fwd_pages]`
     /// of lazily-unmapped (`!mapped && visible()`) forked pages around `center_va`.
-    /// Best-effort: stops on any mapping error or non-contiguous boundary.
-    pub fn premap_lazy_window(&mut self, center_va: usize, back_pages: usize, fwd_pages: usize) {
-        if center_va >= USER_VA_END {
-            return;
-        }
+    /// Covers both the low user window (`USER_VA_START..USER_VA_END`) and
+    /// architecture-specific extra user windows (LA64 `0x1_0000_0000..0x1_4000_0000`).
+    /// Returns the inclusive `(lo, hi)` VA range of newly mapped pages, if any.
+    pub fn premap_lazy_window(
+        &mut self,
+        center_va: usize,
+        back_pages: usize,
+        fwd_pages: usize,
+    ) -> Option<(usize, usize)> {
+        user_window_end(center_va)?;
         const L0_MASK: usize = !((PAGE_SIZE * 512) - 1);
         let page_va = center_va & !(PAGE_SIZE - 1);
+        let mut mapped_range: Option<(usize, usize)> = None;
         if let Ok(idx) = self.pages.binary_search_by_key(&page_va, |p| p.address) {
             let start = idx.saturating_sub(back_pages);
             let end = (idx + fwd_pages + 1).min(self.pages.len());
@@ -2344,11 +2495,15 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
                 };
                 if mapped {
                     self.pages[i].mapped = true;
+                    mapped_range = Some(match mapped_range {
+                        None => (va, va),
+                        Some((lo, hi)) => (lo.min(va), hi.max(va)),
+                    });
                 } else {
                     break;
                 }
             }
-            return;
+            return mapped_range;
         }
         if let Some(h) = self.heap.as_ref() {
             if let Ok(idx) = h.pages.binary_search_by_key(&page_va, |p| p.address) {
@@ -2395,12 +2550,17 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
                     };
                     if mapped {
                         self.heap.as_mut().expect("heap").pages[i].mapped = true;
+                        mapped_range = Some(match mapped_range {
+                            None => (va, va),
+                            Some((lo, hi)) => (lo.min(va), hi.max(va)),
+                        });
                     } else {
                         break;
                     }
                 }
             }
         }
+        mapped_range
     }
 
     /// Resolve a demand-zero page fault on a `UserFrame::Reserved` anonymous
@@ -2475,18 +2635,21 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
             // Bidirectional fault-around `[-4, +28]` contiguous lazily-unmapped
             // forked pages (up to 128 KiB) to amortize trap overhead on dynamic
             // glibc / multi-process I/O workloads.
-            self.premap_lazy_window(page_va, 4, 28);
+            let extra = self.premap_lazy_window(page_va, 4, 28);
             // Sv39 never caches invalid (V=0) PTEs, so RV64 needs no flush.
             // LoongArch64 STLB caches 8 KiB dual-page entries including V=0
-            // neighbors; invalidate only the mapped 8 KiB slots via `invtlb 0x5`
-            // so hot code/stack/libc STLB entries stay intact.
+            // neighbors; invalidate only the actual mapped span (falling back
+            // to one `invtlb 0x4` above 32 KiB).
             #[cfg(target_arch = "loongarch64")]
             {
-                self.record_va_flush(
-                    page_va.saturating_sub(4 * PAGE_SIZE),
-                    page_va.saturating_add(28 * PAGE_SIZE),
-                );
+                let (lo, hi) = match extra {
+                    Some((elo, ehi)) => (page_va.min(elo), page_va.max(ehi)),
+                    None => (page_va, page_va),
+                };
+                self.record_va_flush(lo, hi);
             }
+            #[cfg(not(target_arch = "loongarch64"))]
+            let _ = extra;
             return Ok(true);
         }
         const L0_MASK: usize = !((PAGE_SIZE * 512) - 1);

@@ -461,11 +461,12 @@ unsafe fn fast_zero_large(dst: *mut u8, len: usize) {
 unsafe fn copy_aligned_256(src: *const u8, dst: *mut u8, bulk: usize) {
     debug_assert!(bulk != 0 && bulk % 256 == 0);
     // SAFETY: caller guarantees 8-byte aligned, non-overlapping ranges of `bulk` bytes.
-    // 32 x 8B loads/stores per branch (4 iterations per 1 KiB) keeps the whole
-    // loop body inside one QEMU TCG translation block using only 4 temp GPRs.
+    // 32 x 8B loads/stores per branch (4 iterations per 1 KiB); `.balign 512`
+    // guarantees the loop body never crosses a 4 KiB page boundary in QEMU TCG.
     let end = unsafe { dst.add(bulk) };
     unsafe {
         core::arch::asm!(
+            ".balign 512",
             "1:",
             "ld {r0}, 0({s})",
             "ld {r1}, 8({s})",
@@ -556,6 +557,7 @@ unsafe fn copy_aligned_128(src: *const u8, dst: *mut u8, bulk: usize) {
     let end = unsafe { dst.add(bulk) };
     unsafe {
         core::arch::asm!(
+            ".balign 256",
             "1:",
             "ld {r0}, 0({s})",
             "ld {r1}, 8({s})",
@@ -668,6 +670,7 @@ unsafe fn zero_aligned_128(dst: *mut u8, bulk: usize) {
     let end = unsafe { dst.add(bulk) };
     unsafe {
         core::arch::asm!(
+            ".balign 256",
             "1:",
             "sd zero, 0({d})",
             "sd zero, 8({d})",
@@ -703,6 +706,7 @@ unsafe fn copy_aligned_256(src: *const u8, dst: *mut u8, bulk: usize) {
     let end = unsafe { dst.add(bulk) };
     unsafe {
         core::arch::asm!(
+            ".balign 512",
             "1:",
             "ld.d {r0}, {s}, 0",
             "ld.d {r1}, {s}, 8",
@@ -792,6 +796,7 @@ unsafe fn copy_aligned_128(src: *const u8, dst: *mut u8, bulk: usize) {
     let end = unsafe { dst.add(bulk) };
     unsafe {
         core::arch::asm!(
+            ".balign 256",
             "1:",
             "ld.d {r0}, {s}, 0",
             "ld.d {r1}, {s}, 8",
@@ -848,6 +853,7 @@ unsafe fn zero_aligned_128(dst: *mut u8, bulk: usize) {
     let end = unsafe { dst.add(bulk) };
     unsafe {
         core::arch::asm!(
+            ".balign 256",
             "1:",
             "st.d $zero, {d}, 0",
             "st.d $zero, {d}, 8",

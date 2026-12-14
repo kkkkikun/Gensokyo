@@ -5,11 +5,21 @@
 //! reference or waiter lives in this object. The process family owns blocked
 //! continuations. Rc/Cell/RefCell require the existing sole-hart SIE=0 boundary.
 
-use alloc::{rc::Rc, vec::Vec};
+use alloc::{collections::VecDeque, rc::Rc, vec::Vec};
 use core::{
     cell::{Cell, RefCell},
     sync::atomic::{AtomicU16, AtomicUsize, Ordering},
 };
+
+use crate::mm::{
+    owned::OwnedFrames,
+    paging::PAGE_SIZE,
+    phys::{self, IdentityRam},
+    user::UserAddressSpace,
+};
+
+/// Minimum page-aligned transfer size (16 KiB) to engage zero-copy COW pipe pages.
+pub const COW_MIN_BYTES: usize = 4 * PAGE_SIZE;
 
 const NO_WAITER: u16 = u16::MAX;
 static IO_WAKE_HINT: AtomicU16 = AtomicU16::new(NO_WAITER);
@@ -59,6 +69,14 @@ struct Ring {
     bytes: Vec<u8>,
     head: usize,
     length: usize,
+    /// Optional zero-copy COW transfer state for bulk writes (>= 16 KiB):
+    /// optional unaligned leading/trailing partial-page bytes flanking full
+    /// page-aligned `cow_pages`. Invariant: `length == 0 || cow_bytes == 0`.
+    cow_lead: Vec<u8>,
+    cow_pages: VecDeque<Rc<OwnedFrames<'static, 'static>>>,
+    cow_tail: Vec<u8>,
+    cow_bytes: usize,
+    cow_ram: Option<IdentityRam>,
 }
 impl Ring {
     const fn empty() -> Self {
@@ -66,7 +84,74 @@ impl Ring {
             bytes: Vec::new(),
             head: 0,
             length: 0,
+            cow_lead: Vec::new(),
+            cow_pages: VecDeque::new(),
+            cow_tail: Vec::new(),
+            cow_bytes: 0,
+            cow_ram: None,
         }
+    }
+
+    #[inline]
+    fn total_len(&self) -> usize {
+        self.length + self.cow_bytes
+    }
+
+    fn append_to_ring(&mut self, data: &[u8]) {
+        if data.is_empty() {
+            return;
+        }
+        let (s1, s2) = self.writable_slices_mut(data.len());
+        let n1 = s1.len();
+        let n2 = s2.len();
+        phys::fast_copy_slice(s1, &data[..n1]);
+        if n2 != 0 {
+            phys::fast_copy_slice(s2, &data[n1..n1 + n2]);
+        }
+        self.length += data.len();
+    }
+
+    /// Materialize any queued COW frames (and optional unaligned lead/tail
+    /// slices) into the byte ring in exact FIFO order before byte-granular
+    /// read/write/peek/splice operations.
+    fn materialize_cow(&mut self, limit: usize) -> Result<(), Error> {
+        if self.cow_bytes == 0 {
+            return Ok(());
+        }
+        let ram = self.cow_ram.expect("cow_ram present when cow_bytes > 0");
+        self.ensure_capacity(
+            self.length + self.cow_bytes,
+            limit.max(self.length + self.cow_bytes),
+        )?;
+        if !self.cow_lead.is_empty() {
+            let lead = core::mem::take(&mut self.cow_lead);
+            self.append_to_ring(&lead);
+            self.cow_lead = lead;
+            self.cow_lead.clear();
+        }
+        while let Some(page) = self.cow_pages.pop_front() {
+            let (s1, s2) = self.writable_slices_mut(PAGE_SIZE);
+            let n1 = s1.len();
+            let n2 = s2.len();
+            // SAFETY: `page` is an owned live RAM frame vouchered by `ram`.
+            unsafe {
+                phys::with_identity_slice(&ram, page.address(), PAGE_SIZE, |src| {
+                    phys::fast_copy_slice(s1, &src[..n1]);
+                    if n2 != 0 {
+                        phys::fast_copy_slice(s2, &src[n1..n1 + n2]);
+                    }
+                });
+            }
+            self.length += PAGE_SIZE;
+        }
+        if !self.cow_tail.is_empty() {
+            let tail = core::mem::take(&mut self.cow_tail);
+            self.append_to_ring(&tail);
+            self.cow_tail = tail;
+            self.cow_tail.clear();
+        }
+        self.cow_bytes = 0;
+        Ok(())
     }
 
     fn ensure_capacity(&mut self, needed: usize, limit: usize) -> Result<(), Error> {
@@ -114,7 +199,9 @@ impl Ring {
             return (&mut [], &mut []);
         }
         let cap = self.bytes.len();
-        let tail = (self.head + self.length) % cap;
+        // head < cap and length <= cap, so at most one wrap is possible.
+        let end = self.head + self.length;
+        let tail = if end >= cap { end - cap } else { end };
         let first = count.min(cap - tail);
         let (left, right) = self.bytes.split_at_mut(tail);
         let s1 = &mut right[..first];
@@ -254,7 +341,7 @@ impl Endpoint {
     /// Read the same ring and endpoint liveness used for read/write. No
     /// lease, mutable borrow, or waiter is retained by this snapshot.
     pub fn readiness(&self) -> Readiness {
-        let length = self.shared.ring.borrow().length;
+        let length = self.shared.ring.borrow().total_len();
         let cap = self.shared.capacity.get();
         Readiness {
             readable: self.readable && length != 0,
@@ -299,7 +386,7 @@ impl Endpoint {
             return Err(if privileged { -12 } else { -1 });
         }
         let ring = self.shared.ring.borrow();
-        if rounded < ring.length {
+        if rounded < ring.total_len() {
             return Err(-16); // EBUSY
         }
         self.shared.capacity.set(rounded);
@@ -307,7 +394,7 @@ impl Endpoint {
     }
     /// Number of unread bytes currently buffered in this pipe.
     pub fn readable_bytes(&self) -> usize {
-        self.shared.ring.borrow().length
+        self.shared.ring.borrow().total_len()
     }
     /// Peek never consumes bytes. Publish to the inactive user's checked
     /// buffer before discard; do not schedule or change the pipe in between.
@@ -317,6 +404,10 @@ impl Endpoint {
         }
         if out.is_empty() {
             return Ok(0);
+        }
+        if self.shared.ring.borrow().cow_bytes != 0 {
+            let cap = self.shared.capacity.get();
+            self.shared.ring.borrow_mut().materialize_cow(cap)?;
         }
         let ring = self.shared.ring.borrow();
         if ring.length == 0 && self.shared.writers.get() != 0 {
@@ -345,12 +436,249 @@ impl Endpoint {
         if max_len == 0 {
             return Ok(f(&[], &[]));
         }
+        if self.shared.ring.borrow().cow_bytes != 0 {
+            let cap = self.shared.capacity.get();
+            self.shared.ring.borrow_mut().materialize_cow(cap)?;
+        }
         let ring = self.shared.ring.borrow();
         if ring.length == 0 && self.shared.writers.get() != 0 {
             return Err(Error::WouldBlock);
         }
         let (s1, s2) = ring.readable_slices(max_len);
         Ok(f(s1, s2))
+    }
+
+    /// Zero-copy COW bulk write (`count >= COW_MIN_BYTES`) directly from
+    /// `space` into the pipe's COW queue when the byte ring is empty.
+    /// Supports both page-aligned buffers and unaligned buffers (such as
+    /// `malloc(65536)` at `page + 16` in `lmbench bw_pipe`) by keeping small
+    /// leading/trailing partial-page bytes alongside zero-copy full middle pages.
+    ///
+    /// Returns `Ok(Some(bytes))` on zero-copy commit, `Ok(None)` to fall back
+    /// to ordinary byte-ring copy, or `Err(BrokenPipe / WouldBlock / BadEnd)`.
+    ///
+    /// # Safety
+    /// Every pipe endpoint referencing this channel must drop before `space`'s
+    /// backing `FramePool` drops (upheld inside `process::run`).
+    pub unsafe fn try_write_cow(
+        &self,
+        space: &mut UserAddressSpace<'_, '_>,
+        buf: usize,
+        count: usize,
+    ) -> Result<Option<usize>, Error> {
+        if !self.writable {
+            return Err(Error::BadEnd);
+        }
+        if count < COW_MIN_BYTES || buf.checked_add(count).is_none() {
+            return Ok(None);
+        }
+        if !self.has_readers() {
+            return Err(Error::BrokenPipe);
+        }
+        let mut ring = self.shared.ring.borrow_mut();
+        if ring.length != 0 {
+            return Ok(None);
+        }
+        let cap = self.shared.capacity.get();
+        let free = cap.saturating_sub(ring.cow_bytes);
+        if free == 0 {
+            return Err(Error::WouldBlock);
+        }
+        let aligned = (buf & (PAGE_SIZE - 1)) == 0 && (count & (PAGE_SIZE - 1)) == 0;
+        if aligned && ring.cow_lead.is_empty() && ring.cow_tail.is_empty() {
+            let n_pages = (count / PAGE_SIZE).min(free / PAGE_SIZE);
+            if n_pages == 0 {
+                return Ok(None);
+            }
+            // SAFETY: caller upholds family-scoped pipe lifetime <= FramePool lifetime.
+            return match unsafe { space.try_borrow_cow_pages(buf, n_pages, &mut ring.cow_pages) } {
+                Ok(true) => {
+                    let page_bytes = n_pages * PAGE_SIZE;
+                    ring.cow_bytes += page_bytes;
+                    ring.cow_ram = Some(space.identity_ram());
+                    let r = self.shared.read_waiter.replace(NO_WAITER);
+                    record_io_wake_hint(r);
+                    Ok(Some(page_bytes))
+                }
+                _ => Ok(None),
+            };
+        }
+        // Unaligned bulk write into an empty pipe (e.g. `bw_pipe` `malloc(65536)`):
+        // split into `lead (< 4 KiB) + mid_pages (zero-copy COW) + tail (< 4 KiB)`.
+        if ring.cow_bytes != 0 {
+            return Ok(None);
+        }
+        let write_len = count.min(cap);
+        let off = buf & (PAGE_SIZE - 1);
+        let lead_len = if off == 0 { 0 } else { PAGE_SIZE - off };
+        if write_len <= lead_len {
+            return Ok(None);
+        }
+        let mid_va = buf + lead_len;
+        let mid_pages = (write_len - lead_len) / PAGE_SIZE;
+        if mid_pages < 3 {
+            return Ok(None);
+        }
+        let tail_va = mid_va + mid_pages * PAGE_SIZE;
+        let tail_len = write_len - lead_len - mid_pages * PAGE_SIZE;
+        ring.cow_lead.clear();
+        ring.cow_tail.clear();
+        if lead_len != 0 {
+            if ring.cow_lead.capacity() < lead_len
+                && ring.cow_lead.try_reserve_exact(lead_len).is_err()
+            {
+                return Ok(None);
+            }
+            let ok = matches!(
+                space.try_with_private_read_slice(buf, lead_len, |src| {
+                    ring.cow_lead.extend_from_slice(src);
+                }),
+                Ok(Some(()))
+            );
+            if !ok {
+                ring.cow_lead.clear();
+                return Ok(None);
+            }
+        }
+        if tail_len != 0 {
+            if ring.cow_tail.capacity() < tail_len
+                && ring.cow_tail.try_reserve_exact(tail_len).is_err()
+            {
+                ring.cow_lead.clear();
+                return Ok(None);
+            }
+            let ok = matches!(
+                space.try_with_private_read_slice(tail_va, tail_len, |src| {
+                    ring.cow_tail.extend_from_slice(src);
+                }),
+                Ok(Some(()))
+            );
+            if !ok {
+                ring.cow_lead.clear();
+                ring.cow_tail.clear();
+                return Ok(None);
+            }
+        }
+        // SAFETY: caller upholds family-scoped pipe lifetime <= FramePool lifetime.
+        match unsafe { space.try_borrow_cow_pages(mid_va, mid_pages, &mut ring.cow_pages) } {
+            Ok(true) => {
+                ring.cow_bytes = write_len;
+                ring.cow_ram = Some(space.identity_ram());
+                let r = self.shared.read_waiter.replace(NO_WAITER);
+                record_io_wake_hint(r);
+                Ok(Some(write_len))
+            }
+            _ => {
+                ring.cow_lead.clear();
+                ring.cow_tail.clear();
+                Ok(None)
+            }
+        }
+    }
+
+    /// Zero-copy COW read from the pipe's COW queue into `space`, handling both
+    /// page-aligned buffers and matching-offset unaligned buffers (`bw_pipe`).
+    /// Returns `Ok(Some(bytes))` on zero-copy install, `Ok(None)` to fall back
+    /// to ordinary byte-ring read (which materializes cleanly), or `Err(...)`.
+    ///
+    /// # Safety
+    /// Every queued COW page must originate from `space`'s `FramePool` and
+    /// outlive `space` (upheld for family-scoped pipes inside `process::run`).
+    pub unsafe fn try_read_cow(
+        &self,
+        space: &mut UserAddressSpace<'_, '_>,
+        buf: usize,
+        count: usize,
+    ) -> Result<Option<usize>, Error> {
+        if !self.readable {
+            return Err(Error::BadEnd);
+        }
+        if count < PAGE_SIZE || buf.checked_add(count).is_none() {
+            return Ok(None);
+        }
+        let mut ring = self.shared.ring.borrow_mut();
+        if ring.length != 0 {
+            return Ok(None);
+        }
+        if ring.cow_bytes == 0 {
+            return if self.shared.writers.get() != 0 {
+                Err(Error::WouldBlock)
+            } else {
+                Ok(Some(0))
+            };
+        }
+        let lead_len = ring.cow_lead.len();
+        let tail_len = ring.cow_tail.len();
+        if lead_len == 0 && tail_len == 0 && (buf & (PAGE_SIZE - 1)) == 0 {
+            let n_pages = (count / PAGE_SIZE).min(ring.cow_pages.len());
+            if n_pages == 0 {
+                return Ok(None);
+            }
+            // SAFETY: caller upholds same-pool lifetime contract.
+            return match unsafe { space.try_install_cow_pages(buf, &ring.cow_pages, n_pages) } {
+                Ok(true) => {
+                    for _ in 0..n_pages {
+                        ring.cow_pages.pop_front();
+                    }
+                    let page_bytes = n_pages * PAGE_SIZE;
+                    ring.cow_bytes -= page_bytes;
+                    let w = self.shared.write_waiter.replace(NO_WAITER);
+                    record_io_wake_hint(w);
+                    Ok(Some(page_bytes))
+                }
+                _ => Ok(None),
+            };
+        }
+        // Matching-offset unaligned read consuming the entire COW chunk atomically.
+        if count < ring.cow_bytes || ((buf + lead_len) & (PAGE_SIZE - 1)) != 0 {
+            return Ok(None);
+        }
+        let n_pages = ring.cow_pages.len();
+        let mid_va = buf + lead_len;
+        let tail_va = mid_va + n_pages * PAGE_SIZE;
+        let lead_dst = if lead_len != 0 {
+            let Some(pa_rw) = space.resolve_private_write_page(buf, lead_len) else {
+                return Ok(None);
+            };
+            ((pa_rw & !(PAGE_SIZE - 1)) + (buf & (PAGE_SIZE - 1))) as *mut u8
+        } else {
+            core::ptr::null_mut()
+        };
+        let tail_dst = if tail_len != 0 {
+            let Some(pa_rw) = space.resolve_private_write_page(tail_va, tail_len) else {
+                return Ok(None);
+            };
+            ((pa_rw & !(PAGE_SIZE - 1)) + (tail_va & (PAGE_SIZE - 1))) as *mut u8
+        } else {
+            core::ptr::null_mut()
+        };
+        // SAFETY: caller upholds same-pool lifetime contract; `[mid_va, tail_va)`
+        // is strictly disjoint from `buf`'s lead page and `tail_va`'s tail page.
+        match unsafe { space.try_install_cow_pages(mid_va, &ring.cow_pages, n_pages) } {
+            Ok(true) => {
+                if lead_len != 0 {
+                    // SAFETY: `lead_dst` is validated writable RAM disjoint from `cow_lead`.
+                    unsafe {
+                        phys::fast_copy_nonoverlapping(ring.cow_lead.as_ptr(), lead_dst, lead_len);
+                    }
+                }
+                if tail_len != 0 {
+                    // SAFETY: `tail_dst` is validated writable RAM disjoint from `cow_tail`.
+                    unsafe {
+                        phys::fast_copy_nonoverlapping(ring.cow_tail.as_ptr(), tail_dst, tail_len);
+                    }
+                }
+                let total = ring.cow_bytes;
+                ring.cow_lead.clear();
+                ring.cow_pages.clear();
+                ring.cow_tail.clear();
+                ring.cow_bytes = 0;
+                let w = self.shared.write_waiter.replace(NO_WAITER);
+                record_io_wake_hint(w);
+                Ok(Some(total))
+            }
+            _ => Ok(None),
+        }
     }
 
     pub fn discard(&self, count: usize) -> Result<(), Error> {
@@ -363,11 +691,15 @@ impl Endpoint {
         }
         if count != 0 {
             let cap = ring.bytes.len();
-            ring.head = (ring.head + count) % cap;
             ring.length -= count;
-            if ring.length == 0 {
-                ring.head = 0;
-            }
+            let end = ring.head + count;
+            ring.head = if ring.length == 0 {
+                0
+            } else if end >= cap {
+                end - cap
+            } else {
+                end
+            };
             let w = self.shared.write_waiter.replace(NO_WAITER);
             record_io_wake_hint(w);
         }
@@ -390,10 +722,11 @@ impl Endpoint {
         }
         let mut ring = self.shared.ring.borrow_mut();
         let cap = self.shared.capacity.get();
-        let free = cap.saturating_sub(ring.length);
+        let free = cap.saturating_sub(ring.total_len());
         if free == 0 || (atomic && input.len() > free) {
             return Err(Error::WouldBlock);
         }
+        ring.materialize_cow(cap)?;
         let count = input.len().min(free);
         let needed = ring.length + count;
         ring.ensure_capacity(needed, cap)?;
@@ -432,10 +765,11 @@ impl Endpoint {
         }
         let mut ring = self.shared.ring.borrow_mut();
         let cap = self.shared.capacity.get();
-        let free = cap.saturating_sub(ring.length);
+        let free = cap.saturating_sub(ring.total_len());
         if free == 0 || (atomic && want > free) {
             return Err(Error::WouldBlock);
         }
+        ring.materialize_cow(cap)?;
         let count = want.min(free);
         let needed = ring.length + count;
         ring.ensure_capacity(needed, cap)?;

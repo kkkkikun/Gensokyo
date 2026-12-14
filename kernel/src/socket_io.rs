@@ -107,6 +107,11 @@ impl StreamRing {
         }
         let ram = self.cow_ram.expect("cow_ram present when cow_bytes > 0");
         self.ensure_capacity(self.length + self.cow_bytes)?;
+        #[cfg(feature = "perf-profile")]
+        crate::perf_prof::record_stream(
+            crate::perf_prof::StreamBytes::Materialized,
+            self.cow_bytes,
+        );
         while let Some(page) = self.cow_pages.pop_front() {
             let off = self.cow_head_off;
             self.cow_head_off = 0;
@@ -1806,6 +1811,8 @@ impl<'a> Files<'a> {
             }
         }
         rx.advance_write(want);
+        #[cfg(feature = "perf-profile")]
+        crate::perf_prof::record_stream(crate::perf_prof::StreamBytes::Copied, want);
         if want != 0 {
             peer.notify_read_waiter();
         }
@@ -1945,6 +1952,8 @@ impl<'a> Files<'a> {
             unsafe { space.try_borrow_cow_pages(buf_addr, n_pages, &mut rx.cow_pages) }
         {
             rx.cow_bytes += page_bytes;
+            #[cfg(feature = "perf-profile")]
+            crate::perf_prof::record_stream(crate::perf_prof::StreamBytes::Borrowed, page_bytes);
             rx.cow_ram = Some(space.identity_ram());
             peer.notify_read_waiter();
             return Some(page_bytes as i64);
@@ -1983,6 +1992,11 @@ impl<'a> Files<'a> {
                     rx.cow_pages.pop_front();
                 }
                 rx.cow_bytes -= page_bytes;
+                #[cfg(feature = "perf-profile")]
+                crate::perf_prof::record_stream(
+                    crate::perf_prof::StreamBytes::Installed,
+                    page_bytes,
+                );
                 if let Some(peer_rc) = peer.upgrade() {
                     if let Ok(mut peer_ref) = peer_rc.try_borrow_mut() {
                         peer_ref.notify_write_waiter();
@@ -2022,6 +2036,8 @@ impl<'a> Files<'a> {
             }
             rx.cow_head_off = off;
             rx.cow_bytes -= count;
+            #[cfg(feature = "perf-profile")]
+            crate::perf_prof::record_stream(crate::perf_prof::StreamBytes::Fallback, count);
             if rx.cow_bytes == 0 {
                 rx.cow_head_off = 0;
             }

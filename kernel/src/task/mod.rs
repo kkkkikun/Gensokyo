@@ -209,8 +209,8 @@ pub struct TaskTable {
     /// The search continues after the last identifier that was handed out, so
     /// an identifier is only reused after it was released.
     next_candidate: u32,
-    /// Preallocated live process slots. Fixed capacity after construction so
-    /// spawn/exit paths never allocate and the boot stack stays bounded.
+    /// Process slots preallocated while at least one user process is live so
+    /// fork/exit within a family never allocate while idle tables retain zero heap.
     live: alloc::vec::Vec<Option<ProcessIdentity>>,
     /// How many slots are in use.
     live_count: usize,
@@ -224,13 +224,11 @@ pub struct TaskTable {
 }
 
 impl TaskTable {
-    /// An empty table with preallocated fixed-capacity process slots.
+    /// An empty table retaining zero heap until the first user process spawns.
     pub fn new() -> Self {
-        let mut live = alloc::vec::Vec::new();
-        live.resize(MAX_LIVE_PROCESSES, None);
         Self {
             next_candidate: 1,
-            live,
+            live: alloc::vec::Vec::new(),
             live_count: 0,
             threads: [None; MAX_LIVE_THREADS],
             thread_count: 0,
@@ -258,12 +256,21 @@ impl TaskTable {
             identity.group = parent.group;
             identity.session = parent.session;
         }
-        let slot = self
-            .live
-            .iter_mut()
-            .find(|entry| entry.is_none())
-            .ok_or(SpawnError::TableFull)?;
-        *slot = Some(identity);
+        if self.live.capacity() < MAX_LIVE_PROCESSES {
+            self.live
+                .try_reserve_exact(MAX_LIVE_PROCESSES - self.live.len())
+                .map_err(|_| SpawnError::TableFull)?;
+        }
+        if self.live_count == self.live.len() {
+            self.live.push(Some(identity));
+        } else {
+            let slot = self
+                .live
+                .iter_mut()
+                .find(|entry| entry.is_none())
+                .expect("live_count excludes holes");
+            *slot = Some(identity);
+        }
         self.live_count += 1;
         Ok(identity)
     }
@@ -368,7 +375,14 @@ impl TaskTable {
             .position(|entry| entry.map(|identity| identity.pid()) == Some(pid))
             .ok_or(ExitError::UnknownProcess(pid))?;
         self.live[index] = None;
+        while matches!(self.live.last(), Some(None)) {
+            self.live.pop();
+        }
         self.live_count -= 1;
+        if self.live_count == 0 {
+            debug_assert!(self.live.is_empty());
+            self.live = alloc::vec::Vec::new();
+        }
         self.orphan_children(pid);
         Ok(())
     }
@@ -475,11 +489,12 @@ impl TaskTable {
             let in_processes = self
                 .identities()
                 .any(|p| p.pid == candidate || p.group == candidate || p.session == candidate);
-            let in_threads = self
-                .threads
-                .iter()
-                .flatten()
-                .any(|&(tid, _)| tid == candidate);
+            let in_threads = self.thread_count != 0
+                && self
+                    .threads
+                    .iter()
+                    .flatten()
+                    .any(|&(tid, _)| tid == candidate);
             if !in_processes && !in_threads {
                 return Some(candidate);
             }
@@ -498,6 +513,23 @@ impl Default for TaskTable {
 mod tests {
     use super::*;
     use std::vec::Vec;
+
+    #[test]
+    fn process_slots_reuse_holes_and_trim_only_empty_tail() {
+        let mut table = TaskTable::new();
+        let root = table.spawn_supervised().unwrap().pid();
+        let a = table.spawn(Some(root)).unwrap().pid();
+        let b = table.spawn(Some(a)).unwrap().pid();
+        table.exit(a).unwrap();
+        assert_eq!(table.live.len(), 3);
+        assert_eq!(table.lookup(b).unwrap().parent(), table.supervisor());
+        let c = table.spawn(Some(root)).unwrap().pid();
+        assert_eq!(table.live.len(), 3);
+        table.exit(c).unwrap();
+        table.exit(b).unwrap();
+        assert_eq!(table.live.len(), 1);
+        assert!(table.is_live(root));
+    }
 
     #[test]
     fn exec_blocks_parent_setpgid_but_not_self_or_a_forked_child() {

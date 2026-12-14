@@ -660,9 +660,16 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
         if address < USER_VA_START || !self.page_range_free(address, end) {
             return false;
         }
-        (address..end)
-            .step_by(PAGE_SIZE)
-            .all(|a| self.mapping_at(a).is_none())
+        // Same ownership invariant as next_free_in_window: the mmap window
+        // has no unowned leaves. Keep the hardware check for probes and hints
+        // crossing either boundary.
+        self.owned_mmap_window(address, end)
+            || (address..end)
+                .step_by(PAGE_SIZE)
+                .all(|a| self.mapping_at(a).is_none())
+    }
+    fn owned_mmap_window(&self, start: usize, end: usize) -> bool {
+        !self.eager_anonymous() && start >= MMAP_BASE && end <= MMAP_END
     }
     fn next_free_in_window(
         &self,
@@ -707,7 +714,7 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
             // `[MMAP_BASE, MMAP_END)` never contains kernel or unowned mappings
             // once `self.pages` and `self.heap` have been checked, avoiding a
             // 16,384-page hardware page-table walk on 64 MiB glibc arena mmaps.
-            let skip_pt_scan = !self.eager_anonymous() && cursor >= MMAP_BASE && end <= MMAP_END;
+            let skip_pt_scan = self.owned_mmap_window(cursor, end);
             if !skip_pt_scan {
                 if let Some(conflict) = (cursor..end)
                     .step_by(PAGE_SIZE)
@@ -1532,6 +1539,103 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
             permissions.read = true;
         }
         let new_visible = permissions.read || permissions.write || permissions.execute;
+        // Single-page fast path (e.g. `lmbench lat_sig prot` toggling PROT_NONE <-> RW):
+        // one binary search, in-place `remap_page`, and targeted 1-page VA TLB flush.
+        if !self.use_shadow_tables() && !self.eager_anonymous() && end - address == PAGE_SIZE {
+            let in_pages = self
+                .pages
+                .binary_search_by_key(&address, |p| p.address)
+                .ok();
+            let in_heap = if in_pages.is_none() {
+                self.heap
+                    .as_ref()
+                    .and_then(|h| h.pages.binary_search_by_key(&address, |p| p.address).ok())
+            } else {
+                None
+            };
+            let (was_mapped, old_pte_perm, new_pte_perm, phys, beyond_eof) = {
+                let page = if let Some(idx) = in_pages {
+                    &self.pages[idx]
+                } else if let Some(idx) = in_heap {
+                    &self.heap.as_ref().expect("heap").pages[idx]
+                } else {
+                    return Err(UserError::NotMapped);
+                };
+                self.verify_owned_page(page)?;
+                if permissions.write && !page.frame.may_write() {
+                    return Err(UserError::AccessDenied);
+                }
+                let new_pte = if matches!(page.frame, UserFrame::Cow(_)) {
+                    Permissions {
+                        write: false,
+                        ..permissions
+                    }
+                } else {
+                    permissions
+                };
+                (
+                    page.mapped,
+                    page.effective_pte_permissions(),
+                    new_pte,
+                    page.frame.address(),
+                    page.beyond_eof,
+                )
+            };
+            let new_vis_page = !beyond_eof && new_visible && phys.is_some();
+            let mut next_mapped = was_mapped;
+            if was_mapped {
+                if !new_vis_page {
+                    self.tables
+                        .unmap(&mut self.store, VirtAddr(address))
+                        .map_err(UserError::Page)?;
+                    next_mapped = false;
+                    self.clear_tlb_cache();
+                    #[cfg(any(target_arch = "loongarch64", target_arch = "riscv64"))]
+                    self.record_va_flush(address, address);
+                    #[cfg(not(any(target_arch = "loongarch64", target_arch = "riscv64")))]
+                    {
+                        self.tlb_dirty = true;
+                    }
+                } else if old_pte_perm != new_pte_perm {
+                    let phys = phys.ok_or(UserError::HeapInvariant)?;
+                    self.tables
+                        .remap_page(&mut self.store, VirtAddr(address), phys, new_pte_perm)
+                        .map_err(UserError::Page)?;
+                    self.clear_tlb_cache();
+                    #[cfg(any(target_arch = "loongarch64", target_arch = "riscv64"))]
+                    self.record_va_flush(address, address);
+                    #[cfg(not(any(target_arch = "loongarch64", target_arch = "riscv64")))]
+                    {
+                        self.tlb_dirty = true;
+                    }
+                }
+            } else if new_vis_page {
+                // Re-mapping a previously unmapped (e.g. PROT_NONE) page with an
+                // existing frame directly avoids taking an extra demand fault.
+                let phys = phys.ok_or(UserError::HeapInvariant)?;
+                self.tables
+                    .map(
+                        &mut self.store,
+                        VirtAddr(address),
+                        phys,
+                        PAGE_SIZE,
+                        new_pte_perm,
+                    )
+                    .map_err(UserError::Page)?;
+                next_mapped = true;
+                self.clear_tlb_cache();
+                #[cfg(target_arch = "loongarch64")]
+                self.record_va_flush(address, address);
+            }
+            let page = if let Some(idx) = in_pages {
+                &mut self.pages[idx]
+            } else {
+                &mut self.heap.as_mut().expect("heap").pages[in_heap.expect("heap idx")]
+            };
+            page.permissions = permissions;
+            page.mapped = next_mapped;
+            return Ok(());
+        }
         let mut reserved_to_promote = 0usize;
         for a in (address..end).step_by(PAGE_SIZE) {
             let page = self.owned_page(a).ok_or(UserError::NotMapped)?;
@@ -2183,6 +2287,30 @@ mod tests {
     }
 
     #[test]
+    fn heap_peak_survives_shrink_and_only_grows_past_previous_maximum() {
+        let mut bitmap = [0u64; 1];
+        with_test_arena(24, &mut bitmap, |pool, ram, ktables, kstore| {
+            let free = pool.free_frames();
+            {
+                let mut space = UserAddressSpace::new(Format::Sv39, pool, ram).unwrap();
+                space.share_kernel_half(ktables, kstore).unwrap();
+                space
+                    .set_heap(MMAP_BASE, MMAP_BASE + 4 * PAGE_SIZE)
+                    .unwrap();
+                for (pages, peak) in [(2, 2), (0, 2), (1, 2), (3, 3)] {
+                    let end = MMAP_BASE + pages * PAGE_SIZE;
+                    space.set_break(end).unwrap();
+                    assert_eq!(space.break_address(), Some(end));
+                    assert_eq!(space.peak_resident_pages(), peak);
+                    // SAFETY: host-only arena, no active page tables, TLB or other readers.
+                    unsafe { space.release_retired() };
+                }
+            }
+            assert_eq!(pool.free_frames(), free);
+        });
+    }
+
+    #[test]
     fn lazy_prot_none_reserves_zero_frames_and_promotes_on_mprotect() {
         let mut bitmap = [0u64; 1];
         with_test_arena(24, &mut bitmap, |pool, ram, ktables, kstore| {
@@ -2467,6 +2595,175 @@ mod tests {
 
                 drop(queue);
                 drop(queue2);
+            }
+            assert_eq!(pool.free_frames(), baseline);
+        });
+    }
+
+    #[test]
+    fn single_page_protect_region_toggles_prot_none_and_rw() {
+        let mut bitmap = [0u64; 1];
+        with_test_arena(24, &mut bitmap, |pool, ram, ktables, kstore| {
+            let baseline = pool.free_frames();
+            {
+                let mut space = UserAddressSpace::new(Format::Sv39, pool, ram).unwrap();
+                space.share_kernel_half(ktables, kstore).unwrap();
+                let va = MMAP_BASE;
+                // SAFETY: host test operates offline on `with_test_arena`.
+                unsafe {
+                    space
+                        .map_region(va, 2 * PAGE_SIZE, Permissions::RW, false, |_, _| {
+                            Ok(MemoryBacking::Anonymous)
+                        })
+                        .unwrap();
+                }
+                space.copy_to_user(va, b"PROTECT!").unwrap();
+                let _ = space.take_tlb_dirty();
+
+                let perm_none = Permissions {
+                    read: false,
+                    write: false,
+                    execute: false,
+                    user: true,
+                    device: false,
+                };
+                // Toggle single page RW -> PROT_NONE -> RW via single-page fast path.
+                unsafe {
+                    space.protect_region(va, PAGE_SIZE, perm_none).unwrap();
+                }
+                assert!(space.take_tlb_dirty());
+                assert!(space.translate_user(va).is_err());
+
+                unsafe {
+                    space
+                        .protect_region(va, PAGE_SIZE, Permissions::RW)
+                        .unwrap();
+                }
+                let mapped = space.translate_user(va).unwrap();
+                assert!(mapped.permissions.read && mapped.permissions.write);
+                let mut got = [0u8; 8];
+                space.copy_from_user(va, &mut got).unwrap();
+                assert_eq!(&got, b"PROTECT!");
+
+                // Toggle single page RW -> RO -> RW via in-place remap_page.
+                unsafe {
+                    space
+                        .protect_region(va, PAGE_SIZE, Permissions::READ)
+                        .unwrap();
+                }
+                assert!(space.take_tlb_dirty());
+                let mapped_ro = space.translate_user(va).unwrap();
+                assert!(mapped_ro.permissions.read && !mapped_ro.permissions.write);
+
+                unsafe {
+                    space
+                        .protect_region(va, PAGE_SIZE, Permissions::RW)
+                        .unwrap();
+                }
+                assert!(space.take_tlb_dirty());
+                space.copy_to_user(va, b"UPDATED!").unwrap();
+                space.copy_from_user(va, &mut got).unwrap();
+                assert_eq!(&got, b"UPDATED!");
+
+                // Unmapped address returns NotMapped.
+                assert_eq!(
+                    unsafe { space.protect_region(va + 4 * PAGE_SIZE, PAGE_SIZE, Permissions::RW) },
+                    Err(UserError::NotMapped)
+                );
+            }
+            assert_eq!(pool.free_frames(), baseline);
+        });
+    }
+
+    #[test]
+    fn unaligned_cow_pipe_roundtrip_and_fallback_materialization() {
+        let mut bitmap = [0u64; 2];
+        with_test_arena(64, &mut bitmap, |pool, ram, ktables, kstore| {
+            let baseline = pool.free_frames();
+            {
+                let mut sender = UserAddressSpace::new(Format::Sv39, pool, ram).unwrap();
+                sender.share_kernel_half(ktables, kstore).unwrap();
+                let mut receiver = UserAddressSpace::new(Format::Sv39, pool, ram).unwrap();
+                receiver.share_kernel_half(ktables, kstore).unwrap();
+                // Map 5 pages in each space; transfer 16 KiB starting at +16 (4080B lead + 3 COW pages + 16B tail).
+                let base = MMAP_BASE;
+                let unaligned = base + 16;
+                let len = 4 * PAGE_SIZE;
+                // SAFETY: offline host test arena.
+                unsafe {
+                    sender
+                        .map_region(base, 5 * PAGE_SIZE, Permissions::RW, false, |_, _| {
+                            Ok(MemoryBacking::Anonymous)
+                        })
+                        .unwrap();
+                    receiver
+                        .map_region(base, 5 * PAGE_SIZE, Permissions::RW, false, |_, _| {
+                            Ok(MemoryBacking::Anonymous)
+                        })
+                        .unwrap();
+                }
+                let mut payload = vec![0u8; len];
+                for (i, b) in payload.iter_mut().enumerate() {
+                    *b = ((i * 53) ^ (i >> 7) ^ 0x5a) as u8;
+                }
+                sender.copy_to_user(unaligned, &payload).unwrap();
+                // Pre-fault receiver's lead and tail pages so resolve_private_write_page succeeds.
+                receiver.copy_to_user(unaligned, &[0u8; 16]).unwrap();
+                receiver
+                    .copy_to_user(unaligned + len - 16, &[0u8; 16])
+                    .unwrap();
+
+                let (read, write) = crate::pipe::pair().unwrap();
+                // 1. Matching-offset unaligned zero-copy COW write + read.
+                assert_eq!(
+                    unsafe { write.try_write_cow(&mut sender, unaligned, len) },
+                    Ok(Some(len))
+                );
+                assert_eq!(read.readable_bytes(), len);
+                assert_eq!(
+                    unsafe { read.try_read_cow(&mut receiver, unaligned, len) },
+                    Ok(Some(len))
+                );
+                assert_eq!(read.readable_bytes(), 0);
+                let mut got = vec![0u8; len];
+                receiver.copy_from_user(unaligned, &mut got).unwrap();
+                assert_eq!(got, payload);
+
+                // 2. Steady-state second transfer: COW pages already shared -> zero TLB dirty on both sides.
+                let _ = sender.take_tlb_dirty();
+                let _ = receiver.take_tlb_dirty();
+                assert_eq!(
+                    unsafe { write.try_write_cow(&mut sender, unaligned, len) },
+                    Ok(Some(len))
+                );
+                assert!(!sender.take_tlb_dirty());
+                assert_eq!(
+                    unsafe { read.try_read_cow(&mut receiver, unaligned, len) },
+                    Ok(Some(len))
+                );
+                assert!(!receiver.take_tlb_dirty());
+
+                // 3. Mismatched-offset / partial read falls back cleanly via materialize_cow.
+                assert_eq!(
+                    unsafe { write.try_write_cow(&mut sender, unaligned, len) },
+                    Ok(Some(len))
+                );
+                // Mismatched offset returns Ok(None) without consuming.
+                assert_eq!(
+                    unsafe { read.try_read_cow(&mut receiver, unaligned + 8, len) },
+                    Ok(None)
+                );
+                assert_eq!(read.readable_bytes(), len);
+                // Ordinary peek + partial discard materializes lead + COW pages + tail in FIFO order.
+                let mut part1 = vec![0u8; 5000];
+                assert_eq!(read.peek(&mut part1), Ok(5000));
+                assert_eq!(&part1[..], &payload[..5000]);
+                read.discard(5000).unwrap();
+                let mut rest = vec![0u8; len - 5000];
+                assert_eq!(read.peek(&mut rest), Ok(len - 5000));
+                assert_eq!(&rest[..], &payload[5000..]);
+                read.discard(len - 5000).unwrap();
+                assert_eq!(read.readable_bytes(), 0);
             }
             assert_eq!(pool.free_frames(), baseline);
         });
