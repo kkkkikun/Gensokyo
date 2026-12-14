@@ -1,6 +1,7 @@
 """Regression tests for scripts/perf-score.py."""
 
 import importlib.util
+import json
 from pathlib import Path
 import unittest
 
@@ -92,6 +93,60 @@ File /var/tmp/XXX write bandwidth:200000 KB/sec
         self.assertEqual(diff["improvements"][0]["metric"], "fork_exit")
         self.assertAlmostEqual(diff["improvements"][0]["delta_pct"], 25.0, places=1)
         self.assertLess(diff["weighted_perf_index"], 100.0)
+
+
+    def test_distinguish_libc_arguments_and_nested_regex(self):
+        text = """#### OS COMP TEST GROUP START libcbench-musl ####
+b_regex_search ("(a|b|c)*d*b")
+  time: 0.3, virt: 100
+b_regex_search ("a{25}b")
+  time: 0.4, virt: 100
+#### OS COMP TEST GROUP END libcbench-musl ####"""
+        rows = PERF.parse_libcbench(text, "musl")
+        self.assertEqual(len(rows), 3)
+        self.assertEqual(PERF.markdown_metric("a|b"), r"a\|b")
+        self.assertAlmostEqual(rows["total_time"][0], 0.7)
+        self.assertFalse(PERF.parse_libcbench(text, "glibc"))
+        self.assertFalse(PERF.parse_libcbench(text.partition("#### OS COMP TEST GROUP END")[0], "musl"))
+
+    def test_missing_column_and_short_round(self):
+        metric = {"value": 1, "samples": [1], "higher_better": False}
+        base = {"lmbench": {"musl-rv": {"fork_exit": metric}}}
+        self.assertEqual(PERF.compare_snapshots(base, {})["missing"], ["lmbench/musl-rv/fork_exit"])
+        issues = PERF.check_coverage(base, ("lmbench",), ["riscv64"], 2)
+        self.assertTrue(any("glibc-rv" in i for i in issues))
+        self.assertTrue(any("fork_exit" in i for i in issues))
+
+    def test_cyclic_inactive_thread_is_visible(self):
+        text = """====== cyclictest STRESS_P8 begin ======
+T: 0 (10) P:99 I:1000 C: 1000 Min: 9 Act: 16 Avg: 31 Max: 110
+T: 1 (11) P:99 I:1500 C: 0 Min:1000000 Act: 0 Avg: 0 Max: 0
+====== cyclictest STRESS_P8 end: success ======"""
+        rows = PERF.parse_cyclictest(text, "glibc")
+        self.assertEqual(rows["stress_p8_avg"][0], 31)
+        self.assertEqual(rows["stress_p8_active_threads"][0], 1)
+        snap = PERF.aggregate_median({"cyclictest": {"glibc-la": {k: [v] for k, v in rows.items()}}})
+        issues = PERF.check_coverage(snap, ("cyclictest",), ["loongarch64"], 1)
+        self.assertTrue(any("inactive threads" in i for i in issues))
+
+    def test_official_report_does_not_mix_runs(self):
+        data = json.loads((Path(__file__).resolve().parents[2] / "docs/performance-scores.json").read_text())
+        data["runs"] = [
+            {"version": "a", "total": 2658.44, "functional": 2094, "scores": {"iozone": [37.4, 35.51, 36.78, 36.26]}},
+            {"version": "b", "total": None, "functional": None, "scores": {"netperf": [0, 0, 0, 0]}},
+        ]
+        data["tenth"] = 2701
+        report = PERF.scoreboard(data)
+        self.assertIn("658.08", report)
+        self.assertIn("2711.00", report)
+        self.assertIn("91.56", report)
+        self.assertIn("| iozone | 145.95 | 10.53 |", report)
+        self.assertIn("| iozone | — |", report.split("## b")[1])
+        self.assertIn("| netperf | 0.00 |", report)
+        for bad in ([1, 2], [0, 0, 0, -1], [0, 0, 0, float("nan")], 600):
+            data["runs"][0]["scores"]["iozone"] = bad
+            with self.assertRaises(ValueError):
+                PERF.scoreboard(data)
 
 
 if __name__ == "__main__":

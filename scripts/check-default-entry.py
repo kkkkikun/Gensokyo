@@ -603,13 +603,18 @@ def check_libctest_group(
         re.M | re.S,
     )
     counts = {"static": [0, 0], "dynamic": [0, 0]}
+    failures = {"static": set(), "dynamic": set()}
+    seen = set()
     for mode, name, body in cases:
+        assert (mode, name) not in seen, f"{label}: duplicate {mode}/{name}"
+        seen.add((mode, name))
         counts[mode][0] += 1
         pass_markers = len(re.findall(r"^Pass!$", body, re.M))
         fail_lines = re.findall(r"^FAIL .+$", body, re.M)
         if pass_markers == 1 and not fail_lines:
             counts[mode][1] += 1
         else:
+            failures[mode].add(name)
             assert pass_markers == 0 and fail_lines, f"{label}/{mode}/{name}: ambiguous body"
     assert counts["static"][0] == 107 and counts["dynamic"][0] == 110, (
         f"{label}: expected 107 static and 110 dynamic cases, got {counts}"
@@ -619,9 +624,21 @@ def check_libctest_group(
             f"{label}: expected 217/217 passed, got {counts}"
         )
     else:
-        assert counts["static"][1] == 89 and counts["dynamic"][1] == 90, (
-            f"{label}: expected 89/107 static and 90/110 dynamic passed, got {counts}"
-        )
+        # Official pre-20250615 disk, run.mAiBweAp. Matching by name catches
+        # regressions even when another case improves in the same run.
+        common = set("""
+            clocale_mbfuncs fnmatch fscanf fwscanf mbc pthread_cancel_points sscanf
+            strftime strtol swprintf wcstol daemon_failure dn_expand_empty dn_expand_ptr_0
+            fgetwc_buffering regex_ere_backref regex_escaped_high_byte setvbuf_unget
+        """.split())
+        if arch == "riscv64":
+            common.add("printf_fmt_n")
+        expected = {"static": common, "dynamic": common | {"pthread_cancel", "pthread_exit_cancel"}}
+        for mode in expected:
+            assert failures[mode] == expected[mode], (
+                f"{label}/{arch}/{mode}: new failures {failures[mode] - expected[mode]}, "
+                f"unexpected passes {expected[mode] - failures[mode]}"
+            )
     return {
         "static_executed": counts["static"][0],
         "static_passed": counts["static"][1],

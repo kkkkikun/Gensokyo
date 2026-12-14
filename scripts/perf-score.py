@@ -61,12 +61,13 @@ def normalize_col(arch: str, flavor: str) -> str:
 
 
 def _extract_group(text: str, prefix: str, flavor: str) -> str:
-    """Return text inside OS COMP TEST GROUP START/END if present, else full text."""
+    """Use raw excerpts only when the log has no group markers at all."""
     start = f"#### OS COMP TEST GROUP START {prefix}-{flavor} ####"
     end = f"#### OS COMP TEST GROUP END {prefix}-{flavor} ####"
-    if start in text and end in text:
-        return text.partition(start)[2].partition(end)[0]
-    return text
+    if "#### OS COMP TEST GROUP " not in text:
+        return text
+    body, marker, _ = text.partition(start)[2].partition(end)
+    return body if marker and "#### OS COMP TEST GROUP " not in body else ""
 
 
 def parse_lmbench(text: str, flavor: str) -> dict[str, tuple[float, bool, str]]:
@@ -194,8 +195,11 @@ def parse_libcbench(text: str, flavor: str) -> dict[str, tuple[float, bool, str]
     section = _extract_group(text, "libcbench", flavor)
     metrics: dict[str, tuple[float, bool, str]] = {}
     total = 0.0
-    for m in re.finditer(r"^(b_[a-zA-Z0-9_]+)\s*\([^)]*\)\s*\n\s*time:\s*([\d.]+)", section, re.M):
-        name, val = m.group(1), float(m.group(2))
+    for m in re.finditer(r"^(b_\w+)[ \t]*\((.*)\)[ \t]*\n\s*time:\s*([\d.]+)", section, re.M):
+        name, arg, val = m.group(1), m.group(2), float(m.group(3))
+        # strstr and regex cases share a symbol but have different workloads.
+        if arg != "0":
+            name += f"({arg})"
         if val > 0:
             metrics[name] = (val, LOWER_BETTER, "s")
             total += val
@@ -356,10 +360,10 @@ def load_serial_logs(paths: list[Path], suites: tuple[str, ...] = ALL_SUITES) ->
         if p.is_file():
             files.append(p)
         elif p.is_dir():
-            for f in sorted(p.rglob("*.serial.log")):
-                files.append(f)
+            serial = sorted(p.rglob("*.serial.log"))
+            files.extend(serial)
             # Also support ci-evidence / default-entry serial logs (*.log) if no *.serial.log found
-            if not files:
+            if not serial:
                 for f in sorted(p.rglob("*.log")):
                     if f.name != "task.log":
                         files.append(f)
@@ -428,9 +432,13 @@ def compare_snapshots(
     regressions: list[dict[str, Any]] = []
     improvements: list[dict[str, Any]] = []
 
+    missing = []
     for suite in ALL_SUITES:
         b_suite = base.get(suite, {})
         c_suite = cand.get(suite, {})
+        for col, metrics in b_suite.items():
+            for metric in metrics.keys() - c_suite.get(col, {}).keys():
+                missing.append(f"{suite}/{col}/{metric}")
         common_cols = [c for c in COLUMNS if c in b_suite and c in c_suite]
         if not common_cols:
             continue
@@ -507,6 +515,7 @@ def compare_snapshots(
     regressions.sort(key=lambda r: r["delta_pct"])
     improvements.sort(key=lambda r: r["delta_pct"], reverse=True)
     return {
+        "missing": sorted(missing),
         "weighted_perf_index": weighted_index,
         "weighted_delta_pct": weighted_index - 100.0,
         "offline_proxy_delta_pts": est_delta_pts,
@@ -517,6 +526,11 @@ def compare_snapshots(
     }
 
 
+def markdown_metric(name: str) -> str:
+    # libcbench regex arguments contain literal Markdown cell separators.
+    return name.replace("|", r"\|")
+
+
 def format_markdown_report(diff: dict[str, Any], base_label: str, cand_label: str) -> str:
     lines: list[str] = []
     lines.append(f"# Perf A/B Report: `{base_label}` -> `{cand_label}`")
@@ -525,10 +539,7 @@ def format_markdown_report(diff: dict[str, Any], base_label: str, cand_label: st
         f"- **Weighted Perf Index** (baseline=100.0): **{diff['weighted_perf_index']:.2f}** "
         f"({diff['weighted_delta_pct']:+.2f}%)"
     )
-    lines.append(
-        f"- **Offline Proxy ΔScore** (official-weight heuristic, NOT official judge): "
-        f"**{diff['offline_proxy_delta_pts']:+.2f} pts**"
-    )
+    lines.append("- Offline ratios only. No official score conversion is known.")
     major_gains = sum(1 for r in diff["improvements"] if r["delta_pct"] >= 30.0)
     lines.append(
         f"- **Regressions (<= -{diff['regress_threshold_pct']:.1f}%)**: **{len(diff['regressions'])}** | "
@@ -562,7 +573,7 @@ def format_markdown_report(diff: dict[str, Any], base_label: str, cand_label: st
         lines.append("| --- | --- | --- | ---: | ---: | ---: |")
         for r in diff["regressions"][:40]:
             lines.append(
-                f"| `{r['suite']}` | `{r['col']}` | `{r['metric']}` | "
+                f"| `{r['suite']}` | `{r['col']}` | `{markdown_metric(r['metric'])}` | "
                 f"{r['base']:.2f} {r['unit']} | {r['cand']:.2f} {r['unit']} | "
                 f"**{r['delta_pct']:+.1f}%** |"
             )
@@ -575,7 +586,7 @@ def format_markdown_report(diff: dict[str, Any], base_label: str, cand_label: st
         lines.append("| --- | --- | --- | ---: | ---: | ---: |")
         for r in diff["improvements"][:25]:
             lines.append(
-                f"| `{r['suite']}` | `{r['col']}` | `{r['metric']}` | "
+                f"| `{r['suite']}` | `{r['col']}` | `{markdown_metric(r['metric'])}` | "
                 f"{r['base']:.2f} {r['unit']} | {r['cand']:.2f} {r['unit']} | "
                 f"**{r['delta_pct']:+.1f}%** |"
             )
@@ -598,9 +609,97 @@ def format_single_summary(snap: dict[str, Any]) -> str:
                 f"{snap[suite][c][m]['value']:.2f}" if m in snap[suite][c] else "-"
                 for c in cols
             ]
-            lines.append(f"| `{m}` | {unit} | " + " | ".join(vals) + " |")
+            lines.append(f"| `{markdown_metric(m)}` | {unit} | " + " | ".join(vals) + " |")
         lines.append("")
     return "\n".join(lines)
+
+
+def check_coverage(snapshot: dict, suites: tuple[str, ...], archs: list[str], rounds: int) -> list[str]:
+    """Require complete repeated measurements for the fixed pre-20250615 plans."""
+    # Count includes libcbench total_time and cyclictest thread counts.
+    counts = {"lmbench": 25, "iozone": 25, "libcbench": 28, "netperf": 5, "iperf": 6, "cyclictest": 12}
+    issues = []
+    for suite in suites:
+        for arch in archs:
+            for flavor in ("glibc", "musl"):
+                col = normalize_col(arch, flavor)
+                metrics = snapshot.get(suite, {}).get(col, {})
+                prefix = f"{suite}/{col}"
+                if not metrics and prefix == "cyclictest/musl-la":
+                    # No latency samples from the shipped libc's ENOSYS stub.
+                    continue
+                if len(metrics) != counts[suite]:
+                    issues.append(f"{prefix} ({len(metrics)}/{counts[suite]} metrics)")
+                for name, metric in metrics.items():
+                    samples = metric["samples"]
+                    if len(samples) != rounds or any(v <= 0 or not math.isfinite(v) for v in samples):
+                        issues.append(f"{prefix}/{name} (invalid or missing samples)")
+                    if name.endswith("_active_threads"):
+                        expected = 8 if "_p8_" in name else 1
+                        if any(n != expected for n in samples):
+                            issues.append(f"{prefix}/{name} (inactive threads)")
+    return issues
+
+
+def scoreboard(data: dict[str, Any]) -> str:
+    """Compare only recorded official results. Never fill holes from another run."""
+    def points(x: Any) -> float:
+        if type(x) not in (float, int) or not math.isfinite(x) or x < 0:
+            raise ValueError(f"invalid score: {x!r}")
+        return x
+
+    def columns(row: Any) -> list[float]:
+        if not isinstance(row, list) or len(row) != len(COLUMNS):
+            raise ValueError(f"expected four columns: {row!r}")
+        return list(map(points, row))
+
+    def fmt(x: float | None) -> str:
+        return "—" if x is None else f"{x:.2f}"
+
+    ref, targets = data["reference"], data["targets"]
+    if tuple(data["columns"]) != COLUMNS or set(ref) != set(ALL_SUITES) or ref.keys() != targets.keys():
+        raise ValueError("unexpected suites or column order")
+    goal = 2094 + sum(map(points, targets.values()))
+    tenth = data.get("tenth")
+    lines = ["# 官网成绩对照", "", f"冲刺目标 {goal:.2f}，第十名加 10 分的目标 {fmt(None if tenth is None else points(tenth) + 10)}。",
+             "空白数据用 — 标出。差额为参考分减本队分，负值表示本队领先。", "",
+             "| 榜首参考 | " + " | ".join(COLUMNS) + " | 合计 | 目标 |",
+             "|---|---:|---:|---:|---:|---:|---:|"]
+    for suite, row in ref.items():
+        values = columns(row)
+        lines.append(f"| {suite} | " + " | ".join(map(fmt, values + [sum(values), targets[suite]])) + " |")
+    lines.append(f"\n榜首六项合计 {sum(map(sum, ref.values())):.2f}。")
+    for run in data["runs"]:
+        total, functional, scores = run["total"], run["functional"], run["scores"]
+        if scores.keys() - ref.keys():
+            raise ValueError("unknown suite")
+        perf = None if total is None or functional is None else points(total) - points(functional)
+        if total is not None:
+            points(total)
+        if functional is not None and points(functional) > 2094:
+            raise ValueError("functional score exceeds 2094")
+        lines.extend(["", f"## {run['version']}", "",
+                      f"总分 {fmt(total)}，功能 {fmt(functional)}，性能 {fmt(perf)}，距冲刺目标 {fmt(None if total is None else goal - total)}。",
+                      "", "| 套件 | 本队 | 参考差额 | 目标差额 | " + " | ".join(c + " 差额" for c in COLUMNS) + " |",
+                      "|---|---:|---:|---:|---:|---:|---:|---:|"])
+        known = []
+        for suite, row in ref.items():
+            ours = scores.get(suite)
+            gaps = [None] * 4
+            if isinstance(ours, list):
+                values = columns(ours)
+                gaps = [a - b for a, b in zip(row, values)]
+                ours = sum(values)
+            if ours is not None:
+                known.append(points(ours))
+            fields = [ours, None if ours is None else sum(row) - ours,
+                      None if ours is None else targets[suite] - ours, *gaps]
+            lines.append(f"| {suite} | " + " | ".join(map(fmt, fields)) + " |")
+        # Four columns per suite may have been transcribed to hundredths.
+        if perf is not None and (sum(known) > perf + .13 or
+                                 (len(known) == len(ref) and abs(sum(known) - perf) > .13)):
+            raise ValueError(f"inconsistent totals for {run['version']}")
+    return "\n".join(lines) + "\n"
 
 
 def main() -> int:
@@ -612,10 +711,31 @@ def main() -> int:
     parser.add_argument("--cand-label", default="candidate")
     parser.add_argument("--suites", default=",".join(ALL_SUITES), help="Comma-separated suite list")
     parser.add_argument("--regress-threshold", type=float, default=5.0, help="Regression alert pct")
-    parser.add_argument("--fail-on-regression", action="store_true", help="Exit 1 if weighted index drops beyond threshold")
+    parser.add_argument("--fail-on-regression", action="store_true", help="Exit 1 if any suite drops beyond threshold")
     parser.add_argument("--json-out", type=Path, help="Write JSON report/snapshot")
     parser.add_argument("--md-out", type=Path, help="Write Markdown report")
+    parser.add_argument("--expect-rounds", type=int, choices=range(1, 6))
+    parser.add_argument("--expect-archs", nargs="+", choices=("riscv64", "loongarch64"))
+    parser.add_argument("--scoreboard", nargs="?", type=Path,
+                        const=Path(__file__).resolve().parents[1] / "docs/performance-scores.json",
+                        help="Report recorded official scores separately from log-based A/B")
     args = parser.parse_args()
+    if (args.expect_rounds or args.expect_archs) and not (
+        args.expect_rounds and args.expect_archs and args.base and args.cand
+    ):
+        parser.error("coverage checks require both --expect-rounds and --expect-archs with A/B")
+    if args.scoreboard:
+        if args.run or args.base or args.cand or args.json_out:
+            parser.error("--scoreboard accepts only an optional input file and --md-out")
+        try:
+            md = scoreboard(json.loads(args.scoreboard.read_text(encoding="utf-8")))
+        except (ValueError, TypeError, KeyError, OSError) as exc:
+            parser.error(str(exc))
+        if args.md_out:
+            args.md_out.parent.mkdir(parents=True, exist_ok=True)
+            args.md_out.write_text(md, encoding="utf-8")
+        print(md, end="")
+        return 0
 
     suites = tuple(s.strip() for s in args.suites.split(",") if s.strip())
     for s in suites:
@@ -626,7 +746,13 @@ def main() -> int:
         base_snap = load_snapshot(args.base, suites)
         cand_snap = load_snapshot(args.cand, suites)
         diff = compare_snapshots(base_snap, cand_snap, args.regress_threshold)
+        if args.expect_rounds:
+            for side, snap in (("base", base_snap), ("cand", cand_snap)):
+                issues = check_coverage(snap, suites, args.expect_archs, args.expect_rounds)
+                diff["missing"].extend(f"{side}/{issue}" for issue in issues)
         md = format_markdown_report(diff, args.base_label, args.cand_label)
+        if diff["missing"] or not diff["suites"]:
+            md = "**INCOMPLETE comparison** " + ", ".join(diff["missing"] or ["no common suites"]) + "\n\n" + md
         print(md, end="")
         if args.md_out:
             args.md_out.parent.mkdir(parents=True, exist_ok=True)
@@ -637,7 +763,11 @@ def main() -> int:
                 json.dumps({"base": base_snap, "cand": cand_snap, "diff": diff}, indent=2) + "\n",
                 encoding="utf-8",
             )
-        if args.fail_on_regression and diff["weighted_delta_pct"] <= -args.regress_threshold:
+        if diff["missing"] or not diff["suites"]:
+            return 2
+        if args.fail_on_regression and any(
+            info["delta_pct"] <= -args.regress_threshold for info in diff["suites"].values()
+        ):
             return 1
         return 0
 

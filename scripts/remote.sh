@@ -20,6 +20,7 @@ la_asset=
 la_asset_run=
 dual_asset_run=
 perf_ab_base_commit=
+perf_ab_base_run=
 case "${1:-smoke}" in
     la-pci-check) task='make check && make check-virtio && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target riscv64imac-unknown-none-elf --features contest -- -D warnings && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target loongarch64-unknown-none-softfloat --features contest -- -D warnings && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target loongarch64-unknown-none-softfloat --features virtio-probe -- -D warnings && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target loongarch64-unknown-none-softfloat --features block-probe -- -D warnings && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target loongarch64-unknown-none-softfloat --features block-budget -- -D warnings && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target loongarch64-unknown-none-softfloat --features block-timeout -- -D warnings && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target loongarch64-unknown-none-softfloat --features ext4-probe -- -D warnings && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target loongarch64-unknown-none-softfloat --features ext4-file-probe -- -D warnings && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target riscv64imac-unknown-none-elf --features virtio-probe -- -D warnings && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target riscv64imac-unknown-none-elf --features block-budget -- -D warnings && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target riscv64imac-unknown-none-elf --features block-timeout -- -D warnings && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target riscv64imac-unknown-none-elf --features ext4-probe -- -D warnings && cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked --target riscv64imac-unknown-none-elf --features ext4-file-probe -- -D warnings && bash scripts/la-pci-probe.sh && bash scripts/block-probe.sh && bash scripts/virtio-probe.sh && make all' ;;
     la-pci-probe) task='bash scripts/la-pci-probe.sh && make all' ;;
@@ -125,15 +126,24 @@ case "${1:-smoke}" in
         perf_archs=${5:-dual}
         perf_rounds=${6:-1}
         [[ "$dual_asset_run" =~ ^run\.[a-zA-Z0-9]{8}$ ]] || {
-            echo 'Usage: bash scripts/remote.sh perf-ab <asset_run> <base_ref> [suites=all] [archs=dual] [rounds=1]' >&2; exit 2;
+            echo 'Usage: bash scripts/remote.sh perf-ab <asset_run> <base_ref|snapshot:run.XXXXXXXX> [suites=all] [archs=dual] [rounds=1]' >&2; exit 2;
         }
         [[ -n "$perf_ab_base_ref" ]] || {
             echo 'Expected a baseline git ref (commit/tag/branch) for perf-ab' >&2; exit 2;
         }
-        perf_ab_base_commit=$(git rev-parse --verify "${perf_ab_base_ref}^{commit}") || {
-            echo "Unknown baseline git ref: $perf_ab_base_ref" >&2; exit 2;
-        }
-        perf_ab_base_short=$(git rev-parse --short "$perf_ab_base_commit")
+        # Reuse a previously tested uncommitted snapshot only with its locally
+        # recorded digest. Never resolve a dirty kernel to its HEAD by accident.
+        if [[ "$perf_ab_base_ref" =~ ^snapshot:(run[.][A-Za-z0-9]{8})$ ]]; then
+            perf_ab_base_run=${BASH_REMATCH[1]}
+            base_archive_sha256=$(sed -n 's/^Source archive SHA256: //p' "logs/remote/$perf_ab_base_run/run.txt")
+            [[ "$base_archive_sha256" =~ ^[0-9a-f]{64}$ ]] || { echo 'Missing baseline digest' >&2; exit 2; }
+            perf_ab_base_short="$perf_ab_base_run-${base_archive_sha256:0:12}"
+        else
+            perf_ab_base_commit=$(git rev-parse --verify "${perf_ab_base_ref}^{commit}") || {
+                echo "Unknown baseline git ref: $perf_ab_base_ref" >&2; exit 2;
+            }
+            perf_ab_base_short=$(git rev-parse --short "$perf_ab_base_commit")
+        fi
         [[ "$perf_suites" =~ ^[a-z,]+$ ]] || { echo "Invalid suites list: $perf_suites" >&2; exit 2; }
         [[ "$perf_archs" =~ ^(dual|both|riscv64|rv|loongarch64|la)$ ]] || { echo "Invalid archs: $perf_archs" >&2; exit 2; }
         [[ "$perf_rounds" =~ ^[1-5]$ ]] || { echo "Invalid rounds (1..5): $perf_rounds" >&2; exit 2; }
@@ -387,6 +397,11 @@ if [[ -n "$perf_ab_base_commit" ]]; then
     git archive --format=tar.gz "$perf_ab_base_commit" >"$base_archive"
     base_archive_sha256=$(sha256sum "$base_archive" | cut -d ' ' -f 1)
     ssh_run "cat > '$run_dir/base.tar.gz'" <"$base_archive"
+elif [[ -n "$perf_ab_base_run" ]]; then
+    prior="$remote_root/runs/$perf_ab_base_run/source.tar.gz"
+    ssh_run "test -f '$prior' && test ! -L '$prior' && ln '$prior' '$run_dir/base.tar.gz'"
+fi
+if [[ -n "$perf_ab_base_commit" || -n "$perf_ab_base_run" ]]; then
     ssh_run "printf '%s  %s\n' '$base_archive_sha256' '$run_dir/base.tar.gz' | sha256sum -c - >/dev/null && mkdir -p '$run_dir/.perf-ab-base' && tar -xzf '$run_dir/base.tar.gz' --touch -C '$run_dir/.perf-ab-base'"
 fi
 if [[ -n "${la_asset:-}" ]]; then
@@ -406,7 +421,14 @@ if [[ -n "$dual_asset_run" ]]; then
 fi
 
 status=0
-remote_task="docker run --rm --pull=never --network=none --cpus=$cpus --memory=$memory --pids-limit=512 -v '$run_dir:/work' -v '$remote_root/cache/target:/target' -e CARGO_TARGET_DIR=/target -w /work --entrypoint /bin/bash '$image' -lc '$task' 2>&1 | tee '$run_dir/task.log'"
+# Cargo releases its build lock before build.sh copies the ELF. Concurrent
+# snapshots at the same /work path must not share outputs or freshness data.
+# An isolated target lives only for this container and is removed with it.
+cargo_target=/target
+case "${1:-smoke}" in
+    perf-ab|perf-profile|cyclictest-baseline|default-entry-check|pthread-check|ramfs-frame-check|readv-check) cargo_target=/tmp/gensokyo-target ;;
+esac
+remote_task="docker run --rm --pull=never --network=none --cpus=$cpus --memory=$memory --pids-limit=512 -v '$run_dir:/work' -v '$remote_root/cache/target:/target' -e CARGO_TARGET_DIR=$cargo_target -w /work --entrypoint /bin/bash '$image' -lc '$task' 2>&1 | tee '$run_dir/task.log'"
 ssh_run "bash -o pipefail -c \"$remote_task\"" || status=$?
 
 # Fetch only generated files, including failure logs; never overwrite local code.

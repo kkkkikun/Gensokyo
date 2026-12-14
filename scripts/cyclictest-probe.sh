@@ -48,16 +48,13 @@ sha256sum "$image" | cut -d ' ' -f 1 >"$evidence/disk-before.sha256"
 
 status=0
 for flavor in musl glibc; do
-    cat >"$plan" <<PLAN
-bind /lib /glibc/lib
-bind-optional /lib64 /glibc/lib
-bind-optional /usr /glibc
-bind-optional /usr/lib64 /glibc/lib
-bind-file-optional /lib/ld-musl-riscv64-sf.so.1 /musl/lib/libc.so
-bind-file-optional /lib/ld-musl-riscv64.so.1 /musl/lib/libc.so
-bind-file-optional /lib64/ld-musl-loongarch-lp64d.so.1 /musl/lib/libc.so
-group-command cyclictest-$flavor /$flavor 120 /$flavor/busybox sh /$flavor/cyclictest_testcode.sh
-PLAN
+    # Keep the exact release environment including /bin/sleep. Without
+    # the delay hackbench is still spawning workers when sampling starts.
+    awk -v group="cyclictest-$flavor" '
+        $1 == "bind-optional" || $1 == "bind-file-optional" ||
+        ($2 == group && ($1 == "group-command" || $1 == "bind-group" || $1 == "bind-group-file"))
+    ' "$runtime/boot-plan.conf" >"$plan"
+    grep -q "^bind-group-file cyclictest-$flavor /bin/sleep " "$plan"
     cp -- "$plan" "$evidence/$flavor.plan"
     make build ARCH="$arch" FEATURES=contest,syscall-audit-detail
     sha256sum "$kernel" >>"$evidence/kernels.sha256"
@@ -69,6 +66,12 @@ PLAN
     echo "cyclictest observation: $arch $flavor QEMU=$boot ($evidence)"
     grep -E 'Gensokyo: (boot command:|disk suite result:|disk suite accounting:|user elf: (unsupported|context resumptions)|root namespace (released|frames released):|PANIC:|shutdown)|^======|^T:|^#### OS COMP' \
         "$evidence/$flavor.serial.log" || true
+    if ! grep -q "^#### OS COMP TEST GROUP END cyclictest-$flavor ####" "$evidence/$flavor.serial.log" ||
+        ! grep -q '^====== kill hackbench: success ======' "$evidence/$flavor.serial.log" ||
+        grep -Eq 'sleep: not found|Cannot allocate memory|balanced=false|Gensokyo: PANIC:' "$evidence/$flavor.serial.log"; then
+        echo "Invalid cyclictest pressure run: $arch/$flavor" >&2
+        status=1
+    fi
     if [[ $boot != 0 ]] || ! grep -q '^Gensokyo: shutdown' "$evidence/$flavor.serial.log" ||
         [[ $(grep -c '^Gensokyo: disk suite result:' "$evidence/$flavor.serial.log") != 1 ]]; then
         status=1

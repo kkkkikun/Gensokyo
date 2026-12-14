@@ -1,22 +1,25 @@
 /* Original raw-ABI file lifecycle probe, not an upstream LTP/basic score. */
 typedef unsigned long word;
-static long call(long number, long x0, long x1, long x2, long x3) {
+static long call5(long number, long x0, long x1, long x2, long x3, long x4) {
 #if defined(__loongarch__)
     register long a0 __asm__("$a0") = x0, a1 __asm__("$a1") = x1;
     register long a2 __asm__("$a2") = x2, a3 __asm__("$a3") = x3;
-    register long a4 __asm__("$a4") = 0, a5 __asm__("$a5") = 0;
+    register long a4 __asm__("$a4") = x4, a5 __asm__("$a5") = 0;
     register long a7 __asm__("$a7") = number;
     __asm__ volatile("syscall 0" : "+r"(a0) : "r"(a1), "r"(a2), "r"(a3),
                      "r"(a4), "r"(a5), "r"(a7) : "memory");
 #else
     register long a0 __asm__("a0") = x0, a1 __asm__("a1") = x1;
     register long a2 __asm__("a2") = x2, a3 __asm__("a3") = x3;
-    register long a4 __asm__("a4") = 0, a5 __asm__("a5") = 0;
+    register long a4 __asm__("a4") = x4, a5 __asm__("a5") = 0;
     register long a7 __asm__("a7") = number;
     __asm__ volatile("ecall" : "+r"(a0) : "r"(a1), "r"(a2), "r"(a3),
                      "r"(a4), "r"(a5), "r"(a7) : "memory");
 #endif
     return a0;
+}
+static long call(long number, long x0, long x1, long x2, long x3) {
+    return call5(number, x0, x1, x2, x3, 0);
 }
 static void out(const char *p) { long n=0; while(p[n]) ++n; call(64,1,(long)p,n,0); }
 __attribute__((noreturn)) static void end(long status) { call(93,status,0,0,0); for(;;){} }
@@ -24,6 +27,38 @@ static void require(int ok, const char *message) { if(!ok){out(message);end(99);
 static int equal(const char *a,const char *b) { while(*a && *a==*b){++a;++b;} return *a==*b; }
 static long openat(long fd,const char *p,long flags) {return call(56,fd,(long)p,flags,0);}
 static int read_one(long fd,char expected) {char byte=0;return call(63,fd,(long)&byte,1,0)==1 && byte==expected;}
+
+/* The same user pointer can name a different path on every syscall.
+ * Closing an fd must also invalidate all previously observed ready bits. */
+static void check_slice_cache(void)
+{
+    char path[] = "/tmp/slice-a";
+    word stat[16];
+    long fd = call(56, -100, (long)path, 0xc2, 0600);
+    require(fd >= 0 && call(79, -100, (long)path, (long)stat, 0) == 0 && stat[6] == 0,
+            "FD FAIL cache setup\n");
+    require(call(64, fd, (long)"abc", 3, 0) == 3
+            && call(79, -100, (long)path, (long)stat, 0) == 0 && stat[6] == 3,
+            "FD FAIL cache stale metadata\n");
+    path[sizeof(path) - 2] = 'b';
+    require(call(79, -100, (long)path, (long)stat, 0) == -2, "FD FAIL stale path key\n");
+    path[sizeof(path) - 2] = 'a';
+    require(call(24, fd, 70, 0, 0) == 70, "FD FAIL cache dup\n");
+    word zero[2] = {0}, r[2] = {0, 64}, w[2] = {0, 64}, x[2] = {0, 64};
+    for (int n = 0; n < 3; ++n) {
+        x[1] = 64;
+        require(call5(72, 71, (long)r, (long)w, (long)x, (long)zero) == 2
+                && r[1] == 64 && w[1] == 64 && x[1] == 0, "FD FAIL cached ready sets\n");
+    }
+    require(call(57, 70, 0, 0, 0) == 0
+            && call5(72, 71, (long)r, 0, 0, (long)zero) == -9 && r[1] == 64,
+            "FD FAIL stale ready fd\n");
+    require(call(79, -100, (long)path, (long)stat, 0) == 0
+            && call(35, -100, (long)path, 0, 0) == 0
+            && openat(-100, path, 0) == -2
+            && call(80, fd, (long)stat, 0, 0) == 0 && stat[6] == 3
+            && call(57, fd, 0, 0, 0) == 0, "FD FAIL stale unlinked path\n");
+}
 
 static void check_path_truncate(void)
 {
@@ -305,6 +340,7 @@ __attribute__((noreturn)) void _start(void) {
     require(call(57,target,0,0,0)==0 && call(57,source,0,0,0)==0
             && call(57,pipe_read,0,0,0)==0,"FD FAIL replacement cleanup\n");
     out("FD dup3 atomic replacement, pipe EOF and local CLOEXEC OK\n");
+    check_slice_cache();
     check_path_truncate();
     check_fallocate();
     check_file_sync();

@@ -230,8 +230,27 @@ for arch in "${archs[@]}"; do
                 echo "ERROR: $arch round $r $side failed clean shutdown (QEMU=$boot)" >&2
                 status=1
             fi
-            if ! grep -q '^Gensokyo: root namespace frames released: .*balanced=true$' "$out_log"; then
-                echo "WARNING: $arch round $r $side missing balanced frames marker" >&2
+            for suite in "${suites[@]}"; do
+                for flavor in musl glibc; do
+                    label="$suite-$flavor"
+                    if [[ $(grep -Fc "#### OS COMP TEST GROUP START $label ####" "$out_log") != 1 ||
+                          $(grep -Fc "#### OS COMP TEST GROUP END $label ####" "$out_log") != 1 ]]; then
+                        echo "ERROR: $arch round $r $side missing/duplicate group $label" >&2
+                        status=1
+                    fi
+                done
+                if [[ $suite == cyclictest ]] &&
+                    [[ $(grep -Fc '====== kill hackbench: success ======' "$out_log") != 2 ||
+                       $(grep -Fc 'Running in process mode with 10 groups using 40 file descriptors each (== 400 tasks)' "$out_log") != 2 ]]; then
+                    echo "ERROR: $arch round $r $side incomplete stress workload" >&2
+                    status=1
+                fi
+            done
+            if ! grep -Eq $'^Gensokyo: root namespace frames released: .*balanced=true\r?$' "$out_log" ||
+               ! grep -Eq $'^Gensokyo: root namespace released: heap=.*balanced=true\r?$' "$out_log" ||
+               grep -q 'balanced=false' "$out_log"; then
+                echo "ERROR: $arch round $r $side missing heap/frame balance" >&2
+                status=1
             fi
         done
     done
@@ -248,6 +267,7 @@ python3 -B scripts/perf-score.py \
     --cand "$evidence/cand" \
     --base-label "$base_label" \
     --cand-label "$cand_label" \
+    --expect-rounds "$rounds" --expect-archs "${archs[@]}" \
     --suites "$norm_suites" \
     --md-out "$evidence/report.md" \
     --json-out "$evidence/report.json" || status=1
