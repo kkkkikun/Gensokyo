@@ -1,4 +1,43 @@
-# 最新换手（2026-12-05，第五阶段性能二期优化）
+# 最新换手（2026-12-14，Phase 26，lmbench 专项突破与全量 24 组验收通过）
+
+同一 WSL 工作树 `/home/kikun/Competition/core/Gensokyo`，`HEAD = 7789382`（最后一次官网实测 `2662.88`、`lmbench 198.67`），暂存区为空；**Phase 19–26 全部内核、测试与文档改动均留在未提交工作树**，预存未跟踪文件 `72`、`73` 保持原样，无在途后台任务。未经用户明确授权不得执行 `git add`/`git commit`/`git push`。
+
+- **候选快照**：`git diff -- kernel/src | sha256sum` = `a486743db717122eb5f61ab7ae5b9996d7a61ad0a6cc388b771bcaaa9136591d`；最终全量回归远端快照 `run.Bxke2qmf`（源码归档 `d4c114cbcd77e1bd8e54aaa2f05b4ede95cf4a209438ba10bc9e694f0944b061`、`kernel-rv` `f650f66482cb...`、`kernel-la` `d659cfadd3fd...`）。
+- **核心改动**：双架构 `trap.S` 纯汇编 `getpid`/`getppid`/`gettid`（不扣预算 + 256 步长看门狗）与 `/dev/null` 写、`/dev/zero` 1 字节读；全量活跃 FP 支持的零 unwind 陷内信号（`TrapFpSnapshot` + `capture_trap_fp` 恢复 `FS`/`EUEN` + `#[inline(never)]` 助手 + `kill(self, 0)` + 单页 `mprotect(226)` 陷内直通 + RV64 `flush_va`）；非对齐匹配偏移零拷贝 COW 管道（`cow_lead`/`cow_pages`/`cow_tail`）；`NodePath::Shared` 无分配 `openat` + RAMFS `O_CREAT`/`unlinkat` 快路径（切片前同步 `FsCred`、`stamp_owner`、只读与容量回滚守卫）；`phys.rs` `.balign 512`/`.balign 256` 与 `riscv64_trap_entry` `.balign 4096` 消除 QEMU TCG 4 KiB 跨页拆 TB；修复 `user-probe` `PageFault` 诊断行与 `TaskTable` 空闲 14 KiB 堆归还。
+- **验证结论（离线比值不等同官网分数）**：
+  - 本地门禁：361/361 宿主单测、36/36 Python 单测、双架构默认/`contest`/`contest,perf-profile` Clippy `-D warnings` 全过；`nm` 确认 `fast_copy_large` 完整位于单 4 KiB 页内。
+  - 远端安全探针全绿：`pthread-check`（`run.Y7LOa7K2`）、`la-fcc-check`（`run.0ry5WsHO`）、`fp-probe`、`ramfs-frame-check`（`run.CFP1Auiw`）。
+  - 双架构 2 轮 ABBA `lmbench`（vs Phase 25 `snapshot:run.ONYwilzU`）：RV64（`run.3qegVgiS`）**25/25 完整、`1.344x (+34.4%)`**（`glibc-rv +37.0%`、`musl-rv +31.9%`；`prot_fault +238%..+280%`、`sig_overhead +141%..+154%`、`syscall/read/write +120%..+165%`、`pipe_bw +9.7%..+12.4%`）；LA64（`run.aIzaifIo`）**候选 25/25 完整（修复 `glibc-la pagefault` 负值）、`1.550x (+55.0%)`**（`glibc-la +62.0%`、`musl-la +48.2%`；`prot_fault +377%..+396%`、`fork_exit +133%..+297%`、`fork_execve +117%..+251%`、`sig_overhead +181%..+196%`、`lat_mmap +140%..+143%`、`bw_mmap_rd +68%`）。
+  - 跨套件护栏 ABBA（`libcbench,cyclictest,iozone,iperf,netperf` 2 轮 vs `snapshot:run.ONYwilzU`）：RV64（`run.QYAj4j25`）`102.21 (+2.21%)`，LA64（`run.61C2DGNE`）`104.07 (+4.07%)`（`iozone +3.8%`、`libcbench +12.3%`、`netperf +1.6%`、`iperf -1.5%`）。
+  - 全量 24 组双架构回归（`run.Bxke2qmf`，`logs/default-entry.2WvDtGfH`）：RV64 **`DEFAULT ENTRY PASS` 24/24**（`1723 s`、`ltp-musl 4993/0`、`ltp-glibc 5055/0`、`libctest-musl 217/217`）、LA64 **`DEFAULT ENTRY PASS` 24/24**（`1628 s`、`ltp-musl 5018/0`、`ltp-glibc 5105/0`、`libctest-musl 217/217`），四列 LTP 合计 **`20,171/0/0`**，堆帧 `balanced=true`，只读双盘哈希不变。详录见 [Phase 26 阶段记录](stages/2026-12-14-phase26-lmbench.md)。
+- **待确认**：请用户审阅 Phase 19–26 未提交改动，决定是否按模块拆分提交并推送至官网实测以拿到真实平台分数。
+
+---
+
+# 历史换手（2026-12-14，Phase 25，lmbench 专项）
+
+用户要求先换手，当前不继续扩大内核改动。目标是冲击官网前十、总分约 2750，近期集中攻坚 lmbench 约 250。最后一次官网成绩来自用户的 Phase 18 截图，按顺序关联 HEAD `7789382`，总分 2662.88，lmbench 198.67，iozone 152.54，ltp-musl 9987。榜首分项、版本和缺口见 [官网成绩表](performance-scores.md)。**Phase 19–25 还没提交、没推送、没官网成绩**。不要自动暂存、提交或推送；根目录原有 72 和 73 保持原样。
+
+## 全量回归 run.ONYwilzU 已核实通过
+
+- `run.ONYwilzU`（`logs/default-entry.TlaBc6ET`，源码归档 `89862ad48128158678f923a0ba54be41fa64716353eacf449b921034fab51d16`，`kernel-rv` `399f1c50f367...`、`kernel-la` `b820e8bb35a1...`）已正常完成并自动取回本机 `logs/remote/run.ONYwilzU/`（`Status: 0`、`Task status: 0`、`Evidence fetch status: 0`）。
+- RV64（`1709 s`，QEMU 退出 `0`）：`DEFAULT ENTRY PASS (riscv64)` 24/24，`ltp-musl = 4993/0`（skip 105）、`ltp-glibc = 5055/0`（skip 107）、`libctest-musl = 217`、`libctest-glibc = 177`，堆帧 `balanced=true`，只读盘 SHA-256 `95973543...` 不变。
+- LA64（`1675 s`，QEMU 退出 `0`）：`DEFAULT ENTRY PASS (loongarch64)` 24/24，`ltp-musl = 5018/0`（skip 92）、`ltp-glibc = 5105/0`（skip 80）、`libctest-musl = 217`、`libctest-glibc = 179`，堆帧 `balanced=true`，只读盘 SHA-256 `1aa79d03...` 不变。
+- 四列 LTP 合计 20,171 passed / 0 failed / 0 broken，0 PANIC，0 未支持系统调用。结果已回填至 [Phase 25 实验记录](stages/2026-12-14-phase25-lmbench.md)。当前转入 Phase 26 继续攻坚 `lmbench` 250 分目标。
+
+## 工作树与证据
+
+- 前序工作见 [Phase 19–24](stages/2026-12-14-phase19-24.md)。当时未提交的回归基线为 run.ASmoQCII。此次通过 `snapshot:run.ASmoQCII` 校验归档摘要后做 ABBA，不需要临时提交。
+- 当前候选 `git diff -- kernel/src | sha256sum` 应为 `f418e62d261f7af386f45dbda4a8ee55a42432435ef1cac2182853b1178d2d30`。本机 `diff -qr logs/p25.VRaRub6J/baseline kernel/src` 只应涉及 file.rs、process.rs、task/mod.rs。该 baseline 是 Phase 24 结束时保存的 kernel/src 副本，path 子目录是第一组候选。不要用 HEAD 覆盖这些未提交的成果。
+- [Phase 25 实验记录](stages/2026-12-14-phase25-lmbench.md)包含机制、验证、命令及运行编号。第二组保留路径与描述符缓存、身份表范围优化和阻塞管道重试。宿主单测 359，Python 36，双架构默认及 contest Clippy、readv-check 和 pthread-check 均通过。新增测试在 tests/user/fd.c，快照转用逻辑在 scripts/remote.sh。
+- 第二组主实验 run.HNPfaNQu、run.6EXKJoAk 的 4 列可比指标几何平均 +25.13%。合并报告在 logs/p25.VRaRub6J/final.md 和 final.json。LA64 glibc 的 Pagefaults 存在负数导致严格覆盖检查失败，复测 run.dpELXn4N 也不完整。LA64 的 Protection fault 变慢，写带宽波动方向反转。不能折算成官网分数。
+- 接着先核对本轮全量结果，等用户审阅并自行决定官网送测。拿到真实新分数再校准优先级。若继续专项，先拆分 LA64 的信号处理开销扣减与 guard 进入退出开销，再分析 glibc-la fork+exit 仍约 4.88 ms 的原因。
+
+其他套件 run.KiVhXpcg 和 run.7ZkYp81d 已取回。见 logs/p25.VRaRub6J/guard.md，四项吞吐或计时套件整体持平至 +2.0%，cyclictest 仍有未采样线程导致严格检查未过。当前只剩默认全量验证待收尾。
+
+---
+
+# 历史换手（2026-12-05，第五阶段性能二期优化）
 
 第四阶段已推送（`a990882`）并完成官网实测：**`2407.37`**（`+68.16`，`basic`/`busybox`/`libctest`/`lua` 全满分，`ltp = 12,913`）。第五阶段全部内核与文档改动留在未提交工作树，暂存区为空；预存 `72`、`73`、`vendor/` 保留。
 

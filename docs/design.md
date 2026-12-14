@@ -1,5 +1,9 @@
 # 内核分阶段设计
 
+2026-12-14 [Phase 25 lmbench](stages/2026-12-14-phase25-lmbench.md) 的单核快速调用片段内只缓存文件解析及固定就绪类别。身份表按使用范围扫描，管道重试保留复制成功后消费的规则。未更改用户 ABI。
+
+2026-12-14 [性能候选的设计与限制](stages/2026-12-14-phase19-24.md)涉及稀疏描述符表、映射查找、驻留峰值、futex 和实时调度。仅 perf-profile 构建统计环回流字节去向。
+
 2026-11-26（Phase 2c：双架构时间片抢占调度、`SYS_MADVISE (233)` 与超时现场诊断，未提交）：见 [preemption-madvise.md](design/preemption-madvise.md) 与[时间片抢占与 `libctest` 基线阶段](stages/2026-11-26-preemption-libctest.md)。在 [process.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/process.rs)（`#[cfg(feature = "disk-suite")]`）将多就绪线程 `10 ms` 时间片抢占与 `ClockSleeping`/`FutexWaiting`/`Polling` 截止点并入 `watchdog::publish_alarm`（`current_fatal` 仅保留 `ITIMER_REAL`），保持单核非抢占式内核不变；在 `#[cfg(all(feature = "disk-suite", feature = "syscall-audit-detail"))]` 下新增超时线程 `report_timeout_threads`；在 [syscall.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/syscall.rs)/[mm/user.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/mm/user.rs)/[mm/user_vm.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/mm/user_vm.rs)/[file.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/file.rs) 实现 `SYS_MADVISE (233)`（含 `UserPage::anonymous` 区分与 `MADV_DONTNEED` 私密匿名页清零），彻底消除 RV64 `/musl/libc-bench` 的 `158` 次 `233` 未支持调用。
 
 2026-11-26（Phase 2b：可扩展用户虚存、按需栈增长与 `/proc/self/smaps` + `readlinkat`，未提交）：见 [vm-scaling.md](design/vm-scaling.md) 与[虚存扩展与 `libc-bench` 通关阶段](stages/2026-11-26-vm-libcbench.md)。在 `disk-suite` 下将内核堆扩容至 `8 MiB`（`2 MiB` 保留给 `heap-probe` 与宿主单测）、用户堆/映射上限提至 `64 MiB`（`MAX_VM_PAGES = 49152`）并迁至 `O(log P)` 二分 `owned_page`、`mmap_cursor` 间隙查找、惰性 `UserHeap` 预约及就地页表更新（仅 `user-probe` `vm_table_budget` 保留影子检查）；接通双架构 `[STACK_GROW_LOW, USER_VA_END)`（`8 MiB`）`UserEvent::PageFault` 按需用户栈增长，并实现 `/proc/self`、`smaps` 映射内存统计与 `SYS_READLINKAT (78)`（`/proc/self`、`/proc/self/exe`、`/proc/<pid>/exe`）。实证使双架构 `/musl/libc-bench` 全 27 项子测 `exited=0`，双架构 `/glibc/libc-bench` 清零 `unsupported=0` 并推进过 6 项 `b_malloc_*`。

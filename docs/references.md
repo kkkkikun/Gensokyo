@@ -1,5 +1,9 @@
 # 参考来源
 
+2026-12-14 [Phase 25 lmbench](stages/2026-12-14-phase25-lmbench.md) 依据仓库内的 Phase 24 原始运行记录、已固定官方盘中的 lmbench_testcode.sh、用户提供的成绩截图和本次同机测量。未引用或移植外部实现。
+
+2026-12-14 [本次对照](stages/2026-12-14-phase19-24.md)采用用户提供的六张榜首截图、区域赛下发技术方案及评审准则第七节、[赛事页面](https://course.educg.net/pages/contest/contest.jsp?contestCID=0&contestID=z0ZUSt-KKQQ&my=false&tabDocID=9365475)和本项目已固定的 pre-20250615 原盘。未引入第三方源码。
+
 2026-11-28 Phase 3t。核对 Linux `proc(5)` 中 `/proc/self/exe` 与 `/proc/<pid>/exe` 魔法符号链接及 `execve(2)` `ENOEXEC` 规范，实际 BusyBox 回退调用链由本地双架构只读原盘追踪独立确认，实现复用项目既有 `process.exec_path` 与 `Files::canonical`。[阶段记录](stages/2026-11-28-phase3t-proc-self-exe-execve.md)
 
 2026-11-28 Phase 3s。核对 glibc NPTL 内部取消信号定义（`SIGCANCEL = __SIGRTMIN = 32`），实际失败现象、原盘 `/glibc/lib` 缺 `libgcc_s.so.1` 及修复后结果均通过只读原盘与串口独立确认，实现复用项目既有的线程定向实时信号队列与信号帧路径。[阶段记录](stages/2026-11-28-phase3s-sigrt32-glibc-cancel.md)
