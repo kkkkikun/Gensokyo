@@ -205,6 +205,59 @@ unsafe extern "C" {
 /// Sole hart in S-mode with interrupts disabled while handling a user trap.
 /// Any non-null `RISCV64_USER_FP_SOURCE` points to the live `UserContext`
 /// borrowed by the active `riscv64_resume_user` call.
+/// Returns `true` iff both hardware FP (`sstatus.FS == Off`) and the live saved
+/// `UserContext` have zero/unused FP state, allowing zero-unwind in-trap signal
+/// delivery/return without saving or restoring FP registers.
+/// Capture the active slice's scalar FP state (from hardware if `FS == Dirty`,
+/// or from `RISCV64_USER_FP_SOURCE` if lazy/clean) for zero-unwind in-trap
+/// signal delivery and `rt_sigreturn` verification.
+///
+/// # Safety
+/// Sole hart in S-mode with interrupts disabled while handling a user trap.
+#[inline(never)]
+#[cfg(all(
+    any(feature = "user-elf", feature = "disk-elf"),
+    not(feature = "user-probe")
+))]
+pub(super) unsafe fn capture_trap_fp(sstatus: usize) -> crate::signal_frame::TrapFpSnapshot {
+    // SAFETY: sole hart with SIE=0; S-mode never modifies FP registers.
+    let fp_live = unsafe { core::ptr::addr_of!(RISCV64_USER_FP_ENABLED).read() != 0 };
+    if fp_live && (sstatus & SSTATUS_FS_MASK) == SSTATUS_FS_DIRTY {
+        let mut fregisters = [0u64; 32];
+        let mut fcsr = 0usize;
+        unsafe {
+            riscv64_save_user_fp(fregisters.as_mut_ptr(), &mut fcsr as *mut usize);
+            // `riscv64_save_user_fp` clears `sstatus.FS = Off` for unwind callers;
+            // restore `FS = Dirty` so an in-trap `RESUME` keeps user FP live and
+            // `snapshot_user_fp` still saves live hardware FP on a later unwind.
+            core::arch::asm!(
+                "csrs sstatus, {fs}",
+                fs = in(reg) SSTATUS_FS_DIRTY,
+                options(nostack, nomem),
+            );
+        }
+        return crate::signal_frame::TrapFpSnapshot {
+            fregisters,
+            fcsr,
+            fcc: 0,
+            active: true,
+        };
+    }
+    let src = unsafe { core::ptr::addr_of!(RISCV64_USER_FP_SOURCE).read() } as *const UserContext;
+    if !src.is_null() {
+        let saved = unsafe { &*src };
+        if saved.fp_enabled != 0 {
+            return crate::signal_frame::TrapFpSnapshot {
+                fregisters: saved.fregisters,
+                fcsr: saved.fcsr,
+                fcc: 0,
+                active: true,
+            };
+        }
+    }
+    crate::signal_frame::TrapFpSnapshot::ZERO
+}
+
 pub(super) unsafe fn activate_user_fp() -> usize {
     // SAFETY: sole hart with SIE=0; source pointer is live until unwind.
     unsafe { core::ptr::addr_of_mut!(RISCV64_USER_FP_TRAPPED).write(1) };

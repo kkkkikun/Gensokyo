@@ -956,32 +956,52 @@ fn map_segment(
         device: false,
     };
     let (first, last) = segment_page_range(segment).ok_or("the segment range overflowed")?;
-    let mut address = first;
-    while address < last {
-        let frame = space
-            .map_user_page_with_policy(
-                address as usize,
-                permissions,
-                UserPagePolicy::AllowWritableExecutable,
-            )
-            .map_err(|_| "the page could not be mapped")?;
-        // The part of the file that belongs to this page.
-        let file_low = segment.vaddr;
-        let file_high = segment.vaddr + segment.filesz;
-        let low = core::cmp::max(address, file_low);
-        let high = core::cmp::min(address + PAGE_SIZE, file_high);
-        if low < high {
-            let offset = segment.offset + (low - segment.vaddr);
-            let count = (high - low) as usize;
-            let bytes = source.bytes(offset, count)?;
-            let destination = PhysAddr(frame.0 + (low - address) as usize);
-            // SAFETY: the frame was just allocated by the space and is owned
-            // by it, so it is exclusively ours to write. The copy touches only
-            // the part of the page that belongs to the segment.
-            unsafe { phys::copy_to_identity(ram, destination, bytes) };
-        }
-        address += PAGE_SIZE;
-    }
+    let file_low = segment.vaddr;
+    let file_high = segment.vaddr + segment.filesz;
+    let page_size = PAGE_SIZE as usize;
+    space
+        .map_segment_pages(
+            first as usize,
+            last as usize,
+            permissions,
+            UserPagePolicy::AllowWritableExecutable,
+            |address_usize, frame| -> Result<(), &'static str> {
+                let address = address_usize as u64;
+                let low = core::cmp::max(address, file_low);
+                let high = core::cmp::min(address + PAGE_SIZE, file_high);
+                if low < high {
+                    let lead = (low - address) as usize;
+                    let count = (high - low) as usize;
+                    let trail_off = lead + count;
+                    if lead > 0 {
+                        // SAFETY: freshly allocated owned frame, identity-mapped RAM.
+                        unsafe { phys::zero_identity(ram, frame, lead) };
+                    }
+                    let offset = segment.offset + (low - segment.vaddr);
+                    let bytes = source.bytes(offset, count)?;
+                    // SAFETY: freshly allocated owned frame; `[lead..lead+count]` in bounds.
+                    unsafe { phys::copy_to_identity(ram, PhysAddr(frame.0 + lead), bytes) };
+                    if trail_off < page_size {
+                        // SAFETY: freshly allocated owned frame; trailing BSS bytes in bounds.
+                        unsafe {
+                            phys::zero_identity(
+                                ram,
+                                PhysAddr(frame.0 + trail_off),
+                                page_size - trail_off,
+                            )
+                        };
+                    }
+                } else {
+                    // SAFETY: pure BSS page inside freshly allocated owned frame.
+                    unsafe { phys::zero_identity(ram, frame, page_size) };
+                }
+                Ok(())
+            },
+        )
+        .map_err(|err| match err {
+            Ok(_) => "the page could not be mapped",
+            Err(reason) => reason,
+        })?;
     Ok(())
 }
 

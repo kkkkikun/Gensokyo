@@ -109,10 +109,15 @@ pub struct ExpressAsmCtx {
     pub iov_va_page: usize,
     pub iov_pa: usize,
     pub non_ram_fd_mask: u64,
+    pub null_write_fd_mask: u64,
+    pub zero_read_fd_mask: u64,
     pub budget: usize,
     pub budget_step: usize,
     pub fsize_limit: u64,
     pub cached_flags: u32,
+    pub cached_pid: u32,
+    pub cached_ppid: u32,
+    pub cached_tid: u32,
     pub enabled: u8,
     pub mtime_synced: u8,
     pub watchdog_stride: u8,
@@ -149,10 +154,15 @@ pub static EXPRESS_ASM_CTX: ExpressAsmCell =
         iov_va_page: usize::MAX,
         iov_pa: 0,
         non_ram_fd_mask: 0,
+        null_write_fd_mask: 0,
+        zero_read_fd_mask: 0,
         budget: 0,
         budget_step: 1,
         fsize_limit: u64::MAX,
         cached_flags: 0,
+        cached_pid: 0,
+        cached_ppid: 0,
+        cached_tid: 0,
         enabled: 0,
         mtime_synced: 0,
         watchdog_stride: 0,
@@ -501,14 +511,29 @@ impl ActiveRoots {
             if tlb_dirty {
                 crate::arch::paging::flush_asid(asid);
             } else if let Some((lo, hi)) = pending_va_flush {
-                let mut va = lo & !0x1fff;
-                let end = hi & !0x1fff;
-                loop {
-                    crate::arch::paging::flush_demand_va(asid, va);
-                    if va >= end {
-                        break;
+                #[cfg(target_arch = "loongarch64")]
+                {
+                    let mut va = lo & !0x1fff;
+                    let end = hi & !0x1fff;
+                    loop {
+                        crate::arch::paging::flush_demand_va(asid, va);
+                        if va >= end {
+                            break;
+                        }
+                        va = va.wrapping_add(0x2000);
                     }
-                    va = va.wrapping_add(0x2000);
+                }
+                #[cfg(target_arch = "riscv64")]
+                {
+                    let mut va = lo & !0xfff;
+                    let end = hi & !0xfff;
+                    loop {
+                        crate::arch::paging::flush_va(asid, va);
+                        if va >= end {
+                            break;
+                        }
+                        va = va.wrapping_add(0x1000);
+                    }
                 }
             }
         }
@@ -600,17 +625,24 @@ unsafe fn run_context(
     );
     // A suspended slice is inside the user's output interval. Do not insert
     // transition diagnostics into an upstream program's START/END payload.
-    if diagnostics && matches!(outcome, UserEvent::Stopped(_) | UserEvent::ExitThread(_)) {
+    if diagnostics
+        && matches!(
+            outcome,
+            UserEvent::Stopped(_) | UserEvent::ExitThread(_) | UserEvent::PageFault { .. }
+        )
+    {
         match outcome {
             UserEvent::Stopped(UserEnd::Exited(code)) | UserEvent::ExitThread(code) => {
                 crate::println!("Gensokyo: user program exited with code {}", code)
             }
-            UserEvent::Stopped(UserEnd::Faulted(fault)) => crate::println!(
-                "Gensokyo: user fault cause={} fault-address={:#x} epc={:#x}",
-                fault.cause,
-                fault.fault_address,
-                fault.program_counter
-            ),
+            UserEvent::Stopped(UserEnd::Faulted(fault)) | UserEvent::PageFault { fault, .. } => {
+                crate::println!(
+                    "Gensokyo: user fault cause={} fault-address={:#x} epc={:#x}",
+                    fault.cause,
+                    fault.fault_address,
+                    fault.program_counter
+                )
+            }
             _ => {}
         }
         crate::println!(

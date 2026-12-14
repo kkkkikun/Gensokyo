@@ -197,3 +197,191 @@ pub fn restore(space: &UserAddressSpace<'_, '_>, base: usize) -> Option<(UserCon
     }
     Some((context, get64(&bytes, SIGMASK)))
 }
+
+#[cfg(target_arch = "riscv64")]
+const SP_REG: usize = 2;
+#[cfg(target_arch = "loongarch64")]
+const SP_REG: usize = 3;
+
+#[inline(always)]
+fn put64_slice(dst: &mut [u8], offset: usize, value: u64) {
+    dst[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+}
+#[inline(always)]
+fn put32_slice(dst: &mut [u8], offset: usize, value: u32) {
+    dst[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+}
+#[inline(always)]
+fn get64_slice(src: &[u8], offset: usize) -> u64 {
+    u64::from_le_bytes(src[offset..offset + 8].try_into().unwrap())
+}
+#[inline(always)]
+fn get32_slice(src: &[u8], offset: usize) -> u32 {
+    u32::from_le_bytes(src[offset..offset + 4].try_into().unwrap())
+}
+
+/// Captured scalar FP state for zero-unwind in-trap signal delivery/return.
+#[derive(Clone, Copy)]
+pub struct TrapFpSnapshot {
+    pub fregisters: [u64; 32],
+    pub fcsr: usize,
+    /// LoongArch64 condition-code register (`fcc0..fcc7`); unused on RISC-V.
+    #[allow(dead_code)]
+    pub fcc: usize,
+    pub active: bool,
+}
+
+impl TrapFpSnapshot {
+    pub const ZERO: Self = Self {
+        fregisters: [0; 32],
+        fcsr: 0,
+        fcc: 0,
+        active: false,
+    };
+}
+
+/// Zero-unwind in-trap signal frame push when the signal restorer page is
+/// already mapped and the frame fits within a single materialized writable
+/// user stack page. Supports both inactive and active scalar FP state.
+pub fn enter_in_trap(
+    space: &mut UserAddressSpace<'_, '_>,
+    regs: &mut [usize; 32],
+    pc: &mut usize,
+    handler: usize,
+    info: &SignalInfo,
+    saved_mask: u64,
+    fp: &TrapFpSnapshot,
+) -> Option<usize> {
+    let restorer = space.signal_restorer()?;
+    if !executable(space, handler) {
+        return None;
+    }
+    let base = regs[SP_REG].checked_sub(FRAME_SIZE)? & !15;
+    if (base & (gensokyo::mm::paging::PAGE_SIZE - 1)) + FRAME_SIZE > gensokyo::mm::paging::PAGE_SIZE
+    {
+        return None;
+    }
+    let info_bytes = info.to_bytes();
+    let cur_pc = *pc;
+    match space.try_with_private_write_slice(base, FRAME_SIZE, |dst| {
+        // SAFETY: `dst` is valid writable RAM of length `FRAME_SIZE`.
+        unsafe { gensokyo::mm::phys::fast_zero_bytes(dst.as_mut_ptr(), FRAME_SIZE) };
+        dst[..INFO_SIZE].copy_from_slice(&info_bytes);
+        put32_slice(dst, STACK_FLAGS, SS_DISABLE);
+        put64_slice(dst, SIGMASK, saved_mask);
+        #[cfg(target_arch = "riscv64")]
+        {
+            put64_slice(dst, MCONTEXT, cur_pc as u64);
+            for (i, &val) in regs.iter().enumerate().skip(1) {
+                put64_slice(dst, MCONTEXT + 8 * i, val as u64);
+            }
+            if fp.active {
+                for (i, &val) in fp.fregisters.iter().enumerate() {
+                    put64_slice(dst, MCONTEXT + 256 + 8 * i, val);
+                }
+                put32_slice(dst, MCONTEXT + 512, fp.fcsr as u32);
+            }
+        }
+        #[cfg(target_arch = "loongarch64")]
+        {
+            put64_slice(dst, MCONTEXT, cur_pc as u64);
+            for (i, &val) in regs.iter().enumerate().skip(1) {
+                put64_slice(dst, MCONTEXT + 8 + 8 * i, val as u64);
+            }
+            put32_slice(dst, SC_FLAGS, 1);
+            put32_slice(dst, FPU_HEADER, FPU_MAGIC);
+            put32_slice(dst, FPU_HEADER + 4, FPU_SIZE as u32);
+            if fp.active {
+                for (i, &val) in fp.fregisters.iter().enumerate() {
+                    put64_slice(dst, FPU + 8 * i, val);
+                }
+                put64_slice(dst, FPU + 256, fp.fcc as u64);
+                put32_slice(dst, FPU + 264, fp.fcsr as u32);
+            }
+        }
+    }) {
+        Ok(Some(())) => {}
+        _ => return None,
+    }
+    *pc = handler;
+    regs[SP_REG] = base;
+    regs[1] = restorer;
+    regs[ARG0] = usize::from(info.number);
+    regs[ARG0 + 1] = base;
+    regs[ARG0 + 2] = base + INFO_SIZE;
+    Some(base)
+}
+
+/// Zero-unwind in-trap `rt_sigreturn` frame restore. Succeeds whenever the
+/// frame's scalar FP state matches `live_fp` (the normal case for integer
+/// signal handlers even in FP-using programs); falls back (`None`) if the
+/// handler mutated hardware FP or edited `ucontext` FP fields.
+pub fn restore_in_trap(
+    space: &UserAddressSpace<'_, '_>,
+    base: usize,
+    live_fp: &TrapFpSnapshot,
+) -> Option<([usize; 32], usize, u64)> {
+    if (base & (gensokyo::mm::paging::PAGE_SIZE - 1)) + FRAME_SIZE > gensokyo::mm::paging::PAGE_SIZE
+    {
+        return None;
+    }
+    let decoded = match space.try_with_private_read_slice(base, FRAME_SIZE, |src| {
+        let mut regs = [0usize; 32];
+        #[cfg(target_arch = "riscv64")]
+        {
+            if get32_slice(src, 1076) != 0
+                || get32_slice(src, 1080) != 0
+                || get32_slice(src, 1084) != 0
+                || ((get32_slice(src, MCONTEXT + 512) & 0xff) as usize) != (live_fp.fcsr & 0xff)
+            {
+                return None;
+            }
+            for i in 0..32 {
+                if get64_slice(src, MCONTEXT + 256 + 8 * i) != live_fp.fregisters[i] {
+                    return None;
+                }
+            }
+            let pc = get64_slice(src, MCONTEXT) as usize;
+            for (i, slot) in regs.iter_mut().enumerate().skip(1) {
+                *slot = get64_slice(src, MCONTEXT + 8 * i) as usize;
+            }
+            Some((regs, pc, get64_slice(src, SIGMASK)))
+        }
+        #[cfg(target_arch = "loongarch64")]
+        {
+            if get32_slice(src, SC_FLAGS) != 1
+                || get32_slice(src, FPU_HEADER) != FPU_MAGIC
+                || get32_slice(src, FPU_HEADER + 4) != FPU_SIZE as u32
+                || get64_slice(src, FPU_HEADER + FPU_SIZE) != 0
+            {
+                return None;
+            }
+            let frame_fcc = (get64_slice(src, FPU + 256) & 0xff) as usize;
+            let frame_fcsr = get32_slice(src, FPU + 264) & 0x1f1f_031f;
+            if frame_fcsr & ((frame_fcsr & 0x1f) << 24) != 0
+                || frame_fcc != (live_fp.fcc & 0xff)
+                || (frame_fcsr as usize) != (live_fp.fcsr & 0x1f1f_031f)
+            {
+                return None;
+            }
+            for i in 0..32 {
+                if get64_slice(src, FPU + 8 * i) != live_fp.fregisters[i] {
+                    return None;
+                }
+            }
+            let pc = get64_slice(src, MCONTEXT) as usize;
+            for (i, slot) in regs.iter_mut().enumerate().skip(1) {
+                *slot = get64_slice(src, MCONTEXT + 8 + 8 * i) as usize;
+            }
+            Some((regs, pc, get64_slice(src, SIGMASK)))
+        }
+    }) {
+        Ok(Some(Some(res))) => res,
+        _ => return None,
+    };
+    let (regs, pc, mask) = decoded;
+    if !executable(space, pc) || validate_user_range(regs[SP_REG].checked_sub(1)?, 1).is_err() {
+        return None;
+    }
+    Some((regs, pc, mask))
+}

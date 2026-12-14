@@ -1,5 +1,5 @@
 .section .text.trap, "ax"
-.balign 4
+.balign 4096
 .globl riscv64_trap_entry
 .type riscv64_trap_entry, @function
 riscv64_trap_entry:
@@ -27,12 +27,12 @@ riscv64_trap_entry:
     sd t4, 29*8(sp)
     sd t5, 30*8(sp)
     sd t6, 31*8(sp)
-    # Check syscall nr in 62..=70 FIRST (3 ALU insns, zero CSR read) so all
-    # non-express traps (`sendto`, `recvfrom`, `futex`, `clock_gettime`, faults)
-    # jump straight to `.Luser_full_from_scratch` without a redundant `scause` read.
+    # Check syscall nr in 62..=70 FIRST (3 ALU insns, zero CSR read); outside
+    # 62..=70 check identity syscalls (172/173/178) in 3 more ALU insns before
+    # jumping to `.Luser_full_from_scratch` without a redundant `scause` read.
     addi t1, a7, -62
     li t2, 8
-    bgtu t1, t2, .Luser_full_from_scratch
+    bgtu t1, t2, .Lcheck_id_sys
     csrr t0, scause
     li t1, 8
     bne t0, t1, .Luser_full_from_scratch
@@ -568,15 +568,96 @@ riscv64_trap_entry:
     bltu t4, a6, 3b
     j .Lasm_copy_done
 
+.Lcheck_id_sys:
+    # Pure-assembly express lane for getpid(172), getppid(173), gettid(178).
+    # Reject all other syscall/fault numbers in 3 ALU insns with zero CSR read.
+    addi t1, a7, -172
+    li t2, 6
+    bgtu t1, t2, .Luser_full_from_scratch
+    csrr t0, scause
+    li t1, 8
+    bne t0, t1, .Luser_full_from_scratch
+    la t6, EXPRESS_ASM_CTX
+    lbu t1, {ctx_enabled}(t6)
+    beqz t1, .Luser_full_from_scratch
+    # Every 256th express call falls through to full trap for watchdog check.
+    lbu t1, {ctx_stride}(t6)
+    addi t1, t1, 1
+    andi t1, t1, 255
+    sb t1, {ctx_stride}(t6)
+    beqz t1, .Luser_full_from_scratch
+    li t0, 173
+    beq a7, t0, .Lasm_getppid
+    li t0, 172
+    beq a7, t0, .Lasm_getpid
+    li t0, 178
+    bne a7, t0, .Luser_full_from_scratch
+    lwu a0, {ctx_cached_tid}(t6)
+    j .Lasm_express_done
+.Lasm_getppid:
+    lwu a0, {ctx_cached_ppid}(t6)
+    j .Lasm_express_done
+.Lasm_getpid:
+    lwu a0, {ctx_cached_pid}(t6)
+    j .Lasm_express_done
+
 .Lasm_fd_miss:
-    # Known non-RAM fds (pipes, sockets, /dev/null, /dev/zero) bypass Rust
-    # express probing completely so `lmbench`/`netperf`/`iperf` pay zero lookup tax.
+    # Fast-path known `/dev/null` write(64) and `/dev/zero` 1B read(63) in pure
+    # assembly; other known non-RAM fds (pipes, sockets) bypass Rust express
+    # probing so `lmbench`/`netperf`/`iperf` pay zero lookup tax.
     li t0, 64
     bgeu t3, t0, .Lexpress_rust_from_scratch
+    li t0, 64
+    beq a7, t0, .Lasm_check_null_write
+    li t0, 63
+    beq a7, t0, .Lasm_check_zero_read
+.Lasm_check_non_ram:
     ld t4, {ctx_non_ram_fd_mask}(t6)
     srl t4, t4, t3
     andi t4, t4, 1
     bnez t4, .Luser_full_from_scratch
+    j .Lexpress_rust_from_scratch
+.Lasm_check_null_write:
+    ld t4, {ctx_null_write_fd_mask}(t6)
+    srl t4, t4, t3
+    andi t4, t4, 1
+    beqz t4, .Lasm_check_non_ram
+    beqz a2, .Luser_full_from_scratch
+    li t0, 4096
+    bgtu a2, t0, .Luser_full_from_scratch
+    slli t5, a1, 52
+    srli t5, t5, 52
+    add a5, t5, a2
+    bgtu a5, t0, .Luser_full_from_scratch
+    sub t0, a1, t5
+    ld a6, {ctx_user_va_page}(t6)
+    bne t0, a6, .Lexpress_rust_from_scratch
+    sub t1, t1, t2
+    sd t1, {ctx_budget}(t6)
+    mv a0, a2
+    j .Lasm_express_done
+.Lasm_check_zero_read:
+    ld t4, {ctx_zero_read_fd_mask}(t6)
+    srl t4, t4, t3
+    andi t4, t4, 1
+    beqz t4, .Lasm_check_non_ram
+    li t0, 1
+    bne a2, t0, .Luser_full_from_scratch
+    slli t5, a1, 52
+    srli t5, t5, 52
+    sub t0, a1, t5
+    ld a6, {ctx_user_va_page}(t6)
+    bne t0, a6, .Lexpress_rust_from_scratch
+    ld a6, {ctx_user_pa_rw}(t6)
+    andi t0, a6, 1
+    beqz t0, .Lexpress_rust_from_scratch
+    addi a6, a6, -1
+    add a6, a6, t5
+    sb zero, 0(a6)
+    sub t1, t1, t2
+    sd t1, {ctx_budget}(t6)
+    li a0, 1
+    j .Lasm_express_done
 
 .Lexpress_rust_from_scratch:
     # Rust express fallback for 62..=70: 9 scratch regs are saved; save the

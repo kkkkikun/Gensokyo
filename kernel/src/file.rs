@@ -50,12 +50,168 @@ const FIONREAD: u32 = 0x541B;
 const MAX_RW_COUNT: usize = (i32::MAX as usize) & !(PAGE_SIZE - 1);
 static ZERO_PAGE: [u8; PAGE_SIZE] = [0; PAGE_SIZE];
 
+/// Scoped to the current FastFileGuard. The pathname survives fd changes,
+/// but any operation that might replace a descriptor clears its ready bits.
+pub(crate) struct SliceCache {
+    path: Option<SliceLookup>,
+    regular: [u64; fd::MAX_FDS / 64],
+    regular_dirty: bool,
+    cwd_validated: bool,
+}
+
+impl SliceCache {
+    pub const fn new() -> Self {
+        Self {
+            path: None,
+            regular: [0; fd::MAX_FDS / 64],
+            regular_dirty: false,
+            cwd_validated: false,
+        }
+    }
+
+    #[inline]
+    pub fn invalidate_fds(&mut self) {
+        if self.regular_dirty {
+            self.regular.fill(0);
+            self.regular_dirty = false;
+        }
+    }
+
+    #[inline]
+    pub fn invalidate_path(&mut self) {
+        if self.path.is_some() {
+            self.path = None;
+        }
+    }
+
+    /// Cheaply reset only touched fields on `FastFileGuard::drop` so traps that
+    /// never used the slice cache (e.g. `SIGSEGV`, `kill`, pipe blocks) pay
+    /// two branches instead of overwriting ~200 bytes.
+    #[inline]
+    pub fn reset(&mut self) {
+        if self.path.is_some() {
+            self.path = None;
+        }
+        if self.regular_dirty {
+            self.regular.fill(0);
+            self.regular_dirty = false;
+        }
+        self.cwd_validated = false;
+    }
+}
+
+/// Path storage for open `Target::Node` descriptions. `Shared` lets repeated
+/// `openat`/`close` hits on the same cached path clone an `Rc` instead of
+/// heap-allocating and freeing a fresh `Vec<u8>` on every open/close cycle.
+#[derive(Clone)]
+pub enum NodePath {
+    Owned(Vec<u8>),
+    Shared(Rc<Vec<u8>>),
+}
+
+impl core::ops::Deref for NodePath {
+    type Target = [u8];
+
+    #[inline]
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Owned(v) => v,
+            Self::Shared(s) => s,
+        }
+    }
+}
+
+impl From<Vec<u8>> for NodePath {
+    #[inline]
+    fn from(v: Vec<u8>) -> Self {
+        Self::Owned(v)
+    }
+}
+
+/// One positive pathname resolution for an uninterrupted fast-syscall slice.
+/// The guard must discard this before any namespace mutation or thread switch.
+/// Cache the owned node only: data, permissions and timestamps remain live.
+struct SliceLookup {
+    bytes: [u8; 128],
+    len: usize,
+    follow: bool,
+    writable: bool,
+    nosymfollow: bool,
+    node: Node,
+    shared_path: Option<Rc<Vec<u8>>>,
+}
+
+struct ResolvedSlice {
+    node: Node,
+    writable: bool,
+    nosymfollow: bool,
+    shared_path: Option<Rc<Vec<u8>>>,
+}
+
+impl SliceLookup {
+    fn resolve(
+        slot: &mut Option<Self>,
+        fs: &mut dyn FileSystem,
+        path: &[u8],
+        follow: bool,
+    ) -> Option<ResolvedSlice> {
+        if let Some(hit) = slot {
+            if hit.follow == follow && &hit.bytes[..hit.len] == path {
+                return Some(ResolvedSlice {
+                    node: hit.node.clone(),
+                    writable: hit.writable,
+                    nosymfollow: hit.nosymfollow,
+                    shared_path: hit.shared_path.clone(),
+                });
+            }
+        }
+        let node = if follow {
+            fs.lookup(path)
+        } else {
+            fs.lookup_nofollow(path)
+        }
+        .ok()?;
+        let writable = fs.writable(&node);
+        let nosymfollow = fs.is_path_nosymfollow(path);
+        let mut shared_path = None;
+        // Exclude procfs, devices and mounts with backend-specific lifetimes.
+        // The caller has validated and recopied the name from user memory.
+        if path.len() <= 128 && matches!(node, Node::Memory(_) | Node::Disk(_)) && node.is_regular()
+        {
+            let mut bytes = [0; 128];
+            bytes[..path.len()].copy_from_slice(path);
+            let mut owned = Vec::new();
+            if owned.try_reserve_exact(path.len()).is_ok() {
+                owned.extend_from_slice(path);
+                if let Ok(rc) = Rc::try_new(owned) {
+                    shared_path = Some(rc);
+                }
+            }
+            *slot = Some(Self {
+                bytes,
+                len: path.len(),
+                follow,
+                writable,
+                nosymfollow,
+                node: node.clone(),
+                shared_path: shared_path.clone(),
+            });
+        }
+        Some(ResolvedSlice {
+            node,
+            writable,
+            nosymfollow,
+            shared_path,
+        })
+    }
+}
+
 pub enum Target {
     Input,
     Output,
     Node {
         node: Node,
-        path: Vec<u8>,
+        path: NodePath,
     },
     Pipe(gensokyo::pipe::Endpoint),
     Socket(Rc<RefCell<socket_io::Socket>>),
@@ -524,6 +680,12 @@ impl<'a> Files<'a> {
 
     /// Snapshot descriptor readiness with no effects on offsets or pipe data.
     pub fn poll_events(&self, number: i32) -> Result<u16, i64> {
+        self.classify_events(number, None)
+    }
+
+    // Only the node arm below has invariant readiness. A pipe or socket
+    // returning the same mask now must still be polled on the next call.
+    fn classify_events(&self, number: i32, regular: Option<&mut u64>) -> Result<u16, i64> {
         use crate::poll::{ERR, HUP, IN, NVAL, OUT, RDNORM, WRNORM};
         if number < 0 {
             return Ok(0);
@@ -561,6 +723,9 @@ impl<'a> Files<'a> {
             Target::AnonHandle(_) => Ok(0),
             // Linux's default for ordinary files with no readiness callback.
             Target::Node { node, .. } if node.is_regular() || node.memory_device().is_some() => {
+                if let Some(bits) = regular {
+                    *bits |= 1u64 << (number as usize % 64);
+                }
                 Ok(IN | RDNORM | OUT | WRNORM)
             }
             _ => Err(-95),
@@ -1134,7 +1299,7 @@ impl<'a> Files<'a> {
                 let Target::Node { node, path } = &description.object else {
                     return Err(-95);
                 };
-                (node.clone(), Some(path.clone()))
+                (node.clone(), Some(path.to_vec()))
             }
         } else {
             let path = self.resolve_path(fs, raw, dirfd)?;
@@ -1264,7 +1429,7 @@ impl<'a> Files<'a> {
                 let desc = self.table.description(fd_num).map_err(|_| -2i64)?;
                 link_buf = match &desc.object {
                     Target::Node { path, .. } => {
-                        Self::canonical(path).unwrap_or_else(|_| path.clone())
+                        Self::canonical(path).unwrap_or_else(|_| path.to_vec())
                     }
                     Target::Pipe(_) => b"pipe:[0]".to_vec(),
                     Target::Socket(_) => b"socket:[0]".to_vec(),
@@ -1544,6 +1709,81 @@ impl<'a> Files<'a> {
         Some(path)
     }
 
+    /// Stack-allocated zero-heap helper for absolute OR `AT_FDCWD` simple
+    /// relative paths (no `.`/`..`/`//`/`/proc`) in in-trap create/unlink fast paths.
+    fn fast_at_path<'p>(
+        &self,
+        fs: &mut Option<&mut dyn FileSystem>,
+        space: &mut UserAddressSpace<'_, '_>,
+        dirfd: i32,
+        path_ptr: usize,
+        buf: &'p mut [u8; 256],
+        cwd_validated: &mut bool,
+    ) -> Option<&'p [u8]> {
+        if self.cred.fsuid != 0 || path_ptr == 0 {
+            return None;
+        }
+        let max_in_page = (PAGE_SIZE - (path_ptr & (PAGE_SIZE - 1))).min(buf.len());
+        if max_in_page < 2 {
+            return None;
+        }
+        let mut raw_buf = [0u8; 256];
+        let len = match space.try_with_private_read_slice(path_ptr, max_in_page, |src| {
+            let nul = src.iter().position(|&b| b == 0)?;
+            if nul == 0 || src[nul - 1] == b'/' {
+                return None;
+            }
+            raw_buf[..nul].copy_from_slice(&src[..nul]);
+            Some(nul)
+        }) {
+            Ok(Some(Some(n))) => n,
+            _ => return None,
+        };
+        let raw = &raw_buf[..len];
+        if raw[0] == b'/' {
+            if len < 2
+                || raw.starts_with(b"/proc")
+                || raw.windows(2).any(|w| w == b"/." || w == b"//")
+            {
+                return None;
+            }
+            buf[..len].copy_from_slice(raw);
+            return Some(&buf[..len]);
+        }
+        if dirfd != AT_FDCWD
+            || raw == b"."
+            || raw == b".."
+            || raw.starts_with(b"./")
+            || raw.starts_with(b"../")
+            || raw.windows(2).any(|w| w == b"/." || w == b"//")
+            || self.cwd.starts_with(b"/proc")
+        {
+            return None;
+        }
+        if !*cwd_validated {
+            Self::validate_directory(fs, &self.cwd, self.cwd_node.as_ref()).ok()?;
+            *cwd_validated = true;
+        }
+        let cwd = &self.cwd;
+        let need_slash = !cwd.ends_with(b"/");
+        let total = cwd.len() + usize::from(need_slash) + len;
+        if total > buf.len() {
+            return None;
+        }
+        buf[..cwd.len()].copy_from_slice(cwd);
+        let mut pos = cwd.len();
+        if need_slash {
+            buf[pos] = b'/';
+            pos += 1;
+        }
+        buf[pos..pos + len].copy_from_slice(raw);
+        let path = &buf[..total];
+        if path.starts_with(b"/proc") {
+            return None;
+        }
+        Some(path)
+    }
+
     /// Returns true if any inotify watch, fanotify mark, or memfd seal is
     /// currently registered in this process family. Computed once per slice in
     /// `FastFileGuard::arm` since none of those hooks can be added in-trap.
@@ -1590,14 +1830,24 @@ impl<'a> Files<'a> {
         allow_ipc_fast: bool,
         no_hooks: bool,
         pre_wait: &mut Option<Option<u64>>,
+        cache: &mut SliceCache,
     ) -> Option<i64> {
         let a = request.args;
         match request.number {
-            56 | 79 | 291 => {
-                return self.dispatch_fast_path_io(pool, fs, space, request, nofile, no_hooks);
+            35 | 56 | 79 | 291 => {
+                return self.dispatch_fast_path_io(
+                    pool,
+                    fs,
+                    space,
+                    request,
+                    nofile,
+                    locks_empty,
+                    no_hooks,
+                    cache,
+                );
             }
             crate::syscall::SYS_PSELECT6 => {
-                return self.dispatch_fast_pselect6(space, a);
+                return self.dispatch_fast_pselect6(space, a, cache);
             }
             crate::syscall::SYS_PPOLL => {
                 return self.dispatch_fast_ppoll(space, a, nofile);
@@ -1675,22 +1925,52 @@ impl<'a> Files<'a> {
                             return match kind {
                                 DeviceKind::Null => Some(0),
                                 DeviceKind::Zero | DeviceKind::Full => {
-                                    let want = count.min(PAGE_SIZE);
-                                    if (a[1] & (PAGE_SIZE - 1)) + want > PAGE_SIZE {
-                                        return None;
+                                    let want = count.min(65536);
+                                    a[1].checked_add(want)?;
+                                    if (a[1] & (PAGE_SIZE - 1)) + want <= PAGE_SIZE {
+                                        return match space.try_with_private_write_slice(
+                                            a[1],
+                                            want,
+                                            |dst| {
+                                                // SAFETY: `dst` is valid writable RAM of length `want`.
+                                                unsafe {
+                                                    gensokyo::mm::phys::fast_zero_bytes(
+                                                        dst.as_mut_ptr(),
+                                                        dst.len(),
+                                                    );
+                                                }
+                                            },
+                                        ) {
+                                            Ok(Some(())) => Some(want as i64),
+                                            _ => None,
+                                        };
                                     }
-                                    match space.try_with_private_write_slice(a[1], want, |dst| {
-                                        // SAFETY: `dst` is valid writable RAM of length `want`.
-                                        unsafe {
-                                            gensokyo::mm::phys::fast_zero_bytes(
-                                                dst.as_mut_ptr(),
-                                                dst.len(),
-                                            );
+                                    let mut cursor = UserL0Cursor::new();
+                                    let mut done = 0usize;
+                                    while done < want {
+                                        let addr = a[1] + done;
+                                        let chunk =
+                                            (want - done).min(PAGE_SIZE - (addr & (PAGE_SIZE - 1)));
+                                        match cursor.with_private_write_slice(
+                                            space,
+                                            addr,
+                                            chunk,
+                                            |dst| {
+                                                // SAFETY: validated writable user page slice.
+                                                unsafe {
+                                                    gensokyo::mm::phys::fast_zero_bytes(
+                                                        dst.as_mut_ptr(),
+                                                        dst.len(),
+                                                    );
+                                                }
+                                            },
+                                        ) {
+                                            Ok(Some(())) => done += chunk,
+                                            _ if done > 0 => break,
+                                            _ => return None,
                                         }
-                                    }) {
-                                        Ok(Some(())) => Some(want as i64),
-                                        _ => None,
                                     }
+                                    Some(done as i64)
                                 }
                                 _ => None,
                             };
@@ -1750,6 +2030,20 @@ impl<'a> Files<'a> {
                         }
                         if count > 65536 || a[1].checked_add(count).is_none() {
                             return None;
+                        }
+                        if count >= PAGE_SIZE {
+                            // SAFETY: family-scoped pipe drops before FramePool in `process::run`.
+                            match unsafe { pipe.try_read_cow(space, a[1], count) } {
+                                Ok(Some(n)) => return Some(n as i64),
+                                Err(gensokyo::pipe::Error::WouldBlock)
+                                    if desc.status_flags & 0x800 == 0 =>
+                                {
+                                    *pre_wait = Some(None);
+                                    return None;
+                                }
+                                Ok(None) => {}
+                                Err(_) => return None,
+                            }
                         }
                         if (a[1] & (PAGE_SIZE - 1)) + count <= PAGE_SIZE {
                             let got = match space
@@ -1917,6 +2211,20 @@ impl<'a> Files<'a> {
                         if count > 65536 || a[1].checked_add(count).is_none() {
                             return None;
                         }
+                        if count >= gensokyo::pipe::COW_MIN_BYTES {
+                            // SAFETY: family-scoped pipe drops before FramePool in `process::run`.
+                            match unsafe { pipe.try_write_cow(space, a[1], count) } {
+                                Ok(Some(n)) => return Some(n as i64),
+                                Err(gensokyo::pipe::Error::WouldBlock)
+                                    if desc.status_flags & 0x800 == 0 =>
+                                {
+                                    *pre_wait = Some(None);
+                                    return None;
+                                }
+                                Ok(None) => {}
+                                Err(_) => return None,
+                            }
+                        }
                         if (a[1] & (PAGE_SIZE - 1)) + count <= PAGE_SIZE {
                             match space.try_with_private_read_slice(a[1], count, |src| {
                                 pipe.write(src, count <= gensokyo::pipe::PIPE_BUF)
@@ -2034,6 +2342,7 @@ impl<'a> Files<'a> {
     }
 
     #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
     fn dispatch_fast_path_io(
         &mut self,
         pool: &'a fd::OpenFiles<Target>,
@@ -2041,53 +2350,184 @@ impl<'a> Files<'a> {
         space: &mut UserAddressSpace<'_, '_>,
         request: crate::syscall::FileRequest,
         nofile: usize,
+        locks_empty: bool,
         no_hooks: bool,
+        cache: &mut SliceCache,
     ) -> Option<i64> {
         let a = request.args;
         match request.number {
+            35 => {
+                // Fast in-trap regular-file unlinkat(dirfd, path, 0) for RAMFS
+                // workloads (e.g. lmbench lat_fs) when no watches/specials exist.
+                if (a[2] as u32) != 0
+                    || !no_hooks
+                    || !locks_empty
+                    || self.cred.fsuid != 0
+                    || !self.shared.fifos.borrow().is_empty()
+                    || !self.shared.mknod_specials.borrow().is_empty()
+                {
+                    return None;
+                }
+                let mut path_buf = [0u8; 256];
+                let path = self.fast_at_path(
+                    fs,
+                    space,
+                    a[0] as u32 as i32,
+                    a[1],
+                    &mut path_buf,
+                    &mut cache.cwd_validated,
+                )?;
+                let filesystem = fs.as_deref_mut()?;
+                if filesystem.is_path_readonly(path) {
+                    return None;
+                }
+                let victim = filesystem.lookup_nofollow(path).ok()?;
+                if !matches!(victim, Node::Memory(_)) || !victim.is_regular() {
+                    return None;
+                }
+                cache.invalidate_path();
+                filesystem.remove(path, Kind::File).ok()?;
+                Some(0)
+            }
             56 => {
-                // Simple existing regular-file openat (e.g. lmbench open/close).
+                // Fast regular-file openat: existing open (e.g. lmbench open/close)
+                // plus RAMFS O_CREAT/O_TRUNC/O_EXCL creation (e.g. lmbench lat_fs).
+                const O_CREAT: u32 = 0x40;
+                const O_EXCL: u32 = 0x80;
+                const O_TRUNC: u32 = 0x200;
                 const O_NONBLOCK: u32 = 0x800;
                 const O_LARGEFILE: u32 = 0x8000;
                 const O_NOATIME: u32 = 0x40000;
                 const O_CLOEXEC: u32 = 0x80000;
                 let flags = a[2] as u32;
-                if flags & 3 == 3
-                    || flags & !(3 | O_NONBLOCK | O_LARGEFILE | O_NOATIME | O_CLOEXEC) != 0
-                {
+                if flags & 3 == 3 || !no_hooks || !self.shared.fifos.borrow().is_empty() {
                     return None;
                 }
-                if !no_hooks || !self.shared.fifos.borrow().is_empty() {
+                if flags & !(3 | O_NONBLOCK | O_LARGEFILE | O_NOATIME | O_CLOEXEC) == 0
+                    && self.cred.fsuid == 0
+                {
+                    let mut path_buf = [0u8; 256];
+                    let path = self.fast_abs_path(space, a[1], &mut path_buf)?;
+                    let filesystem = fs.as_deref_mut()?;
+                    let ResolvedSlice {
+                        node,
+                        writable,
+                        nosymfollow,
+                        shared_path,
+                    } = SliceLookup::resolve(&mut cache.path, filesystem, path, true)?;
+                    if !node.is_regular()
+                        || matches!(node, Node::Proc(_))
+                        || node.memory_device().is_some()
+                    {
+                        return None;
+                    }
+                    if flags & 3 != 0 && (!writable || filesystem.is_path_readonly(path)) {
+                        return None;
+                    }
+                    if nosymfollow {
+                        return None;
+                    }
+                    let stored_path = match shared_path {
+                        Some(rc) => NodePath::Shared(rc),
+                        None => {
+                            let mut v = Vec::new();
+                            v.try_reserve_exact(path.len()).ok()?;
+                            v.extend_from_slice(path);
+                            NodePath::Owned(v)
+                        }
+                    };
+                    let fd = self
+                        .table
+                        .open_limited(
+                            pool,
+                            Target::Node {
+                                node,
+                                path: stored_path,
+                            },
+                            flags & !O_CLOEXEC,
+                            flags & O_CLOEXEC != 0,
+                            nofile,
+                        )
+                        .ok()?;
+                    return Some(fd as i64);
+                }
+                if flags
+                    & !(3
+                        | O_CREAT
+                        | O_EXCL
+                        | O_TRUNC
+                        | O_NONBLOCK
+                        | O_LARGEFILE
+                        | O_NOATIME
+                        | O_CLOEXEC)
+                    != 0
+                    || (flags & O_TRUNC != 0 && flags & 3 == 0)
+                    || !locks_empty
+                    || self.cred.fsuid != 0
+                    || self.cred.fsgid != 0
+                    || !self.shared.mknod_specials.borrow().is_empty()
+                {
                     return None;
                 }
                 let mut path_buf = [0u8; 256];
-                let path = self.fast_abs_path(space, a[1], &mut path_buf)?;
+                let path = self.fast_at_path(
+                    fs,
+                    space,
+                    a[0] as u32 as i32,
+                    a[1],
+                    &mut path_buf,
+                    &mut cache.cwd_validated,
+                )?;
                 let filesystem = fs.as_deref_mut()?;
-                let node = filesystem.lookup(path).ok()?;
-                if !node.is_regular()
-                    || matches!(node, Node::Proc(_))
-                    || node.memory_device().is_some()
+                if filesystem.is_path_nosymfollow(path)
+                    || ((flags & 3 != 0 || flags & O_CREAT != 0)
+                        && filesystem.is_path_readonly(path))
                 {
                     return None;
                 }
-                if flags & 3 != 0 && !filesystem.writable(&node) {
-                    return None;
-                }
-                if filesystem.is_path_nosymfollow(path) {
-                    return None;
-                }
+                // Pre-check descriptor/open-file capacity and allocate path storage
+                // before mutating the filesystem so EMFILE/ENFILE/ENOMEM never leaves
+                // behind a newly created inode or truncated file.
+                self.table
+                    .check_open_capacity_n_limited(pool, 1, nofile)
+                    .ok()?;
                 let mut stored_path = Vec::new();
                 stored_path.try_reserve_exact(path.len()).ok()?;
                 stored_path.extend_from_slice(path);
+                let (node, created) = match filesystem.lookup(path) {
+                    Ok(existing) => {
+                        if flags & (O_CREAT | O_EXCL) == (O_CREAT | O_EXCL) {
+                            return None;
+                        }
+                        if !matches!(existing, Node::Memory(_))
+                            || !existing.is_regular()
+                            || (flags & 3 != 0 && !filesystem.writable(&existing))
+                        {
+                            return None;
+                        }
+                        (existing, false)
+                    }
+                    Err(FsError::NotFound) if flags & O_CREAT != 0 => {
+                        let mode = (a[3] as u32) & 0o7777 & !self.umask;
+                        cache.invalidate_path();
+                        let node = filesystem.create(path, Kind::File, mode).ok()?;
+                        self.stamp_owner(filesystem, path, &node, false);
+                        (node, true)
+                    }
+                    Err(_) => return None,
+                };
+                if !created && flags & O_TRUNC != 0 && flags & 3 != 0 {
+                    filesystem.truncate(&node, 0).ok()?;
+                }
                 let fd = self
                     .table
                     .open_limited(
                         pool,
                         Target::Node {
                             node,
-                            path: stored_path,
+                            path: NodePath::Owned(stored_path),
                         },
-                        flags & !O_CLOEXEC,
+                        flags & !(O_CREAT | O_EXCL | O_TRUNC | O_CLOEXEC),
                         flags & O_CLOEXEC != 0,
                         nofile,
                     )
@@ -2122,11 +2562,12 @@ impl<'a> Files<'a> {
                 let mut path_buf = [0u8; 256];
                 let path = self.fast_abs_path(space, a[1], &mut path_buf)?;
                 let filesystem = fs.as_deref_mut()?;
-                let node = if flags & AT_SYMLINK_NOFOLLOW != 0 {
-                    filesystem.lookup_nofollow(path).ok()?
-                } else {
-                    filesystem.lookup(path).ok()?
-                };
+                let ResolvedSlice { node, .. } = SliceLookup::resolve(
+                    &mut cache.path,
+                    filesystem,
+                    path,
+                    flags & AT_SYMLINK_NOFOLLOW == 0,
+                )?;
                 if matches!(node, Node::Proc(_)) {
                     return None;
                 }
@@ -2168,11 +2609,12 @@ impl<'a> Files<'a> {
                 let mut path_buf = [0u8; 256];
                 let path = self.fast_abs_path(space, a[1], &mut path_buf)?;
                 let filesystem = fs.as_deref_mut()?;
-                let node = if flags & AT_SYMLINK_NOFOLLOW != 0 {
-                    filesystem.lookup_nofollow(path).ok()?
-                } else {
-                    filesystem.lookup(path).ok()?
-                };
+                let ResolvedSlice { node, .. } = SliceLookup::resolve(
+                    &mut cache.path,
+                    filesystem,
+                    path,
+                    flags & AT_SYMLINK_NOFOLLOW == 0,
+                )?;
                 if matches!(node, Node::Proc(_)) {
                     return None;
                 }
@@ -2188,6 +2630,7 @@ impl<'a> Files<'a> {
         &self,
         space: &mut UserAddressSpace<'_, '_>,
         a: [usize; 6],
+        cache: &mut SliceCache,
     ) -> Option<i64> {
         // Zero-allocation in-trap fast path for immediately-ready or
         // zero-timeout pselect6 (e.g. iperf3, lmbench Select on 100 fd's).
@@ -2235,7 +2678,7 @@ impl<'a> Files<'a> {
         // Register-only fast path when nfds <= 64 (covers 100% of iperf3 calls);
         // outline the wider FD_WORDS path so neither path spills registers for the other.
         if usable > 64 {
-            return self.dispatch_fast_pselect6_wide(space, a, usable, zero_timeout);
+            return self.dispatch_fast_pselect6_wide(space, a, cache, usable, zero_timeout);
         }
         let mask = if usable == 0 {
             0u64
@@ -2333,6 +2776,7 @@ impl<'a> Files<'a> {
         &self,
         space: &mut UserAddressSpace<'_, '_>,
         a: [usize; 6],
+        cache: &mut SliceCache,
         usable: usize,
         zero_timeout: bool,
     ) -> Option<i64> {
@@ -2377,15 +2821,26 @@ impl<'a> Files<'a> {
         let mut ready_count = 0usize;
         for word in 0..words {
             let mut wanted = requested[0][word] | requested[1][word] | requested[2][word];
+            // Ordinary files are always readable and writable, never PRI.
+            // Count each requested set separately even for the same fd.
+            let known = cache.regular[word];
+            ready[0][word] = requested[0][word] & known;
+            ready[1][word] = requested[1][word] & known;
+            ready_count += (ready[0][word].count_ones() + ready[1][word].count_ones()) as usize;
+            wanted &= !known;
             while wanted != 0 {
                 let bit_index = wanted.trailing_zeros();
                 let bit = 1u64 << bit_index;
                 wanted &= !bit;
                 let fd_num = (word * 64 + bit_index as usize) as i32;
-                let events = match self.poll_events(fd_num) {
+                let before = cache.regular[word];
+                let events = match self.classify_events(fd_num, Some(&mut cache.regular[word])) {
                     Ok(ev) if ev & NVAL == 0 => ev,
                     _ => return None,
                 };
+                if cache.regular[word] != before {
+                    cache.regular_dirty = true;
+                }
                 for set_idx in 0..3 {
                     if requested[set_idx][word] & bit != 0 && events & EVENTS[set_idx] != 0 {
                         ready[set_idx][word] |= bit;
@@ -3081,6 +3536,23 @@ impl<'a> Files<'a> {
         }
     }
 
+    /// Retry scalar pipe read (`63`) or write (`64`) on the scheduler's
+    /// inactive-root path without refreshing `/proc` or rebuilding credentials.
+    /// Non-pipe, still-blocked, or `SIGPIPE` calls fall through to full dispatch.
+    pub(crate) fn retry_pipe_io(
+        &self,
+        space: &mut UserAddressSpace<'_, '_>,
+        request: crate::syscall::FileRequest,
+    ) -> Option<i64> {
+        if !matches!(request.number, 63 | 64) {
+            return None;
+        }
+        match self.pipe_io(space, request)? {
+            FileOutcome::Return(value) => Some(value),
+            FileOutcome::Wait(_) | FileOutcome::Signal(_) => None,
+        }
+    }
+
     fn pipe_io(
         &self,
         space: &mut UserAddressSpace<'_, '_>,
@@ -3102,6 +3574,15 @@ impl<'a> Files<'a> {
                 }
                 if a[2] > isize::MAX as usize {
                     return Err(-22);
+                }
+                if a[2] >= PAGE_SIZE {
+                    // SAFETY: family-scoped pipe drops before FramePool in `process::run`.
+                    match unsafe { pipe.try_read_cow(space, a[1], a[2].min(CAPACITY)) } {
+                        Ok(Some(n)) => return Ok(n),
+                        Err(Error::WouldBlock) => return Err(-11),
+                        Err(_) => return Err(-9),
+                        Ok(None) => {}
+                    }
                 }
                 let count = pipe
                     .peek_slices(a[2].min(CAPACITY), |s1, s2| -> Result<usize, i64> {
@@ -3229,6 +3710,16 @@ impl<'a> Files<'a> {
             }
             if !pipe.has_readers() {
                 return Err(-32);
+            }
+            if !vector && total >= gensokyo::pipe::COW_MIN_BYTES {
+                // SAFETY: family-scoped pipe drops before FramePool in `process::run`.
+                match unsafe { pipe.try_write_cow(space, a[1], total.min(CAPACITY)) } {
+                    Ok(Some(n)) => return Ok(n),
+                    Err(Error::WouldBlock) => return Err(-11),
+                    Err(Error::BrokenPipe) => return Err(-32),
+                    Err(_) => return Err(-9),
+                    Ok(None) => {}
+                }
             }
             let want_total = total.min(CAPACITY);
             let atomic = total <= PIPE_BUF;
@@ -4045,7 +4536,7 @@ impl<'a> Files<'a> {
                 pool,
                 Target::Node {
                     node,
-                    path: display,
+                    path: NodePath::Owned(display),
                 },
                 2, // O_RDWR
                 flags & MFD_CLOEXEC != 0,
@@ -4152,7 +4643,7 @@ impl<'a> Files<'a> {
                 } else {
                     let desc = self.table.description(dirfd_i as usize).map_err(fd_error)?;
                     match &desc.object {
-                        Target::Node { path, .. } => path.clone(),
+                        Target::Node { path, .. } => path.to_vec(),
                         _ => return Err(-20),
                     }
                 };
@@ -5473,7 +5964,7 @@ impl<'a> Files<'a> {
                     let Target::Node { node, path } = &description.object else {
                         return Err(-95);
                     };
-                    (node.clone(), a[1] as u32, path.clone())
+                    (node.clone(), a[1] as u32, path.to_vec())
                 } else {
                     // RV64 legacy fchmodat has three arguments, no flags.
                     let path = self.path(fs, space, a[1], a[0] as u32 as i32)?;
@@ -5625,7 +6116,7 @@ impl<'a> Files<'a> {
                     let Target::Node { node, path } = &description.object else {
                         return Err(-95);
                     };
-                    (node.clone(), a[1] as u32, a[2] as u32, path.clone())
+                    (node.clone(), a[1] as u32, a[2] as u32, path.to_vec())
                 } else {
                     if a[4] as u32 & !(AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW) != 0 {
                         return Err(-22);
@@ -5644,7 +6135,7 @@ impl<'a> Files<'a> {
                             let Target::Node { node, path } = &description.object else {
                                 return Err(-95);
                             };
-                            (node.clone(), path.clone())
+                            (node.clone(), path.to_vec())
                         }
                     } else {
                         let path = self.resolve_path(fs, raw, dirfd)?;
@@ -5858,7 +6349,7 @@ impl<'a> Files<'a> {
                         let Target::Node { node, path } = &desc.object else {
                             return Err(-2);
                         };
-                        (node.clone(), Some(path.clone()))
+                        (node.clone(), Some(path.to_vec()))
                     }
                 } else {
                     let oldpath = self.resolve_path(fs, raw_old, olddirfd)?;
@@ -6793,7 +7284,7 @@ impl<'a> Files<'a> {
                         {
                             let desc = self.table.description(fd_num).map_err(|_| -2i64)?;
                             if let Target::Node { path: target_p, .. } = &desc.object {
-                                path = target_p.clone();
+                                path = target_p.to_vec();
                                 stored_path = Self::canonical(&path)?;
                             }
                         }
@@ -6972,7 +7463,7 @@ impl<'a> Files<'a> {
                         pool,
                         Target::Node {
                             node,
-                            path: stored_path,
+                            path: NodePath::Owned(stored_path),
                         },
                         flags & !(0x80000 | 0x40 | 0x80 | 0x200),
                         flags & 0x80000 != 0,
@@ -7067,7 +7558,7 @@ impl<'a> Files<'a> {
                                     pool,
                                     Target::Node {
                                         node,
-                                        path: ev.path.clone(),
+                                        path: NodePath::Owned(ev.path.clone()),
                                     },
                                     status,
                                     cloexec,
@@ -8380,7 +8871,7 @@ impl<'a> Files<'a> {
                         pool,
                         Target::Node {
                             node,
-                            path: cached_path,
+                            path: NodePath::Owned(cached_path),
                         },
                         status,
                         cloexec,

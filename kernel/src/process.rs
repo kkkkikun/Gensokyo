@@ -604,6 +604,9 @@ struct FastFileCtx {
     space: *mut UserAddressSpace<'static, 'static>,
     signals: *mut gensokyo::task::signal::SignalState,
     thread_signals: *mut gensokyo::task::signal::ThreadSignals,
+    signal_frames: *mut [usize; 4],
+    current_tgid: u32,
+    altstack_flags: i32,
     single_threaded: bool,
     nofile: usize,
     locks_empty: bool,
@@ -615,6 +618,7 @@ struct FastFileCtx {
     /// fairness for UDP/pipe/cyclictest while regular RAM-file express I/O uses 1.
     shared_heavy_cost: usize,
     pre_wait: Option<Option<u64>>,
+    cache: crate::file::SliceCache,
     /// Rust-side companion pointers for `crate::user::EXPRESS_ASM_CTX`.
     cached_desc: *mut gensokyo::fd::Description<crate::file::Target>,
     cached_ram_node: *const gensokyo::fs::ramfs::RawFileNode,
@@ -636,6 +640,9 @@ static FAST_FILE_CTX: FastFileCell = FastFileCell(core::cell::UnsafeCell::new(Fa
     space: core::ptr::null_mut(),
     signals: core::ptr::null_mut(),
     thread_signals: core::ptr::null_mut(),
+    signal_frames: core::ptr::null_mut(),
+    current_tgid: 0,
+    altstack_flags: 2,
     single_threaded: false,
     nofile: 0,
     locks_empty: false,
@@ -644,6 +651,7 @@ static FAST_FILE_CTX: FastFileCell = FastFileCell(core::cell::UnsafeCell::new(Fa
     no_hooks: false,
     shared_heavy_cost: 1,
     pre_wait: None,
+    cache: crate::file::SliceCache::new(),
     cached_desc: core::ptr::null_mut(),
     cached_ram_node: core::ptr::null(),
     cached_user2_va_page: usize::MAX,
@@ -667,7 +675,10 @@ unsafe fn invalidate_express_cached_fd(
 
 #[inline(always)]
 unsafe fn invalidate_express_fd(ctx: &mut FastFileCtx, asm: &mut crate::user::ExpressAsmCtx) {
+    ctx.cache.invalidate_fds();
     asm.non_ram_fd_mask = 0;
+    asm.null_write_fd_mask = 0;
+    asm.zero_read_fd_mask = 0;
     unsafe { invalidate_express_cached_fd(ctx, asm) };
 }
 
@@ -710,6 +721,11 @@ impl FastFileGuard {
         space: *mut UserAddressSpace<'c, 'd>,
         signals: *mut gensokyo::task::signal::SignalState,
         thread_signals: *mut gensokyo::task::signal::ThreadSignals,
+        signal_frames: *mut [usize; 4],
+        pid: u32,
+        ppid: u32,
+        tid: u32,
+        altstack_flags: i32,
         single_threaded: bool,
         nofile: usize,
         locks_empty: bool,
@@ -737,26 +753,31 @@ impl FastFileGuard {
                 )),
         );
         unsafe {
-            *FAST_FILE_CTX.0.get() = FastFileCtx {
-                files: files.cast(),
-                pool: pool as *const _,
-                fs: fs.cast(),
-                space: space.cast(),
-                signals,
-                thread_signals,
-                single_threaded,
-                nofile,
-                locks_empty,
-                allow_ipc_fast,
-                single_waiter,
-                no_hooks,
-                shared_heavy_cost,
-                pre_wait: None,
-                cached_desc: core::ptr::null_mut(),
-                cached_ram_node: core::ptr::null(),
-                cached_user2_va_page: usize::MAX,
-                cached_user2_pa_rw: 0,
-            };
+            // Mutate fields in place instead of overwriting `ctx.cache` (already
+            // reset by previous `FastFileGuard::drop` or static initialization),
+            // saving ~200 B of memset on every trap exit/reentry.
+            let ctx = &mut *FAST_FILE_CTX.0.get();
+            ctx.files = files.cast();
+            ctx.pool = pool as *const _;
+            ctx.fs = fs.cast();
+            ctx.space = space.cast();
+            ctx.signals = signals;
+            ctx.thread_signals = thread_signals;
+            ctx.signal_frames = signal_frames;
+            ctx.current_tgid = pid;
+            ctx.altstack_flags = altstack_flags;
+            ctx.single_threaded = single_threaded;
+            ctx.nofile = nofile;
+            ctx.locks_empty = locks_empty;
+            ctx.allow_ipc_fast = allow_ipc_fast;
+            ctx.single_waiter = single_waiter;
+            ctx.no_hooks = no_hooks;
+            ctx.shared_heavy_cost = shared_heavy_cost;
+            ctx.pre_wait = None;
+            ctx.cached_desc = core::ptr::null_mut();
+            ctx.cached_ram_node = core::ptr::null();
+            ctx.cached_user2_va_page = usize::MAX;
+            ctx.cached_user2_pa_rw = 0;
             let asm = &mut *crate::user::EXPRESS_ASM_CTX.0.get();
             asm.cached_fd = crate::user::EXPRESS_INVALID_FD;
             asm.desc_offset_ptr = core::ptr::null_mut();
@@ -768,10 +789,15 @@ impl FastFileGuard {
             asm.iov_va_page = usize::MAX;
             asm.iov_pa = 0;
             asm.non_ram_fd_mask = 0;
+            asm.null_write_fd_mask = 0;
+            asm.zero_read_fd_mask = 0;
             asm.budget = budget;
             asm.budget_step = if single_waiter { 8 } else { 1 };
             asm.fsize_limit = fsize_limit;
             asm.cached_flags = 0;
+            asm.cached_pid = pid;
+            asm.cached_ppid = ppid;
+            asm.cached_tid = tid;
             asm.enabled = asm_enabled;
             asm.mtime_synced = 0;
         }
@@ -802,11 +828,19 @@ impl Drop for FastFileGuard {
             ctx.space = core::ptr::null_mut();
             ctx.signals = core::ptr::null_mut();
             ctx.thread_signals = core::ptr::null_mut();
+            ctx.signal_frames = core::ptr::null_mut();
+            ctx.current_tgid = 0;
+            ctx.altstack_flags = 2;
             ctx.single_threaded = false;
             ctx.shared_heavy_cost = 1;
+            // Fast calls cannot rename, unlink, mount or change credentials.
+            // Drop any owned node lazily before any slow call or scheduler handoff.
+            ctx.cache.reset();
             ctx.pre_wait = None;
             asm.enabled = 0;
             asm.budget = 0;
+            asm.null_write_fd_mask = 0;
+            asm.zero_read_fd_mask = 0;
             invalidate_express_fd(ctx, asm);
             invalidate_express_user_pages(ctx, asm);
         }
@@ -854,6 +888,17 @@ unsafe fn populate_express_fd_cache(
     let crate::file::Node::Memory(handle) = node else {
         if fd < 64 {
             asm.non_ram_fd_mask |= 1u64 << fd;
+            if let Some(dev) = node.memory_device() {
+                if matches!(dev, gensokyo::fs::vfs::DeviceKind::Null)
+                    && (desc.status_flags & 3) != 0
+                {
+                    asm.null_write_fd_mask |= 1u64 << fd;
+                } else if matches!(dev, gensokyo::fs::vfs::DeviceKind::Zero)
+                    && (desc.status_flags & 3) != 1
+                {
+                    asm.zero_read_fd_mask |= 1u64 << fd;
+                }
+            }
         }
         return false;
     };
@@ -1681,6 +1726,47 @@ pub fn try_express_io(a0: usize, a1: usize, a2: usize, a3: usize, nr: usize) -> 
         }
         let fd = fd_i32 as usize;
         if fd != asm.cached_fd && !populate_express_fd_cache(ctx, asm, fd) {
+            // Prime user_va_page/user_pa_rw for pure-assembly `/dev/null` write
+            // and `/dev/zero` 1-byte read so subsequent calls hit pure-asm express.
+            if fd < 64 {
+                let bit = 1u64 << fd;
+                const PAGE: usize = gensokyo::mm::paging::PAGE_SIZE;
+                if nr == 64
+                    && (asm.null_write_fd_mask & bit) != 0
+                    && a2 > 0
+                    && a2 <= PAGE
+                    && (a1 & (PAGE - 1)) + a2 <= PAGE
+                {
+                    let space = &*ctx.space;
+                    if (a1 & !(PAGE - 1)) == asm.user_va_page
+                        || resolve_express_read_slow(ctx, asm, space, a1, a2).is_some()
+                    {
+                        asm.budget = asm.budget.saturating_sub(asm.budget_step);
+                        crate::perf_prof::record_fast_syscall(
+                            nr,
+                            crate::perf_prof::now().wrapping_sub(prof_t0),
+                        );
+                        return ExpressResult::handled(a2 as i64);
+                    }
+                } else if nr == 63 && (asm.zero_read_fd_mask & bit) != 0 && a2 == 1 {
+                    let space = &mut *ctx.space;
+                    let dst = if (a1 & !(PAGE - 1)) == asm.user_va_page && (asm.user_pa_rw & 1) != 0
+                    {
+                        Some(((asm.user_pa_rw & !(PAGE - 1)) + (a1 & (PAGE - 1))) as *mut u8)
+                    } else {
+                        resolve_express_write_slow(ctx, asm, space, a1, 1)
+                    };
+                    if let Some(p) = dst {
+                        *p = 0;
+                        asm.budget = asm.budget.saturating_sub(asm.budget_step);
+                        crate::perf_prof::record_fast_syscall(
+                            nr,
+                            crate::perf_prof::now().wrapping_sub(prof_t0),
+                        );
+                        return ExpressResult::handled(1);
+                    }
+                }
+            }
             return ExpressResult::FALLBACK;
         }
         let val = if nr == 65 || nr == 66 || nr == 69 || nr == 70 {
@@ -1785,7 +1871,10 @@ pub fn try_fast_file_syscall(request: crate::syscall::FileRequest) -> Option<i64
         let pool = &*ctx.pool;
         let fs = &mut *ctx.fs;
         let space = &mut *ctx.space;
-        if matches!(request.number, 23 | 24 | 25 | 46 | 47 | 56 | 57 | 198 | 199) {
+        if matches!(
+            request.number,
+            23 | 24 | 25 | 35 | 46 | 47 | 56 | 57 | 198 | 199
+        ) {
             invalidate_express_fd(ctx, asm);
         } else if matches!(request.number, 64 | 66 | 68 | 70)
             && asm.cached_fd != crate::user::EXPRESS_INVALID_FD
@@ -1805,6 +1894,7 @@ pub fn try_fast_file_syscall(request: crate::syscall::FileRequest) -> Option<i64
             ctx.allow_ipc_fast,
             ctx.no_hooks,
             &mut ctx.pre_wait,
+            &mut ctx.cache,
         )?;
         let cost = if ctx.single_waiter && !matches!(request.number, 72 | 206 | 207) {
             8
@@ -1891,16 +1981,322 @@ pub fn try_fast_page_fault(fault: crate::user::UserFault) -> bool {
             // A COW break replaces the backing physical frame for `fault_address`;
             // clear cached user-page translations so express I/O never uses the old frame.
             invalidate_express_user_pages(ctx, asm);
-            let asid = space.asid();
             flush_pending_tlb(space);
-            if demand_resolved {
-                crate::arch::paging::flush_demand_va(asid, fault.fault_address);
-            }
             asm.budget = asm.budget.saturating_sub(ctx.shared_heavy_cost);
             true
         } else {
             false
         }
+    }
+}
+
+/// Zero-unwind in-trap `rt_sigreturn(139)` for single-threaded slices when
+/// scalar FP state in `ucontext` matches `live_fp`. Restores `regs`, `pc`,
+/// and signal mask directly in the trap frame when no newly unblocked pending
+/// signal requires scheduler delivery.
+pub fn try_fast_sigreturn(
+    regs: &mut [usize; 32],
+    pc: &mut usize,
+    live_fp: &crate::signal_frame::TrapFpSnapshot,
+) -> bool {
+    #[cfg(target_arch = "riscv64")]
+    const SP_REG: usize = 2;
+    #[cfg(target_arch = "loongarch64")]
+    const SP_REG: usize = 3;
+    // SAFETY: sole hart, SIE=0; pointers in `FAST_FILE_CTX` are live while
+    // `FastFileGuard` is armed on `run_family`'s suspended stack frame.
+    unsafe {
+        let ctx = &mut *FAST_FILE_CTX.0.get();
+        let asm = &mut *crate::user::EXPRESS_ASM_CTX.0.get();
+        if ctx.space.is_null()
+            || ctx.signals.is_null()
+            || ctx.thread_signals.is_null()
+            || ctx.signal_frames.is_null()
+            || !ctx.single_threaded
+            || asm.budget == 0
+        {
+            return false;
+        }
+        let frames = &mut *ctx.signal_frames;
+        let Some(top) = frames.iter_mut().rfind(|base| **base != 0) else {
+            return false;
+        };
+        let sp = regs[SP_REG];
+        if *top != sp {
+            return false;
+        }
+        let space = &*ctx.space;
+        let Some((restored_regs, restored_pc, restored_mask)) =
+            crate::signal_frame::restore_in_trap(space, sp, live_fp)
+        else {
+            return false;
+        };
+        let sig = &*ctx.signals;
+        let thread_sig = &mut *ctx.thread_signals;
+        // If any pending signal would become unblocked, fall back to run_family
+        // so delivery follows the canonical scheduler order.
+        let pending = sig.pending_mask() | thread_sig.pending_mask();
+        if pending != 0 {
+            let unblocked_mask = !(restored_mask & !((1u64 << 8) | (1u64 << 18)));
+            if pending & unblocked_mask != 0 {
+                return false;
+            }
+        }
+        *top = 0;
+        thread_sig.restore_mask(restored_mask);
+        regs[1..].copy_from_slice(&restored_regs[1..]);
+        *pc = restored_pc;
+        asm.budget = asm.budget.saturating_sub(ctx.shared_heavy_cost);
+        true
+    }
+}
+
+/// Zero-unwind in-trap self-`kill(current_pid, sig)` delivery for
+/// single-threaded slices with a caught handler and no other pending signals.
+pub fn try_fast_self_kill(
+    regs: &mut [usize; 32],
+    pc: &mut usize,
+    pid_arg: usize,
+    sig_arg: usize,
+    fp: Option<&crate::signal_frame::TrapFpSnapshot>,
+) -> bool {
+    #[cfg(target_arch = "riscv64")]
+    const ARG0: usize = 10;
+    #[cfg(target_arch = "loongarch64")]
+    const ARG0: usize = 4;
+    let sig_i32 = sig_arg as u32 as i32;
+    if !(0..=64).contains(&sig_i32) || sig_i32 == 9 || sig_i32 == 19 {
+        return false;
+    }
+    // SAFETY: sole hart, SIE=0; pointers in `FAST_FILE_CTX` are live while
+    // `FastFileGuard` is armed on `run_family`'s suspended stack frame.
+    unsafe {
+        let ctx = &mut *FAST_FILE_CTX.0.get();
+        let asm = &mut *crate::user::EXPRESS_ASM_CTX.0.get();
+        if ctx.space.is_null()
+            || ctx.signals.is_null()
+            || ctx.thread_signals.is_null()
+            || !ctx.single_threaded
+            || asm.budget == 0
+        {
+            return false;
+        }
+        let pid_i32 = pid_arg as u32 as i32;
+        if pid_i32 <= 0 || pid_i32 as u32 != ctx.current_tgid {
+            return false;
+        }
+        let proc_sig = &mut *ctx.signals;
+        let thread_sig = &mut *ctx.thread_signals;
+        if proc_sig.pending_mask() != 0 || thread_sig.pending_mask() != 0 {
+            return false;
+        }
+        // POSIX `kill(self, 0)`: existence/permission check only, no signal sent.
+        if sig_i32 == 0 {
+            regs[ARG0] = 0;
+            *pc = pc.wrapping_add(4);
+            asm.budget = asm.budget.saturating_sub(1);
+            return true;
+        }
+        let Some(fp) = fp else {
+            return false;
+        };
+        let sig_num = sig_i32 as u8;
+        if ctx.signal_frames.is_null()
+            || (ctx.altstack_flags & 2) == 0
+            || thread_sig.is_blocked(sig_num)
+        {
+            return false;
+        }
+        let action = proc_sig.action(sig_num);
+        if action.handler <= 1 {
+            return false;
+        }
+        let frames = &mut *ctx.signal_frames;
+        let Some(slot) = frames.iter_mut().find(|base| **base == 0) else {
+            return false;
+        };
+        let mut next_regs = *regs;
+        next_regs[ARG0] = 0; // return value of kill(2) once handler returns
+        let mut next_pc = pc.wrapping_add(4);
+        let saved_mask = thread_sig.mask();
+        let info = gensokyo::task::signal::SignalInfo::user_kill(sig_num, ctx.current_tgid);
+        let space = &mut *ctx.space;
+        let tag_before = space.tlb_tag();
+        let Some(base) = crate::signal_frame::enter_in_trap(
+            space,
+            &mut next_regs,
+            &mut next_pc,
+            action.handler as usize,
+            &info,
+            saved_mask,
+            fp,
+        ) else {
+            return false;
+        };
+        if space.tlb_tag() != tag_before {
+            invalidate_express_user_pages(ctx, asm);
+        }
+        flush_pending_tlb(space);
+        *slot = base;
+        *regs = next_regs;
+        *pc = next_pc;
+        proc_sig.enter_handler_for(thread_sig, sig_num, action);
+        asm.budget = asm.budget.saturating_sub(ctx.shared_heavy_cost);
+        true
+    }
+}
+
+/// Zero-unwind in-trap single-page `mprotect(addr, PAGE_SIZE, prot)` for
+/// single-threaded slices (e.g. `lmbench lat_sig prot` toggling `PROT_NONE <-> RW`).
+/// Falls back to `run_family` on any multi-page range, invalid flag, error, or
+/// pending signal.
+pub fn try_fast_mprotect(
+    regs: &mut [usize; 32],
+    pc: &mut usize,
+    addr: usize,
+    len: usize,
+    prot: usize,
+) -> bool {
+    use gensokyo::mm::paging::{Permissions, PAGE_SIZE};
+    #[cfg(target_arch = "riscv64")]
+    const ARG0: usize = 10;
+    #[cfg(target_arch = "loongarch64")]
+    const ARG0: usize = 4;
+    if len != PAGE_SIZE || (addr & (PAGE_SIZE - 1)) != 0 || (prot & !7) != 0 {
+        return false;
+    }
+    let permissions = Permissions {
+        read: prot & 1 != 0 || prot & 2 != 0,
+        write: prot & 2 != 0,
+        execute: prot & 4 != 0,
+        user: true,
+        device: false,
+    };
+    // SAFETY: sole hart, SIE=0; pointers in `FAST_FILE_CTX` are live while
+    // `FastFileGuard` is armed on `run_family`'s suspended stack frame.
+    unsafe {
+        let ctx = &mut *FAST_FILE_CTX.0.get();
+        let asm = &mut *crate::user::EXPRESS_ASM_CTX.0.get();
+        if ctx.space.is_null()
+            || ctx.signals.is_null()
+            || ctx.thread_signals.is_null()
+            || !ctx.single_threaded
+            || asm.budget == 0
+        {
+            return false;
+        }
+        let proc_sig = &*ctx.signals;
+        let thread_sig = &*ctx.thread_signals;
+        if proc_sig.pending_mask() != 0 || thread_sig.pending_mask() != 0 {
+            return false;
+        }
+        let space = &mut *ctx.space;
+        if space.protect_region(addr, PAGE_SIZE, permissions).is_err() {
+            return false;
+        }
+        invalidate_express_user_pages(ctx, asm);
+        flush_pending_tlb(space);
+        if permissions.execute {
+            crate::arch::paging::flush_instructions();
+        }
+        regs[ARG0] = 0;
+        *pc = pc.wrapping_add(4);
+        asm.budget = asm.budget.saturating_sub(ctx.shared_heavy_cost);
+        true
+    }
+}
+
+/// Zero-unwind in-trap caught `SIGSEGV` delivery for single-threaded slices
+/// (e.g. `lmbench lat_sig prot`). Falls back to `run_family` for stack growth,
+/// `file_eof_fault` (`SIGBUS`), or unmapped restorer.
+pub fn try_fast_fault_signal(
+    regs: &mut [usize; 32],
+    pc: &mut usize,
+    fault: crate::user::UserFault,
+    fp: &crate::signal_frame::TrapFpSnapshot,
+) -> bool {
+    #[cfg(target_arch = "riscv64")]
+    const SP_REG: usize = 2;
+    #[cfg(target_arch = "loongarch64")]
+    const SP_REG: usize = 3;
+    let sp = regs[SP_REG];
+    let stack_candidate = fault.fault_address >= gensokyo::mm::user::STACK_GROW_LOW
+        && fault.fault_address < gensokyo::mm::user::USER_VA_END
+        && fault.fault_address >= sp.saturating_sub(4096)
+        && {
+            #[cfg(target_arch = "riscv64")]
+            {
+                matches!(fault.cause, 13 | 15)
+            }
+            #[cfg(target_arch = "loongarch64")]
+            {
+                matches!(fault.cause, 1 | 2)
+            }
+        };
+    if stack_candidate {
+        return false;
+    }
+    // SAFETY: sole hart, SIE=0; pointers in `FAST_FILE_CTX` are live while
+    // `FastFileGuard` is armed on `run_family`'s suspended stack frame.
+    unsafe {
+        let ctx = &mut *FAST_FILE_CTX.0.get();
+        let asm = &mut *crate::user::EXPRESS_ASM_CTX.0.get();
+        if ctx.space.is_null()
+            || ctx.signals.is_null()
+            || ctx.thread_signals.is_null()
+            || ctx.signal_frames.is_null()
+            || !ctx.single_threaded
+            || (ctx.altstack_flags & 2) == 0
+            || asm.budget == 0
+        {
+            return false;
+        }
+        let space = &mut *ctx.space;
+        if space.file_eof_fault(fault.fault_address) {
+            return false;
+        }
+        let proc_sig = &mut *ctx.signals;
+        let thread_sig = &mut *ctx.thread_signals;
+        if proc_sig.pending_mask() != 0
+            || thread_sig.pending_mask() != 0
+            || thread_sig.is_blocked(SIGSEGV)
+        {
+            return false;
+        }
+        let action = proc_sig.action(SIGSEGV);
+        if action.handler <= 1 {
+            return false;
+        }
+        let frames = &mut *ctx.signal_frames;
+        let Some(slot) = frames.iter_mut().find(|base| **base == 0) else {
+            return false;
+        };
+        let mut next_regs = *regs;
+        let mut next_pc = *pc;
+        let saved_mask = thread_sig.mask();
+        let info = gensokyo::task::signal::SignalInfo::fault(SIGSEGV, fault.fault_address);
+        let tag_before = space.tlb_tag();
+        let Some(base) = crate::signal_frame::enter_in_trap(
+            space,
+            &mut next_regs,
+            &mut next_pc,
+            action.handler as usize,
+            &info,
+            saved_mask,
+            fp,
+        ) else {
+            return false;
+        };
+        if space.tlb_tag() != tag_before {
+            invalidate_express_user_pages(ctx, asm);
+        }
+        flush_pending_tlb(space);
+        *slot = base;
+        *regs = next_regs;
+        *pc = next_pc;
+        proc_sig.enter_handler_for(thread_sig, SIGSEGV, action);
+        asm.budget = asm.budget.saturating_sub(ctx.shared_heavy_cost);
+        true
     }
 }
 
@@ -1912,14 +2308,29 @@ fn flush_pending_tlb(space: &mut UserAddressSpace<'_, '_>) {
     if tlb_dirty {
         crate::arch::paging::flush_asid(asid);
     } else if let Some((lo, hi)) = pending_va {
-        let mut va = lo & !0x1fff;
-        let end = hi & !0x1fff;
-        loop {
-            crate::arch::paging::flush_demand_va(asid, va);
-            if va >= end {
-                break;
+        #[cfg(target_arch = "loongarch64")]
+        {
+            let mut va = lo & !0x1fff;
+            let end = hi & !0x1fff;
+            loop {
+                crate::arch::paging::flush_demand_va(asid, va);
+                if va >= end {
+                    break;
+                }
+                va = va.wrapping_add(0x2000);
             }
-            va = va.wrapping_add(0x2000);
+        }
+        #[cfg(target_arch = "riscv64")]
+        {
+            let mut va = lo & !0xfff;
+            let end = hi & !0xfff;
+            loop {
+                crate::arch::paging::flush_va(asid, va);
+                if va >= end {
+                    break;
+                }
+                va = va.wrapping_add(0x1000);
+            }
         }
     }
 }
@@ -2105,7 +2516,9 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
         alternate: Option<FutexKey>,
         mask: u32,
     ) -> Option<usize> {
-        self.threads
+        // Spawn/fork raise thread_high before publication to the scheduler.
+        // Preserve slot indices and global FIFO order across processes.
+        self.threads[..self.thread_high]
             .iter()
             .enumerate()
             .filter_map(|(index, slot)| match slot.as_ref()?.state {
@@ -2193,8 +2606,7 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
         {
             return true;
         }
-        let mut threads = self
-            .threads
+        let mut threads = self.threads[..self.thread_high]
             .iter()
             .flatten()
             .filter(|thread| thread.proc_idx == parent_idx);
@@ -2214,7 +2626,7 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
         let Some(parent) = self.table.lookup(child).and_then(|id| id.parent()) else {
             return;
         };
-        let Some(index) = self.processes.iter().position(|slot| {
+        let Some(index) = self.processes[..self.proc_high].iter().position(|slot| {
             slot.as_ref()
                 .is_some_and(|process| process.tgid == parent && process.zombie.is_none())
         }) else {
@@ -2241,7 +2653,7 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
         // A child can terminate during signal delivery, after the parent's
         // slot was already scanned. Ready its waiter before another U slice.
         let now = crate::arch::time::ticks();
-        for thread in self.threads.iter_mut().flatten() {
+        for thread in self.threads[..self.thread_high].iter_mut().flatten() {
             if thread.proc_idx == index
                 && matches!(thread.state, State::SignalWaiting(wait) if wait.set & SIGCHLD_MASK != 0)
             {
@@ -2390,7 +2802,7 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
             .as_ref()
             .expect("stopping process")
             .tgid;
-        for slot in &mut self.threads {
+        for slot in &mut self.threads[..self.thread_high] {
             let matches_proc = slot.as_ref().is_some_and(|t| t.proc_idx == proc_idx);
             if matches_proc {
                 let dead = slot.take().expect("matching thread");
@@ -2401,6 +2813,7 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
                 }
             }
         }
+        self.trim_thread_high();
         self.finish_process(proc_idx, end);
     }
 
@@ -2416,6 +2829,27 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
             .as_ref()
             .expect("live file caller")
             .proc_idx;
+        // A blocked pipe read already owns its saved continuation. Recheck
+        // the fd on each retry: another thread may have closed or reused it.
+        // The shared pipe implementation copies before discard, including
+        // the EFAULT path. It never needs credentials or a /proc refresh.
+        if context.is_none() && matches!(request.number, 63 | 64) {
+            let thread = self.threads[thread_idx].as_mut().expect("live waiter");
+            let saved = thread.context.as_mut().expect("saved pipe context");
+            let process = self.processes[proc_idx].as_mut().expect("live pipe proc");
+            let space = process.space.as_mut().expect("live space");
+            space.set_current_sp(saved.stack_pointer());
+            if let Some(value) = process
+                .files
+                .as_ref()
+                .expect("live files")
+                .retry_pipe_io(space, request)
+            {
+                saved.set_return(value as usize);
+                thread.state = State::Ready;
+                return;
+            }
+        }
         let caller_pid = self.processes[proc_idx]
             .as_ref()
             .expect("live file process")
@@ -2791,27 +3225,41 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
             return -22;
         }
         let signal = signal as u8;
-        let group = self.table.lookup(caller).expect("kill caller").group();
+        let group =
+            (selector == 0).then(|| self.table.lookup(caller).expect("kill caller").group());
         let selects = |id: &gensokyo::task::ProcessIdentity| match selector {
-            0 => id.group() == group,
+            0 => Some(id.group()) == group,
             -1 => id.pid() != caller && Some(id.pid()) != self.table.supervisor(),
             n if n < -1 => i64::from(id.group().get()) == -i64::from(n),
             n => i64::from(id.pid().get()) == i64::from(n),
         };
         let mut targets = [false; MAX_LIVE_PROCESSES];
-        for (index, process) in self.processes.iter().enumerate() {
-            targets[index] = process
-                .as_ref()
-                .and_then(|p| self.table.lookup(p.tgid))
-                .is_some_and(selects);
+        // Snapshot group membership before signal delivery can reap a target.
+        // A positive selector names at most one TGID, including zombies.
+        let targets = &mut targets[..self.proc_high];
+        if selector > 0 {
+            if let Some(idx) = self.processes[..self.proc_high].iter().position(|slot| {
+                slot.as_ref()
+                    .is_some_and(|p| p.tgid.get() == selector as u32)
+            }) {
+                targets[idx] = true;
+            }
+        } else {
+            for (selected, process) in targets.iter_mut().zip(&self.processes) {
+                *selected = process
+                    .as_ref()
+                    .and_then(|p| self.table.lookup(p.tgid))
+                    .is_some_and(selects);
+            }
         }
         let user_found = targets.iter().any(|&yes| yes);
-        let supervisor_found = self
-            .table
-            .supervisor()
-            .and_then(|p| self.table.lookup(p))
-            .is_some_and(selects);
-        if !user_found && !supervisor_found {
+        if !user_found
+            && !self
+                .table
+                .supervisor()
+                .and_then(|p| self.table.lookup(p))
+                .is_some_and(selects)
+        {
             return -3;
         }
         if signal == 0 {
@@ -2822,7 +3270,7 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
         } // A user cannot stop the kernel supervisor.
         let mut accepted = false;
         let mut wake_waiters = false;
-        for (index, selected) in targets.into_iter().enumerate() {
+        for (index, &selected) in targets.iter().enumerate() {
             if !selected {
                 continue;
             }
@@ -2849,8 +3297,7 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
                 }
                 accepted = true;
             } else if signal == gensokyo::task::signal::SIGCONT {
-                let blocked = self
-                    .threads
+                let blocked = self.threads[..self.thread_high]
                     .iter()
                     .flatten()
                     .filter(|t| t.proc_idx == index)
@@ -2871,8 +3318,7 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
                         .queue_termination_with_blocked(signal, caller.get(), blocked);
                 accepted = true;
             } else {
-                let blocked = self
-                    .threads
+                let blocked = self.threads[..self.thread_high]
                     .iter()
                     .flatten()
                     .filter(|t| t.proc_idx == index)
@@ -2907,7 +3353,7 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
         if tid <= 0 || tgid_filter.is_some_and(|t| t <= 0) || !(0..=64).contains(&signal) {
             return -22;
         }
-        let Some(target_idx) = self.threads.iter().position(|slot| {
+        let Some(target_idx) = self.threads[..self.thread_high].iter().position(|slot| {
             let Some(thread) = slot.as_ref() else {
                 return false;
             };
@@ -3387,7 +3833,7 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
         if source == target.key {
             // A same-key transfer counts the remaining matches once without
             // changing their position.
-            let moved = self.threads.iter().flatten().filter(|thread| {
+            let moved = self.threads[..self.thread_high].iter().flatten().filter(|thread| {
                 matches!(thread.state, State::FutexWaiting { key, .. } if key == source)
             }).take(move_count).count();
             return woken + moved;
@@ -3864,7 +4310,9 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
                                 tid,
                                 proc_idx,
                                 context: Some(context),
-                                started: true,
+                                // The saved context is ready, but this thread has never
+                                // run. Give it one startup turn below all RT priorities.
+                                started: false,
                                 state: State::Ready,
                                 thread,
                                 signals: gensokyo::task::signal::ThreadSignals::forked(caller_mask),
@@ -4423,6 +4871,9 @@ pub fn run<'pool, 'storage>(
     const CALL_QUANTUM_SHARED: usize = 896;
     const CALL_QUANTUM_CONTENDED: usize = 16;
     let mut completed_calls = 0usize;
+    // Bound chains of fresh threads so recursive clone cannot indefinitely
+    // displace ordinary runnable peers at the round-robin cursor.
+    let mut startup_turns = 0usize;
     let mut fast_resume: Option<usize> = None;
     let mut handoff_stamp: Option<u64> = None;
     let mut direct_io_handoffs: usize = 0;
@@ -4432,6 +4883,7 @@ pub fn run<'pool, 'storage>(
     let mut active_slice_deadline: Option<u64> = None;
     #[cfg(feature = "disk-suite")]
     let mut last_slice_thread: Option<usize> = None;
+    #[allow(unused_mut)]
     let mut any_timers = false;
     #[allow(unused_mut)]
     let mut min_timer_deadline: Option<u64> = None;
@@ -4833,10 +5285,14 @@ pub fn run<'pool, 'storage>(
                     let start = if bound > 0 { cursor % bound } else { 0 };
                     for offset in 0..bound {
                         let index = (start + offset) % bound;
-                        if let Some(rt_dl) = rt_earliest_deadline {
-                            if serviced_under_rt >= 2 || crate::arch::time::ticks() >= rt_dl {
-                                break;
-                            }
+                        // Check periodically even through empty slots, and again
+                        // before servicing any ready request. Avoid an emulated
+                        // clock read per blocked descriptor on large run queues.
+                        if rt_earliest_deadline.is_some_and(|dl| {
+                            serviced_under_rt >= 2
+                                || (offset & 7 == 0 && crate::arch::time::ticks() >= dl)
+                        }) {
+                            break;
                         }
                         let request =
                             family.threads[index]
@@ -4856,8 +5312,11 @@ pub fn run<'pool, 'storage>(
                             if !ready {
                                 continue;
                             }
-                            serviced_under_rt += 1;
                             let started = crate::arch::time::ticks();
+                            if rt_earliest_deadline.is_some_and(|dl| started >= dl) {
+                                break;
+                            }
+                            serviced_under_rt += 1;
                             family.service_file(index, &open_files, &mut filesystem, request, None);
                             let delta = gensokyo::task::accounting::Cpu {
                                 user: 0,
@@ -4984,7 +5443,7 @@ pub fn run<'pool, 'storage>(
                             ready_count += 1;
                             let eff_prio = if thread.sched_priority > 0 {
                                 thread.sched_priority + 1
-                            } else if !thread.started {
+                            } else if !thread.started && startup_turns < 4 {
                                 // Newly spawned threads get one prompt startup turn
                                 // before joining the normal round-robin ring.
                                 1
@@ -5034,28 +5493,23 @@ pub fn run<'pool, 'storage>(
                     core::hint::spin_loop();
                     continue;
                 };
+                // A long waiter scan may cross an RT deadline. Re-enter
+                // selection before restoring a lower priority user context.
+                // The next pass wakes expired sleepers using a fresh timestamp.
+                if best_prio <= 1
+                    && rt_earliest_deadline.is_some_and(|dl| crate::arch::time::ticks() >= dl)
+                {
+                    continue;
+                }
                 ready_snapshot = ready_count;
                 any_rt_waiters = any_waiters && rt_waiter;
                 #[cfg(feature = "disk-suite")]
                 {
-                    let timer_earliest = if any_timers {
-                        family.processes[..family.proc_high]
-                            .iter()
-                            .flatten()
-                            .filter(|process| process.zombie.is_none())
-                            .filter_map(|process| {
-                                match (
-                                    process.real_timer.deadline(),
-                                    process.posix_timers.next_deadline(),
-                                ) {
-                                    (Some(a), Some(b)) => Some(a.min(b)),
-                                    (a, b) => a.or(b),
-                                }
-                            })
-                            .min()
-                    } else {
-                        None
-                    };
+                    // The due-timer pass above already folded both timer classes
+                    // over all live processes. No user call can rearm one between
+                    // that pass and dispatch. An intervening exit can only cause
+                    // a harmless early wakeup.
+                    let timer_earliest = min_timer_deadline;
                     // Cache the preemption slice deadline per running thread so
                     // multi-process syscalls do not reprogram the hardware timer
                     // (SBI ecall on RV64 / CSR_TCFG on LA64) on every single call.
@@ -5105,6 +5559,8 @@ pub fn run<'pool, 'storage>(
             files_pointer,
             signals_pointer,
             thread_signals_pointer,
+            signal_frames_pointer,
+            altstack_flags,
             single_threaded,
             context,
             proc_idx,
@@ -5121,14 +5577,39 @@ pub fn run<'pool, 'storage>(
                 .as_mut()
                 .expect("ready process");
             assert!(context.is_some() || (!thread.started && process.tgid == root));
+            if thread.sched_priority == 0 {
+                startup_turns = if was_started {
+                    0
+                } else {
+                    (startup_turns + 1).min(4)
+                };
+            }
             thread.started = true;
             let nofile = process.nofile.soft();
             let single_threaded = process.live_threads == 1;
+            let altstack_flags = thread.altstack_flags;
+            let fsize_limit = process
+                .extra_limits
+                .as_ref()
+                .map_or(u64::MAX, |l| l.fsize.soft);
+            let fs_cred = crate::file::FsCred {
+                uid: process.cred.ruid,
+                euid: process.cred.euid,
+                fsuid: process.cred.fsuid,
+                gid: process.cred.rgid,
+                egid: process.cred.egid,
+                fsgid: process.cred.fsgid,
+                cap_sys_resource: (process.cred.cap_effective & (1u64 << 24)) != 0,
+            };
+            let files = process.files.as_mut().expect("ready files");
+            files.set_cred(fs_cred, fsize_limit);
             (
                 process.space.as_mut().expect("ready space") as *mut UserAddressSpace<'_, '_>,
-                process.files.as_mut().expect("ready files") as *mut crate::file::Files<'_>,
+                files as *mut crate::file::Files<'_>,
                 &mut process.signals as *mut gensokyo::task::signal::SignalState,
                 &mut thread.signals as *mut gensokyo::task::signal::ThreadSignals,
+                &mut thread.signal_frames as *mut [usize; 4],
+                altstack_flags,
                 single_threaded,
                 context,
                 thread.proc_idx,
@@ -5139,12 +5620,13 @@ pub fn run<'pool, 'storage>(
                 nofile,
             )
         };
-        if !cpu_active {
+        let current_ppid = if !cpu_active {
             let identity = family
                 .table
                 .lookup(tgid)
                 .expect("reserved running identity")
                 .with_tid(tid);
+            let ppid = identity.parent().map_or(0, ProcessId::get);
             gensokyo::task::current::publish(identity);
             if let Some(stamp) = handoff_stamp.take() {
                 crate::cpu::begin_user_at(stamp);
@@ -5152,9 +5634,13 @@ pub fn run<'pool, 'storage>(
                 crate::cpu::begin();
             }
             cpu_active = true;
+            ppid
         } else {
             handoff_stamp = None;
-        }
+            gensokyo::task::current::identity()
+                .and_then(|id| id.parent())
+                .map_or(0, ProcessId::get)
+        };
         // SAFETY: slots do not mutate while U runs, space/files/fs/context stay
         // live, the single hart is in non-interruptible S mode, and both
         // `FastFileGuard` and `ActiveRoots` clear all active borrows before
@@ -5170,10 +5656,14 @@ pub fn run<'pool, 'storage>(
         } else {
             CALL_QUANTUM_SOLO
         };
+        let remaining = quantum_limit.saturating_sub(completed_calls);
+        // The per-hart timer remains armed across fast returns. Bound the
+        // extra delay for non-timer wakes while avoiding a full runnable
+        // scan after every short background syscall.
         let fast_budget = if any_rt_waiters && current_prio == 0 {
-            0
+            remaining.min(4)
         } else {
-            quantum_limit.saturating_sub(completed_calls)
+            remaining
         };
         let locks_empty = family.locks.is_empty();
         // SAFETY: `files_pointer` points to the active process's `Files` while
@@ -5198,6 +5688,11 @@ pub fn run<'pool, 'storage>(
                     space_pointer,
                     signals_pointer,
                     thread_signals_pointer,
+                    signal_frames_pointer,
+                    tgid.get(),
+                    current_ppid,
+                    tid.get(),
+                    altstack_flags,
                     single_threaded,
                     current_nofile,
                     locks_empty,
@@ -5262,7 +5757,11 @@ pub fn run<'pool, 'storage>(
         if !fast_continue_event {
             user_identity_clear();
         }
-        let keep_slice_cursor = fast_continue_event
+        // A thread creator keeps only the remainder of its existing quantum.
+        // Still run normal selection so the child and RT wakeups go first.
+        let keep_slice_cursor = matches!(&event, UserEvent::Fork { flags, .. }
+            if flags & crate::syscall::CLONE_THREAD != 0)
+            || fast_continue_event
             || matches!(
                 event,
                 UserEvent::Process { .. } | UserEvent::Thread { .. } | UserEvent::Signal { .. }

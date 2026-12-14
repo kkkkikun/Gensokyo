@@ -193,6 +193,64 @@ pub(super) fn user_fp_enabled() -> bool {
 ///
 /// # Safety
 /// Sole hart in PLV0 with interrupts disabled while handling a PLV3 `FPD` trap.
+/// Returns `true` iff both hardware FP (`EUEN.FPE == 0`) and the live saved
+/// `UserContext` have zero/unused FP state, allowing zero-unwind in-trap signal
+/// delivery/return without saving or restoring FP registers.
+/// Capture the active slice's scalar FP state (from hardware if `EUEN.FPE == 1`,
+/// or from `LOONGARCH64_USER_FP_SOURCE` if lazy) for zero-unwind in-trap
+/// signal delivery and `rt_sigreturn` verification.
+///
+/// # Safety
+/// Sole hart in PLV0 with interrupts disabled while handling a PLV3 trap.
+#[inline(never)]
+#[cfg(all(
+    any(feature = "user-elf", feature = "disk-elf"),
+    not(feature = "user-probe")
+))]
+pub(super) unsafe fn capture_trap_fp() -> crate::signal_frame::TrapFpSnapshot {
+    if user_fp_enabled() {
+        let mut fregisters = [0u64; 32];
+        let mut fcsr = 0usize;
+        let mut fcc = 0usize;
+        unsafe {
+            loongarch64_save_user_fp(
+                fregisters.as_mut_ptr(),
+                &mut fcsr as *mut usize,
+                &mut fcc as *mut usize,
+            );
+            // `loongarch64_save_user_fp` clears `CSR_EUEN = 0` for unwind callers;
+            // restore `EUEN.FPE = 1` so an in-trap `RESUME` keeps hardware FP live
+            // and matches `LOONGARCH64_USER_FP_ENABLED != 0`.
+            let fpe = CSR_EUEN_FPE;
+            core::arch::asm!(
+                "csrwr {fpe}, 0x2",
+                fpe = inout(reg) fpe => _,
+                options(nostack, nomem),
+            );
+        }
+        return crate::signal_frame::TrapFpSnapshot {
+            fregisters,
+            fcsr,
+            fcc,
+            active: true,
+        };
+    }
+    let src =
+        unsafe { core::ptr::addr_of!(LOONGARCH64_USER_FP_SOURCE).read() } as *const UserContext;
+    if !src.is_null() {
+        let saved = unsafe { &*src };
+        if saved.fp_enabled != 0 {
+            return crate::signal_frame::TrapFpSnapshot {
+                fregisters: saved.fregisters,
+                fcsr: saved.fcsr,
+                fcc: saved.fcc,
+                active: true,
+            };
+        }
+    }
+    crate::signal_frame::TrapFpSnapshot::ZERO
+}
+
 pub(super) unsafe fn activate_user_fp() {
     let src =
         unsafe { core::ptr::addr_of!(LOONGARCH64_USER_FP_SOURCE).read() } as *const UserContext;

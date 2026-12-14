@@ -762,7 +762,6 @@ fn dispatch_inner(request: &SyscallRequest, user: &mut UserAddressSpace<'_, '_>)
         | 29
         | SYS_FLOCK
         | 34
-        | 35
         | 38
         | 39
         | 40
@@ -858,7 +857,8 @@ fn dispatch_inner(request: &SyscallRequest, user: &mut UserAddressSpace<'_, '_>)
             number: request.number,
             args: request.args,
         }),
-        56
+        35
+        | 56
         | 57
         | 62
         | 63

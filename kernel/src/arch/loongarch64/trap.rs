@@ -104,10 +104,15 @@ global_asm!(
     ctx_iov_va_page = const offset_of!(crate::user::ExpressAsmCtx, iov_va_page),
     ctx_iov_pa = const offset_of!(crate::user::ExpressAsmCtx, iov_pa),
     ctx_non_ram_fd_mask = const offset_of!(crate::user::ExpressAsmCtx, non_ram_fd_mask),
+    ctx_null_write_fd_mask = const offset_of!(crate::user::ExpressAsmCtx, null_write_fd_mask),
+    ctx_zero_read_fd_mask = const offset_of!(crate::user::ExpressAsmCtx, zero_read_fd_mask),
     ctx_budget = const offset_of!(crate::user::ExpressAsmCtx, budget),
     ctx_budget_step = const offset_of!(crate::user::ExpressAsmCtx, budget_step),
     ctx_fsize_limit = const offset_of!(crate::user::ExpressAsmCtx, fsize_limit),
     ctx_flags = const offset_of!(crate::user::ExpressAsmCtx, cached_flags),
+    ctx_cached_pid = const offset_of!(crate::user::ExpressAsmCtx, cached_pid),
+    ctx_cached_ppid = const offset_of!(crate::user::ExpressAsmCtx, cached_ppid),
+    ctx_cached_tid = const offset_of!(crate::user::ExpressAsmCtx, cached_tid),
     ctx_enabled = const offset_of!(crate::user::ExpressAsmCtx, enabled),
     ctx_mtime_synced = const offset_of!(crate::user::ExpressAsmCtx, mtime_synced),
     ctx_stride = const offset_of!(crate::user::ExpressAsmCtx, watchdog_stride),
@@ -229,6 +234,89 @@ pub fn last_user_trap() -> Option<UserTrapRecord> {
     })
 }
 
+/// Watchdog and fatal-alarm guard before resuming user mode directly from an
+/// in-trap signal fast path (`rt_sigreturn`, self-`kill`, or caught `SIGSEGV`).
+#[cfg(all(
+    feature = "disk-suite",
+    any(feature = "user-elf", feature = "disk-elf"),
+    not(feature = "user-probe")
+))]
+fn fast_signal_resume_guard(frame: &TrapFrame) -> usize {
+    static FAST_SIG_WATCHDOG_STRIDE: core::sync::atomic::AtomicU8 =
+        core::sync::atomic::AtomicU8::new(0);
+    let tick = FAST_SIG_WATCHDOG_STRIDE.load(core::sync::atomic::Ordering::Relaxed);
+    FAST_SIG_WATCHDOG_STRIDE.store(tick.wrapping_add(1), core::sync::atomic::Ordering::Relaxed);
+    if tick == 0 || (frame.estat & (1 << 11)) != 0 {
+        if let Some(outcome) = super::watchdog::expired() {
+            crate::println!("Gensokyo: watchdog signal boundary: {:?}", outcome);
+            crate::user::record_outcome(outcome);
+            return TERMINATE;
+        }
+    }
+    if super::watchdog::current_fatal_alarm_due() {
+        crate::user::record_yield(frame.to_user_context());
+        return TERMINATE;
+    }
+    RESUME
+}
+
+#[cfg(all(
+    any(feature = "user-elf", feature = "disk-elf"),
+    not(feature = "user-probe")
+))]
+#[inline(never)]
+fn try_in_trap_signal_syscall(frame: &mut TrapFrame, nr: usize) -> Option<usize> {
+    let handled = if nr == 226 {
+        let addr = frame.registers[4];
+        let len = frame.registers[5];
+        let prot = frame.registers[6];
+        crate::process::try_fast_mprotect(&mut frame.registers, &mut frame.era, addr, len, prot)
+    } else if nr == 129 && (frame.registers[5] as u32 as i32) == 0 {
+        let pid_arg = frame.registers[4];
+        crate::process::try_fast_self_kill(&mut frame.registers, &mut frame.era, pid_arg, 0, None)
+    } else {
+        // SAFETY: sole hart in PLV0 with interrupts disabled.
+        let fp = unsafe { super::user::capture_trap_fp() };
+        if nr == 139 {
+            crate::process::try_fast_sigreturn(&mut frame.registers, &mut frame.era, &fp)
+        } else {
+            let pid_arg = frame.registers[4];
+            let sig_arg = frame.registers[5];
+            crate::process::try_fast_self_kill(
+                &mut frame.registers,
+                &mut frame.era,
+                pid_arg,
+                sig_arg,
+                Some(&fp),
+            )
+        }
+    };
+    if handled {
+        #[cfg(feature = "disk-suite")]
+        return Some(fast_signal_resume_guard(frame));
+        #[cfg(not(feature = "disk-suite"))]
+        return Some(RESUME);
+    }
+    None
+}
+
+#[cfg(all(
+    any(feature = "user-elf", feature = "disk-elf"),
+    not(feature = "user-probe")
+))]
+#[inline(never)]
+fn try_in_trap_fault_signal(frame: &mut TrapFrame, fault: UserFault) -> Option<usize> {
+    // SAFETY: sole hart in PLV0 with interrupts disabled.
+    let fp = unsafe { super::user::capture_trap_fp() };
+    if crate::process::try_fast_fault_signal(&mut frame.registers, &mut frame.era, fault, &fp) {
+        #[cfg(feature = "disk-suite")]
+        return Some(fast_signal_resume_guard(frame));
+        #[cfg(not(feature = "disk-suite"))]
+        return Some(RESUME);
+    }
+    None
+}
+
 fn handle_user_trap(frame: &mut TrapFrame) -> usize {
     let code = (frame.estat >> 16) & 0x3f;
     #[cfg(feature = "disk-suite")]
@@ -283,6 +371,18 @@ fn handle_user_trap(frame: &mut TrapFrame) -> usize {
     }
     // LoongArch Ecode=11 (SYS): $r11 ($a7) = syscall number, $r4..$r9 ($a0..$a5) = args.
     if code == 11 {
+        #[cfg(all(
+            any(feature = "user-elf", feature = "disk-elf"),
+            not(feature = "user-probe")
+        ))]
+        {
+            let nr = frame.registers[11];
+            if nr == 139 || nr == 129 || nr == 226 {
+                if let Some(res) = try_in_trap_signal_syscall(frame, nr) {
+                    return res;
+                }
+            }
+        }
         let request = SyscallRequest {
             number: frame.registers[11],
             args: [
@@ -429,6 +529,13 @@ fn handle_user_trap(frame: &mut TrapFrame) -> usize {
         #[cfg(any(feature = "user-elf", feature = "disk-elf"))]
         if crate::process::try_fast_page_fault(fault) {
             return RESUME;
+        }
+        #[cfg(all(
+            any(feature = "user-elf", feature = "disk-elf"),
+            not(feature = "user-probe")
+        ))]
+        if let Some(res) = try_in_trap_fault_signal(frame, fault) {
+            return res;
         }
         crate::user::record_process_event(crate::user::UserEvent::PageFault {
             context: frame.to_user_context(),

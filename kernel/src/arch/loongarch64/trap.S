@@ -25,12 +25,12 @@ loongarch64_trap_entry:
     st.d $r18, $sp, 18*8
     st.d $r19, $sp, 19*8
     st.d $r20, $sp, 20*8
-    # Check syscall nr ($a7 = $r11) in 62..=70 FIRST (3 ALU insns, zero CSR read)
-    # so non-express traps (`sendto`, `recvfrom`, `futex`, `clock_gettime`, faults)
-    # skip the redundant `ESTAT` CSR read and jump straight to full trap handling.
+    # Check syscall nr ($a7 = $r11) in 62..=70 FIRST (3 ALU insns, zero CSR read);
+    # outside 62..=70 check identity syscalls (172/173/178) in 3 more ALU insns
+    # before jumping to `.Luser_full_from_scratch` without reading `ESTAT`.
     addi.d $t1, $r11, -62
     li.d $t2, 8
-    bltu $t2, $t1, .Luser_full_from_scratch
+    bltu $t2, $t1, .Lcheck_id_sys
     csrrd $t0, 0x5
     # Check Ecode == 11 (SYS) and no latched TI pending (ESTAT.IS[11] == 0).
     bstrpick.d $t1, $t0, 21, 16
@@ -499,15 +499,98 @@ loongarch64_trap_entry:
     add.d $t3, $t1, $t0
     b .Lasm_copy_aligned_128
 
+.Lcheck_id_sys:
+    # Pure-assembly express lane for getpid(172), getppid(173), gettid(178).
+    # Reject all other syscall/fault numbers in 3 ALU insns with zero CSR read.
+    addi.d $t1, $r11, -172
+    li.d $t2, 6
+    bltu $t2, $t1, .Luser_full_from_scratch
+    csrrd $t0, 0x5
+    # Check Ecode == 11 (SYS) and no latched TI pending (ESTAT.IS[11] == 0).
+    bstrpick.d $t1, $t0, 21, 16
+    addi.d $t1, $t1, -11
+    bnez $t1, .Luser_full_from_scratch
+    andi $t1, $t0, 0x800
+    bnez $t1, .Luser_full_from_scratch
+    la.local $t6, EXPRESS_ASM_CTX
+    ld.bu $t1, $t6, {ctx_enabled}
+    beqz $t1, .Luser_full_from_scratch
+    # Every 256th express call falls through to full trap for watchdog check.
+    ld.bu $t1, $t6, {ctx_stride}
+    addi.d $t1, $t1, 1
+    andi $t1, $t1, 255
+    st.b $t1, $t6, {ctx_stride}
+    beqz $t1, .Luser_full_from_scratch
+    li.d $t0, 173
+    beq $r11, $t0, .Lasm_getppid
+    li.d $t0, 172
+    beq $r11, $t0, .Lasm_getpid
+    li.d $t0, 178
+    bne $r11, $t0, .Luser_full_from_scratch
+    ld.wu $r4, $t6, {ctx_cached_tid}
+    b .Lasm_express_done
+.Lasm_getppid:
+    ld.wu $r4, $t6, {ctx_cached_ppid}
+    b .Lasm_express_done
+.Lasm_getpid:
+    ld.wu $r4, $t6, {ctx_cached_pid}
+    b .Lasm_express_done
+
 .Lasm_fd_miss:
-    # Known non-RAM fds (pipes, sockets, /dev/null, /dev/zero) bypass Rust
-    # express probing completely so `lmbench`/`netperf`/`iperf` pay zero lookup tax.
+    # Fast-path known `/dev/null` write(64) and `/dev/zero` 1B read(63) in pure
+    # assembly; other known non-RAM fds (pipes, sockets) bypass Rust express
+    # probing so `lmbench`/`netperf`/`iperf` pay zero lookup tax.
     li.d $t0, 64
     bgeu $t3, $t0, .Lexpress_rust_from_scratch
+    li.d $t0, 64
+    beq $r11, $t0, .Lasm_check_null_write
+    li.d $t0, 63
+    beq $r11, $t0, .Lasm_check_zero_read
+.Lasm_check_non_ram:
     ld.d $t4, $t6, {ctx_non_ram_fd_mask}
     srl.d $t4, $t4, $t3
     andi $t4, $t4, 1
     bnez $t4, .Luser_full_from_scratch
+    b .Lexpress_rust_from_scratch
+.Lasm_check_null_write:
+    ld.d $t4, $t6, {ctx_null_write_fd_mask}
+    srl.d $t4, $t4, $t3
+    andi $t4, $t4, 1
+    beqz $t4, .Lasm_check_non_ram
+    beqz $r6, .Luser_full_from_scratch
+    li.d $t0, 4096
+    bltu $t0, $r6, .Luser_full_from_scratch
+    bstrpick.d $t5, $r5, 11, 0
+    add.d $t7, $t5, $r6
+    bltu $t0, $t7, .Luser_full_from_scratch
+    sub.d $t0, $r5, $t5
+    ld.d $t8, $t6, {ctx_user_va_page}
+    bne $t0, $t8, .Lexpress_rust_from_scratch
+    sub.d $t1, $t1, $t2
+    st.d $t1, $t6, {ctx_budget}
+    move $r4, $r6
+    b .Lasm_express_done
+.Lasm_check_zero_read:
+    ld.d $t4, $t6, {ctx_zero_read_fd_mask}
+    srl.d $t4, $t4, $t3
+    andi $t4, $t4, 1
+    beqz $t4, .Lasm_check_non_ram
+    li.d $t0, 1
+    bne $r6, $t0, .Luser_full_from_scratch
+    bstrpick.d $t5, $r5, 11, 0
+    sub.d $t0, $r5, $t5
+    ld.d $t8, $t6, {ctx_user_va_page}
+    bne $t0, $t8, .Lexpress_rust_from_scratch
+    ld.d $t8, $t6, {ctx_user_pa_rw}
+    andi $t0, $t8, 1
+    beqz $t0, .Lexpress_rust_from_scratch
+    addi.d $t8, $t8, -1
+    add.d $t8, $t8, $t5
+    st.b $zero, $t8, 0
+    sub.d $t1, $t1, $t2
+    st.d $t1, $t6, {ctx_budget}
+    li.d $r4, 1
+    b .Lasm_express_done
 
 .Lexpress_rust_from_scratch:
     # Rust express fallback for 62..=70: $r12..$r20 are saved; save remaining
