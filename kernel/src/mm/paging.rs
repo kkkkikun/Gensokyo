@@ -230,9 +230,23 @@ mod tests {
     #[test]
     fn native_pte_bits_match_hardware_layouts() {
         let pa = PhysAddr(0x12345000);
+        // Kernel (`!user`) Sv39 leaves set Global (bit 5 = 0x20); user leaves do not.
         assert_eq!(
             Format::Sv39.encode(pa, 0, Permissions::RX).unwrap(),
-            (pa.0 as u64 >> 2) | 0x4b
+            (pa.0 as u64 >> 2) | 0x6b
+        );
+        assert_eq!(
+            Format::Sv39
+                .encode(
+                    pa,
+                    0,
+                    Permissions {
+                        user: true,
+                        ..Permissions::RX
+                    }
+                )
+                .unwrap(),
+            (pa.0 as u64 >> 2) | 0x5b
         );
         assert_eq!(
             Format::LoongArch48.encode(pa, 0, Permissions::RW).unwrap(),
@@ -732,14 +746,16 @@ impl Format {
         permissions.validate()?;
         self.check_physical(address, 1 << (12 + 9 * level))?;
         if self == Self::Sv39 {
-            // A/D are initialized; RSW bit 8 retains device policy metadata.
-            // Actual RV device memory attributes come from the platform PMA.
+            // A/D are initialized; Global (bit 5) marks shared kernel (`!user`)
+            // leaves so ASID/satp switches preserve kernel TLB entries; RSW bit 8
+            // retains device policy metadata (RV memory attributes come from PMA).
             Ok(((address.0 as u64) >> 2)
                 | 1
                 | (u64::from(permissions.read) << 1)
                 | (u64::from(permissions.write) << 2)
                 | (u64::from(permissions.execute) << 3)
                 | (u64::from(permissions.user) << 4)
+                | (u64::from(!permissions.user) << 5)
                 | (1 << 6)
                 | (u64::from(permissions.write) << 7)
                 | (u64::from(permissions.device) << 8))

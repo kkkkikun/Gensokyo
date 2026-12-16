@@ -449,9 +449,12 @@ pub(crate) fn prepare_image<'pool, 'storage>(
                 .as_deref_mut()
                 .ok_or("image needs a filesystem")?;
             const ELF_CHUNK_BYTES: usize = 16 * PAGE_SIZE as usize;
+            let want_cap = (file_len as usize)
+                .next_multiple_of(PAGE_SIZE as usize)
+                .clamp(PAGE_SIZE as usize, ELF_CHUNK_BYTES);
             let mut page_scratch = Vec::new();
-            let cap = if page_scratch.try_reserve_exact(ELF_CHUNK_BYTES).is_ok() {
-                ELF_CHUNK_BYTES
+            let cap = if page_scratch.try_reserve_exact(want_cap).is_ok() {
+                want_cap
             } else {
                 page_scratch
                     .try_reserve_exact(PAGE_SIZE as usize)
