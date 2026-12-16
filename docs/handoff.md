@@ -1,4 +1,23 @@
-# 最新换手（2026-12-15，Phase 27 + Phase 28，LTP 余量扩容与官网 `d8b430b` 三项回退根治全绿）
+# 最新换手（2026-12-16，Phase 29，`lmbench` 上下文切换 / 文件系统 / 信号 / `execve` 与 `cyclictest` 实时路径优化全绿）
+
+同一 WSL 工作树 `/home/kikun/Competition/core/Gensokyo`，`HEAD = 8f44ca8`（官网实测 `2668.48`，功能 `2094/2094` 全满分，已录回 `docs/performance-scores.json`/`.md` 并更新榜首 `lmbench = 253.81`），暂存区为空；**Phase 29 全部内核、测试与文档改动均留在未提交工作树**，预存未跟踪文件 `72`、`73` 保持原样，无在途后台或远端任务。未经用户明确授权不得执行 `git add`/`git commit`/`git push`。
+
+- **最终候选快照**：`git diff -- kernel/src | sha256sum` = `94168aa86e08056301770b92722d5a86737a51e5e2cbece9ad6b3558b8239f8a`；全量 24 组双架构验收快照 `run.uJ7y02Cz`（`logs/default-entry.TAaWksDJ`，源码归档 `e72859111dc9fcea046218d19dfdb72b69cd54343e89e56574b7e9ca9bb480b1`，`kernel-rv` `41f3f5b25f81...`，`kernel-la` `36fed0c3abb1...`，复用固定只读双盘 `run.FXpNzNAV`）。
+- **Phase 29 核心改动**：
+  1. 上下文切换、管道、`tkill`/`tgkill` 与 `cyclictest` 实时路径（`mm/paging.rs`、`user.rs`、`arch/{riscv64,loongarch64}/{paging,user,trap}.rs`、`pipe.rs`、`process.rs`、`file.rs`）：Sv39 内核叶 PTE `G` 位、零拷贝原地 `UserContext` 保存与 `size_of::<UserEvent>() <= 64`、仅调用者保存直通单页管道 + `take_express_pre_wait()` + 栈上 64 槽 `pipe_read_cache`/`id_cache`（零堆增长）、`Process.cred_dirty`、LA64 `switch_roots_asid_pgdh`、陷内 `tkill`/`tgkill`、`O(rt_len)` `rt_all_sleeping`/`rt_proc_ready` 与实时期有界 `direct_io_handoffs (16)`。
+  2. `lat_fs` `O(1)` RAMFS 目录与纯 RAMFS 缓存父目录快路径（`fs/{ramfs,vfs,overlay,procfs}.rs`、`file.rs`）：`EntryName::Inline(15 B)`（`size_of == 24`）、`DirContents` `swap_remove` + 惰性 FNV-1a 开放寻址哈希索引（>16 项）、单趟 `RamFs::open_or_create_file`（+1 宿主单测）、`SliceParentDir` + `NodePath::Inline(23 B)`（`size_of <= 32`）支持纯 RAMFS 与空下层目录单趟 `O(1)` `openat(O_CREAT)`/`unlinkat`。
+  3. 零拷贝陷内信号帧与惰性 FP 降档（`signal_frame.rs`、`arch/{riscv64,loongarch64}/{user,trap}.rs`）：`TrapFpRef` 取代 280 B 按值 `TrapFpSnapshot`、`SignalFastCache` 消除 4 次四级页表遍历、字级拷贝/比较原地更新、捕获后清 `*_USER_FP_ENABLED = 0`（`FS=Off` / `EUEN.FPE=0`）。
+  4. `execve` 冷热分离（`process.rs`、`user_elf.rs`）：非 `/proc` `execve`/`execveat` 跳过 `family.refresh_proc`；ELF `page_scratch` 按 `file_len` 裁剪避免小文件清零 64 KiB。
+  5. 诚实证伪并彻底回退 Wave 2A RAMFS COW `read()`（`run.92WZmOl1` 实证 `bw_file_rd` 跌 `~40%`），更新 `docs/performance-scores.{json,md}` 与 `tests/regression/test_perf_score.py`。
+- **验证结论（离线比值不等同官网最终得分）**：
+  - 本地门禁：`fmt --check`、**365/365** Rust 单测、**36/36** Python 回归、6 组 Clippy `-D warnings` 零告警全通过。
+  - 同机 ABBA（vs `8f44ca8`）：`run.NNea4Ybg`、`run.fK6vuypM`（`lat_fs 2.1–8.5×`）、`run.zl6GzWKh`（`lmbench +11.1%`、`iozone +1.0%`、`cyclictest +41.0%`）、`run.92WZmOl1`（`lmbench +16.4%`）。
+  - 远端安全探针与全量回归：`ramfs-frame-check`（`run.utozvLor`，退出 `0`）、`pthread-check`（`run.npwgQ0yl`，退出 `0`，含 `abi-probe < 1.4 MiB` 与 `pipe-probe` 64 次调用公平性）、`default-entry-check run.FXpNzNAV`（`run.uJ7y02Cz`，双架构 **24/24 PASS**：RV64 `1690 s` / LA64 `1642 s`，`libctest-musl = 217/217`，`ltp-musl = 10,153`、`ltp-glibc = 10,334`，四列 **`20,487/0/0`**，`balanced=true`，只读双盘哈希不变；整盘对比 `run.FXqJIsDX` 加权指数 **`106.37 (+6.37%)`**：**`lmbench +16.0%`** 四列全正、`netperf +5.7%`、`iperf +2.4%`、`libcbench +1.5%`、`iozone +0.6%` 零回退）。详录见 [Phase 29 阶段记录](stages/2026-12-16-phase29-lmbench-ctx-fs-cyclictest.md)。
+- **待确认**：请用户审阅 Phase 29 未提交改动，决定是否按模块拆分提交并推送至官网实测。
+
+---
+
+# 历史换手（2026-12-15，Phase 27 + Phase 28，LTP 余量扩容与官网 `d8b430b` 三项回退根治全绿）
 
 同一 WSL 工作树 `/home/kikun/Competition/core/Gensokyo`，`HEAD = d8b430b`（官网实测 `2613.18`，已录回 `docs/performance-scores.json`/`.md`），暂存区为空；**Phase 27（LTP 满分余量扩容）与 Phase 28（官网三项回退修复）全部改动均留在未提交工作树**，预存未跟踪文件 `72`、`73` 保持原样，无在途后台或远端任务。未经用户明确授权不得执行 `git add`/`git commit`/`git push`。
 
