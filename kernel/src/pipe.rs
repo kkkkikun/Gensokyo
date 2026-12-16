@@ -366,6 +366,9 @@ impl Endpoint {
     pub fn is_writer(&self) -> bool {
         self.writable
     }
+    pub fn has_writers(&self) -> bool {
+        self.shared.writers.get() != 0
+    }
     pub fn same_pipe(&self, other: &Self) -> bool {
         Rc::ptr_eq(&self.shared, &other.shared)
     }

@@ -1103,6 +1103,46 @@ impl FileSystem for ReadOnlyProc<'_> {
             self.lower.chown(node, uid, gid)
         }
     }
+    fn resolve_pure_ram_dir(&mut self, dir_path: &[u8]) -> Option<(super::ramfs::Handle, bool)> {
+        if dir_path.len() <= 1
+            || dir_path == b"/proc"
+            || dir_path.starts_with(b"/proc/")
+            || dir_path == b"/dev"
+            || dir_path.starts_with(b"/dev/")
+        {
+            return None;
+        }
+        let (node, canonical) = self.resolve_target(dir_path).ok()?;
+        if matches!(node, Node::Proc(_) | Node::Device(_))
+            || canonical == b"/"
+            || canonical == b"/proc"
+            || canonical.starts_with(b"/proc/")
+            || canonical == b"/dev"
+            || canonical.starts_with(b"/dev/")
+        {
+            return None;
+        }
+        self.lower.resolve_pure_ram_dir(&canonical)
+    }
+    fn ram_dir_open_create(
+        &mut self,
+        dir: &super::ramfs::Handle,
+        name: &[u8],
+        create: bool,
+        excl: bool,
+        trunc: bool,
+        mode: u32,
+    ) -> Option<Result<(Node, bool), FsError>> {
+        self.lower
+            .ram_dir_open_create(dir, name, create, excl, trunc, mode)
+    }
+    fn ram_dir_unlink_file(
+        &mut self,
+        dir: &super::ramfs::Handle,
+        name: &[u8],
+    ) -> Option<Result<(), FsError>> {
+        self.lower.ram_dir_unlink_file(dir, name)
+    }
     fn lookup(&mut self, path: &[u8]) -> Result<Node, FsError> {
         Ok(self.resolve_target(path)?.0)
     }

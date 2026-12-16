@@ -149,6 +149,9 @@ struct Process<'pool, 'storage, 'files> {
     personality: u32,
     usage: gensokyo::task::accounting::Usage,
     cred: gensokyo::task::cred::Credentials,
+    /// Set whenever `cred` or `extra_limits.fsize` may have changed so normal
+    /// context switches skip rebuilding `FsCred` and calling `files.set_cred`.
+    cred_dirty: bool,
     nice: i8,
     ioprio: u16,
     pdeathsig: i32,
@@ -537,6 +540,10 @@ struct Family<'pool, 'storage, 'table, 'files> {
     proc_high: usize,
     thread_high: usize,
     root: ProcessId,
+    /// Monotonic generation bumped on `setpgid`/`setsid`/reparent so the
+    /// stack-resident `id_cache` in `run_family` stays coherent with zero
+    /// per-process heap footprint.
+    identity_gen: u32,
     root_end: Option<UserEnd>,
     resumptions: usize,
     refused_breaks: usize,
@@ -606,6 +613,9 @@ struct FastFileCtx {
     thread_signals: *mut gensokyo::task::signal::ThreadSignals,
     signal_frames: *mut [usize; 4],
     current_tgid: u32,
+    current_tid: u32,
+    current_thread_idx: u16,
+    express_pre_wait: bool,
     altstack_flags: i32,
     single_threaded: bool,
     nofile: usize,
@@ -626,6 +636,8 @@ struct FastFileCtx {
     /// so cross-page 4 KiB glibc stdio and 2-iov musl readv/writev hit 100%.
     cached_user2_va_page: usize,
     cached_user2_pa_rw: usize,
+    /// Cached RX/stack translations for zero-walk in-trap signal delivery/return.
+    sig_cache: crate::signal_frame::SignalFastCache,
 }
 
 struct FastFileCell(core::cell::UnsafeCell<FastFileCtx>);
@@ -642,6 +654,9 @@ static FAST_FILE_CTX: FastFileCell = FastFileCell(core::cell::UnsafeCell::new(Fa
     thread_signals: core::ptr::null_mut(),
     signal_frames: core::ptr::null_mut(),
     current_tgid: 0,
+    current_tid: 0,
+    current_thread_idx: u16::MAX,
+    express_pre_wait: false,
     altstack_flags: 2,
     single_threaded: false,
     nofile: 0,
@@ -656,6 +671,7 @@ static FAST_FILE_CTX: FastFileCell = FastFileCell(core::cell::UnsafeCell::new(Fa
     cached_ram_node: core::ptr::null(),
     cached_user2_va_page: usize::MAX,
     cached_user2_pa_rw: 0,
+    sig_cache: crate::signal_frame::SignalFastCache::new(),
 }));
 
 #[inline(always)]
@@ -725,6 +741,7 @@ impl FastFileGuard {
         pid: u32,
         ppid: u32,
         tid: u32,
+        thread_idx: u16,
         altstack_flags: i32,
         single_threaded: bool,
         nofile: usize,
@@ -765,6 +782,9 @@ impl FastFileGuard {
             ctx.thread_signals = thread_signals;
             ctx.signal_frames = signal_frames;
             ctx.current_tgid = pid;
+            ctx.current_tid = tid;
+            ctx.current_thread_idx = thread_idx;
+            ctx.express_pre_wait = false;
             ctx.altstack_flags = altstack_flags;
             ctx.single_threaded = single_threaded;
             ctx.nofile = nofile;
@@ -778,6 +798,7 @@ impl FastFileGuard {
             ctx.cached_ram_node = core::ptr::null();
             ctx.cached_user2_va_page = usize::MAX;
             ctx.cached_user2_pa_rw = 0;
+            ctx.sig_cache.reset();
             let asm = &mut *crate::user::EXPRESS_ASM_CTX.0.get();
             asm.cached_fd = crate::user::EXPRESS_INVALID_FD;
             asm.desc_offset_ptr = core::ptr::null_mut();
@@ -830,6 +851,9 @@ impl Drop for FastFileGuard {
             ctx.thread_signals = core::ptr::null_mut();
             ctx.signal_frames = core::ptr::null_mut();
             ctx.current_tgid = 0;
+            ctx.current_tid = 0;
+            ctx.current_thread_idx = u16::MAX;
+            ctx.express_pre_wait = false;
             ctx.altstack_flags = 2;
             ctx.single_threaded = false;
             ctx.shared_heavy_cost = 1;
@@ -880,7 +904,9 @@ unsafe fn populate_express_fd_cache(
     };
     let desc = unsafe { &mut *desc_ptr };
     let crate::file::Target::Node { node, .. } = &desc.object else {
-        if fd < 64 {
+        // Keep pipes off `non_ram_fd_mask` so single-page pipe read/write stay
+        // on the lightweight caller-saved-only `try_express_io` path.
+        if fd < 64 && !matches!(&desc.object, crate::file::Target::Pipe(_)) {
             asm.non_ram_fd_mask |= 1u64 << fd;
         }
         return false;
@@ -1726,11 +1752,107 @@ pub fn try_express_io(a0: usize, a1: usize, a2: usize, a3: usize, nr: usize) -> 
         }
         let fd = fd_i32 as usize;
         if fd != asm.cached_fd && !populate_express_fd_cache(ctx, asm, fd) {
+            const PAGE: usize = gensokyo::mm::paging::PAGE_SIZE;
+            // Lightweight caller-saved-only pipe read/write for single-page
+            // transfers (e.g. `lmbench lat_ctx`, `Pipe latency`, `hackbench`).
+            if matches!(nr, 63 | 64)
+                && a2 > 0
+                && a2 <= PAGE
+                && (a1 & (PAGE - 1)) + a2 <= PAGE
+                && a1.checked_add(a2).is_some()
+            {
+                let cost = if ctx.single_waiter {
+                    8
+                } else {
+                    ctx.shared_heavy_cost
+                };
+                let files = &*ctx.files;
+                if let Some(desc_ptr) = files.raw_description_ptr(fd) {
+                    let desc = &*desc_ptr;
+                    if let crate::file::Target::Pipe(pipe) = &desc.object {
+                        if nr == 64 && (desc.status_flags & 3) != 0 && pipe.is_writer() {
+                            let space = &*ctx.space;
+                            let src_ptr = if (a1 & !(PAGE - 1)) == asm.user_va_page {
+                                Some(
+                                    ((asm.user_pa_rw & !(PAGE - 1)) + (a1 & (PAGE - 1)))
+                                        as *const u8,
+                                )
+                            } else {
+                                resolve_express_read_slow(ctx, asm, space, a1, a2)
+                            };
+                            if let Some(p) = src_ptr {
+                                // SAFETY: `p` is validated readable user RAM of length `a2`.
+                                let src = core::slice::from_raw_parts(p, a2);
+                                match pipe.write(src, true) {
+                                    Ok(n) => {
+                                        asm.budget = asm.budget.saturating_sub(cost);
+                                        crate::perf_prof::record_fast_syscall(
+                                            nr,
+                                            crate::perf_prof::now().wrapping_sub(prof_t0),
+                                        );
+                                        return ExpressResult::handled(n as i64);
+                                    }
+                                    Err(gensokyo::pipe::Error::WouldBlock)
+                                        if (desc.status_flags & 0x800) == 0 =>
+                                    {
+                                        pipe.set_write_waiter(ctx.current_thread_idx);
+                                        ctx.express_pre_wait = true;
+                                        return ExpressResult::FALLBACK;
+                                    }
+                                    _ => return ExpressResult::FALLBACK,
+                                }
+                            }
+                            return ExpressResult::FALLBACK;
+                        }
+                        if nr == 63 && (desc.status_flags & 3) != 1 && pipe.is_reader() {
+                            if pipe.readable_bytes() == 0 {
+                                if !pipe.has_writers() {
+                                    asm.budget = asm.budget.saturating_sub(cost);
+                                    crate::perf_prof::record_fast_syscall(
+                                        nr,
+                                        crate::perf_prof::now().wrapping_sub(prof_t0),
+                                    );
+                                    return ExpressResult::handled(0);
+                                }
+                                if (desc.status_flags & 0x800) == 0 {
+                                    pipe.set_read_waiter(ctx.current_thread_idx);
+                                    ctx.express_pre_wait = true;
+                                }
+                                return ExpressResult::FALLBACK;
+                            }
+                            let space = &mut *ctx.space;
+                            let dst_ptr = if (a1 & !(PAGE - 1)) == asm.user_va_page
+                                && (asm.user_pa_rw & 1) != 0
+                            {
+                                Some(
+                                    ((asm.user_pa_rw & !(PAGE - 1)) + (a1 & (PAGE - 1))) as *mut u8,
+                                )
+                            } else {
+                                resolve_express_write_slow(ctx, asm, space, a1, a2)
+                            };
+                            if let Some(p) = dst_ptr {
+                                // SAFETY: `p` is validated private-writable user RAM of length `a2`.
+                                let dst = core::slice::from_raw_parts_mut(p, a2);
+                                if let Ok(n) = pipe.peek(dst) {
+                                    if n > 0 && pipe.discard(n).is_ok() {
+                                        asm.budget = asm.budget.saturating_sub(cost);
+                                        crate::perf_prof::record_fast_syscall(
+                                            nr,
+                                            crate::perf_prof::now().wrapping_sub(prof_t0),
+                                        );
+                                        return ExpressResult::handled(n as i64);
+                                    }
+                                }
+                            }
+                            return ExpressResult::FALLBACK;
+                        }
+                    }
+                }
+            }
             // Prime user_va_page/user_pa_rw for pure-assembly `/dev/null` write
             // and `/dev/zero` 1-byte read so subsequent calls hit pure-asm express.
             if fd < 64 {
                 let bit = 1u64 << fd;
-                const PAGE: usize = gensokyo::mm::paging::PAGE_SIZE;
                 if nr == 64
                     && (asm.null_write_fd_mask & bit) != 0
                     && a2 > 0
@@ -1854,6 +1976,24 @@ pub fn try_fast_signal_syscall(request: crate::syscall::SignalRequest) -> Option
     }
 }
 
+/// Consume the `express_pre_wait` flag recorded by `try_express_io` on a
+/// blocking pipe read/write so `handle_user_trap` can immediately emit
+/// `UserEvent::File` without running `dispatch_user_syscall`.
+#[inline(always)]
+pub fn take_express_pre_wait() -> bool {
+    // SAFETY: sole hart, SIE=0; `FAST_FILE_CTX` is live during user traps.
+    unsafe {
+        let ctx = &mut *FAST_FILE_CTX.0.get();
+        if ctx.express_pre_wait {
+            ctx.express_pre_wait = false;
+            ctx.pre_wait = Some(None);
+            true
+        } else {
+            false
+        }
+    }
+}
+
 /// Attempt to service a hot, non-blocking file/socket/pipe I/O syscall inline
 /// inside the trap handler. Returns `Some(retval)` to resume user mode directly
 /// without unwinding, or `None` to fall back to the full `UserEvent::File` path.
@@ -1863,6 +2003,11 @@ pub fn try_fast_file_syscall(request: crate::syscall::FileRequest) -> Option<i64
     unsafe {
         let ctx = &mut *FAST_FILE_CTX.0.get();
         let asm = &mut *crate::user::EXPRESS_ASM_CTX.0.get();
+        if ctx.express_pre_wait {
+            ctx.express_pre_wait = false;
+            ctx.pre_wait = Some(None);
+            return None;
+        }
         ctx.pre_wait = None;
         if ctx.files.is_null() || asm.budget == 0 {
             return None;
@@ -1884,6 +2029,7 @@ pub fn try_fast_file_syscall(request: crate::syscall::FileRequest) -> Option<i64
             // preserving `non_ram_fd_mask`.
             invalidate_express_cached_fd(ctx, asm);
         }
+        let tag_before = space.tlb_tag();
         let value = files.dispatch_fast_io(
             pool,
             fs,
@@ -1896,6 +2042,10 @@ pub fn try_fast_file_syscall(request: crate::syscall::FileRequest) -> Option<i64
             &mut ctx.pre_wait,
             &mut ctx.cache,
         )?;
+        if space.tlb_tag() != tag_before {
+            invalidate_express_user_pages(ctx, asm);
+            invalidate_express_cached_fd(ctx, asm);
+        }
         let cost = if ctx.single_waiter && !matches!(request.number, 72 | 206 | 207) {
             8
         } else {
@@ -1997,7 +2147,7 @@ pub fn try_fast_page_fault(fault: crate::user::UserFault) -> bool {
 pub fn try_fast_sigreturn(
     regs: &mut [usize; 32],
     pc: &mut usize,
-    live_fp: &crate::signal_frame::TrapFpSnapshot,
+    live_fp: &crate::signal_frame::TrapFpRef,
 ) -> bool {
     #[cfg(target_arch = "riscv64")]
     const SP_REG: usize = 2;
@@ -2017,6 +2167,13 @@ pub fn try_fast_sigreturn(
         {
             return false;
         }
+        let sig = &*ctx.signals;
+        let thread_sig = &mut *ctx.thread_signals;
+        // If any signal is pending, fall back to `run_family` before mutating
+        // `regs` so newly unblocked signals follow canonical scheduler order.
+        if (sig.pending_mask() | thread_sig.pending_mask()) != 0 {
+            return false;
+        }
         let frames = &mut *ctx.signal_frames;
         let Some(top) = frames.iter_mut().rfind(|base| **base != 0) else {
             return false;
@@ -2025,45 +2182,37 @@ pub fn try_fast_sigreturn(
         if *top != sp {
             return false;
         }
-        let space = &*ctx.space;
-        let Some((restored_regs, restored_pc, restored_mask)) =
-            crate::signal_frame::restore_in_trap(space, sp, live_fp)
+        let space = &mut *ctx.space;
+        let Some((restored_pc, restored_mask)) =
+            crate::signal_frame::restore_in_trap(space, &mut ctx.sig_cache, sp, live_fp, regs)
         else {
             return false;
         };
-        let sig = &*ctx.signals;
-        let thread_sig = &mut *ctx.thread_signals;
-        // If any pending signal would become unblocked, fall back to run_family
-        // so delivery follows the canonical scheduler order.
-        let pending = sig.pending_mask() | thread_sig.pending_mask();
-        if pending != 0 {
-            let unblocked_mask = !(restored_mask & !((1u64 << 8) | (1u64 << 18)));
-            if pending & unblocked_mask != 0 {
-                return false;
-            }
-        }
         *top = 0;
         thread_sig.restore_mask(restored_mask);
-        regs[1..].copy_from_slice(&restored_regs[1..]);
         *pc = restored_pc;
         asm.budget = asm.budget.saturating_sub(ctx.shared_heavy_cost);
         true
     }
 }
 
-/// Zero-unwind in-trap self-`kill(current_pid, sig)` delivery for
-/// single-threaded slices with a caught handler and no other pending signals.
-pub fn try_fast_self_kill(
+/// Zero-unwind in-trap self-`kill(129)` / `tkill(130)` / `tgkill(131)` delivery
+/// for single-threaded slices with a caught handler and no other pending signals
+/// (covers `glibc`/`musl` `raise()` via `tgkill` in `lmbench lat_sig catch`).
+pub fn try_fast_self_signal(
     regs: &mut [usize; 32],
     pc: &mut usize,
-    pid_arg: usize,
-    sig_arg: usize,
-    fp: Option<&crate::signal_frame::TrapFpSnapshot>,
+    nr: usize,
+    a0: usize,
+    a1: usize,
+    a2: usize,
+    fp: Option<&crate::signal_frame::TrapFpRef>,
 ) -> bool {
     #[cfg(target_arch = "riscv64")]
     const ARG0: usize = 10;
     #[cfg(target_arch = "loongarch64")]
     const ARG0: usize = 4;
+    let sig_arg = if nr == 131 { a2 } else { a1 };
     let sig_i32 = sig_arg as u32 as i32;
     if !(0..=64).contains(&sig_i32) || sig_i32 == 9 || sig_i32 == 19 {
         return false;
@@ -2081,8 +2230,26 @@ pub fn try_fast_self_kill(
         {
             return false;
         }
-        let pid_i32 = pid_arg as u32 as i32;
-        if pid_i32 <= 0 || pid_i32 as u32 != ctx.current_tgid {
+        let target_matches = match nr {
+            129 => {
+                let pid_i32 = a0 as u32 as i32;
+                pid_i32 > 0 && pid_i32 as u32 == ctx.current_tgid
+            }
+            130 => {
+                let tid_i32 = a0 as u32 as i32;
+                tid_i32 > 0 && tid_i32 as u32 == ctx.current_tid
+            }
+            131 => {
+                let tgid_i32 = a0 as u32 as i32;
+                let tid_i32 = a1 as u32 as i32;
+                tgid_i32 > 0
+                    && tid_i32 > 0
+                    && tgid_i32 as u32 == ctx.current_tgid
+                    && tid_i32 as u32 == ctx.current_tid
+            }
+            _ => false,
+        };
+        if !target_matches {
             return false;
         }
         let proc_sig = &mut *ctx.signals;
@@ -2115,8 +2282,6 @@ pub fn try_fast_self_kill(
         let Some(slot) = frames.iter_mut().find(|base| **base == 0) else {
             return false;
         };
-        let mut next_regs = *regs;
-        next_regs[ARG0] = 0; // return value of kill(2) once handler returns
         let mut next_pc = pc.wrapping_add(4);
         let saved_mask = thread_sig.mask();
         let info = gensokyo::task::signal::SignalInfo::user_kill(sig_num, ctx.current_tgid);
@@ -2124,12 +2289,14 @@ pub fn try_fast_self_kill(
         let tag_before = space.tlb_tag();
         let Some(base) = crate::signal_frame::enter_in_trap(
             space,
-            &mut next_regs,
+            &mut ctx.sig_cache,
+            regs,
             &mut next_pc,
             action.handler as usize,
             &info,
             saved_mask,
             fp,
+            Some(0),
         ) else {
             return false;
         };
@@ -2138,7 +2305,6 @@ pub fn try_fast_self_kill(
         }
         flush_pending_tlb(space);
         *slot = base;
-        *regs = next_regs;
         *pc = next_pc;
         proc_sig.enter_handler_for(thread_sig, sig_num, action);
         asm.budget = asm.budget.saturating_sub(ctx.shared_heavy_cost);
@@ -2213,7 +2379,7 @@ pub fn try_fast_fault_signal(
     regs: &mut [usize; 32],
     pc: &mut usize,
     fault: crate::user::UserFault,
-    fp: &crate::signal_frame::TrapFpSnapshot,
+    fp: &crate::signal_frame::TrapFpRef,
 ) -> bool {
     #[cfg(target_arch = "riscv64")]
     const SP_REG: usize = 2;
@@ -2271,19 +2437,20 @@ pub fn try_fast_fault_signal(
         let Some(slot) = frames.iter_mut().find(|base| **base == 0) else {
             return false;
         };
-        let mut next_regs = *regs;
         let mut next_pc = *pc;
         let saved_mask = thread_sig.mask();
         let info = gensokyo::task::signal::SignalInfo::fault(SIGSEGV, fault.fault_address);
         let tag_before = space.tlb_tag();
         let Some(base) = crate::signal_frame::enter_in_trap(
             space,
-            &mut next_regs,
+            &mut ctx.sig_cache,
+            regs,
             &mut next_pc,
             action.handler as usize,
             &info,
             saved_mask,
             fp,
+            None,
         ) else {
             return false;
         };
@@ -2292,7 +2459,6 @@ pub fn try_fast_fault_signal(
         }
         flush_pending_tlb(space);
         *slot = base;
-        *regs = next_regs;
         *pc = next_pc;
         proc_sig.enter_handler_for(thread_sig, SIGSEGV, action);
         asm.budget = asm.budget.saturating_sub(ctx.shared_heavy_cost);
@@ -2742,6 +2908,7 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
         }
         // Parent exit and PID reaping are distinct transitions.
         self.table.orphan_children_to(child, subreaper);
+        self.identity_gen = self.identity_gen.wrapping_add(1);
         if let Some(reaper_pid) = subreaper {
             // Linux prctl(PR_SET_CHILD_SUBREAPER): any already-zombie child
             // reparented to a live subreaper must notify it with SIGCHLD.
@@ -2823,7 +2990,7 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
         pool: &'files gensokyo::fd::OpenFiles<crate::file::Target>,
         filesystem: &mut Option<&mut ReadOnlyProc<'_>>,
         request: crate::syscall::FileRequest,
-        context: Option<UserContext>,
+        is_retry: bool,
     ) {
         let proc_idx = self.threads[thread_idx]
             .as_ref()
@@ -2833,7 +3000,7 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
         // the fd on each retry: another thread may have closed or reused it.
         // The shared pipe implementation copies before discard, including
         // the EFAULT path. It never needs credentials or a /proc refresh.
-        if context.is_none() && matches!(request.number, 63 | 64) {
+        if is_retry && matches!(request.number, 63 | 64) {
             let thread = self.threads[thread_idx].as_mut().expect("live waiter");
             let saved = thread.context.as_mut().expect("saved pipe context");
             let process = self.processes[proc_idx].as_mut().expect("live pipe proc");
@@ -2926,9 +3093,6 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
         let mut view = filesystem_view(filesystem);
         let outcome = {
             let thread = self.threads[thread_idx].as_mut().expect("live file thread");
-            if let Some(context) = context {
-                thread.context = Some(context);
-            }
             let process = self.processes[proc_idx]
                 .as_mut()
                 .expect("live file process");
@@ -3561,13 +3725,15 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
                 if !caller_root && next.hard > old.hard {
                     return Err(-1);
                 }
-                let limits = self.processes[target]
-                    .as_mut()
-                    .expect("rlimit target")
+                let target_proc = self.processes[target].as_mut().expect("rlimit target");
+                let limits = target_proc
                     .extra_limits
                     .get_or_insert_with(|| alloc::boxed::Box::new(ExtraLimits::default()));
                 match resource {
-                    1 => limits.fsize = next,
+                    1 => {
+                        limits.fsize = next;
+                        target_proc.cred_dirty = true;
+                    }
                     3 => limits.stack = next,
                     4 => limits.core = next,
                     8 => limits.memlock = next,
@@ -3739,20 +3905,12 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
         }
     }
 
-    fn service_random(
-        &mut self,
-        thread_idx: usize,
-        request: crate::syscall::ThreadRequest,
-        context: Option<UserContext>,
-    ) {
+    fn service_random(&mut self, thread_idx: usize, request: crate::syscall::ThreadRequest) {
         let proc_idx = self.threads[thread_idx]
             .as_ref()
             .expect("random caller")
             .proc_idx;
         let thread = self.threads[thread_idx].as_mut().expect("random thread");
-        if let Some(context) = context {
-            thread.context = Some(context);
-        }
         let process = self.processes[proc_idx].as_mut().expect("random process");
         let a = request.args;
         match gensokyo::random_io::getrandom(
@@ -3866,12 +4024,7 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
         woken + moved
     }
 
-    fn service_futex(
-        &mut self,
-        thread_idx: usize,
-        request: crate::syscall::ThreadRequest,
-        mut context: UserContext,
-    ) {
+    fn service_futex(&mut self, thread_idx: usize, request: crate::syscall::ThreadRequest) {
         use gensokyo::futex::Command;
         let proc_idx = self.threads[thread_idx]
             .as_ref()
@@ -3947,15 +4100,17 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
                 }
             }
         })();
-        match result {
-            Ok(Some(value)) => context.set_return(value as usize),
-            Ok(None) => {}
-            Err(error) => context.set_return(error as usize),
-        }
-        self.threads[thread_idx]
+        let ctx = self.threads[thread_idx]
             .as_mut()
             .expect("futex thread")
-            .context = Some(context);
+            .context
+            .as_mut()
+            .expect("futex context");
+        match result {
+            Ok(Some(value)) => ctx.set_return(value as usize),
+            Ok(None) => {}
+            Err(error) => ctx.set_return(error as usize),
+        }
     }
 
     fn reap_orphans(&mut self) {
@@ -4533,6 +4688,7 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
                                                     personality: child_personality,
                                                     usage: Default::default(),
                                                     cred: child_cred,
+                                                    cred_dirty: true,
                                                     nice: child_nice,
                                                     ioprio: parent.ioprio,
                                                     pdeathsig: 0,
@@ -4789,6 +4945,7 @@ pub fn run<'pool, 'storage>(
         proc_high: 0,
         thread_high: 0,
         root,
+        identity_gen: 0,
         root_end: None,
         resumptions: 0,
         refused_breaks: 0,
@@ -4836,6 +4993,7 @@ pub fn run<'pool, 'storage>(
         personality: 0,
         usage: Default::default(),
         cred: gensokyo::task::cred::Credentials::root(),
+        cred_dirty: true,
         nice: 0,
         ioprio: 0,
         pdeathsig: 0,
@@ -4885,6 +5043,11 @@ pub fn run<'pool, 'storage>(
     let mut fast_resume: Option<usize> = None;
     let mut handoff_stamp: Option<u64> = None;
     let mut direct_io_handoffs: usize = 0;
+    // Stack-resident direct-mapped caches for O(1) identity lookup and
+    // zero-walk `fast_pipe_handoff_read` without enlarging heap `Process`/`Thread`.
+    let mut id_cache: [Option<(u32, u32, gensokyo::task::ProcessIdentity)>; 64] = [None; 64];
+    let mut pipe_read_cache: [(u16, u64, usize, usize); 64] =
+        [(u16::MAX, u64::MAX, usize::MAX, 0); 64];
     let mut cpu_active = false;
     let mut ready_snapshot = 1usize;
     #[cfg(feature = "disk-suite")]
@@ -4901,6 +5064,7 @@ pub fn run<'pool, 'storage>(
     let mut rt_slots = [0u16; 64];
     let mut rt_len = 0usize;
     let mut rt_overflow = false;
+    let mut rt_proc_ready = false;
     loop {
         let sched_t0 = crate::perf_prof::now();
         let index = if let Some(fast_idx) = fast_resume.take() {
@@ -5334,7 +5498,7 @@ pub fn run<'pool, 'storage>(
                                 break;
                             }
                             serviced_under_rt += 1;
-                            family.service_file(index, &open_files, &mut filesystem, request, None);
+                            family.service_file(index, &open_files, &mut filesystem, request, true);
                             let delta = gensokyo::task::accounting::Cpu {
                                 user: 0,
                                 system: crate::arch::time::ticks().saturating_sub(started),
@@ -5391,7 +5555,7 @@ pub fn run<'pool, 'storage>(
                                 });
                         if let Some((proc_idx, request)) = request {
                             let started = crate::arch::time::ticks();
-                            family.service_random(index, request, None);
+                            family.service_random(index, request);
                             let delta = gensokyo::task::accounting::Cpu {
                                 user: 0,
                                 system: crate::arch::time::ticks().saturating_sub(started),
@@ -5440,9 +5604,11 @@ pub fn run<'pool, 'storage>(
                 if let Some(woke) = direct_handoff {
                     selected = Some(woke);
                     ready_count = 1;
+                    rt_proc_ready = false;
                 } else {
                     rt_len = 0;
                     rt_overflow = false;
+                    rt_proc_ready = false;
                     for offset in 0..bound {
                         let idx = (start + offset) % bound;
                         let Some(thread) = family.threads[idx].as_ref() else {
@@ -5458,12 +5624,14 @@ pub fn run<'pool, 'storage>(
                         }
                         if matches!(thread.state, State::Ready) {
                             ready_count += 1;
+                            let in_rt_proc = rt_procs_len > 0
+                                && rt_procs[..rt_procs_len].contains(&(thread.proc_idx as u16));
+                            if in_rt_proc && thread.sched_priority == 0 {
+                                rt_proc_ready = true;
+                            }
                             let eff_prio = if thread.sched_priority > 0 {
                                 thread.sched_priority + 1
-                            } else if (rt_procs_len > 0
-                                && rt_procs[..rt_procs_len].contains(&(thread.proc_idx as u16)))
-                                || (!thread.started && startup_turns < 4)
-                            {
+                            } else if in_rt_proc || (!thread.started && startup_turns < 4) {
                                 // Co-process threads of an active RT process (e.g.
                                 // cyclictest spawning/joining sibling RT workers) and
                                 // newly spawned contended threads run ahead of
@@ -5585,7 +5753,8 @@ pub fn run<'pool, 'storage>(
             signal_frames_pointer,
             altstack_flags,
             single_threaded,
-            context,
+            context_ptr,
+            is_fresh_entry,
             proc_idx,
             tgid,
             tid,
@@ -5594,12 +5763,13 @@ pub fn run<'pool, 'storage>(
             current_nofile,
         ) = {
             let thread = family.threads[index].as_mut().expect("ready thread");
-            let context = thread.context.take();
+            let is_fresh_entry = thread.context.is_none();
+            let context_ptr = thread.context.get_or_insert(UserContext::ZERO) as *mut UserContext;
             let was_started = thread.started;
             let process = family.processes[thread.proc_idx]
                 .as_mut()
                 .expect("ready process");
-            assert!(context.is_some() || (!thread.started && process.tgid == root));
+            assert!(!is_fresh_entry || (!thread.started && process.tgid == root));
             if thread.sched_priority == 0 {
                 startup_turns = if was_started {
                     0
@@ -5611,23 +5781,26 @@ pub fn run<'pool, 'storage>(
             let nofile = process.nofile.soft();
             let single_threaded = process.live_threads == 1;
             let altstack_flags = thread.altstack_flags;
-            let fsize_limit = process
-                .extra_limits
-                .as_ref()
-                .map_or(u64::MAX, |l| l.fsize.soft);
-            let fs_cred = crate::file::FsCred {
-                uid: process.cred.ruid,
-                euid: process.cred.euid,
-                fsuid: process.cred.fsuid,
-                gid: process.cred.rgid,
-                egid: process.cred.egid,
-                fsgid: process.cred.fsgid,
-                cap_sys_resource: (process.cred.cap_effective & (1u64 << 24)) != 0,
-                cap_dac_read_search: (process.cred.cap_effective & (1u64 << 2)) != 0,
-                cap_net_bind_service: (process.cred.cap_effective & (1u64 << 10)) != 0,
-            };
             let files = process.files.as_mut().expect("ready files");
-            files.set_cred(fs_cred, fsize_limit);
+            if process.cred_dirty {
+                let fsize_limit = process
+                    .extra_limits
+                    .as_ref()
+                    .map_or(u64::MAX, |l| l.fsize.soft);
+                let fs_cred = crate::file::FsCred {
+                    uid: process.cred.ruid,
+                    euid: process.cred.euid,
+                    fsuid: process.cred.fsuid,
+                    gid: process.cred.rgid,
+                    egid: process.cred.egid,
+                    fsgid: process.cred.fsgid,
+                    cap_sys_resource: (process.cred.cap_effective & (1u64 << 24)) != 0,
+                    cap_dac_read_search: (process.cred.cap_effective & (1u64 << 2)) != 0,
+                    cap_net_bind_service: (process.cred.cap_effective & (1u64 << 10)) != 0,
+                };
+                files.set_cred(fs_cred, fsize_limit);
+                process.cred_dirty = false;
+            }
             (
                 process.space.as_mut().expect("ready space") as *mut UserAddressSpace<'_, '_>,
                 files as *mut crate::file::Files<'_>,
@@ -5636,7 +5809,8 @@ pub fn run<'pool, 'storage>(
                 &mut thread.signal_frames as *mut [usize; 4],
                 altstack_flags,
                 single_threaded,
-                context,
+                context_ptr,
+                is_fresh_entry,
                 thread.proc_idx,
                 process.tgid,
                 thread.tid,
@@ -5646,11 +5820,19 @@ pub fn run<'pool, 'storage>(
             )
         };
         let current_ppid = if !cpu_active {
-            let identity = family
-                .table
-                .lookup(tgid)
-                .expect("reserved running identity")
-                .with_tid(tid);
+            let id_slot = &mut id_cache[proc_idx & 63];
+            let base_identity = match *id_slot {
+                Some((gen, pid, id)) if gen == family.identity_gen && pid == tgid.get() => id,
+                _ => {
+                    let id = *family
+                        .table
+                        .lookup(tgid)
+                        .expect("reserved running identity");
+                    *id_slot = Some((family.identity_gen, tgid.get(), id));
+                    id
+                }
+            };
+            let identity = base_identity.with_tid(tid);
             let ppid = identity.parent().map_or(0, ProcessId::get);
             gensokyo::task::current::publish(identity);
             if let Some(stamp) = handoff_stamp.take() {
@@ -5717,6 +5899,7 @@ pub fn run<'pool, 'storage>(
                     tgid.get(),
                     current_ppid,
                     tid.get(),
+                    index as u16,
                     altstack_flags,
                     single_threaded,
                     current_nofile,
@@ -5730,14 +5913,18 @@ pub fn run<'pool, 'storage>(
             };
             let slice_t0 = crate::perf_prof::now();
             crate::perf_prof::record_sched(slice_t0.wrapping_sub(sched_t0));
-            let ev = if let Some(context) = context {
+            let ev = if !is_fresh_entry {
                 family.resumptions = family.resumptions.saturating_add(1);
-                unsafe { family.active_roots.resume_user(space_pointer, &context) }
+                unsafe { family.active_roots.resume_user(space_pointer, context_ptr) }
             } else {
                 unsafe {
-                    family
-                        .active_roots
-                        .enter_user_slice(space_pointer, entry.pc, entry.stack, 0)
+                    family.active_roots.enter_user_slice(
+                        space_pointer,
+                        context_ptr,
+                        entry.pc,
+                        entry.stack,
+                        0,
+                    )
                 }
             };
             crate::perf_prof::record_slice(crate::perf_prof::now().wrapping_sub(slice_t0));
@@ -5771,7 +5958,7 @@ pub fn run<'pool, 'storage>(
                 Some(crate::perf_prof::EventKind::Signal),
                 Some(request.number),
             ),
-            UserEvent::Yielded(_) => (Some(crate::perf_prof::EventKind::Yielded), Some(124)),
+            UserEvent::Yielded => (Some(crate::perf_prof::EventKind::Yielded), Some(124)),
             UserEvent::Stopped(_) | UserEvent::ExitThread(_) => (None, None),
         };
         let event_t0 = crate::perf_prof::now();
@@ -5793,16 +5980,19 @@ pub fn run<'pool, 'storage>(
                 UserEvent::Process { .. } | UserEvent::Thread { .. } | UserEvent::Signal { .. }
             );
         match event {
-            UserEvent::Process {
-                mut context,
-                request,
-            } => {
+            UserEvent::Process { request } => {
                 let [a0, a1, a2] = request.args;
                 let value = match request.number {
                     129 => family.kill(tgid, a0, a1),
                     crate::syscall::SYS_TKILL => family.tkill(tgid, None, a0, a1),
                     crate::syscall::SYS_TGKILL => family.tkill(tgid, Some(a0), a1, a2),
-                    154 => family.table.setpgid(tgid, a0, a1).map_or_else(|e| e, |_| 0),
+                    154 => {
+                        let rc = family.table.setpgid(tgid, a0, a1).map_or_else(|e| e, |_| 0);
+                        if rc == 0 {
+                            family.identity_gen = family.identity_gen.wrapping_add(1);
+                        }
+                        rc
+                    }
                     155 | 156 => {
                         let target = if a0 == 0 {
                             Some(tgid)
@@ -5822,24 +6012,31 @@ pub fn run<'pool, 'storage>(
                                 )
                             })
                     }
-                    157 => family
-                        .table
-                        .setsid(tgid)
-                        .map_or_else(|e| e, |p| i64::from(p.get())),
+                    157 => {
+                        let rc = family
+                            .table
+                            .setsid(tgid)
+                            .map_or_else(|e| e, |p| i64::from(p.get()));
+                        if rc > 0 {
+                            family.identity_gen = family.identity_gen.wrapping_add(1);
+                        }
+                        rc
+                    }
                     _ => unreachable!("decoded process request"),
                 };
-                context.set_return(value as usize);
                 if let Some(caller) = family.threads[index].as_mut() {
-                    caller.context = Some(context);
+                    caller
+                        .context
+                        .as_mut()
+                        .expect("process continuation")
+                        .set_return(value as usize);
                 }
             }
-            UserEvent::Thread {
-                mut context,
-                request,
-            } if matches!(
-                request.number,
-                crate::syscall::SYS_NANOSLEEP | crate::syscall::SYS_CLOCK_NANOSLEEP
-            ) =>
+            UserEvent::Thread { request }
+                if matches!(
+                    request.number,
+                    crate::syscall::SYS_NANOSLEEP | crate::syscall::SYS_CLOCK_NANOSLEEP
+                ) =>
             {
                 let space = family.processes[proc_idx]
                     .as_ref()
@@ -5857,53 +6054,69 @@ pub fn run<'pool, 'storage>(
                     }
                     Err(error) => error,
                 };
-                context.set_return(value as usize);
                 family.threads[index]
                     .as_mut()
                     .expect("sleep caller")
-                    .context = Some(context);
+                    .context
+                    .as_mut()
+                    .expect("sleep context")
+                    .set_return(value as usize);
             }
-            UserEvent::Thread {
-                mut context,
-                request,
-            } if matches!(request.number, 221 | crate::syscall::SYS_EXECVEAT) => {
-                family.refresh_proc(&mut filesystem, Some(tgid.get()));
+            UserEvent::Thread { request }
+                if matches!(request.number, 221 | crate::syscall::SYS_EXECVEAT) =>
+            {
+                const AT_SYMLINK_NOFOLLOW: u32 = 0x100;
+                const AT_EMPTY_PATH: u32 = 0x1000;
+                let (dirfd, path_ptr, argv_ptr, envp_ptr, flags) =
+                    if request.number == crate::syscall::SYS_EXECVEAT {
+                        (
+                            request.args[0] as u32 as i32,
+                            request.args[1],
+                            request.args[2],
+                            request.args[3],
+                            request.args[4] as u32,
+                        )
+                    } else {
+                        (
+                            -100i32,
+                            request.args[0],
+                            request.args[1],
+                            request.args[2],
+                            0u32,
+                        )
+                    };
+                let pre_input = if flags & !(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH) != 0 {
+                    Err(-22)
+                } else {
+                    let process = family.processes[proc_idx].as_ref().expect("exec process");
+                    gensokyo::exec::Input::capture_at(
+                        process.space.as_ref().expect("old mm"),
+                        path_ptr,
+                        argv_ptr,
+                        envp_ptr,
+                        flags & AT_EMPTY_PATH != 0,
+                    )
+                };
+                let needs_proc = pre_input.as_ref().is_ok_and(|inp| {
+                    inp.path.starts_with(b"/proc")
+                        || (inp.path.is_empty() && flags & AT_EMPTY_PATH != 0)
+                        || dirfd != -100
+                        || (!inp.path.starts_with(b"/")
+                            && family.processes[proc_idx]
+                                .as_ref()
+                                .and_then(|p| p.files.as_ref())
+                                .is_some_and(|f| f.cwd_is_proc()))
+                });
+                if needs_proc {
+                    family.refresh_proc(&mut filesystem, Some(tgid.get()));
+                }
                 let mut view = filesystem_view(&mut filesystem);
                 let replacement = {
                     let process = family.processes[proc_idx].as_ref().expect("exec process");
                     let caller_euid = process.cred.euid;
                     let caller_egid = process.cred.egid;
                     (|| {
-                        const AT_SYMLINK_NOFOLLOW: u32 = 0x100;
-                        const AT_EMPTY_PATH: u32 = 0x1000;
-                        let (dirfd, path_ptr, argv_ptr, envp_ptr, flags) =
-                            if request.number == crate::syscall::SYS_EXECVEAT {
-                                (
-                                    request.args[0] as u32 as i32,
-                                    request.args[1],
-                                    request.args[2],
-                                    request.args[3],
-                                    request.args[4] as u32,
-                                )
-                            } else {
-                                (
-                                    -100i32,
-                                    request.args[0],
-                                    request.args[1],
-                                    request.args[2],
-                                    0u32,
-                                )
-                            };
-                        if flags & !(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH) != 0 {
-                            return Err(-22);
-                        }
-                        let mut input = gensokyo::exec::Input::capture_at(
-                            process.space.as_ref().expect("old mm"),
-                            path_ptr,
-                            argv_ptr,
-                            envp_ptr,
-                            flags & AT_EMPTY_PATH != 0,
-                        )?;
+                        let mut input = pre_input?;
                         let files = process.files.as_ref().expect("exec files");
                         let path = if input.path.is_empty() && flags & AT_EMPTY_PATH != 0 {
                             let (fd_path, is_symlink) = files.fd_exec_path(dirfd)?;
@@ -5975,9 +6188,13 @@ pub fn run<'pool, 'storage>(
                 };
                 match replacement {
                     Err(error) => {
-                        context.set_return(error as usize);
-                        family.threads[index].as_mut().expect("exec thread").context =
-                            Some(context);
+                        family.threads[index]
+                            .as_mut()
+                            .expect("exec thread")
+                            .context
+                            .as_mut()
+                            .expect("exec context")
+                            .set_return(error as usize);
                     }
                     Ok((image, comm, exec_path)) => {
                         // Terminate sibling threads first so only the caller's
@@ -6044,18 +6261,13 @@ pub fn run<'pool, 'storage>(
                     }
                 }
             }
-            UserEvent::Thread { context, request }
-                if request.number == crate::syscall::SYS_FUTEX =>
-            {
-                family.service_futex(index, request, context);
+            UserEvent::Thread { request } if request.number == crate::syscall::SYS_FUTEX => {
+                family.service_futex(index, request);
             }
-            UserEvent::Thread { context, request } if request.number == 278 => {
-                family.service_random(index, request, Some(context));
+            UserEvent::Thread { request } if request.number == 278 => {
+                family.service_random(index, request);
             }
-            UserEvent::Thread {
-                mut context,
-                request,
-            } => {
+            UserEvent::Thread { request } => {
                 let a = request.args;
                 let value = match request.number {
                     153 => {
@@ -6435,8 +6647,11 @@ pub fn run<'pool, 'storage>(
                             Ok(t) => t,
                             Err(err) => {
                                 let thread = family.threads[index].as_mut().expect("waitid thread");
-                                context.set_return(err as usize);
-                                thread.context = Some(context);
+                                thread
+                                    .context
+                                    .as_mut()
+                                    .expect("waitid context")
+                                    .set_return(err as usize);
                                 thread.state = State::Ready;
                                 let delta = crate::cpu::finish();
                                 cpu_active = false;
@@ -6476,7 +6691,6 @@ pub fn run<'pool, 'storage>(
                                     want_continued: options & 8 != 0,
                                 };
                                 let thread = family.threads[index].as_mut().expect("waitid thread");
-                                thread.context = Some(context);
                                 thread.state = State::Waiting(wait_req);
                                 any_child_wait = true;
                                 family.complete_wait(index, wait_req);
@@ -7188,7 +7402,6 @@ pub fn run<'pool, 'storage>(
                                     gensokyo::sysv_ipc::IpcOutcome::Block => {
                                         let thread =
                                             family.threads[index].as_mut().expect("ipc thread");
-                                        thread.context = Some(context);
                                         thread.state = State::IpcWaiting(request, None);
                                         let delta = crate::cpu::finish();
                                         cpu_active = false;
@@ -7219,7 +7432,6 @@ pub fn run<'pool, 'storage>(
                                     gensokyo::sysv_ipc::IpcOutcome::Block => {
                                         let thread =
                                             family.threads[index].as_mut().expect("ipc thread");
-                                        thread.context = Some(context);
                                         thread.state = State::IpcWaiting(request, None);
                                         let delta = crate::cpu::finish();
                                         cpu_active = false;
@@ -7313,8 +7525,11 @@ pub fn run<'pool, 'storage>(
                                         Err(e) => {
                                             let thread =
                                                 family.threads[index].as_mut().expect("ipc thread");
-                                            context.set_return(e as usize);
-                                            thread.context = Some(context);
+                                            thread
+                                                .context
+                                                .as_mut()
+                                                .expect("ipc context")
+                                                .set_return(e as usize);
                                             thread.state = State::Ready;
                                             let delta = crate::cpu::finish();
                                             cpu_active = false;
@@ -7344,7 +7559,6 @@ pub fn run<'pool, 'storage>(
                                     gensokyo::sysv_ipc::IpcOutcome::Block => {
                                         let thread =
                                             family.threads[index].as_mut().expect("ipc thread");
-                                        thread.context = Some(context);
                                         thread.state = State::IpcWaiting(request, deadline);
                                         let delta = crate::cpu::finish();
                                         cpu_active = false;
@@ -8281,33 +8495,37 @@ pub fn run<'pool, 'storage>(
                     163 | 164 | 261 => family.rlimit(proc_idx, request).map_or_else(|e| e, |_| 0),
                     _ => unreachable!("decoded thread request"),
                 };
-                context.set_return(value as usize);
                 family.threads[index]
                     .as_mut()
                     .expect("thread continuation")
-                    .context = Some(context);
+                    .context
+                    .as_mut()
+                    .expect("thread context")
+                    .set_return(value as usize);
             }
-            UserEvent::Signal { context, request }
-                if request.number == crate::syscall::SYS_RT_SIGRETURN =>
-            {
+            UserEvent::Signal { request } if request.number == crate::syscall::SYS_RT_SIGRETURN => {
                 let sigreturn_ok = {
                     let thread = family.threads[index].as_mut().expect("sigreturn thread");
+                    let sp = thread
+                        .context
+                        .as_ref()
+                        .expect("sigreturn context")
+                        .stack_pointer();
                     let space = family.processes[proc_idx]
                         .as_ref()
                         .expect("sigreturn process")
                         .space
                         .as_ref()
                         .expect("live space");
-                    thread.sigreturn(space, context.stack_pointer()).is_ok()
+                    thread.sigreturn(space, sp).is_ok()
                 };
                 if !sigreturn_ok {
                     family.stop_process(proc_idx, Some(index), UserEnd::Signaled(SIGSEGV));
                 }
             }
-            UserEvent::Signal {
-                mut context,
-                request,
-            } if request.number == crate::syscall::SYS_RT_SIGSUSPEND => {
+            UserEvent::Signal { request }
+                if request.number == crate::syscall::SYS_RT_SIGSUSPEND =>
+            {
                 let a = request.args;
                 let process = family.processes[proc_idx]
                     .as_mut()
@@ -8332,14 +8550,16 @@ pub fn run<'pool, 'storage>(
                 if rc == 0 {
                     thread.state = State::SignalSuspending { saved_mask: old };
                 } else {
-                    context.set_return(rc as usize);
+                    thread
+                        .context
+                        .as_mut()
+                        .expect("sigsuspend context")
+                        .set_return(rc as usize);
                 }
-                thread.context = Some(context);
             }
-            UserEvent::Signal {
-                mut context,
-                request,
-            } if request.number == crate::syscall::SYS_RT_SIGTIMEDWAIT => {
+            UserEvent::Signal { request }
+                if request.number == crate::syscall::SYS_RT_SIGTIMEDWAIT =>
+            {
                 let process = family.processes[proc_idx]
                     .as_ref()
                     .expect("signal wait process");
@@ -8347,14 +8567,14 @@ pub fn run<'pool, 'storage>(
                 let thread = family.threads[index].as_mut().expect("signal wait thread");
                 match SignalWait::capture(request.args, space) {
                     Ok(wait) => thread.state = State::SignalWaiting(wait),
-                    Err(error) => context.set_return(error as usize),
+                    Err(error) => thread
+                        .context
+                        .as_mut()
+                        .expect("signal wait context")
+                        .set_return(error as usize),
                 }
-                thread.context = Some(context);
             }
-            UserEvent::Signal {
-                mut context,
-                request,
-            } => {
+            UserEvent::Signal { request } => {
                 let a = request.args;
                 let value = match request.number {
                     134 => {
@@ -8428,22 +8648,22 @@ pub fn run<'pool, 'storage>(
                     }
                     _ => unreachable!("decoded signal request"),
                 };
-                context.set_return(value as usize);
                 family.threads[index]
                     .as_mut()
                     .expect("signal thread")
-                    .context = Some(context);
+                    .context
+                    .as_mut()
+                    .expect("signal context")
+                    .set_return(value as usize);
             }
-            UserEvent::Memory {
-                mut context,
-                request,
-            } if matches!(
-                request.number,
-                crate::syscall::SYS_SHMGET
-                    | crate::syscall::SYS_SHMCTL
-                    | crate::syscall::SYS_SHMAT
-                    | crate::syscall::SYS_SHMDT
-            ) =>
+            UserEvent::Memory { request }
+                if matches!(
+                    request.number,
+                    crate::syscall::SYS_SHMGET
+                        | crate::syscall::SYS_SHMCTL
+                        | crate::syscall::SYS_SHMAT
+                        | crate::syscall::SYS_SHMDT
+                ) =>
             {
                 // SAFETY: restore kernel roots before shmat/shmdt mutates PTEs
                 // so stale translations cannot outlive unmapped shared pages.
@@ -8460,16 +8680,15 @@ pub fn run<'pool, 'storage>(
                         space.mark_tlb_dirty();
                     }
                 }
-                context.set_return(value as usize);
                 family.threads[index]
                     .as_mut()
                     .expect("shm memory thread")
-                    .context = Some(context);
+                    .context
+                    .as_mut()
+                    .expect("shm context")
+                    .set_return(value as usize);
             }
-            UserEvent::Memory {
-                mut context,
-                request,
-            } => {
+            UserEvent::Memory { request } => {
                 let need_kernel_root = request.number == crate::syscall::SYS_MREMAP
                     || family.processes[proc_idx]
                         .as_ref()
@@ -8491,22 +8710,22 @@ pub fn run<'pool, 'storage>(
                 if request.number == crate::syscall::SYS_MREMAP {
                     space.mark_tlb_dirty();
                 }
-                context.set_return(value as usize);
                 family.threads[index]
                     .as_mut()
                     .expect("memory thread")
-                    .context = Some(context);
+                    .context
+                    .as_mut()
+                    .expect("memory context")
+                    .set_return(value as usize);
             }
-            UserEvent::File {
-                mut context,
-                request,
-            } if matches!(
-                request.number,
-                crate::syscall::SYS_PSELECT6
-                    | crate::syscall::SYS_PPOLL
-                    | crate::syscall::SYS_EPOLL_PWAIT
-                    | crate::syscall::SYS_EPOLL_PWAIT2
-            ) =>
+            UserEvent::File { request }
+                if matches!(
+                    request.number,
+                    crate::syscall::SYS_PSELECT6
+                        | crate::syscall::SYS_PPOLL
+                        | crate::syscall::SYS_EPOLL_PWAIT
+                        | crate::syscall::SYS_EPOLL_PWAIT2
+                ) =>
             {
                 let result = {
                     let thread = family.threads[index].as_mut().expect("poll thread");
@@ -8523,10 +8742,15 @@ pub fn run<'pool, 'storage>(
                     }
                     r
                 };
-                context.set_return(result as usize);
-                family.threads[index].as_mut().expect("poll thread").context = Some(context);
+                family.threads[index]
+                    .as_mut()
+                    .expect("poll thread")
+                    .context
+                    .as_mut()
+                    .expect("poll context")
+                    .set_return(result as usize);
             }
-            UserEvent::File { context, request } => {
+            UserEvent::File { request } => {
                 if let Some(deadline) = fast_pre_wait {
                     let timed_out = deadline.is_some_and(|at| crate::arch::time::ticks() >= at);
                     let thread = family.threads[index].as_mut().expect("fast wait thread");
@@ -8539,13 +8763,14 @@ pub fn run<'pool, 'storage>(
                         } else {
                             -11i64
                         };
-                        let mut ctx = context;
-                        ctx.set_return(timeout_err as usize);
-                        thread.context = Some(ctx);
+                        thread
+                            .context
+                            .as_mut()
+                            .expect("fast wait context")
+                            .set_return(timeout_err as usize);
                         thread.state = State::Ready;
                     } else {
                         family.file_blocks = family.file_blocks.saturating_add(1);
-                        thread.context = Some(context);
                         thread.state = State::FileWaiting(request, deadline);
                         if let Some(files) = family.processes[proc_idx]
                             .as_ref()
@@ -8555,13 +8780,7 @@ pub fn run<'pool, 'storage>(
                         }
                     }
                 } else {
-                    family.service_file(
-                        index,
-                        &open_files,
-                        &mut filesystem,
-                        request,
-                        Some(context),
-                    );
+                    family.service_file(index, &open_files, &mut filesystem, request, false);
                 }
             }
             UserEvent::ExitThread(code) => {
@@ -8583,13 +8802,8 @@ pub fn run<'pool, 'storage>(
                 }
                 family.stop_process(proc_idx, Some(index), end);
             }
-            UserEvent::Yielded(context) => {
-                family.threads[index]
-                    .as_mut()
-                    .expect("yielding thread")
-                    .context = Some(context);
-            }
-            UserEvent::PageFault { context, fault } => {
+            UserEvent::Yielded => {}
+            UserEvent::PageFault { fault } => {
                 let (read_fault, write_fault, exec_fault) = {
                     #[cfg(target_arch = "riscv64")]
                     {
@@ -8622,14 +8836,17 @@ pub fn run<'pool, 'storage>(
                     if demand_resolved {
                         crate::arch::paging::flush_demand_va(space.asid(), fault.fault_address);
                     }
-                    family.threads[index]
-                        .as_mut()
-                        .expect("fault thread")
-                        .context = Some(context);
                 } else {
+                    let user_sp = family.threads[index]
+                        .as_ref()
+                        .expect("fault thread")
+                        .context
+                        .as_ref()
+                        .expect("fault context")
+                        .stack_pointer();
                     let stack_candidate = fault.fault_address >= gensokyo::mm::user::STACK_GROW_LOW
                         && fault.fault_address < gensokyo::mm::user::USER_VA_END
-                        && fault.fault_address >= context.stack_pointer().saturating_sub(4096)
+                        && fault.fault_address >= user_sp.saturating_sub(4096)
                         && {
                             #[cfg(target_arch = "riscv64")]
                             {
@@ -8644,13 +8861,15 @@ pub fn run<'pool, 'storage>(
                         stack_candidate && space.grow_stack_page(fault.fault_address).is_ok();
                     if grew {
                         crate::arch::paging::flush_demand_va(space.asid(), fault.fault_address);
-                        family.threads[index]
-                            .as_mut()
-                            .expect("fault thread")
-                            .context = Some(context);
                     } else {
                         let process = family.processes[proc_idx].as_mut().expect("fault process");
                         let space = process.space.as_mut().expect("live space");
+                        let fault_ctx = *family.threads[index]
+                            .as_ref()
+                            .expect("fault thread")
+                            .context
+                            .as_ref()
+                            .expect("fault context");
                         if !space.file_eof_fault(fault.fault_address)
                             && family.threads[index]
                                 .as_mut()
@@ -8658,7 +8877,7 @@ pub fn run<'pool, 'storage>(
                                 .deliver_fault_signal(
                                     &mut process.signals,
                                     space,
-                                    context,
+                                    fault_ctx,
                                     fault.fault_address,
                                 )
                                 .is_ok()
@@ -8675,17 +8894,13 @@ pub fn run<'pool, 'storage>(
                 }
             }
             UserEvent::Fork {
-                context,
                 stack,
                 flags,
                 parent_tid,
                 child_tid,
                 tls,
             } => {
-                family.threads[index]
-                    .as_mut()
-                    .expect("forking thread")
-                    .context = Some(context);
+                rt_proc_ready = true;
                 if flags & crate::syscall::CLONE_THREAD != 0 {
                     family.spawn_thread(index, stack, flags, parent_tid, child_tid, tls);
                 } else {
@@ -8693,14 +8908,12 @@ pub fn run<'pool, 'storage>(
                 }
             }
             UserEvent::Wait {
-                context,
                 pid,
                 status,
                 rusage,
                 options,
             } => {
                 let thread = family.threads[index].as_mut().expect("waiting thread");
-                thread.context = Some(context);
                 let target = if pid == -1 {
                     WaitTarget::Any
                 } else if pid == 0 {
@@ -8735,6 +8948,11 @@ pub fn run<'pool, 'storage>(
                 family.wait_event_dirty = true;
             }
         }
+        if !fast_continue_event {
+            if let Some(p) = family.processes[proc_idx].as_mut() {
+                p.cred_dirty = true;
+            }
+        }
         if let Some(kind) = prof_evt_kind {
             let dt = crate::perf_prof::now().wrapping_sub(event_t0);
             crate::perf_prof::record_event(kind, dt);
@@ -8742,6 +8960,24 @@ pub fn run<'pool, 'storage>(
                 crate::perf_prof::record_slow_syscall(nr, dt);
             }
         }
+        // O(rt_len) check that every tracked RT thread is still sleeping well
+        // before its wakeup deadline so background SCHED_OTHER threads (e.g.
+        // 400 hackbench workers during cyclictest) avoid 100us 3-pass scans.
+        let rt_all_sleeping = |now_t: u64, slots: &[u16], threads: &[Option<Thread>]| -> bool {
+            for &slot in slots {
+                let Some(t) = threads[slot as usize].as_ref() else {
+                    continue;
+                };
+                if t.sched_priority <= 0 {
+                    continue;
+                }
+                match t.state {
+                    State::ClockSleeping(sleep) if now_t < sleep.deadline => {}
+                    _ => return false,
+                }
+            }
+            true
+        };
         if keep_slice_cursor
             && family.threads[index]
                 .as_ref()
@@ -8754,9 +8990,19 @@ pub fn run<'pool, 'storage>(
                 }
                 let timers_clear = !any_timers
                     || min_timer_deadline.is_some_and(|dl| crate::cpu::last_stamp() < dl);
+                let rt_bg_clear = rt_len > 0
+                    && !rt_overflow
+                    && !any_timers
+                    && current_prio == 0
+                    && !rt_proc_ready
+                    && rt_all_sleeping(
+                        crate::arch::time::ticks(),
+                        &rt_slots[..rt_len],
+                        &family.threads,
+                    );
                 if fast_continue_event
                     && timers_clear
-                    && !any_waiters
+                    && (!any_waiters || rt_bg_clear)
                     && family.threads[index].as_ref().is_some_and(|t| {
                         t.signals.pending_mask() == 0
                             && family.processes[t.proc_idx].as_ref().is_some_and(|p| {
@@ -8791,13 +9037,21 @@ pub fn run<'pool, 'storage>(
                     }
                     _ => false,
                 });
-            if current_blocked
-                && rt_len == 0
-                && timers_clear
-                && !family.wait_event_dirty
-                && ready_snapshot <= 1
-                && direct_io_handoffs < 256
-            {
+            let handoff_rt_ok = if rt_len == 0 {
+                ready_snapshot <= 1 && direct_io_handoffs < 1024
+            } else {
+                !rt_overflow
+                    && !any_timers
+                    && current_prio == 0
+                    && !rt_proc_ready
+                    && direct_io_handoffs < 16
+                    && rt_all_sleeping(
+                        crate::arch::time::ticks(),
+                        &rt_slots[..rt_len],
+                        &family.threads,
+                    )
+            };
+            if current_blocked && handoff_rt_ok && timers_clear && !family.wait_event_dirty {
                 if let Some(target_idx) = gensokyo::pipe::take_io_wake_hint() {
                     if target_idx != index && target_idx < family.thread_high {
                         enum HandoffKind {
@@ -8821,13 +9075,46 @@ pub fn run<'pool, 'storage>(
                         if let Some(kind) = candidate {
                             match kind {
                                 HandoffKind::File(target_req) => {
-                                    family.service_file(
-                                        target_idx,
-                                        &open_files,
-                                        &mut filesystem,
-                                        target_req,
-                                        None,
-                                    );
+                                    let fast_done = {
+                                        let t = family.threads[target_idx]
+                                            .as_mut()
+                                            .expect("handoff thread");
+                                        let p = family.processes[t.proc_idx]
+                                            .as_mut()
+                                            .expect("handoff process");
+                                        if let (Some(files), Some(space), Some(saved)) =
+                                            (p.files.as_ref(), p.space.as_mut(), t.context.as_mut())
+                                        {
+                                            let slot = &mut pipe_read_cache[target_idx & 63];
+                                            let mut entry = if slot.0 == target_idx as u16 {
+                                                (slot.1, slot.2, slot.3)
+                                            } else {
+                                                (u64::MAX, usize::MAX, 0)
+                                            };
+                                            if let Some(val) = files.fast_pipe_handoff_read(
+                                                space, target_req, &mut entry,
+                                            ) {
+                                                *slot =
+                                                    (target_idx as u16, entry.0, entry.1, entry.2);
+                                                saved.set_return(val as usize);
+                                                t.state = State::Ready;
+                                                true
+                                            } else {
+                                                false
+                                            }
+                                        } else {
+                                            false
+                                        }
+                                    };
+                                    if !fast_done {
+                                        family.service_file(
+                                            target_idx,
+                                            &open_files,
+                                            &mut filesystem,
+                                            target_req,
+                                            true,
+                                        );
+                                    }
                                 }
                                 HandoffKind::Poll(t_proc_idx) => {
                                     if let (Some(t), Some(p)) = (

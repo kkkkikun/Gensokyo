@@ -44,6 +44,15 @@ pub struct UserContext {
 }
 
 impl UserContext {
+    /// Zeroed context used for static fallback storage and in-place initialization.
+    pub const ZERO: Self = Self {
+        registers: [0; 32],
+        fregisters: [0; 32],
+        pc: 0,
+        fcsr: 0,
+        fp_enabled: 0,
+    };
+
     /// Construct a fresh zeroed user context starting at `entry` with user stack `stack`.
     #[allow(dead_code)]
     pub fn fresh(entry: usize, stack: usize) -> Self {
@@ -208,9 +217,13 @@ unsafe extern "C" {
 /// Returns `true` iff both hardware FP (`sstatus.FS == Off`) and the live saved
 /// `UserContext` have zero/unused FP state, allowing zero-unwind in-trap signal
 /// delivery/return without saving or restoring FP registers.
-/// Capture the active slice's scalar FP state (from hardware if `FS == Dirty`,
-/// or from `RISCV64_USER_FP_SOURCE` if lazy/clean) for zero-unwind in-trap
-/// signal delivery and `rt_sigreturn` verification.
+/// Capture a zero-copy reference to the active slice's scalar FP state for
+/// in-trap signal delivery and `rt_sigreturn` verification.
+///
+/// When hardware FP is dirty and `RISCV64_USER_FP_SOURCE` points to the live
+/// in-place `UserContext`, saves hardware FP directly into that context and
+/// disables hardware FP (`FS = Off`, `RISCV64_USER_FP_ENABLED = 0`), returning
+/// `fs_changed = true` so subsequent integer signal cycles perform zero FP saves.
 ///
 /// # Safety
 /// Sole hart in S-mode with interrupts disabled while handling a user trap.
@@ -219,43 +232,48 @@ unsafe extern "C" {
     any(feature = "user-elf", feature = "disk-elf"),
     not(feature = "user-probe")
 ))]
-pub(super) unsafe fn capture_trap_fp(sstatus: usize) -> crate::signal_frame::TrapFpSnapshot {
+pub(super) unsafe fn capture_trap_fp(
+    sstatus: &mut usize,
+) -> (crate::signal_frame::TrapFpRef, bool) {
     // SAFETY: sole hart with SIE=0; S-mode never modifies FP registers.
     let fp_live = unsafe { core::ptr::addr_of!(RISCV64_USER_FP_ENABLED).read() != 0 };
-    if fp_live && (sstatus & SSTATUS_FS_MASK) == SSTATUS_FS_DIRTY {
-        let mut fregisters = [0u64; 32];
-        let mut fcsr = 0usize;
+    let src = unsafe { core::ptr::addr_of!(RISCV64_USER_FP_SOURCE).read() } as *mut UserContext;
+    if fp_live && (*sstatus & SSTATUS_FS_MASK) == SSTATUS_FS_DIRTY && !src.is_null() {
         unsafe {
-            riscv64_save_user_fp(fregisters.as_mut_ptr(), &mut fcsr as *mut usize);
-            // `riscv64_save_user_fp` clears `sstatus.FS = Off` for unwind callers;
-            // restore `FS = Dirty` so an in-trap `RESUME` keeps user FP live and
-            // `snapshot_user_fp` still saves live hardware FP on a later unwind.
-            core::arch::asm!(
-                "csrs sstatus, {fs}",
-                fs = in(reg) SSTATUS_FS_DIRTY,
-                options(nostack, nomem),
+            riscv64_save_user_fp(
+                core::ptr::addr_of_mut!((*src).fregisters).cast::<u64>(),
+                core::ptr::addr_of_mut!((*src).fcsr),
             );
+            (*src).fp_enabled = 3;
+            core::ptr::addr_of_mut!(RISCV64_USER_FP_ENABLED).write(0);
         }
-        return crate::signal_frame::TrapFpSnapshot {
-            fregisters,
-            fcsr,
-            fcc: 0,
-            active: true,
-        };
-    }
-    let src = unsafe { core::ptr::addr_of!(RISCV64_USER_FP_SOURCE).read() } as *const UserContext;
-    if !src.is_null() {
+        *sstatus &= !SSTATUS_FS_MASK;
         let saved = unsafe { &*src };
-        if saved.fp_enabled != 0 {
-            return crate::signal_frame::TrapFpSnapshot {
-                fregisters: saved.fregisters,
+        return (
+            crate::signal_frame::TrapFpRef {
+                fregisters: &saved.fregisters,
                 fcsr: saved.fcsr,
                 fcc: 0,
                 active: true,
-            };
+            },
+            true,
+        );
+    }
+    if !src.is_null() {
+        let saved = unsafe { &*src };
+        if saved.fp_enabled != 0 {
+            return (
+                crate::signal_frame::TrapFpRef {
+                    fregisters: &saved.fregisters,
+                    fcsr: saved.fcsr,
+                    fcc: 0,
+                    active: true,
+                },
+                false,
+            );
         }
     }
-    crate::signal_frame::TrapFpSnapshot::ZERO
+    (crate::signal_frame::TrapFpRef::ZERO, false)
 }
 
 pub(super) unsafe fn activate_user_fp() -> usize {
@@ -271,52 +289,71 @@ pub(super) unsafe fn activate_user_fp() -> usize {
     }
 }
 
-/// Capture the active slice's user FP state into `fregisters`/`fcsr` and return
-/// the adaptive `fp_enabled` state (`0` = unused, `1` = cool/lazy, `2..=3` =
-/// hot/eager hysteresis).
-///
-/// Using 2-slice hysteresis (`3 -> 2 -> 1`) keeps newly spawned `glibc` threads
-/// hot across their initial `set_robust_list` syscall into `_setjmp` (avoiding
-/// a `code == 2` trap), while long integer-only loops like `netperf` demote to
-/// `1` (cool, `FS = Off`) after 2 clean slices and pay zero FP overhead.
+/// Save the active slice's user FP state directly into `dst` without copying
+/// 256 bytes of `fregisters` when `dst` is already the live in-place context
+/// (`RISCV64_USER_FP_SOURCE == dst`) and hardware FP was not dirtied.
 ///
 /// # Safety
 /// Sole hart in S-mode with interrupts disabled while handling a user trap.
-pub(super) unsafe fn snapshot_user_fp(
-    sstatus: usize,
-    fregisters: &mut [u64; 32],
-    fcsr: &mut usize,
-) -> usize {
+/// `dst` must point to valid, aligned, exclusively writable `UserContext` memory.
+pub(super) unsafe fn snapshot_user_fp_in_place(sstatus: usize, dst: *mut UserContext) {
     // SAFETY: sole hart with SIE=0; S-mode never touches FP registers directly.
     let fp_live = unsafe { core::ptr::addr_of!(RISCV64_USER_FP_ENABLED).read() != 0 };
     if fp_live && (sstatus & SSTATUS_FS_MASK) == SSTATUS_FS_DIRTY {
-        unsafe { riscv64_save_user_fp(fregisters.as_mut_ptr(), fcsr as *mut usize) };
-        return 3;
+        unsafe {
+            riscv64_save_user_fp(
+                core::ptr::addr_of_mut!((*dst).fregisters).cast::<u64>(),
+                core::ptr::addr_of_mut!((*dst).fcsr),
+            );
+            (*dst).fp_enabled = 3;
+        }
+        return;
     }
     let trapped = unsafe { core::ptr::addr_of!(RISCV64_USER_FP_TRAPPED).read() != 0 };
     let src = unsafe { core::ptr::addr_of!(RISCV64_USER_FP_SOURCE).read() } as *const UserContext;
-    if !src.is_null() {
-        let saved = unsafe { &*src };
-        if saved.fp_enabled != 0 {
-            *fregisters = saved.fregisters;
-            *fcsr = saved.fcsr;
-            return if trapped {
-                3
-            } else if saved.fp_enabled > 1 {
-                saved.fp_enabled - 1
-            } else {
-                1
-            };
+    if core::ptr::eq(src, dst) {
+        // In-place fast path: `dst.fregisters` and `dst.fcsr` already hold the
+        // saved FP snapshot; only update adaptive hysteresis in `fp_enabled`.
+        let cur = unsafe { (*dst).fp_enabled };
+        if cur != 0 {
+            unsafe {
+                (*dst).fp_enabled = if trapped {
+                    3
+                } else if cur > 1 {
+                    cur - 1
+                } else {
+                    1
+                };
+            }
+            return;
+        }
+    } else if !src.is_null() {
+        let saved_en = unsafe { (*src).fp_enabled };
+        if saved_en != 0 {
+            unsafe {
+                (*dst).fregisters = (*src).fregisters;
+                (*dst).fcsr = (*src).fcsr;
+                (*dst).fp_enabled = if trapped {
+                    3
+                } else if saved_en > 1 {
+                    saved_en - 1
+                } else {
+                    1
+                };
+            }
+            return;
         }
     }
-    if fp_live {
-        if trapped {
-            3
+    unsafe {
+        (*dst).fp_enabled = if fp_live {
+            if trapped {
+                3
+            } else {
+                1
+            }
         } else {
-            1
-        }
-    } else {
-        0
+            0
+        };
     }
 }
 
@@ -339,14 +376,14 @@ pub unsafe fn enter_user(entry: usize, stack: usize, argument: usize) -> UserEve
 }
 
 /// Resume an owned snapshot with all integer and floating-point registers,
-/// without repeating fresh-entry register initialization. The immutable context
-/// stays alive across the call and is not modified by trap handling.
+/// without repeating fresh-entry register initialization. Takes a raw pointer
+/// so trap-exit in-place context saving never aliases a live Rust reference.
 ///
 /// # Safety
-/// Same active-space/trap/kernel-mapping contract as enter_user. The context
-/// must describe the intended user continuation; CSR policy is fixed here.
+/// Same active-space/trap/kernel-mapping contract as enter_user. `context`
+/// must point to aligned, initialized, live kernel memory for the whole slice.
 #[allow(dead_code)]
-pub unsafe fn resume_user(context: &UserContext) -> UserEvent {
+pub unsafe fn resume_user(context: *const UserContext) -> UserEvent {
     // SAFETY: context is aligned, initialized and live, and the caller keeps
     // the user/kernel mappings and trusted trap stack intact until return.
     crate::cpu::user();

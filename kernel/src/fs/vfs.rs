@@ -254,6 +254,34 @@ pub trait FileSystem {
     fn chown(&mut self, _node: &Node, _uid: u32, _gid: u32) -> Result<(), FsError> {
         Err(FsError::ReadOnly)
     }
+    /// Resolve `dir_path` into a pure-RAMFS writable parent handle (guaranteed
+    /// to have no read-only lower entries or nested mounts) plus its SGID flag,
+    /// enabling O(1) cached `openat(O_CREAT)` / `unlinkat` inside one slice.
+    fn resolve_pure_ram_dir(&mut self, _dir_path: &[u8]) -> Option<(ramfs::Handle, bool)> {
+        None
+    }
+    /// Single-pass O(1) open-or-create inside a handle returned by
+    /// [`Self::resolve_pure_ram_dir`].
+    fn ram_dir_open_create(
+        &mut self,
+        _dir: &ramfs::Handle,
+        _name: &[u8],
+        _create: bool,
+        _excl: bool,
+        _trunc: bool,
+        _mode: u32,
+    ) -> Option<Result<(Node, bool), FsError>> {
+        None
+    }
+    /// Single-pass O(1) non-directory unlink inside a handle returned by
+    /// [`Self::resolve_pure_ram_dir`].
+    fn ram_dir_unlink_file(
+        &mut self,
+        _dir: &ramfs::Handle,
+        _name: &[u8],
+    ) -> Option<Result<(), FsError>> {
+        None
+    }
     fn chmod(&mut self, _node: &Node, _mode: u32) -> Result<(), FsError> {
         Err(FsError::ReadOnly)
     }

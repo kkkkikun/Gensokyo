@@ -20,19 +20,15 @@ const _: () = assert!(size_of::<TrapFrame>().is_multiple_of(16));
 
 impl TrapFrame {
     /// Snapshot the interrupted user registers, deferred FP state, and PC.
-    fn to_user_context(&self) -> super::user::UserContext {
-        let mut fregisters = [0u64; 32];
-        let mut fcsr = 0usize;
-        // SAFETY: sole hart with SIE=0 while handling a user trap; hardware FP
-        // state is saved if dirtied, otherwise preserved from the live source.
-        let fp_enabled =
-            unsafe { super::user::snapshot_user_fp(self.sstatus, &mut fregisters, &mut fcsr) };
-        super::user::UserContext {
-            registers: self.registers,
-            fregisters,
-            pc: self.sepc,
-            fcsr,
-            fp_enabled,
+    fn save_user_context(&self) {
+        // SAFETY: sole hart with SIE=0 while handling a user trap; destination
+        // slot is exclusively owned by the active slice and FP is saved only
+        // when hardware FP was dirtied or a cross-slot copy is required.
+        unsafe {
+            let dst = crate::user::active_context_dst();
+            (*dst).registers = self.registers;
+            (*dst).pc = self.sepc;
+            super::user::snapshot_user_fp_in_place(self.sstatus, dst);
         }
     }
 }
@@ -251,7 +247,7 @@ pub fn last_user_trap() -> Option<UserTrapRecord> {
     any(feature = "user-elf", feature = "disk-elf"),
     not(feature = "user-probe")
 ))]
-fn fast_signal_resume_guard(frame: &TrapFrame) -> usize {
+fn fast_signal_resume_guard(frame: &TrapFrame, resume_code: usize) -> usize {
     static FAST_SIG_WATCHDOG_STRIDE: core::sync::atomic::AtomicU8 =
         core::sync::atomic::AtomicU8::new(0);
     let tick = FAST_SIG_WATCHDOG_STRIDE.load(core::sync::atomic::Ordering::Relaxed);
@@ -264,10 +260,11 @@ fn fast_signal_resume_guard(frame: &TrapFrame) -> usize {
         }
     }
     if super::watchdog::current_fatal_alarm_due() {
-        crate::user::record_yield(frame.to_user_context());
+        frame.save_user_context();
+        crate::user::record_yield();
         return TERMINATE;
     }
-    RESUME
+    resume_code
 }
 
 #[cfg(all(
@@ -276,36 +273,66 @@ fn fast_signal_resume_guard(frame: &TrapFrame) -> usize {
 ))]
 #[inline(never)]
 fn try_in_trap_signal_syscall(frame: &mut TrapFrame, nr: usize) -> Option<usize> {
+    let mut fs_changed = false;
     let handled = if nr == 226 {
         let addr = frame.registers[10];
         let len = frame.registers[11];
         let prot = frame.registers[12];
         crate::process::try_fast_mprotect(&mut frame.registers, &mut frame.sepc, addr, len, prot)
-    } else if nr == 129 && (frame.registers[11] as u32 as i32) == 0 {
-        let pid_arg = frame.registers[10];
-        crate::process::try_fast_self_kill(&mut frame.registers, &mut frame.sepc, pid_arg, 0, None)
+    } else if matches!(nr, 129 | 130) && (frame.registers[11] as u32 as i32) == 0 {
+        let a0 = frame.registers[10];
+        crate::process::try_fast_self_signal(
+            &mut frame.registers,
+            &mut frame.sepc,
+            nr,
+            a0,
+            0,
+            0,
+            None,
+        )
+    } else if nr == 131 && (frame.registers[12] as u32 as i32) == 0 {
+        let a0 = frame.registers[10];
+        let a1 = frame.registers[11];
+        crate::process::try_fast_self_signal(
+            &mut frame.registers,
+            &mut frame.sepc,
+            nr,
+            a0,
+            a1,
+            0,
+            None,
+        )
     } else {
         // SAFETY: sole hart with SIE=0 while handling a user trap.
-        let fp = unsafe { super::user::capture_trap_fp(frame.sstatus) };
+        let (fp, changed) = unsafe { super::user::capture_trap_fp(&mut frame.sstatus) };
+        fs_changed = changed;
         if nr == 139 {
             crate::process::try_fast_sigreturn(&mut frame.registers, &mut frame.sepc, &fp)
         } else {
-            let pid_arg = frame.registers[10];
-            let sig_arg = frame.registers[11];
-            crate::process::try_fast_self_kill(
+            let a0 = frame.registers[10];
+            let a1 = frame.registers[11];
+            let a2 = frame.registers[12];
+            crate::process::try_fast_self_signal(
                 &mut frame.registers,
                 &mut frame.sepc,
-                pid_arg,
-                sig_arg,
+                nr,
+                a0,
+                a1,
+                a2,
                 Some(&fp),
             )
         }
     };
     if handled {
+        let code = if fs_changed {
+            RESUME_WITH_SSTATUS
+        } else {
+            RESUME
+        };
         #[cfg(feature = "disk-suite")]
-        return Some(fast_signal_resume_guard(frame));
+        return Some(fast_signal_resume_guard(frame, code));
         #[cfg(not(feature = "disk-suite"))]
-        return Some(RESUME);
+        return Some(code);
     }
     None
 }
@@ -317,12 +344,17 @@ fn try_in_trap_signal_syscall(frame: &mut TrapFrame, nr: usize) -> Option<usize>
 #[inline(never)]
 fn try_in_trap_fault_signal(frame: &mut TrapFrame, fault: UserFault) -> Option<usize> {
     // SAFETY: sole hart with SIE=0 while handling a user trap.
-    let fp = unsafe { super::user::capture_trap_fp(frame.sstatus) };
+    let (fp, fs_changed) = unsafe { super::user::capture_trap_fp(&mut frame.sstatus) };
     if crate::process::try_fast_fault_signal(&mut frame.registers, &mut frame.sepc, fault, &fp) {
+        let code = if fs_changed {
+            RESUME_WITH_SSTATUS
+        } else {
+            RESUME
+        };
         #[cfg(feature = "disk-suite")]
-        return Some(fast_signal_resume_guard(frame));
+        return Some(fast_signal_resume_guard(frame, code));
         #[cfg(not(feature = "disk-suite"))]
-        return Some(RESUME);
+        return Some(code);
     }
     None
 }
@@ -357,7 +389,8 @@ fn handle_user_trap(frame: &mut TrapFrame) -> usize {
                 TERMINATE
             }
             super::watchdog::TimerInterrupt::PollAlarms => {
-                crate::user::record_yield(frame.to_user_context());
+                frame.save_user_context();
+                crate::user::record_yield();
                 TERMINATE
             }
             super::watchdog::TimerInterrupt::Continue => RESUME,
@@ -392,7 +425,25 @@ fn handle_user_trap(frame: &mut TrapFrame) -> usize {
         ))]
         {
             let nr = frame.registers[17];
-            if nr == 139 || nr == 129 || nr == 226 {
+            if crate::process::take_express_pre_wait() {
+                frame.sepc += 4;
+                frame.save_user_context();
+                crate::user::record_process_event(crate::user::UserEvent::File {
+                    request: crate::syscall::FileRequest {
+                        number: nr,
+                        args: [
+                            frame.registers[10],
+                            frame.registers[11],
+                            frame.registers[12],
+                            frame.registers[13],
+                            frame.registers[14],
+                            frame.registers[15],
+                        ],
+                    },
+                });
+                return TERMINATE;
+            }
+            if matches!(nr, 129 | 130 | 131 | 139 | 226) {
                 if let Some(res) = try_in_trap_signal_syscall(frame, nr) {
                     return res;
                 }
@@ -451,7 +502,8 @@ fn handle_user_trap(frame: &mut TrapFrame) -> usize {
                 frame.sepc += 4;
                 #[cfg(feature = "disk-suite")]
                 if super::watchdog::current_fatal_alarm_due() {
-                    crate::user::record_yield(frame.to_user_context());
+                    frame.save_user_context();
+                    crate::user::record_yield();
                     return TERMINATE;
                 }
                 RESUME
@@ -467,7 +519,8 @@ fn handle_user_trap(frame: &mut TrapFrame) -> usize {
             SyscallOutcome::Yield => {
                 frame.registers[10] = 0;
                 frame.sepc += 4;
-                crate::user::record_yield(frame.to_user_context());
+                frame.save_user_context();
+                crate::user::record_yield();
                 TERMINATE
             }
             request @ (SyscallOutcome::Fork { .. }
@@ -478,23 +531,13 @@ fn handle_user_trap(frame: &mut TrapFrame) -> usize {
             | SyscallOutcome::Signal(_)
             | SyscallOutcome::Thread(_)) => {
                 frame.sepc += 4;
-                let context = frame.to_user_context();
+                frame.save_user_context();
                 let event = match request {
-                    SyscallOutcome::Process(request) => {
-                        crate::user::UserEvent::Process { context, request }
-                    }
-                    SyscallOutcome::Thread(request) => {
-                        crate::user::UserEvent::Thread { context, request }
-                    }
-                    SyscallOutcome::Signal(request) => {
-                        crate::user::UserEvent::Signal { context, request }
-                    }
-                    SyscallOutcome::Memory(request) => {
-                        crate::user::UserEvent::Memory { context, request }
-                    }
-                    SyscallOutcome::File(request) => {
-                        crate::user::UserEvent::File { context, request }
-                    }
+                    SyscallOutcome::Process(request) => crate::user::UserEvent::Process { request },
+                    SyscallOutcome::Thread(request) => crate::user::UserEvent::Thread { request },
+                    SyscallOutcome::Signal(request) => crate::user::UserEvent::Signal { request },
+                    SyscallOutcome::Memory(request) => crate::user::UserEvent::Memory { request },
+                    SyscallOutcome::File(request) => crate::user::UserEvent::File { request },
                     SyscallOutcome::Fork {
                         stack,
                         flags,
@@ -502,7 +545,6 @@ fn handle_user_trap(frame: &mut TrapFrame) -> usize {
                         child_tid,
                         tls,
                     } => crate::user::UserEvent::Fork {
-                        context,
                         stack,
                         flags,
                         parent_tid,
@@ -515,7 +557,6 @@ fn handle_user_trap(frame: &mut TrapFrame) -> usize {
                         rusage,
                         options,
                     } => crate::user::UserEvent::Wait {
-                        context,
                         pid,
                         status,
                         rusage,
@@ -556,10 +597,8 @@ fn handle_user_trap(frame: &mut TrapFrame) -> usize {
         if let Some(res) = try_in_trap_fault_signal(frame, fault) {
             return res;
         }
-        crate::user::record_process_event(crate::user::UserEvent::PageFault {
-            context: frame.to_user_context(),
-            fault,
-        });
+        frame.save_user_context();
+        crate::user::record_process_event(crate::user::UserEvent::PageFault { fault });
         return TERMINATE;
     }
     crate::user::record_outcome(UserEnd::Faulted(fault));

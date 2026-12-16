@@ -50,10 +50,65 @@ const FIONREAD: u32 = 0x541B;
 const MAX_RW_COUNT: usize = (i32::MAX as usize) & !(PAGE_SIZE - 1);
 static ZERO_PAGE: [u8; PAGE_SIZE] = [0; PAGE_SIZE];
 
+/// Cached pure-RAMFS writable parent directory for an uninterrupted fast-syscall
+/// slice (`lat_fs` `openat(O_CREAT)` / `unlinkat` hot path). Cleared on every
+/// `FastFileGuard::drop` before any slow syscall (`rmdir`/`rename`/`mount`) or
+/// thread switch.
+struct SliceParentDir {
+    bytes: [u8; 128],
+    len: usize,
+    handle: gensokyo::fs::ramfs::Handle,
+    sgid: bool,
+}
+
+impl SliceParentDir {
+    #[inline]
+    fn resolve<'a>(
+        slot: &'a mut Option<Self>,
+        fs: &mut dyn FileSystem,
+        dir_path: &[u8],
+    ) -> Option<(&'a gensokyo::fs::ramfs::Handle, bool)> {
+        if dir_path.len() <= 1 || dir_path.len() > 128 {
+            return None;
+        }
+        let hit = slot
+            .as_ref()
+            .is_some_and(|s| s.len == dir_path.len() && &s.bytes[..s.len] == dir_path);
+        if !hit {
+            let (handle, sgid) = fs.resolve_pure_ram_dir(dir_path)?;
+            let mut bytes = [0u8; 128];
+            bytes[..dir_path.len()].copy_from_slice(dir_path);
+            *slot = Some(Self {
+                bytes,
+                len: dir_path.len(),
+                handle,
+                sgid,
+            });
+        }
+        let entry = slot.as_ref()?;
+        Some((&entry.handle, entry.sgid))
+    }
+}
+
+/// Split a clean canonical absolute path `/a/b/c` into `("/a/b", "c")`.
+#[inline]
+fn split_fast_parent(path: &[u8]) -> Option<(&[u8], &[u8])> {
+    if path.len() <= 1 || path[0] != b'/' {
+        return None;
+    }
+    let slash = path.iter().rposition(|&b| b == b'/')?;
+    let name = &path[slash + 1..];
+    if name.is_empty() || name == b"." || name == b".." || slash == 0 {
+        return None;
+    }
+    Some((&path[..slash], name))
+}
+
 /// Scoped to the current FastFileGuard. The pathname survives fd changes,
 /// but any operation that might replace a descriptor clears its ready bits.
 pub(crate) struct SliceCache {
     path: Option<SliceLookup>,
+    parent_dir: Option<SliceParentDir>,
     regular: [u64; fd::MAX_FDS / 64],
     regular_dirty: bool,
     cwd_validated: bool,
@@ -63,6 +118,7 @@ impl SliceCache {
     pub const fn new() -> Self {
         Self {
             path: None,
+            parent_dir: None,
             regular: [0; fd::MAX_FDS / 64],
             regular_dirty: false,
             cwd_validated: false,
@@ -92,6 +148,9 @@ impl SliceCache {
         if self.path.is_some() {
             self.path = None;
         }
+        if self.parent_dir.is_some() {
+            self.parent_dir = None;
+        }
         if self.regular_dirty {
             self.regular.fill(0);
             self.regular_dirty = false;
@@ -100,13 +159,35 @@ impl SliceCache {
     }
 }
 
-/// Path storage for open `Target::Node` descriptions. `Shared` lets repeated
-/// `openat`/`close` hits on the same cached path clone an `Rc` instead of
-/// heap-allocating and freeing a fresh `Vec<u8>` on every open/close cycle.
+/// Path storage for open `Target::Node` descriptions. `Inline` avoids heap
+/// allocation for short paths `<= 23` bytes (`lat_fs` / temp files) while
+/// capping `size_of::<NodePath>()` at `<= 32` B (saving 40+ KiB in `OpenFiles`);
+/// `Shared` lets repeated `openat`/`close` hits clone an `Rc`.
 #[derive(Clone)]
 pub enum NodePath {
     Owned(Vec<u8>),
     Shared(Rc<Vec<u8>>),
+    Inline { bytes: [u8; 23], len: u8 },
+}
+
+const _: () = assert!(core::mem::size_of::<NodePath>() <= 32);
+
+impl NodePath {
+    fn from_slice(path: &[u8]) -> Option<Self> {
+        if path.len() <= 23 {
+            let mut bytes = [0u8; 23];
+            bytes[..path.len()].copy_from_slice(path);
+            Some(Self::Inline {
+                bytes,
+                len: path.len() as u8,
+            })
+        } else {
+            let mut v = Vec::new();
+            v.try_reserve_exact(path.len()).ok()?;
+            v.extend_from_slice(path);
+            Some(Self::Owned(v))
+        }
+    }
 }
 
 impl core::ops::Deref for NodePath {
@@ -117,6 +198,7 @@ impl core::ops::Deref for NodePath {
         match self {
             Self::Owned(v) => v,
             Self::Shared(s) => s,
+            Self::Inline { bytes, len } => &bytes[..usize::from(*len)],
         }
     }
 }
@@ -2249,6 +2331,19 @@ impl<'a> Files<'a> {
                             }
                         }
                         if (a[1] & (PAGE_SIZE - 1)) + count <= PAGE_SIZE {
+                            // Check empty blocking pipe BEFORE walking the user page table
+                            // so `lat_ctx` / `Pipe latency` / `hackbench` skip a 4-level
+                            // software walk on every blocking 1-byte pipe read.
+                            if pipe.readable_bytes() == 0 {
+                                return if !pipe.has_writers() {
+                                    Some(0)
+                                } else if desc.status_flags & 0x800 == 0 {
+                                    *pre_wait = Some(None);
+                                    None
+                                } else {
+                                    Some(-11)
+                                };
+                            }
                             let got = match space
                                 .try_with_private_write_slice(a[1], count, |dst| pipe.peek(dst))
                             {
@@ -2581,6 +2676,18 @@ impl<'a> Files<'a> {
                     &mut cache.cwd_validated,
                 )?;
                 let filesystem = fs.as_deref_mut()?;
+                if let Some((base, name)) = split_fast_parent(path) {
+                    if let Some((dir_handle, _)) =
+                        SliceParentDir::resolve(&mut cache.parent_dir, filesystem, base)
+                    {
+                        let res = filesystem.ram_dir_unlink_file(dir_handle, name);
+                        cache.invalidate_path();
+                        return match res {
+                            Some(Ok(())) => Some(0),
+                            _ => None,
+                        };
+                    }
+                }
                 if filesystem.is_path_readonly(path) {
                     return None;
                 }
@@ -2682,6 +2789,46 @@ impl<'a> Files<'a> {
                     &mut cache.cwd_validated,
                 )?;
                 let filesystem = fs.as_deref_mut()?;
+                // Single-pass O(1) pure-RAMFS directory open/create fast path
+                // (avoids 5 path walks, lower ext4 misses, and path heap alloc).
+                if let Some((base, name)) = split_fast_parent(path) {
+                    if let Some((dir_handle, has_sgid)) =
+                        SliceParentDir::resolve(&mut cache.parent_dir, filesystem, base)
+                    {
+                        if !has_sgid {
+                            self.table
+                                .check_open_capacity_n_limited(pool, 1, nofile)
+                                .ok()?;
+                            let stored_path = NodePath::from_slice(path)?;
+                            let mode = (a[3] as u32) & 0o7777 & !self.umask;
+                            let want_creat = flags & O_CREAT != 0;
+                            let want_excl = flags & O_EXCL != 0;
+                            let want_trunc = flags & O_TRUNC != 0 && flags & 3 != 0;
+                            if let Some(Ok((node, created))) = filesystem.ram_dir_open_create(
+                                dir_handle, name, want_creat, want_excl, want_trunc, mode,
+                            ) {
+                                if created {
+                                    cache.invalidate_path();
+                                }
+                                let fd = self
+                                    .table
+                                    .open_limited(
+                                        pool,
+                                        Target::Node {
+                                            node,
+                                            path: stored_path,
+                                        },
+                                        flags & !(O_CREAT | O_EXCL | O_TRUNC | O_CLOEXEC),
+                                        flags & O_CLOEXEC != 0,
+                                        nofile,
+                                    )
+                                    .ok()?;
+                                return Some(fd as i64);
+                            }
+                            return None;
+                        }
+                    }
+                }
                 if filesystem.is_path_nosymfollow(path)
                     || ((flags & 3 != 0 || flags & O_CREAT != 0)
                         && filesystem.is_path_readonly(path))
@@ -2694,9 +2841,7 @@ impl<'a> Files<'a> {
                 self.table
                     .check_open_capacity_n_limited(pool, 1, nofile)
                     .ok()?;
-                let mut stored_path = Vec::new();
-                stored_path.try_reserve_exact(path.len()).ok()?;
-                stored_path.extend_from_slice(path);
+                let stored_path = NodePath::from_slice(path)?;
                 let (node, created) = match filesystem.lookup(path) {
                     Ok(existing) => {
                         if flags & (O_CREAT | O_EXCL) == (O_CREAT | O_EXCL) {
@@ -2728,7 +2873,7 @@ impl<'a> Files<'a> {
                         pool,
                         Target::Node {
                             node,
-                            path: NodePath::Owned(stored_path),
+                            path: stored_path,
                         },
                         flags & !(O_CREAT | O_EXCL | O_TRUNC | O_CLOEXEC),
                         flags & O_CLOEXEC != 0,
@@ -3737,6 +3882,59 @@ impl<'a> Files<'a> {
             }
             _ => {}
         }
+    }
+
+    /// Fast single-page pipe read completion for O(1) scheduler direct handoff.
+    /// Avoids `service_file`, `set_current_sp`, and `copy_to_user`'s redundant
+    /// range validation when the destination fits in one already-mapped page.
+    /// Falls back to `None` on multi-page, COW, EOF, or unmapped/fault cases.
+    #[inline]
+    pub(crate) fn fast_pipe_handoff_read(
+        &self,
+        space: &mut UserAddressSpace<'_, '_>,
+        request: crate::syscall::FileRequest,
+        cache: &mut (u64, usize, usize),
+    ) -> Option<i64> {
+        if request.number != 63 {
+            return None;
+        }
+        let a = request.args;
+        let count = a[2];
+        if count == 0 || count >= PAGE_SIZE || (a[1] & (PAGE_SIZE - 1)) + count > PAGE_SIZE {
+            return None;
+        }
+        let fd = a[0] as u32 as i32;
+        if fd < 0 {
+            return None;
+        }
+        let description = self.table.description(fd as usize).ok()?;
+        let Target::Pipe(pipe) = &description.object else {
+            return None;
+        };
+        if !pipe.is_reader() || pipe.readable_bytes() == 0 {
+            return None;
+        }
+        let va_page = a[1] & !(PAGE_SIZE - 1);
+        let page_off = a[1] & (PAGE_SIZE - 1);
+        let tag = space.tlb_tag();
+        let pa_base = if cache.0 == tag && cache.1 == va_page {
+            cache.2
+        } else {
+            let pa_rw = space.resolve_private_write_page(a[1], count)?;
+            let base = pa_rw & !(PAGE_SIZE - 1);
+            *cache = (tag, va_page, base);
+            base
+        };
+        // SAFETY: `pa_base` is a validated private-writable user page matching
+        // current `space.tlb_tag()`, sole hart with SIE=0, disjoint from pipe ring.
+        let dst =
+            unsafe { core::slice::from_raw_parts_mut((pa_base + page_off) as *mut u8, count) };
+        let got = match pipe.peek(dst) {
+            Ok(n) if n > 0 => n,
+            _ => return None,
+        };
+        pipe.discard(got).ok()?;
+        Some(got as i64)
     }
 
     /// Retry scalar pipe read (`63`) or write (`64`) on the scheduler's

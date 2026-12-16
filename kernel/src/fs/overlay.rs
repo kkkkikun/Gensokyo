@@ -696,6 +696,77 @@ impl FileSystem for RootOverlay<'_> {
             Err(FsError::ReadOnly)
         }
     }
+    fn resolve_pure_ram_dir(&mut self, dir_path: &[u8]) -> Option<(Handle, bool)> {
+        if dir_path.len() <= 1
+            || self.is_path_readonly(dir_path)
+            || self.is_path_nosymfollow(dir_path)
+        {
+            return None;
+        }
+        // Reject if any nested FAT or tmpfs mount lies under `dir_path`.
+        let under = |mount_path: &[u8]| {
+            mount_path.len() > dir_path.len()
+                && mount_path.starts_with(dir_path)
+                && mount_path[dir_path.len()] == b'/'
+        };
+        if self.state.fat.as_ref().is_some_and(|m| under(&m.path))
+            || self.state.tmpfs_mounts.iter().any(|m| under(&m.path))
+        {
+            return None;
+        }
+        let dir = self.lookup(dir_path).ok()?;
+        if !dir.is_directory() || matches!(dir, Node::Fat(_) | Node::Proc(_) | Node::Device(_)) {
+            return None;
+        }
+        if self.own(&dir) {
+            let Node::Memory(handle) = dir else {
+                unreachable!()
+            };
+            let has_sgid = (handle.mode() & 0o2000) != 0;
+            return Some((handle, has_sgid));
+        }
+        // Lower read-only directory (e.g. empty `/tmp` or `/var/tmp` on ext4):
+        // safe to bypass lower lookups only if the read-only lower dir has zero
+        // non-dot entries, so every child lives exclusively in its RAMFS shadow.
+        let lower_entries = self.lower.read_dir(&dir, dir_path).ok()?;
+        if lower_entries
+            .iter()
+            .any(|e| e.name() != b"." && e.name() != b"..")
+        {
+            return None;
+        }
+        let (_, meta) = self.lower.metadata(&dir).ok()?;
+        let has_sgid = (meta.mode & 0o2000) != 0;
+        let shadow = self.parent_handle(&dir).ok()?;
+        Some((shadow, has_sgid))
+    }
+    fn ram_dir_open_create(
+        &mut self,
+        dir: &Handle,
+        name: &[u8],
+        create: bool,
+        excl: bool,
+        trunc: bool,
+        mode: u32,
+    ) -> Option<Result<(Node, bool), FsError>> {
+        Some(
+            self.state
+                .memory
+                .fs
+                .open_or_create_file(dir, name, create, excl, trunc, mode)
+                .map(|(h, c)| (Node::Memory(h), c))
+                .map_err(super::vfs::ram_error),
+        )
+    }
+    fn ram_dir_unlink_file(&mut self, dir: &Handle, name: &[u8]) -> Option<Result<(), FsError>> {
+        Some(
+            self.state
+                .memory
+                .fs
+                .remove(dir, name, Kind::File)
+                .map_err(super::vfs::ram_error),
+        )
+    }
     fn lookup(&mut self, path: &[u8]) -> Result<Node, FsError> {
         self.resolve_path(path, true, 0)
     }

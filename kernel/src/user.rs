@@ -24,42 +24,34 @@ pub enum UserEnd {
     TimedOut { deadline: u64, observed: u64 },
 }
 
-/// One entry-slice result. Keep the owned snapshot inline: no allocation in
-/// the trap handler and no global transfer-slot lifetime protocol. Terminal
-/// outcomes remain small even when this event carries full GPR/FP state.
-#[allow(clippy::large_enum_variant)]
+/// One entry-slice result. Non-terminal user state is saved in-place into the
+/// caller's `UserContext` slot (`ACTIVE_CONTEXT_DST`) on trap exit so slice
+/// transitions never copy ~560 bytes of GPR/FP state through `UserEvent`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UserEvent {
     Process {
-        context: crate::arch::user::UserContext,
         request: crate::syscall::ProcessRequest,
     },
     Thread {
-        context: crate::arch::user::UserContext,
         request: crate::syscall::ThreadRequest,
     },
     Signal {
-        context: crate::arch::user::UserContext,
         request: crate::syscall::SignalRequest,
     },
     Memory {
-        context: crate::arch::user::UserContext,
         request: crate::syscall::MemoryRequest,
     },
     File {
-        context: crate::arch::user::UserContext,
         request: crate::syscall::FileRequest,
     },
     Stopped(UserEnd),
     #[allow(dead_code)]
     ExitThread(i32),
     PageFault {
-        context: crate::arch::user::UserContext,
         fault: UserFault,
     },
-    Yielded(crate::arch::user::UserContext),
+    Yielded,
     Fork {
-        context: crate::arch::user::UserContext,
         stack: usize,
         flags: usize,
         parent_tid: usize,
@@ -67,7 +59,6 @@ pub enum UserEvent {
         tls: usize,
     },
     Wait {
-        context: crate::arch::user::UserContext,
         pid: isize,
         status: usize,
         rusage: usize,
@@ -75,7 +66,7 @@ pub enum UserEvent {
     },
 }
 const _: () = assert!(core::mem::size_of::<UserEnd>() <= 32);
-const _: () = assert!(core::mem::size_of::<UserEvent>() <= 608);
+const _: () = assert!(core::mem::size_of::<UserEvent>() <= 64);
 
 /// Details of a fault taken in user mode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -179,6 +170,32 @@ static ACTIVE_USER_SPACE: AtomicPtr<()> = AtomicPtr::new(core::ptr::null_mut());
 /// Pending event of one completed user-entry slice, consumed before reentry.
 static mut USER_OUTCOME: Option<UserEvent> = None;
 
+/// Destination `UserContext` for the currently running slice; written directly
+/// on non-terminal trap exit so context switches avoid copying 560+ bytes.
+static ACTIVE_CONTEXT_DST: AtomicPtr<crate::arch::user::UserContext> =
+    AtomicPtr::new(core::ptr::null_mut());
+
+/// Fallback context slot used only by standalone single-program probes where
+/// no `Thread` context slot is installed.
+static mut STANDALONE_CONTEXT: crate::arch::user::UserContext =
+    crate::arch::user::UserContext::ZERO;
+
+/// Return the writable `UserContext` destination for the active user slice.
+///
+/// # Safety
+/// Sole hart with interrupts disabled while handling a user trap; the caller
+/// of `run_cached`/`run_context` keeps `ACTIVE_CONTEXT_DST` exclusively owned
+/// for the slice (or leaves it null for standalone probes using `STANDALONE_CONTEXT`).
+#[inline]
+pub(crate) unsafe fn active_context_dst() -> *mut crate::arch::user::UserContext {
+    let ptr = ACTIVE_CONTEXT_DST.load(Ordering::Relaxed);
+    if !ptr.is_null() {
+        ptr
+    } else {
+        core::ptr::addr_of_mut!(STANDALONE_CONTEXT)
+    }
+}
+
 /// Install the running user address space.
 ///
 /// # Safety
@@ -250,8 +267,8 @@ pub fn record_exit_thread(code: i32) {
     record_event(UserEvent::ExitThread(code));
 }
 
-pub fn record_yield(context: crate::arch::user::UserContext) {
-    record_event(UserEvent::Yielded(context));
+pub fn record_yield() {
+    record_event(UserEvent::Yielded);
 }
 
 pub fn record_process_event(event: UserEvent) {
@@ -300,10 +317,13 @@ pub unsafe fn run_user(
 ) -> UserEnd {
     // A convenience for single-program probes. The ELF dispatcher uses the
     // slice APIs directly so it can track handoffs and later select tasks.
+    let mut context = crate::arch::user::UserContext::ZERO;
+    let ctx_ptr = &mut context as *mut crate::arch::user::UserContext;
     let mut event = unsafe {
         run_context(
             space,
             kernel_roots,
+            ctx_ptr,
             Entry::Fresh {
                 entry,
                 stack,
@@ -314,36 +334,33 @@ pub unsafe fn run_user(
     };
     loop {
         match event {
-            UserEvent::File {
-                mut context,
-                request,
-            } => {
+            UserEvent::File { request } => {
                 // SAFETY: run_context restored the kernel root and cleared
                 // its active pointer; this runner still owns the live space
                 // exclusively, and the borrow ends before the next U slice.
                 context.set_return(
                     unsafe { crate::syscall::standalone_file(request, &mut *space) } as usize,
                 );
-                event = unsafe { run_context(space, kernel_roots, Entry::Saved(&context), true) };
+                event = unsafe { run_context(space, kernel_roots, ctx_ptr, Entry::Saved, true) };
             }
             UserEvent::Stopped(end) => return end,
             UserEvent::ExitThread(code) => return UserEnd::Exited(code),
-            UserEvent::PageFault { fault, .. } => return UserEnd::Faulted(fault),
-            UserEvent::Yielded(context) => {
-                event = unsafe { run_context(space, kernel_roots, Entry::Saved(&context), true) };
+            UserEvent::PageFault { fault } => return UserEnd::Faulted(fault),
+            UserEvent::Yielded => {
+                event = unsafe { run_context(space, kernel_roots, ctx_ptr, Entry::Saved, true) };
             }
-            UserEvent::Fork { mut context, .. }
-            | UserEvent::Wait { mut context, .. }
-            | UserEvent::Memory { mut context, .. }
-            | UserEvent::Process { mut context, .. }
-            | UserEvent::Signal { mut context, .. }
-            | UserEvent::Thread { mut context, .. } => {
+            UserEvent::Fork { .. }
+            | UserEvent::Wait { .. }
+            | UserEvent::Memory { .. }
+            | UserEvent::Process { .. }
+            | UserEvent::Signal { .. }
+            | UserEvent::Thread { .. } => {
                 // This convenience owns no process table/queue. Production
                 // ELF runs use the family dispatcher; standalone probes
                 // explicitly report an unsupported request, never a fake PID.
                 crate::syscall::record_unsupported(context.syscall_number());
                 context.set_return(crate::syscall::ERRNO_ENOSYS as usize);
-                event = unsafe { run_context(space, kernel_roots, Entry::Saved(&context), true) };
+                event = unsafe { run_context(space, kernel_roots, ctx_ptr, Entry::Saved, true) };
             }
         }
     }
@@ -358,6 +375,7 @@ pub unsafe fn run_user(
 pub unsafe fn enter_user_slice(
     space: *mut UserAddressSpace<'_, '_>,
     kernel_roots: [PhysAddr; 2],
+    context_dst: *mut crate::arch::user::UserContext,
     entry: usize,
     stack: usize,
     argument: usize,
@@ -367,6 +385,7 @@ pub unsafe fn enter_user_slice(
         run_context(
             space,
             kernel_roots,
+            context_dst,
             Entry::Fresh {
                 entry,
                 stack,
@@ -377,13 +396,13 @@ pub unsafe fn enter_user_slice(
     }
 }
 
-enum Entry<'a> {
+enum Entry {
     Fresh {
         entry: usize,
         stack: usize,
         argument: usize,
     },
-    Saved(&'a crate::arch::user::UserContext),
+    Saved,
 }
 
 /// Tracks the currently activated hardware page-table roots across slices of
@@ -446,6 +465,7 @@ impl ActiveRoots {
     pub unsafe fn enter_user_slice(
         &mut self,
         space: *mut UserAddressSpace<'_, '_>,
+        context_dst: *mut crate::arch::user::UserContext,
         entry: usize,
         stack: usize,
         argument: usize,
@@ -454,6 +474,7 @@ impl ActiveRoots {
         unsafe {
             self.run_cached(
                 space,
+                context_dst,
                 Entry::Fresh {
                     entry,
                     stack,
@@ -463,29 +484,33 @@ impl ActiveRoots {
         }
     }
 
-    /// Resume a saved user context while caching its active page-table roots.
+    /// Resume a saved user context in-place while caching its active page-table roots.
     ///
     /// # Safety
     /// Same mapping/lifetime and exclusive-access contract as [`resume_user`],
-    /// plus the caller must restore `kernel_roots` before mutating or dropping
-    /// `space`.
+    /// plus `context` must point to live, aligned, exclusively owned storage
+    /// for the duration of the slice and the caller must restore `kernel_roots`
+    /// before mutating or dropping `space`.
     pub unsafe fn resume_user(
         &mut self,
         space: *mut UserAddressSpace<'_, '_>,
-        context: &crate::arch::user::UserContext,
+        context: *mut crate::arch::user::UserContext,
     ) -> UserEvent {
         // SAFETY: caller upholds mapping/lifetime and exclusive-access contract.
-        unsafe { self.run_cached(space, Entry::Saved(context)) }
+        unsafe { self.run_cached(space, context, Entry::Saved) }
     }
 
     unsafe fn run_cached(
         &mut self,
         space: *mut UserAddressSpace<'_, '_>,
-        entry: Entry<'_>,
+        context_dst: *mut crate::arch::user::UserContext,
+        entry: Entry,
     ) -> UserEvent {
         let environment_before = kernel_call_environment();
-        // SAFETY: the caller keeps `space` alive for the whole slice.
+        // SAFETY: the caller keeps `space` and `context_dst` alive and exclusively
+        // owned for the whole slice.
         unsafe { set_active_user_space(space) };
+        ACTIVE_CONTEXT_DST.store(context_dst, Ordering::Relaxed);
         let space_roots = unsafe { (*space).roots() };
         let cur_gen = crate::arch::paging::current_asid_gen();
         let (asid, fresh_asid) = unsafe {
@@ -503,7 +528,18 @@ impl ActiveRoots {
         if self.active_roots != space_roots || self.active_asid != asid {
             // SAFETY: `space_roots` shares the live kernel half and covers the
             // user slice; sole hart with interrupts disabled.
-            unsafe { crate::arch::paging::switch_roots_asid(space_roots, asid) };
+            #[cfg(target_arch = "loongarch64")]
+            unsafe {
+                crate::arch::paging::switch_roots_asid_pgdh(
+                    space_roots,
+                    asid,
+                    self.active_roots[1] != space_roots[1],
+                );
+            }
+            #[cfg(not(target_arch = "loongarch64"))]
+            unsafe {
+                crate::arch::paging::switch_roots_asid(space_roots, asid);
+            }
             self.active_roots = space_roots;
             self.active_asid = asid;
         }
@@ -545,8 +581,9 @@ impl ActiveRoots {
                 stack,
                 argument,
             } => unsafe { crate::arch::user::enter_user(entry, stack, argument) },
-            Entry::Saved(context) => unsafe { crate::arch::user::resume_user(context) },
+            Entry::Saved => unsafe { crate::arch::user::resume_user(context_dst) },
         };
+        ACTIVE_CONTEXT_DST.store(core::ptr::null_mut(), Ordering::Relaxed);
         let environment_after = kernel_call_environment();
         assert_eq!(
             environment_before, environment_after,
@@ -576,28 +613,30 @@ impl Drop for ActiveRoots {
 pub unsafe fn resume_user(
     space: *mut UserAddressSpace<'_, '_>,
     kernel_roots: [PhysAddr; 2],
-    context: &crate::arch::user::UserContext,
+    context: *mut crate::arch::user::UserContext,
 ) -> UserEvent {
     // SAFETY: the caller upholds the same mapping/lifetime contract.
-    unsafe { run_context(space, kernel_roots, Entry::Saved(context), false) }
+    unsafe { run_context(space, kernel_roots, context, Entry::Saved, false) }
 }
 
 unsafe fn run_context(
     space: *mut UserAddressSpace<'_, '_>,
     kernel_roots: [PhysAddr; 2],
-    entry: Entry<'_>,
+    context_dst: *mut crate::arch::user::UserContext,
+    entry: Entry,
     diagnostics: bool,
 ) -> UserEvent {
     let environment_before = kernel_call_environment();
-    // SAFETY: the caller keeps the space alive for the whole call.
+    // SAFETY: the caller keeps `space` and `context_dst` alive for the whole call.
     unsafe { set_active_user_space(space) };
+    ACTIVE_CONTEXT_DST.store(context_dst, Ordering::Relaxed);
     // SAFETY: the space is published and its kernel half covers the code, the
     // stack and every table the kernel touches while the program runs.
-    let (pc, stack) = match &entry {
-        Entry::Fresh { entry, stack, .. } => (*entry, *stack),
-        Entry::Saved(context) => (context.pc, context.stack_pointer()),
+    let (pc, stack) = match entry {
+        Entry::Fresh { entry, stack, .. } => (entry, stack),
+        Entry::Saved => unsafe { ((*context_dst).pc, (*context_dst).stack_pointer()) },
     };
-    if diagnostics && matches!(&entry, Entry::Fresh { .. }) {
+    if diagnostics && matches!(entry, Entry::Fresh { .. }) {
         crate::println!(
             "Gensokyo: user mode entry, roots={:#x} entry={:#x} stack={:#x}",
             (*space).roots()[0].0,
@@ -614,8 +653,9 @@ unsafe fn run_context(
             stack,
             argument,
         } => unsafe { crate::arch::user::enter_user(entry, stack, argument) },
-        Entry::Saved(context) => unsafe { crate::arch::user::resume_user(context) },
+        Entry::Saved => unsafe { crate::arch::user::resume_user(context_dst) },
     };
+    ACTIVE_CONTEXT_DST.store(core::ptr::null_mut(), Ordering::Relaxed);
     // Restore the kernel root and invalidate the TLB before the user mappings
     // are destroyed, so no user frame stays reachable.
     let environment_after = kernel_call_environment();

@@ -87,28 +87,53 @@ pub fn alloc_asid() -> (u16, u16) {
 }
 
 /// Fast ASID-tagged root switch when LoongArch48 paging is already active.
+/// Skips rewriting `PGDH` (`0x1a`) when the caller confirms the kernel half
+/// root is unchanged (the common user-to-user context-switch case).
+///
+/// # Safety
+/// Same mapping/lifetime contract as [`activate`]; paging must already be active.
+#[allow(dead_code)]
+pub unsafe fn switch_roots_asid_pgdh(roots: [PhysAddr; 2], asid: u16, update_pgdh: bool) {
+    let low = roots[0].0;
+    let tag = (asid & MAX_ASID) as usize;
+    if update_pgdh {
+        let high = roots[1].0;
+        // SAFETY: sole hart with interrupts disabled; distinct CSR.ASID (0x18) tags
+        // isolate per-process STLB entries without flushing the TLB on every switch.
+        unsafe {
+            asm!(
+                "dbar 0",
+                "csrwr {low}, 0x19",
+                "csrwr {high}, 0x1a",
+                "csrwr {asid}, 0x18",
+                low = inout(reg) low => _,
+                high = inout(reg) high => _,
+                asid = inout(reg) tag => _,
+                options(nostack),
+            );
+        }
+    } else {
+        // SAFETY: `PGDH` already holds `roots[1]`; only `PGDL` and `ASID` change.
+        unsafe {
+            asm!(
+                "csrwr {low}, 0x19",
+                "csrwr {asid}, 0x18",
+                low = inout(reg) low => _,
+                asid = inout(reg) tag => _,
+                options(nostack),
+            );
+        }
+    }
+}
+
+/// Fast ASID-tagged root switch updating both `PGDL` and `PGDH`.
 ///
 /// # Safety
 /// Same mapping/lifetime contract as [`activate`]; paging must already be active.
 #[allow(dead_code)]
 pub unsafe fn switch_roots_asid(roots: [PhysAddr; 2], asid: u16) {
-    let low = roots[0].0;
-    let high = roots[1].0;
-    let tag = (asid & MAX_ASID) as usize;
-    // SAFETY: sole hart with interrupts disabled; distinct CSR.ASID (0x18) tags
-    // isolate per-process STLB entries without flushing the TLB on every switch.
-    unsafe {
-        asm!(
-            "dbar 0",
-            "csrwr {low}, 0x19",
-            "csrwr {high}, 0x1a",
-            "csrwr {asid}, 0x18",
-            low = inout(reg) low => _,
-            high = inout(reg) high => _,
-            asid = inout(reg) tag => _,
-            options(nostack),
-        );
-    }
+    // SAFETY: forwarded from caller.
+    unsafe { switch_roots_asid_pgdh(roots, asid, true) };
 }
 
 /// Invalidate non-global TLB entries for one ASID (`invtlb 0x4, rj, $zero`).

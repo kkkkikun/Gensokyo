@@ -131,7 +131,7 @@ fn promote_backing_shared(
 
 enum Contents {
     File(FileData),
-    Directory(Vec<Entry>),
+    Directory(DirContents),
     Symlink(Vec<u8>),
     Fifo,
 }
@@ -244,9 +244,180 @@ impl SharedFilePage {
     }
 }
 
+/// Compact filename storage: names `<= 15` bytes live inline with zero heap
+/// allocation and zero enum size growth (`size_of::<EntryName>() == 24`).
+enum EntryName {
+    Inline { buf: [u8; 15], len: u8 },
+    Heap(Vec<u8>),
+}
+
+const _: () = assert!(core::mem::size_of::<EntryName>() == core::mem::size_of::<Vec<u8>>());
+
+impl EntryName {
+    fn from_slice(name: &[u8]) -> Result<Self> {
+        if name.len() <= 15 {
+            let mut buf = [0u8; 15];
+            buf[..name.len()].copy_from_slice(name);
+            Ok(Self::Inline {
+                buf,
+                len: name.len() as u8,
+            })
+        } else {
+            Ok(Self::Heap(copy_name(name)?))
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Inline { buf, len } => &buf[..usize::from(*len)],
+            Self::Heap(v) => v.as_slice(),
+        }
+    }
+}
+
 struct Entry {
-    name: Vec<u8>,
+    name: EntryName,
     node: Handle,
+}
+
+const DIR_HASH_THRESHOLD: usize = 16;
+
+#[inline]
+fn hash_dir_name(name: &[u8]) -> usize {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in name {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h as usize
+}
+
+/// Directory entries with O(1) swap-remove and a lazily constructed open-addressed
+/// hash index (`buckets[slot] = entry_idx + 1`, `0` = empty) engaged once a
+/// directory grows beyond `DIR_HASH_THRESHOLD` entries.
+#[derive(Default)]
+struct DirContents {
+    entries: Vec<Entry>,
+    buckets: Vec<u32>,
+}
+
+impl DirContents {
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[inline]
+    fn find(&self, name: &[u8]) -> Option<usize> {
+        if self.buckets.is_empty() {
+            return self.entries.iter().position(|e| e.name.as_slice() == name);
+        }
+        let mask = self.buckets.len() - 1;
+        let mut slot = hash_dir_name(name) & mask;
+        loop {
+            let raw = self.buckets[slot];
+            if raw == 0 {
+                return None;
+            }
+            let idx = (raw - 1) as usize;
+            if self.entries[idx].name.as_slice() == name {
+                return Some(idx);
+            }
+            slot = (slot + 1) & mask;
+        }
+    }
+
+    fn rebuild_index(&mut self, min_cap: usize) {
+        let cap = min_cap.next_power_of_two().max(64);
+        let mut buckets = Vec::new();
+        if buckets.try_reserve_exact(cap).is_err() {
+            // Fall back to linear scan cleanly if hash-index allocation fails.
+            self.buckets.clear();
+            self.buckets.shrink_to_fit();
+            return;
+        }
+        buckets.resize(cap, 0u32);
+        let mask = cap - 1;
+        for (idx, entry) in self.entries.iter().enumerate() {
+            let mut slot = hash_dir_name(entry.name.as_slice()) & mask;
+            while buckets[slot] != 0 {
+                slot = (slot + 1) & mask;
+            }
+            buckets[slot] = (idx + 1) as u32;
+        }
+        self.buckets = buckets;
+    }
+
+    fn reserve_entry(&mut self) -> Result<()> {
+        self.entries.try_reserve(1).map_err(|_| Error::NoMemory)
+    }
+
+    fn push_reserved(&mut self, entry: Entry) {
+        let idx = self.entries.len();
+        self.entries.push(entry);
+        if !self.buckets.is_empty() {
+            if self.entries.len() * 2 >= self.buckets.len() {
+                self.rebuild_index(self.entries.len() * 4);
+            } else {
+                let mask = self.buckets.len() - 1;
+                let mut slot = hash_dir_name(self.entries[idx].name.as_slice()) & mask;
+                while self.buckets[slot] != 0 {
+                    slot = (slot + 1) & mask;
+                }
+                self.buckets[slot] = (idx + 1) as u32;
+            }
+        } else if self.entries.len() > DIR_HASH_THRESHOLD {
+            self.rebuild_index(self.entries.len() * 4);
+        }
+    }
+
+    fn remove_at(&mut self, index: usize) -> Entry {
+        if self.buckets.is_empty() {
+            return self.entries.swap_remove(index);
+        }
+        let mask = self.buckets.len() - 1;
+        let removed_hash = hash_dir_name(self.entries[index].name.as_slice());
+        let mut pos = removed_hash & mask;
+        let target = (index + 1) as u32;
+        while self.buckets[pos] != target {
+            pos = (pos + 1) & mask;
+        }
+        let removed = self.entries.swap_remove(index);
+        let old_last = self.entries.len();
+        if index < old_last {
+            let moved_hash = hash_dir_name(self.entries[index].name.as_slice());
+            let mut mpos = moved_hash & mask;
+            let moved_old = (old_last + 1) as u32;
+            while self.buckets[mpos] != moved_old {
+                mpos = (mpos + 1) & mask;
+            }
+            self.buckets[mpos] = target;
+        }
+        // Backward-shift deletion (Knuth Algorithm R) preserves zero-tombstone O(1) lookup.
+        let mut empty = pos;
+        let mut scan = (empty + 1) & mask;
+        while self.buckets[scan] != 0 {
+            let eidx = (self.buckets[scan] - 1) as usize;
+            let home = hash_dir_name(self.entries[eidx].name.as_slice()) & mask;
+            if (empty.wrapping_sub(home) & mask) < (scan.wrapping_sub(home) & mask) {
+                self.buckets[empty] = self.buckets[scan];
+                empty = scan;
+            }
+            scan = (scan + 1) & mask;
+        }
+        self.buckets[empty] = 0;
+        if self.entries.is_empty() {
+            self.buckets.clear();
+            self.buckets.shrink_to_fit();
+        }
+        removed
+    }
 }
 
 struct Node {
@@ -808,7 +979,7 @@ impl RamFs {
             reserved_end: Cell::new(0),
             contents: RefCell::new(match kind {
                 Kind::File => Contents::File(FileData::default()),
-                Kind::Directory => Contents::Directory(Vec::new()),
+                Kind::Directory => Contents::Directory(DirContents::default()),
                 Kind::Symlink => Contents::Symlink(Vec::new()),
                 Kind::Fifo => Contents::Fifo,
             }),
@@ -853,7 +1024,7 @@ impl RamFs {
         self.validate(directory)?;
         name_valid(name, true)?;
         let contents = directory.0.contents.try_borrow().map_err(|_| Error::Busy)?;
-        let Contents::Directory(entries) = &*contents else {
+        let Contents::Directory(dir) = &*contents else {
             return Err(Error::NotDirectory);
         };
         if name == b"." {
@@ -865,10 +1036,8 @@ impl RamFs {
                 None => Ok(self.root.clone()),
             };
         }
-        entries
-            .iter()
-            .find(|entry| entry.name == name)
-            .map(|entry| entry.node.clone())
+        dir.find(name)
+            .map(|idx| dir.entries[idx].node.clone())
             .ok_or(Error::NotFound)
     }
     pub fn create(
@@ -885,17 +1054,17 @@ impl RamFs {
             .contents
             .try_borrow_mut()
             .map_err(|_| Error::Busy)?;
-        let Contents::Directory(entries) = &mut *contents else {
+        let Contents::Directory(dir) = &mut *contents else {
             return Err(Error::NotDirectory);
         };
         if parent.0.link_count.get() == 0 {
             return Err(Error::NotFound);
         }
-        if entries.iter().any(|entry| entry.name == name) {
+        if dir.find(name).is_some() {
             return Err(Error::Exists);
         }
-        let name = copy_name(name)?;
-        entries.try_reserve(1).map_err(|_| Error::NoMemory)?;
+        let name = EntryName::from_slice(name)?;
+        dir.reserve_entry()?;
         let node = Self::allocate(
             &self.quota,
             Some(Rc::downgrade(&parent.0)),
@@ -903,13 +1072,75 @@ impl RamFs {
             kind,
             mode,
         )?;
-        entries.push(Entry {
+        dir.push_reserved(Entry {
             name,
             node: node.clone(),
         });
-        parent.0.mtime.set(self.quota.now.get());
-        parent.0.ctime.set(self.quota.now.get());
+        let now = self.quota.now.get();
+        parent.0.mtime.set(now);
+        parent.0.ctime.set(now);
         Ok(node)
+    }
+
+    /// Single-pass O(1) open-or-create of a regular file inside a validated
+    /// RAMFS parent directory (`lat_fs` / `O_CREAT` hot path).
+    pub fn open_or_create_file(
+        &mut self,
+        parent: &Handle,
+        name: &[u8],
+        create: bool,
+        excl: bool,
+        trunc: bool,
+        mode: u32,
+    ) -> Result<(Handle, bool)> {
+        self.validate(parent)?;
+        name_valid(name, false)?;
+        let existing = {
+            let mut contents = parent
+                .0
+                .contents
+                .try_borrow_mut()
+                .map_err(|_| Error::Busy)?;
+            let Contents::Directory(dir) = &mut *contents else {
+                return Err(Error::NotDirectory);
+            };
+            if let Some(idx) = dir.find(name) {
+                if create && excl {
+                    return Err(Error::Exists);
+                }
+                let node = dir.entries[idx].node.clone();
+                if node.0.kind != Kind::File {
+                    return Err(Error::IsDirectory);
+                }
+                Some(node)
+            } else {
+                if !create || parent.0.link_count.get() == 0 {
+                    return Err(Error::NotFound);
+                }
+                let name = EntryName::from_slice(name)?;
+                dir.reserve_entry()?;
+                let node = Self::allocate(
+                    &self.quota,
+                    Some(Rc::downgrade(&parent.0)),
+                    parent.0.inode,
+                    Kind::File,
+                    mode,
+                )?;
+                dir.push_reserved(Entry {
+                    name,
+                    node: node.clone(),
+                });
+                let now = self.quota.now.get();
+                parent.0.mtime.set(now);
+                parent.0.ctime.set(now);
+                return Ok((node, true));
+            }
+        };
+        let node = existing.expect("checked existing");
+        if trunc {
+            self.truncate(&node, 0)?;
+        }
+        Ok((node, false))
     }
 
     pub fn create_symlink(
@@ -932,22 +1163,22 @@ impl RamFs {
             .contents
             .try_borrow_mut()
             .map_err(|_| Error::Busy)?;
-        let Contents::Directory(entries) = &mut *contents else {
+        let Contents::Directory(dir) = &mut *contents else {
             return Err(Error::NotDirectory);
         };
         if parent.0.link_count.get() == 0 {
             return Err(Error::NotFound);
         }
-        if entries.iter().any(|entry| entry.name == name) {
+        if dir.find(name).is_some() {
             return Err(Error::Exists);
         }
-        let name = copy_name(name)?;
+        let name = EntryName::from_slice(name)?;
         let mut target_vec = Vec::new();
         target_vec
             .try_reserve_exact(target.len())
             .map_err(|_| Error::NoMemory)?;
         target_vec.extend_from_slice(target);
-        entries.try_reserve(1).map_err(|_| Error::NoMemory)?;
+        dir.reserve_entry()?;
         let node = Self::allocate(
             &self.quota,
             Some(Rc::downgrade(&parent.0)),
@@ -956,7 +1187,7 @@ impl RamFs {
             0o777,
         )?;
         *node.0.contents.borrow_mut() = Contents::Symlink(target_vec);
-        entries.push(Entry {
+        dir.push_reserved(Entry {
             name,
             node: node.clone(),
         });
@@ -991,13 +1222,13 @@ impl RamFs {
             .contents
             .try_borrow_mut()
             .map_err(|_| Error::Busy)?;
-        let Contents::Directory(entries) = &mut *contents else {
+        let Contents::Directory(dir) = &mut *contents else {
             return Err(Error::NotDirectory);
         };
         if parent.0.link_count.get() == 0 {
             return Err(Error::NotFound);
         }
-        if entries.iter().any(|entry| entry.name == name) {
+        if dir.find(name).is_some() {
             return Err(Error::Exists);
         }
         let new_links = target
@@ -1006,9 +1237,9 @@ impl RamFs {
             .get()
             .checked_add(1)
             .ok_or(Error::Overflow)?;
-        let name = copy_name(name)?;
-        entries.try_reserve(1).map_err(|_| Error::NoMemory)?;
-        entries.push(Entry {
+        let name = EntryName::from_slice(name)?;
+        dir.reserve_entry()?;
+        dir.push_reserved(Entry {
             name,
             node: target.clone(),
         });
@@ -1028,19 +1259,16 @@ impl RamFs {
             .contents
             .try_borrow_mut()
             .map_err(|_| Error::Busy)?;
-        let Contents::Directory(entries) = &mut *contents else {
+        let Contents::Directory(dir) = &mut *contents else {
             return Err(Error::NotDirectory);
         };
-        let index = entries
-            .iter()
-            .position(|entry| entry.name == name)
-            .ok_or(Error::NotFound)?;
-        let node = &entries[index].node.0;
+        let index = dir.find(name).ok_or(Error::NotFound)?;
+        let node = &dir.entries[index].node.0;
         Self::check_removal(node, expected)?;
         node.link_count.set(node.link_count.get().saturating_sub(1));
         let now = self.quota.now.get();
         node.ctime.set(now);
-        entries.remove(index);
+        dir.remove_at(index);
         parent.0.mtime.set(now);
         parent.0.ctime.set(now);
         Ok(())
@@ -1094,49 +1322,42 @@ impl RamFs {
                 ancestor = node.parent.borrow().as_ref().and_then(Weak::upgrade);
             }
         }
-        let name = copy_name(new_name)?;
+        let name = EntryName::from_slice(new_name)?;
         let mut old_contents = old_parent
             .0
             .contents
             .try_borrow_mut()
             .map_err(|_| Error::Busy)?;
-        let Contents::Directory(old_entries) = &mut *old_contents else {
+        let Contents::Directory(old_dir) = &mut *old_contents else {
             return Err(Error::NotDirectory);
         };
-        let old_index = old_entries
-            .iter()
-            .position(|entry| entry.name == old_name)
-            .expect("looked up source");
+        let old_index = old_dir.find(old_name).expect("looked up source");
         if Rc::ptr_eq(&old_parent.0, &new_parent.0) {
-            if let Some(index) = old_entries.iter().position(|entry| entry.name == new_name) {
-                old_entries.swap(old_index, index);
-                old_entries.remove(old_index);
+            let mut entry = old_dir.remove_at(old_index);
+            if let Some(existing_idx) = old_dir.find(new_name) {
+                old_dir.remove_at(existing_idx);
             }
-            let entry = old_entries
-                .iter_mut()
-                .find(|entry| entry.name == old_name)
-                .expect("source still linked");
             entry.name = name;
+            old_dir.push_reserved(entry);
         } else {
             let mut new_contents = new_parent
                 .0
                 .contents
                 .try_borrow_mut()
                 .map_err(|_| Error::Busy)?;
-            let Contents::Directory(new_entries) = &mut *new_contents else {
+            let Contents::Directory(new_dir) = &mut *new_contents else {
                 return Err(Error::NotDirectory);
             };
-            let new_index = new_entries.iter().position(|entry| entry.name == new_name);
+            let new_index = new_dir.find(new_name);
             if new_index.is_none() {
-                new_entries.try_reserve(1).map_err(|_| Error::NoMemory)?;
+                new_dir.reserve_entry()?;
             }
-            let mut entry = old_entries.remove(old_index);
+            let mut entry = old_dir.remove_at(old_index);
             entry.name = name;
             if let Some(index) = new_index {
-                new_entries[index] = entry;
-            } else {
-                new_entries.push(entry);
+                new_dir.remove_at(index);
             }
+            new_dir.push_reserved(entry);
             *source.0.parent.borrow_mut() = Some(Rc::downgrade(&new_parent.0));
             source.0.parent_inode.set(new_parent.0.inode);
         }
@@ -1535,10 +1756,11 @@ impl RamFs {
             }
             Contents::Symlink(target) => (target.len() as u64, node.0.link_count.get(), 0),
             Contents::Fifo => (0, node.0.link_count.get(), 0),
-            Contents::Directory(entries) => (
+            Contents::Directory(dir) => (
                 0,
                 if node.0.link_count.get() > 0 {
-                    2 + entries
+                    2 + dir
+                        .entries
                         .iter()
                         .filter(|entry| entry.node.0.kind == Kind::Directory)
                         .count() as u32
@@ -1573,11 +1795,11 @@ impl RamFs {
     pub fn read_dir(&self, node: &Handle) -> Result<Vec<DirectoryEntry>> {
         self.validate(node)?;
         let contents = node.0.contents.try_borrow().map_err(|_| Error::Busy)?;
-        let Contents::Directory(entries) = &*contents else {
+        let Contents::Directory(dir) = &*contents else {
             return Err(Error::NotDirectory);
         };
         let mut out = Vec::new();
-        out.try_reserve_exact(entries.len() + 2)
+        out.try_reserve_exact(dir.len() + 2)
             .map_err(|_| Error::NoMemory)?;
         out.push(DirectoryEntry {
             inode: node.0.inode,
@@ -1589,11 +1811,11 @@ impl RamFs {
             kind: Kind::Directory,
             name: copy_name(b"..")?,
         });
-        for entry in entries {
+        for entry in &dir.entries {
             out.push(DirectoryEntry {
                 inode: entry.node.0.inode,
                 kind: entry.node.0.kind,
-                name: copy_name(&entry.name)?,
+                name: copy_name(entry.name.as_slice())?,
             });
         }
         Ok(out)
@@ -2201,6 +2423,91 @@ mod tests {
         for i in 0..320 {
             let name = format!("f{i}");
             fs.remove(&root, name.as_bytes(), Kind::File).unwrap();
+        }
+        assert_eq!(fs.usage().nodes, 1);
+    }
+
+    #[test]
+    fn dir_hash_index_handles_growth_deletions_renames_and_open_create() {
+        use alloc::format;
+        let mut fs = RamFs::new(
+            Limits {
+                nodes: 256,
+                data_capacity: 2 * 1024 * 1024,
+                ..Limits::default()
+            },
+            Timestamp::default(),
+        )
+        .unwrap();
+        let root = fs.root();
+        // Mix short inline names (<=24B) and long heap names (>24B) past HASH_THRESHOLD.
+        for i in 0..180usize {
+            let name = if i % 7 == 0 {
+                format!("very_long_directory_entry_name_for_hash_test_{i:04}")
+            } else {
+                format!("{i:04}")
+            };
+            let (h, created) = fs
+                .open_or_create_file(&root, name.as_bytes(), true, true, false, 0o644)
+                .unwrap();
+            assert!(created);
+            fs.write_at(&h, 0, name.as_bytes()).unwrap();
+            assert_eq!(
+                fs.open_or_create_file(&root, name.as_bytes(), true, true, false, 0o644)
+                    .err(),
+                Some(Error::Exists)
+            );
+        }
+        // Delete every odd entry (stresses backward-shift deletion + swap_remove).
+        for i in (1..180usize).step_by(2) {
+            let name = if i % 7 == 0 {
+                format!("very_long_directory_entry_name_for_hash_test_{i:04}")
+            } else {
+                format!("{i:04}")
+            };
+            fs.remove(&root, name.as_bytes(), Kind::File).unwrap();
+            assert_eq!(
+                fs.lookup(&root, name.as_bytes()).err(),
+                Some(Error::NotFound)
+            );
+        }
+        // Verify all remaining even entries still resolve with intact contents and support O_TRUNC.
+        for i in (0..180usize).step_by(2) {
+            let name = if i % 7 == 0 {
+                format!("very_long_directory_entry_name_for_hash_test_{i:04}")
+            } else {
+                format!("{i:04}")
+            };
+            let (h, created) = fs
+                .open_or_create_file(&root, name.as_bytes(), true, false, i % 4 == 0, 0o644)
+                .unwrap();
+            assert!(!created);
+            let mut buf = [0u8; 64];
+            let n = fs.read_at(&h, 0, &mut buf).unwrap();
+            if i % 4 == 0 {
+                assert_eq!(n, 0);
+            } else {
+                assert_eq!(&buf[..n], name.as_bytes());
+            }
+        }
+        // Rename within the hashed directory (both fresh target and overwriting an existing entry).
+        fs.rename((&root, b"0002"), (&root, b"renamed_0002"), false)
+            .unwrap();
+        assert_eq!(fs.lookup(&root, b"0002").err(), Some(Error::NotFound));
+        assert!(fs.lookup(&root, b"renamed_0002").is_ok());
+        fs.rename((&root, b"renamed_0002"), (&root, b"0004"), false)
+            .unwrap();
+        assert_eq!(
+            fs.lookup(&root, b"renamed_0002").err(),
+            Some(Error::NotFound)
+        );
+        assert!(fs.lookup(&root, b"0004").is_ok());
+        // Clean up all remaining entries and verify node count returns to 1.
+        let remaining = fs.read_dir(&root).unwrap();
+        for entry in remaining {
+            if entry.name != b"." && entry.name != b".." {
+                fs.remove(&root, &entry.name, Kind::File).unwrap();
+            }
         }
         assert_eq!(fs.usage().nodes, 1);
     }

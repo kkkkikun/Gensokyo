@@ -220,10 +220,13 @@ fn get32_slice(src: &[u8], offset: usize) -> u32 {
     u32::from_le_bytes(src[offset..offset + 4].try_into().unwrap())
 }
 
-/// Captured scalar FP state for zero-unwind in-trap signal delivery/return.
+static ZERO_FREGISTERS: [u64; 32] = [0; 32];
+
+/// Zero-copy reference to the active slice's scalar FP state for in-trap
+/// signal delivery and `rt_sigreturn` verification.
 #[derive(Clone, Copy)]
-pub struct TrapFpSnapshot {
-    pub fregisters: [u64; 32],
+pub struct TrapFpRef {
+    pub fregisters: &'static [u64; 32],
     pub fcsr: usize,
     /// LoongArch64 condition-code register (`fcc0..fcc7`); unused on RISC-V.
     #[allow(dead_code)]
@@ -231,77 +234,167 @@ pub struct TrapFpSnapshot {
     pub active: bool,
 }
 
-impl TrapFpSnapshot {
+impl TrapFpRef {
     pub const ZERO: Self = Self {
-        fregisters: [0; 32],
+        fregisters: &ZERO_FREGISTERS,
         fcsr: 0,
         fcc: 0,
         active: false,
     };
 }
 
+/// Per-slice cached translations for zero-unwind in-trap signal delivery and
+/// `rt_sigreturn`, invalidated automatically whenever `space.tlb_tag()` changes.
+#[derive(Clone, Copy)]
+pub struct SignalFastCache {
+    tlb_tag: u64,
+    exec_page: usize,
+    stack_va_page: usize,
+    stack_pa: usize,
+}
+
+impl SignalFastCache {
+    pub const fn new() -> Self {
+        Self {
+            tlb_tag: u64::MAX,
+            exec_page: usize::MAX,
+            stack_va_page: usize::MAX,
+            stack_pa: 0,
+        }
+    }
+
+    #[inline(always)]
+    pub fn reset(&mut self) {
+        self.tlb_tag = u64::MAX;
+        self.exec_page = usize::MAX;
+        self.stack_va_page = usize::MAX;
+        self.stack_pa = 0;
+    }
+
+    #[inline(always)]
+    fn sync_tag(&mut self, space: &UserAddressSpace<'_, '_>) {
+        let tag = space.tlb_tag();
+        if self.tlb_tag != tag {
+            self.tlb_tag = tag;
+            self.exec_page = usize::MAX;
+            self.stack_va_page = usize::MAX;
+            self.stack_pa = 0;
+        }
+    }
+
+    #[inline(always)]
+    fn check_executable(&mut self, space: &UserAddressSpace<'_, '_>, pc: usize) -> bool {
+        if pc % INSN_ALIGN != 0 {
+            return false;
+        }
+        let page = pc & !(gensokyo::mm::paging::PAGE_SIZE - 1);
+        if page == self.exec_page {
+            return true;
+        }
+        if executable(space, pc) {
+            self.exec_page = page;
+            true
+        } else {
+            false
+        }
+    }
+
+    #[inline(always)]
+    fn resolve_stack_frame(
+        &mut self,
+        space: &mut UserAddressSpace<'_, '_>,
+        base: usize,
+    ) -> Option<*mut u8> {
+        const PAGE: usize = gensokyo::mm::paging::PAGE_SIZE;
+        let off = base & (PAGE - 1);
+        if off + FRAME_SIZE > PAGE {
+            return None;
+        }
+        let page = base & !(PAGE - 1);
+        if page == self.stack_va_page {
+            return Some((self.stack_pa + off) as *mut u8);
+        }
+        let pa_rw = space.resolve_private_write_page(base, FRAME_SIZE)?;
+        let pa = pa_rw & !(PAGE - 1);
+        self.stack_va_page = page;
+        self.stack_pa = pa;
+        Some((pa + off) as *mut u8)
+    }
+}
+
 /// Zero-unwind in-trap signal frame push when the signal restorer page is
 /// already mapped and the frame fits within a single materialized writable
 /// user stack page. Supports both inactive and active scalar FP state.
+#[allow(clippy::too_many_arguments)]
 pub fn enter_in_trap(
     space: &mut UserAddressSpace<'_, '_>,
+    cache: &mut SignalFastCache,
     regs: &mut [usize; 32],
     pc: &mut usize,
     handler: usize,
     info: &SignalInfo,
     saved_mask: u64,
-    fp: &TrapFpSnapshot,
+    fp: &TrapFpRef,
+    arg0_return: Option<usize>,
 ) -> Option<usize> {
     let restorer = space.signal_restorer()?;
-    if !executable(space, handler) {
+    cache.sync_tag(space);
+    if !cache.check_executable(space, handler) {
         return None;
     }
     let base = regs[SP_REG].checked_sub(FRAME_SIZE)? & !15;
-    if (base & (gensokyo::mm::paging::PAGE_SIZE - 1)) + FRAME_SIZE > gensokyo::mm::paging::PAGE_SIZE
-    {
-        return None;
-    }
-    let info_bytes = info.to_bytes();
+    let dst_ptr = cache.resolve_stack_frame(space, base)?;
     let cur_pc = *pc;
-    match space.try_with_private_write_slice(base, FRAME_SIZE, |dst| {
-        // SAFETY: `dst` is valid writable RAM of length `FRAME_SIZE`.
-        unsafe { gensokyo::mm::phys::fast_zero_bytes(dst.as_mut_ptr(), FRAME_SIZE) };
+    let saved_arg0 = arg0_return.unwrap_or(regs[ARG0]);
+    // SAFETY: `dst_ptr` points to a validated, exclusive writable user stack
+    // page covering `FRAME_SIZE` bytes on the sole hart with SIE=0.
+    unsafe {
+        let dst = core::slice::from_raw_parts_mut(dst_ptr, FRAME_SIZE);
+        gensokyo::mm::phys::fast_zero_bytes(dst_ptr, FRAME_SIZE);
+        let info_bytes = info.to_bytes();
         dst[..INFO_SIZE].copy_from_slice(&info_bytes);
         put32_slice(dst, STACK_FLAGS, SS_DISABLE);
         put64_slice(dst, SIGMASK, saved_mask);
         #[cfg(target_arch = "riscv64")]
         {
             put64_slice(dst, MCONTEXT, cur_pc as u64);
-            for (i, &val) in regs.iter().enumerate().skip(1) {
-                put64_slice(dst, MCONTEXT + 8 * i, val as u64);
-            }
+            gensokyo::mm::phys::fast_copy_nonoverlapping(
+                regs.as_ptr().add(1).cast::<u8>(),
+                dst_ptr.add(MCONTEXT + 8),
+                31 * 8,
+            );
+            put64_slice(dst, MCONTEXT + 8 * ARG0, saved_arg0 as u64);
             if fp.active {
-                for (i, &val) in fp.fregisters.iter().enumerate() {
-                    put64_slice(dst, MCONTEXT + 256 + 8 * i, val);
-                }
+                gensokyo::mm::phys::fast_copy_nonoverlapping(
+                    fp.fregisters.as_ptr().cast::<u8>(),
+                    dst_ptr.add(MCONTEXT + 256),
+                    32 * 8,
+                );
                 put32_slice(dst, MCONTEXT + 512, fp.fcsr as u32);
             }
         }
         #[cfg(target_arch = "loongarch64")]
         {
             put64_slice(dst, MCONTEXT, cur_pc as u64);
-            for (i, &val) in regs.iter().enumerate().skip(1) {
-                put64_slice(dst, MCONTEXT + 8 + 8 * i, val as u64);
-            }
+            gensokyo::mm::phys::fast_copy_nonoverlapping(
+                regs.as_ptr().add(1).cast::<u8>(),
+                dst_ptr.add(MCONTEXT + 16),
+                31 * 8,
+            );
+            put64_slice(dst, MCONTEXT + 8 + 8 * ARG0, saved_arg0 as u64);
             put32_slice(dst, SC_FLAGS, 1);
             put32_slice(dst, FPU_HEADER, FPU_MAGIC);
             put32_slice(dst, FPU_HEADER + 4, FPU_SIZE as u32);
             if fp.active {
-                for (i, &val) in fp.fregisters.iter().enumerate() {
-                    put64_slice(dst, FPU + 8 * i, val);
-                }
+                gensokyo::mm::phys::fast_copy_nonoverlapping(
+                    fp.fregisters.as_ptr().cast::<u8>(),
+                    dst_ptr.add(FPU),
+                    32 * 8,
+                );
                 put64_slice(dst, FPU + 256, fp.fcc as u64);
                 put32_slice(dst, FPU + 264, fp.fcsr as u32);
             }
         }
-    }) {
-        Ok(Some(())) => {}
-        _ => return None,
     }
     *pc = handler;
     regs[SP_REG] = base;
@@ -317,16 +410,18 @@ pub fn enter_in_trap(
 /// signal handlers even in FP-using programs); falls back (`None`) if the
 /// handler mutated hardware FP or edited `ucontext` FP fields.
 pub fn restore_in_trap(
-    space: &UserAddressSpace<'_, '_>,
+    space: &mut UserAddressSpace<'_, '_>,
+    cache: &mut SignalFastCache,
     base: usize,
-    live_fp: &TrapFpSnapshot,
-) -> Option<([usize; 32], usize, u64)> {
-    if (base & (gensokyo::mm::paging::PAGE_SIZE - 1)) + FRAME_SIZE > gensokyo::mm::paging::PAGE_SIZE
-    {
-        return None;
-    }
-    let decoded = match space.try_with_private_read_slice(base, FRAME_SIZE, |src| {
-        let mut regs = [0usize; 32];
+    live_fp: &TrapFpRef,
+    out_regs: &mut [usize; 32],
+) -> Option<(usize, u64)> {
+    cache.sync_tag(space);
+    let src_ptr = cache.resolve_stack_frame(space, base)?;
+    // SAFETY: `src_ptr` points to a validated private user stack page covering
+    // `FRAME_SIZE` bytes on the sole hart with SIE=0; `base` is 16-byte aligned.
+    let (pc, mask, next_sp) = unsafe {
+        let src = core::slice::from_raw_parts(src_ptr, FRAME_SIZE);
         #[cfg(target_arch = "riscv64")]
         {
             if get32_slice(src, 1076) != 0
@@ -336,16 +431,14 @@ pub fn restore_in_trap(
             {
                 return None;
             }
-            for i in 0..32 {
-                if get64_slice(src, MCONTEXT + 256 + 8 * i) != live_fp.fregisters[i] {
-                    return None;
-                }
+            let frame_fp =
+                core::slice::from_raw_parts(src_ptr.add(MCONTEXT + 256).cast::<u64>(), 32);
+            if frame_fp != live_fp.fregisters.as_slice() {
+                return None;
             }
             let pc = get64_slice(src, MCONTEXT) as usize;
-            for (i, slot) in regs.iter_mut().enumerate().skip(1) {
-                *slot = get64_slice(src, MCONTEXT + 8 * i) as usize;
-            }
-            Some((regs, pc, get64_slice(src, SIGMASK)))
+            let next_sp = get64_slice(src, MCONTEXT + 8 * SP_REG) as usize;
+            (pc, get64_slice(src, SIGMASK), next_sp)
         }
         #[cfg(target_arch = "loongarch64")]
         {
@@ -364,24 +457,35 @@ pub fn restore_in_trap(
             {
                 return None;
             }
-            for i in 0..32 {
-                if get64_slice(src, FPU + 8 * i) != live_fp.fregisters[i] {
-                    return None;
-                }
+            let frame_fp = core::slice::from_raw_parts(src_ptr.add(FPU).cast::<u64>(), 32);
+            if frame_fp != live_fp.fregisters.as_slice() {
+                return None;
             }
             let pc = get64_slice(src, MCONTEXT) as usize;
-            for (i, slot) in regs.iter_mut().enumerate().skip(1) {
-                *slot = get64_slice(src, MCONTEXT + 8 + 8 * i) as usize;
-            }
-            Some((regs, pc, get64_slice(src, SIGMASK)))
+            let next_sp = get64_slice(src, MCONTEXT + 8 + 8 * SP_REG) as usize;
+            (pc, get64_slice(src, SIGMASK), next_sp)
         }
-    }) {
-        Ok(Some(Some(res))) => res,
-        _ => return None,
     };
-    let (regs, pc, mask) = decoded;
-    if !executable(space, pc) || validate_user_range(regs[SP_REG].checked_sub(1)?, 1).is_err() {
+    if !cache.check_executable(space, pc)
+        || validate_user_range(next_sp.checked_sub(1)?, 1).is_err()
+    {
         return None;
     }
-    Some((regs, pc, mask))
+    out_regs[0] = 0;
+    // SAFETY: `src_ptr` is validated readable `FRAME_SIZE` user stack RAM, disjoint from `out_regs`.
+    unsafe {
+        #[cfg(target_arch = "riscv64")]
+        gensokyo::mm::phys::fast_copy_nonoverlapping(
+            src_ptr.add(MCONTEXT + 8),
+            out_regs.as_mut_ptr().add(1).cast::<u8>(),
+            31 * 8,
+        );
+        #[cfg(target_arch = "loongarch64")]
+        gensokyo::mm::phys::fast_copy_nonoverlapping(
+            src_ptr.add(MCONTEXT + 16),
+            out_regs.as_mut_ptr().add(1).cast::<u8>(),
+            31 * 8,
+        );
+    }
+    Some((pc, mask))
 }
