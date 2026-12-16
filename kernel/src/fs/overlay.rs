@@ -50,11 +50,14 @@ impl RootState {
             ..Limits::default()
         };
         if matches!(source, PageSource::Frames(..)) {
-            // Charge benchmark-sized payloads (e.g. iozone 4 MiB and UnixBench
-            // fstime 32 MiB copy pairs) to the frame pool. Heap-only fixtures
-            // keep the smaller defaults and never reserve this budget.
+            // Charge benchmark-sized payloads (e.g. iozone 4 MiB, UnixBench
+            // fstime 32 MiB copy pairs, and lmbench lat_fs multi-hundred-file
+            // bursts when benchmp scales N under wider ENOUGH calibration) to
+            // the frame pool. Heap-only fixtures keep the smaller defaults and
+            // never reserve this budget.
             // Include 12 KiB (3 pages) for seeded /etc/passwd, /etc/group, and
             // /etc/kconfig so user workloads retain the full 96 MiB frame quota.
+            limits.nodes = 8192;
             limits.data_capacity = 96 * 1024 * 1024 + 12288;
             limits.file_bytes = 48 * 1024 * 1024;
         }

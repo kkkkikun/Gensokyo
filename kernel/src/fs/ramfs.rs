@@ -749,13 +749,13 @@ impl RamFs {
     }
 
     pub fn with_backing(limits: Limits, now: Timestamp, source: PageSource) -> Result<Self> {
-        let max_bytes = if matches!(source, PageSource::Frames(..)) {
-            128 * 1024 * 1024
+        let (max_nodes, max_bytes) = if matches!(source, PageSource::Frames(..)) {
+            (8192, 128 * 1024 * 1024)
         } else {
-            16 * 1024 * 1024
+            (256, 16 * 1024 * 1024)
         };
         if limits.nodes == 0
-            || limits.nodes > 256
+            || limits.nodes > max_nodes
             || limits.data_capacity > max_bytes
             || limits.file_bytes > max_bytes
             || now.nanoseconds >= 1_000_000_000
@@ -2129,5 +2129,79 @@ mod tests {
         fs.remove(&root, b"big", Kind::File).unwrap();
         drop(file);
         assert_eq!(pool.free_frames(), 40);
+    }
+
+    #[test]
+    fn frame_backed_ramfs_supports_more_than_256_nodes_while_heap_stays_bounded() {
+        use crate::boot::{Region, Regions};
+        use crate::mm::{owned::FramePool, phys::IdentityRam, FrameAllocator};
+        use alloc::boxed::Box;
+        use alloc::format;
+
+        assert_eq!(
+            RamFs::new(
+                Limits {
+                    nodes: 257,
+                    ..Limits::default()
+                },
+                Timestamp::default(),
+            )
+            .err(),
+            Some(Error::Invalid)
+        );
+
+        #[repr(align(4096))]
+        struct AlignedFrames([u8; FRAME_SIZE * 4]);
+        let backing = Box::leak(Box::new(AlignedFrames([0; FRAME_SIZE * 4])));
+        let base = backing.0.as_ptr() as usize;
+        let mut regions = Regions::default();
+        regions
+            .push(Region {
+                start: base,
+                end: base + FRAME_SIZE * 4,
+            })
+            .unwrap();
+        let bitmap = Box::leak(Box::new([0u64; 1]));
+        let pool: &'static FramePool<'static> = Box::leak(Box::new(FramePool::new(
+            FrameAllocator::new(regions, bitmap).unwrap(),
+        )));
+        // SAFETY: host test backing array is 4 KiB-aligned exclusive RAM.
+        let ram = unsafe { IdentityRam::new() };
+        assert_eq!(
+            RamFs::with_backing(
+                Limits {
+                    nodes: 8193,
+                    ..Limits::default()
+                },
+                Timestamp::default(),
+                PageSource::Frames(pool, ram),
+            )
+            .err(),
+            Some(Error::Invalid)
+        );
+        let mut fs = RamFs::with_backing(
+            Limits {
+                nodes: 512,
+                data_capacity: 16 * 1024 * 1024,
+                file_bytes: 16 * 1024 * 1024,
+            },
+            Timestamp::default(),
+            PageSource::Frames(pool, ram),
+        )
+        .unwrap();
+        let root = fs.root();
+        for i in 0..320 {
+            let name = format!("f{i}");
+            let h = fs
+                .create(&root, name.as_bytes(), Kind::File, 0o644)
+                .unwrap();
+            drop(h);
+        }
+        assert_eq!(fs.usage().nodes, 321);
+        for i in 0..320 {
+            let name = format!("f{i}");
+            fs.remove(&root, name.as_bytes(), Kind::File).unwrap();
+        }
+        assert_eq!(fs.usage().nodes, 1);
     }
 }
