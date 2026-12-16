@@ -246,6 +246,8 @@ pub struct FsCred {
     pub egid: u32,
     pub fsgid: u32,
     pub cap_sys_resource: bool,
+    pub cap_dac_read_search: bool,
+    pub cap_net_bind_service: bool,
 }
 
 impl Default for FsCred {
@@ -258,6 +260,8 @@ impl Default for FsCred {
             egid: 0,
             fsgid: 0,
             cap_sys_resource: true,
+            cap_dac_read_search: true,
+            cap_net_bind_service: true,
         }
     }
 }
@@ -422,7 +426,7 @@ impl<'a> Files<'a> {
             .map_err(fd_error)
     }
 
-    pub fn pidfd_pid(&self, fd: usize) -> Result<u32, i64> {
+    pub fn pidfd_pid(&self, fd: usize, caller_pid: u32) -> Result<u32, i64> {
         let description = self.table.description(fd).map_err(fd_error)?;
         match &description.object {
             Target::PidFd { pid, .. } => Ok(*pid),
@@ -430,9 +434,7 @@ impl<'a> Files<'a> {
                 // Linux pidfd_send_signal(2) also accepts /proc/<pid> and /proc/self directory fds.
                 let trimmed = path.strip_suffix(b"/").unwrap_or(path);
                 if trimmed == b"/proc/self" {
-                    if let Some(id) = gensokyo::task::current::identity() {
-                        return Ok(id.pid().get());
-                    }
+                    return Ok(caller_pid);
                 }
                 if let Some(rest) = trimmed.strip_prefix(b"/proc/") {
                     if !rest.is_empty() && rest.iter().all(|b| b.is_ascii_digit()) {
@@ -656,6 +658,207 @@ impl<'a> Files<'a> {
             idx += 1;
         }
         Ok(())
+    }
+
+    /// Enforce POSIX sticky-bit (`S_ISVTX = 0o1000`) ownership restriction on
+    /// unlinking or renaming `victim` inside a sticky parent directory.
+    fn check_sticky_dir(
+        &self,
+        filesystem: &mut dyn FileSystem,
+        path: &[u8],
+        victim: &Node,
+    ) -> Result<(), i64> {
+        let mut end = path.len();
+        while end > 1 && path[end - 1] == b'/' {
+            end -= 1;
+        }
+        let trimmed = &path[..end];
+        let Some(last_slash) = trimmed.iter().rposition(|&b| b == b'/') else {
+            return Ok(());
+        };
+        let parent_path = if last_slash == 0 {
+            b"/".as_slice()
+        } else {
+            &trimmed[..last_slash]
+        };
+        let Ok(parent_node) = filesystem.lookup(parent_path) else {
+            return Ok(());
+        };
+        let Ok((_, parent_meta)) = filesystem.metadata(&parent_node) else {
+            return Ok(());
+        };
+        if parent_meta.mode & 0o1000 == 0 {
+            return Ok(());
+        }
+        let Ok((_, victim_meta)) = filesystem.metadata(victim) else {
+            return Ok(());
+        };
+        let fsuid = self.cred.fsuid;
+        if fsuid != 0 && parent_meta.uid != fsuid && victim_meta.uid != fsuid {
+            return Err(-1); // EPERM
+        }
+        Ok(())
+    }
+
+    fn epoll_reaches(
+        &self,
+        start: &Rc<RefCell<crate::event_io::EpollInstance>>,
+        target: &Rc<RefCell<crate::event_io::EpollInstance>>,
+        depth: usize,
+    ) -> bool {
+        if depth > 8 {
+            return false;
+        }
+        let mut children: [Option<Rc<RefCell<crate::event_io::EpollInstance>>>; 16] =
+            [const { None }; 16];
+        let mut count = 0usize;
+        {
+            let ep = start.borrow();
+            for entry in ep.entries() {
+                if count >= children.len() {
+                    break;
+                }
+                if entry.fd >= 0 {
+                    if let Ok(desc) = self.table.description(entry.fd as usize) {
+                        if let Target::Epoll(child) = &desc.object {
+                            if Rc::ptr_eq(child, target) {
+                                return true;
+                            }
+                            children[count] = Some(child.clone());
+                            count += 1;
+                        }
+                    }
+                }
+            }
+        }
+        for child in children[..count].iter().flatten() {
+            if self.epoll_reaches(child, target, depth + 1) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn epoll_down_depth(
+        &self,
+        start: &Rc<RefCell<crate::event_io::EpollInstance>>,
+        depth: usize,
+    ) -> usize {
+        if depth >= 6 {
+            return depth;
+        }
+        let mut children: [Option<Rc<RefCell<crate::event_io::EpollInstance>>>; 16] =
+            [const { None }; 16];
+        let mut count = 0usize;
+        {
+            let ep = start.borrow();
+            for entry in ep.entries() {
+                if count >= children.len() {
+                    break;
+                }
+                if entry.fd >= 0 {
+                    if let Ok(desc) = self.table.description(entry.fd as usize) {
+                        if let Target::Epoll(child) = &desc.object {
+                            children[count] = Some(child.clone());
+                            count += 1;
+                        }
+                    }
+                }
+            }
+        }
+        let mut best = 0usize;
+        for child in children[..count].iter().flatten() {
+            best = best.max(1 + self.epoll_down_depth(child, depth + 1));
+        }
+        best
+    }
+
+    fn epoll_up_depth(
+        &self,
+        node: &Rc<RefCell<crate::event_io::EpollInstance>>,
+        depth: usize,
+    ) -> usize {
+        if depth >= 6 {
+            return depth;
+        }
+        let mut parents: [Option<Rc<RefCell<crate::event_io::EpollInstance>>>; 16] =
+            [const { None }; 16];
+        let mut count = 0usize;
+        for fd in 0..256 {
+            if count >= parents.len() {
+                break;
+            }
+            let Ok(desc) = self.table.description(fd) else {
+                continue;
+            };
+            let Target::Epoll(candidate) = &desc.object else {
+                continue;
+            };
+            if Rc::ptr_eq(candidate, node) {
+                continue;
+            }
+            let cand = candidate.clone();
+            drop(desc);
+            let contains = {
+                let ep = cand.borrow();
+                ep.entries().iter().any(|entry| {
+                    entry.fd >= 0
+                        && self.table.description(entry.fd as usize).is_ok_and(
+                            |d| matches!(&d.object, Target::Epoll(c) if Rc::ptr_eq(c, node)),
+                        )
+                })
+            };
+            if contains
+                && !parents[..count]
+                    .iter()
+                    .flatten()
+                    .any(|p| Rc::ptr_eq(p, &cand))
+            {
+                parents[count] = Some(cand);
+                count += 1;
+            }
+        }
+        let mut best = 0usize;
+        for parent in parents[..count].iter().flatten() {
+            best = best.max(1 + self.epoll_up_depth(parent, depth + 1));
+        }
+        best
+    }
+
+    /// Resolve an open descriptor to its filesystem path for `execveat(AT_EMPTY_PATH)`.
+    pub fn fd_exec_path(&self, dirfd: i32) -> Result<(Vec<u8>, bool), i64> {
+        if dirfd == AT_FDCWD {
+            return Err(-13); // directory cannot be executed
+        }
+        if dirfd < 0 {
+            return Err(-9);
+        }
+        let desc = self.table.description(dirfd as usize).map_err(fd_error)?;
+        match &desc.object {
+            Target::Node { node, path } => Ok((path.to_vec(), node.is_symlink())),
+            _ => Err(-13),
+        }
+    }
+
+    /// True if any open descriptor in this table has `(dev, ino)` open for writing.
+    pub fn has_open_writer(&self, fs: &mut dyn FileSystem, dev: u64, ino: u64) -> bool {
+        let slots = self.table.slot_count();
+        for fd in 0..slots {
+            let Ok(desc) = self.table.description(fd) else {
+                continue;
+            };
+            if desc.status_flags & 3 == 0 {
+                continue;
+            }
+            if let Target::Node { node, .. } = &desc.object {
+                if let Ok((d, meta)) = fs.metadata(node) {
+                    if d == dev && meta.inode == ino {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
     }
 
     /// True when `number` refers to an open `/proc` virtual node whose content
@@ -4677,7 +4880,7 @@ impl<'a> Files<'a> {
         const XATTR_NAME_MAX: usize = 255;
         const XATTR_SIZE_MAX: usize = 65536;
         let a = request.args;
-        let (dev, ino, is_symlink) = match request.number {
+        let (dev, ino, is_reg_or_dir) = match request.number {
             SYS_FSETXATTR | SYS_FGETXATTR | SYS_FLISTXATTR | SYS_FREMOVEXATTR => {
                 let fd = a[0] as u32 as i32;
                 if fd < 0 {
@@ -4688,22 +4891,31 @@ impl<'a> Files<'a> {
                     return Err(-95);
                 };
                 let filesystem = fs.as_deref_mut().ok_or(-19)?;
-                let (dev, meta) = filesystem.metadata(node).map_err(fs_error)?;
-                (dev, meta.inode, node.is_symlink())
+                let (dev, mut meta) = filesystem.metadata(node).map_err(fs_error)?;
+                self.apply_mknod_special(dev, &mut meta);
+                let ok = (node.is_regular() || node.is_directory())
+                    && matches!(meta.mode & 0o170000, 0 | 0o100000 | 0o040000);
+                (dev, meta.inode, ok)
             }
             SYS_LSETXATTR | SYS_LGETXATTR | SYS_LLISTXATTR | SYS_LREMOVEXATTR => {
                 let path = self.path(fs, space, a[0], AT_FDCWD)?;
                 let filesystem = fs.as_deref_mut().ok_or(-19)?;
                 let node = filesystem.lookup_nofollow(&path).map_err(fs_error)?;
-                let (dev, meta) = filesystem.metadata(&node).map_err(fs_error)?;
-                (dev, meta.inode, node.is_symlink())
+                let (dev, mut meta) = filesystem.metadata(&node).map_err(fs_error)?;
+                self.apply_mknod_special(dev, &mut meta);
+                let ok = (node.is_regular() || node.is_directory())
+                    && matches!(meta.mode & 0o170000, 0 | 0o100000 | 0o040000);
+                (dev, meta.inode, ok)
             }
             _ => {
                 let path = self.path(fs, space, a[0], AT_FDCWD)?;
                 let filesystem = fs.as_deref_mut().ok_or(-19)?;
                 let node = filesystem.lookup(&path).map_err(fs_error)?;
-                let (dev, meta) = filesystem.metadata(&node).map_err(fs_error)?;
-                (dev, meta.inode, node.is_symlink())
+                let (dev, mut meta) = filesystem.metadata(&node).map_err(fs_error)?;
+                self.apply_mknod_special(dev, &mut meta);
+                let ok = (node.is_regular() || node.is_directory())
+                    && matches!(meta.mode & 0o170000, 0 | 0o100000 | 0o040000);
+                (dev, meta.inode, ok)
             }
         };
         let key = (dev, ino);
@@ -4720,8 +4932,13 @@ impl<'a> Files<'a> {
                     return Err(-34);
                 }
                 if name.starts_with(b"user.") {
-                    if is_symlink {
-                        return Err(-1); // EPERM on symlinks for user.*
+                    if !is_reg_or_dir {
+                        // Linux fs/xattr.c xattr_permission(): user.* on non-regular/non-dir
+                        // returns -ENODATA on get and -EPERM on set/remove.
+                        if matches!(request.number, SYS_GETXATTR | SYS_LGETXATTR | SYS_FGETXATTR) {
+                            return Err(-61);
+                        }
+                        return Err(-1);
                     }
                 } else if name.starts_with(b"trusted.") {
                     if self.cred.fsuid != 0 {
@@ -6185,8 +6402,18 @@ impl<'a> Files<'a> {
                 }
                 let old = self.path(fs, space, a[1], a[0] as i32)?;
                 let new = self.path(fs, space, a[3], a[2] as i32)?;
+                self.check_path_access(fs, &old, self.cred.fsuid, self.cred.fsgid, true)?;
+                self.check_path_access(fs, &new, self.cred.fsuid, self.cred.fsgid, true)?;
                 let filesystem = fs.as_deref_mut().ok_or(-19)?;
                 let old_node = filesystem.lookup_nofollow(&old).ok();
+                if self.cred.fsuid != 0 {
+                    if let Some(ref onode) = old_node {
+                        self.check_sticky_dir(filesystem, &old, onode)?;
+                    }
+                    if let Ok(nnode) = filesystem.lookup_nofollow(&new) {
+                        self.check_sticky_dir(filesystem, &new, &nnode)?;
+                    }
+                }
                 filesystem
                     .rename(&old, &new, flags == 1)
                     .map_err(fs_error)?;
@@ -6250,6 +6477,9 @@ impl<'a> Files<'a> {
                     // Resolve without following final symlink so dangling symlinks
                     // can be unlinked while /file/ still returns ENOTDIR.
                     let victim = filesystem.lookup_nofollow(&path).map_err(fs_error)?;
+                    if self.cred.fsuid != 0 {
+                        self.check_sticky_dir(filesystem, &path, &victim)?;
+                    }
                     let victim_id = filesystem.metadata(&victim).ok().map(|(d, m)| (d, m.inode));
                     while path.len() > 1 && path.ends_with(b"/") {
                         path.pop();
@@ -7061,6 +7291,11 @@ impl<'a> Files<'a> {
                     // Linux epoll_ctl rejects regular files/directories with EPERM.
                     return Err(-1);
                 }
+                let child_epoll = match &target_desc.object {
+                    Target::Epoll(child) => Some(child.clone()),
+                    _ => None,
+                };
+                drop(target_desc);
                 let (events, data) = if op == EPOLL_CTL_ADD || op == EPOLL_CTL_MOD {
                     let mut raw = [0u8; 16];
                     if space.check_readable(event_ptr, 16).is_err()
@@ -7077,6 +7312,21 @@ impl<'a> Files<'a> {
                 } else {
                     return Err(-22);
                 };
+                if op == EPOLL_CTL_ADD {
+                    if let Some(child_ep) = child_epoll {
+                        if Rc::ptr_eq(&epoll, &child_ep) {
+                            return Err(-22);
+                        }
+                        if self.epoll_reaches(&child_ep, &epoll, 0) {
+                            return Err(-40); // ELOOP
+                        }
+                        let down = self.epoll_down_depth(&child_ep, 0);
+                        let up = self.epoll_up_depth(&epoll, 0);
+                        if down + up + 1 > 4 {
+                            return Err(-22); // EINVAL: Linux EP_MAX_NESTS = 4 (5 links rejected)
+                        }
+                    }
+                }
                 epoll.borrow_mut().ctl(op, fd_raw, events, data)?;
                 Ok(0)
             }
@@ -8813,18 +9063,24 @@ impl<'a> Files<'a> {
                 let mount_fd = a[0] as u32 as i32;
                 let handle_ptr = a[1];
                 let flags = a[2] as u32;
-                if self.cred.fsuid != 0 {
+                if !self.cred.cap_dac_read_search {
                     return Err(-1); // EPERM (CAP_DAC_READ_SEARCH required)
                 }
-                if mount_fd != AT_FDCWD {
+                let mount_path = if mount_fd != AT_FDCWD {
                     if mount_fd < 0 {
                         return Err(-9);
                     }
-                    let _ = self
+                    let desc = self
                         .table
                         .description(mount_fd as usize)
                         .map_err(fd_error)?;
-                }
+                    match &desc.object {
+                        Target::Node { path, .. } => Some(path.to_vec()),
+                        _ => return Err(-116),
+                    }
+                } else {
+                    None
+                };
                 if handle_ptr == 0 {
                     return Err(-14);
                 }
@@ -8834,7 +9090,7 @@ impl<'a> Files<'a> {
                     .map_err(|_| -14)?;
                 let handle_bytes = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
                 let handle_type = i32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
-                if handle_bytes > MAX_HANDLE_SZ {
+                if handle_bytes == 0 || handle_bytes > MAX_HANDLE_SZ {
                     return Err(-22);
                 }
                 if handle_bytes != HANDLE_PAYLOAD || handle_type != HANDLE_TYPE_INO {
@@ -8855,7 +9111,17 @@ impl<'a> Files<'a> {
                     .map(|(_, _, p)| p.clone())
                     .ok_or(-116i64)?;
                 let filesystem = fs.as_deref_mut().ok_or(-19)?;
-                let node = filesystem.lookup(&cached_path).map_err(|_| -116i64)?;
+                if let Some(mpath) = mount_path {
+                    if filesystem.lookup(&mpath).is_err() {
+                        return Err(-116); // ESTALE
+                    }
+                }
+                let node = filesystem
+                    .lookup_nofollow(&cached_path)
+                    .map_err(|_| -116i64)?;
+                if node.is_symlink() {
+                    return Err(-40); // ELOOP
+                }
                 let (cur_dev, cur_meta) = filesystem.metadata(&node).map_err(|_| -116i64)?;
                 if cur_dev != dev || cur_meta.inode != ino {
                     return Err(-116);

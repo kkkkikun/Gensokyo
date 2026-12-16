@@ -213,6 +213,10 @@ impl<'a, T> Table<'a, T> {
     }
 
     /// Trusted bootstrap convenience; user operations use open_limited.
+    pub fn slot_count(&self) -> usize {
+        self.slots.len()
+    }
+
     pub fn open(
         &mut self,
         pool: &'a OpenFiles<T>,

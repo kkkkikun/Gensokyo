@@ -302,6 +302,11 @@ impl KeyringStore {
             if desc.is_empty() || desc.len() > 4096 {
                 return Err(-22);
             }
+            // Linux security/keys/key.c reserves leading-dot keyring names
+            // (e.g. `.builtin_trusted_keys`) for internal kernel use.
+            if desc.starts_with(b".") {
+                return Err(-1);
+            }
             if let Some(existing) = self
                 .keys
                 .iter()
@@ -503,5 +508,20 @@ impl KeyringStore {
         let prev = self.reqkey_default;
         self.reqkey_default = which;
         Ok(prev)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn join_session_rejects_reserved_leading_dot_names() {
+        let mut store = KeyringStore::default();
+        assert_eq!(
+            store.join_session(Some(b".builtin_trusted_keys"), 0, 0),
+            Err(-1)
+        );
+        assert!(store.join_session(Some(b"user_session"), 0, 0).is_ok());
     }
 }

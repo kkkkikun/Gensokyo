@@ -2942,6 +2942,8 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
                     egid: process.cred.egid,
                     fsgid: process.cred.fsgid,
                     cap_sys_resource: (process.cred.cap_effective & (1u64 << 24)) != 0,
+                    cap_dac_read_search: (process.cred.cap_effective & (1u64 << 2)) != 0,
+                    cap_net_bind_service: (process.cred.cap_effective & (1u64 << 10)) != 0,
                 },
                 process
                     .extra_limits
@@ -4310,9 +4312,15 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
                                 tid,
                                 proc_idx,
                                 context: Some(context),
-                                // The saved context is ready, but this thread has never
-                                // run. Give it one startup turn below all RT priorities.
-                                started: false,
+                                // Under heavy contention (e.g. cyclictest STRESS_P8
+                                // alongside hundreds of hackbench tasks), give newly
+                                // spawned threads one prompt startup turn below RT
+                                // priorities so they can promote without starving.
+                                // On lightly loaded workloads (e.g. libcbench
+                                // pthread_create/join), keep `started: true` so the
+                                // creator completes post-clone setup without extra
+                                // preemption round-trips.
+                                started: self.thread_high <= 16,
                                 state: State::Ready,
                                 thread,
                                 signals: gensokyo::task::signal::ThreadSignals::forked(caller_mask),
@@ -5036,6 +5044,8 @@ pub fn run<'pool, 'storage>(
                 let mut any_ready_in_scan = false;
                 let mut any_rt_ready = false;
                 let mut rt_earliest_deadline: Option<u64> = None;
+                let mut rt_procs = [0u16; 8];
+                let mut rt_procs_len = 0usize;
                 any_waiters = false;
                 any_child_wait = false;
                 for index in 0..family.thread_high {
@@ -5043,6 +5053,13 @@ pub fn run<'pool, 'storage>(
                         let Some(thread) = family.threads[index].as_mut() else {
                             continue;
                         };
+                        if thread.sched_priority > 0 && rt_procs_len < rt_procs.len() {
+                            let pidx = thread.proc_idx as u16;
+                            if !rt_procs[..rt_procs_len].contains(&pidx) {
+                                rt_procs[rt_procs_len] = pidx;
+                                rt_procs_len += 1;
+                            }
+                        }
                         let process = family.processes[thread.proc_idx]
                             .as_mut()
                             .expect("live thread process");
@@ -5443,9 +5460,15 @@ pub fn run<'pool, 'storage>(
                             ready_count += 1;
                             let eff_prio = if thread.sched_priority > 0 {
                                 thread.sched_priority + 1
-                            } else if !thread.started && startup_turns < 4 {
-                                // Newly spawned threads get one prompt startup turn
-                                // before joining the normal round-robin ring.
+                            } else if (rt_procs_len > 0
+                                && rt_procs[..rt_procs_len].contains(&(thread.proc_idx as u16)))
+                                || (!thread.started && startup_turns < 4)
+                            {
+                                // Co-process threads of an active RT process (e.g.
+                                // cyclictest spawning/joining sibling RT workers) and
+                                // newly spawned contended threads run ahead of
+                                // SCHED_OTHER background stress while staying strictly
+                                // below all RT priorities.
                                 1
                             } else {
                                 0
@@ -5600,6 +5623,8 @@ pub fn run<'pool, 'storage>(
                 egid: process.cred.egid,
                 fsgid: process.cred.fsgid,
                 cap_sys_resource: (process.cred.cap_effective & (1u64 << 24)) != 0,
+                cap_dac_read_search: (process.cred.cap_effective & (1u64 << 2)) != 0,
+                cap_net_bind_service: (process.cred.cap_effective & (1u64 << 10)) != 0,
             };
             let files = process.files.as_mut().expect("ready files");
             files.set_cred(fs_cred, fsize_limit);
@@ -5657,11 +5682,11 @@ pub fn run<'pool, 'storage>(
             CALL_QUANTUM_SOLO
         };
         let remaining = quantum_limit.saturating_sub(completed_calls);
-        // The per-hart timer remains armed across fast returns. Bound the
-        // extra delay for non-timer wakes while avoiding a full runnable
-        // scan after every short background syscall.
+        // Disable in-trap fast syscall batching for SCHED_OTHER threads while
+        // any RT waiter exists so every background syscall returns through the
+        // scheduler and catches impending RT wakeups without multi-ms tail spikes.
         let fast_budget = if any_rt_waiters && current_prio == 0 {
-            remaining.min(4)
+            0
         } else {
             remaining
         };
@@ -5757,10 +5782,11 @@ pub fn run<'pool, 'storage>(
         if !fast_continue_event {
             user_identity_clear();
         }
-        // A thread creator keeps only the remainder of its existing quantum.
-        // Still run normal selection so the child and RT wakeups go first.
+        // Under heavy contention a thread creator keeps only the remainder of
+        // its existing quantum so spawned RT setup threads and RT wakeups run
+        // promptly; on lightly loaded workloads keep normal clone scheduling.
         let keep_slice_cursor = matches!(&event, UserEvent::Fork { flags, .. }
-            if flags & crate::syscall::CLONE_THREAD != 0)
+            if flags & crate::syscall::CLONE_THREAD != 0 && family.thread_high > 16)
             || fast_continue_event
             || matches!(
                 event,
@@ -5840,24 +5866,69 @@ pub fn run<'pool, 'storage>(
             UserEvent::Thread {
                 mut context,
                 request,
-            } if request.number == 221 => {
+            } if matches!(request.number, 221 | crate::syscall::SYS_EXECVEAT) => {
                 family.refresh_proc(&mut filesystem, Some(tgid.get()));
                 let mut view = filesystem_view(&mut filesystem);
                 let replacement = {
                     let process = family.processes[proc_idx].as_ref().expect("exec process");
+                    let caller_euid = process.cred.euid;
+                    let caller_egid = process.cred.egid;
                     (|| {
-                        let mut input = gensokyo::exec::Input::capture(
+                        const AT_SYMLINK_NOFOLLOW: u32 = 0x100;
+                        const AT_EMPTY_PATH: u32 = 0x1000;
+                        let (dirfd, path_ptr, argv_ptr, envp_ptr, flags) =
+                            if request.number == crate::syscall::SYS_EXECVEAT {
+                                (
+                                    request.args[0] as u32 as i32,
+                                    request.args[1],
+                                    request.args[2],
+                                    request.args[3],
+                                    request.args[4] as u32,
+                                )
+                            } else {
+                                (
+                                    -100i32,
+                                    request.args[0],
+                                    request.args[1],
+                                    request.args[2],
+                                    0u32,
+                                )
+                            };
+                        if flags & !(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH) != 0 {
+                            return Err(-22);
+                        }
+                        let mut input = gensokyo::exec::Input::capture_at(
                             process.space.as_ref().expect("old mm"),
-                            request.args[0],
-                            request.args[1],
-                            request.args[2],
+                            path_ptr,
+                            argv_ptr,
+                            envp_ptr,
+                            flags & AT_EMPTY_PATH != 0,
                         )?;
                         let files = process.files.as_ref().expect("exec files");
-                        let path = files.resolve_path(
-                            &mut view,
-                            gensokyo::exec::copy_bytes(&input.path)?,
-                            -100,
-                        )?;
+                        let path = if input.path.is_empty() && flags & AT_EMPTY_PATH != 0 {
+                            let (fd_path, is_symlink) = files.fd_exec_path(dirfd)?;
+                            if is_symlink && flags & AT_SYMLINK_NOFOLLOW != 0 {
+                                return Err(-40);
+                            }
+                            fd_path
+                        } else {
+                            let resolved = files.resolve_path(
+                                &mut view,
+                                gensokyo::exec::copy_bytes(&input.path)?,
+                                dirfd,
+                            )?;
+                            if flags & AT_SYMLINK_NOFOLLOW != 0 {
+                                if let Some(fs) = view.as_deref_mut() {
+                                    let target = fs
+                                        .lookup_nofollow(&resolved)
+                                        .map_err(crate::file::fs_error)?;
+                                    if target.is_symlink() {
+                                        return Err(-40);
+                                    }
+                                }
+                            }
+                            resolved
+                        };
                         let (node, file_len, exec_path) = resolve_exec_image(
                             &mut view,
                             files,
@@ -5865,8 +5936,30 @@ pub fn run<'pool, 'storage>(
                             tgid.get(),
                             &process.exec_path,
                             &mut input,
+                            (caller_euid, caller_egid),
                         )?;
-                        let options = crate::user_elf::RunOptions::named(&input.path);
+                        if let Some(fs) = view.as_deref_mut() {
+                            if let Ok((dev, meta)) = fs.metadata(&node) {
+                                let busy = family.processes[..family.proc_high]
+                                    .iter()
+                                    .flatten()
+                                    .any(|p| {
+                                        p.zombie.is_none()
+                                            && p.files.as_ref().is_some_and(|f| {
+                                                f.has_open_writer(fs, dev, meta.inode)
+                                            })
+                                    });
+                                if busy {
+                                    return Err(-26); // ETXTBSY
+                                }
+                            }
+                        }
+                        let exec_name = if input.path.is_empty() {
+                            exec_path.as_slice()
+                        } else {
+                            input.path.as_slice()
+                        };
+                        let options = crate::user_elf::RunOptions::named(exec_name);
                         crate::user_elf::prepare_image(
                             pool,
                             ram,
@@ -6497,38 +6590,49 @@ pub fn run<'pool, 'storage>(
                     crate::syscall::SYS_SCHED_RR_GET_INTERVAL => {
                         let req_id = a[0] as u32 as i32;
                         let tp = a[1];
-                        let valid_pid = if req_id == 0 {
-                            true
+                        let target_policy = if req_id == 0 {
+                            family.threads[index].as_ref().map(|t| t.sched_policy)
                         } else if req_id > 0 {
-                            family.threads.iter().any(|slot| {
-                                slot.as_ref().is_some_and(|t| t.tid.get() == req_id as u32)
-                            })
+                            family
+                                .threads
+                                .iter()
+                                .flatten()
+                                .find(|t| t.tid.get() == req_id as u32)
+                                .map(|t| t.sched_policy)
                         } else {
-                            false
+                            None
                         };
                         if req_id < 0 {
                             -22
-                        } else if !valid_pid {
-                            -3
-                        } else if tp == 0 {
-                            -14
-                        } else {
-                            let space = family.processes[proc_idx]
-                                .as_mut()
-                                .expect("rr caller")
-                                .space
-                                .as_mut()
-                                .expect("live space");
-                            let mut raw = [0u8; 16];
-                            // Standard Linux DEF_TIMESLICE = 100 ms.
-                            raw[8..16].copy_from_slice(&100_000_000i64.to_le_bytes());
-                            if space.check_writable(tp, 16).is_err()
-                                || space.copy_to_user(tp, &raw).is_err()
-                            {
+                        } else if let Some(policy) = target_policy {
+                            if tp == 0 {
                                 -14
                             } else {
-                                0
+                                let space = family.processes[proc_idx]
+                                    .as_mut()
+                                    .expect("rr caller")
+                                    .space
+                                    .as_mut()
+                                    .expect("live space");
+                                let mut raw = [0u8; 16];
+                                // Linux returns {0, 0} for SCHED_FIFO (1), and
+                                // DEF_TIMESLICE (100 ms) for SCHED_RR / SCHED_OTHER.
+                                let nsec: i64 = if (policy & !0x4000_0000) == 1 {
+                                    0
+                                } else {
+                                    100_000_000
+                                };
+                                raw[8..16].copy_from_slice(&nsec.to_le_bytes());
+                                if space.check_writable(tp, 16).is_err()
+                                    || space.copy_to_user(tp, &raw).is_err()
+                                {
+                                    -14
+                                } else {
+                                    0
+                                }
                             }
+                        } else {
+                            -3
                         }
                     }
                     crate::syscall::SYS_GETUID => {
@@ -6966,6 +7070,25 @@ pub fn run<'pool, 'storage>(
                                     || space.copy_to_user(a[1], &buf).is_err()
                                 {
                                     -14
+                                } else {
+                                    0
+                                }
+                            }
+                            24 => {
+                                // PR_CAPBSET_DROP requires CAP_SETPCAP (bit 8).
+                                if a[1] > 40 {
+                                    -22
+                                } else if (proc.cred.cap_effective & (1u64 << 8)) == 0 {
+                                    -1
+                                } else {
+                                    0
+                                }
+                            }
+                            28 => {
+                                // PR_SET_SECUREBITS requires CAP_SETPCAP (bit 8).
+                                if (proc.cred.cap_effective & (1u64 << 8)) == 0 || a[1] & !0x3f != 0
+                                {
+                                    -1
                                 } else {
                                     0
                                 }
@@ -7546,7 +7669,7 @@ pub fn run<'pool, 'storage>(
                                         .files
                                         .as_ref()
                                         .expect("live files")
-                                        .pidfd_pid(pidfd as usize);
+                                        .pidfd_pid(pidfd as usize, tgid.get());
                                     match target_pid {
                                         Err(e) => e,
                                         Ok(pid) => family.kill(tgid, pid as i32, sig),
@@ -7570,7 +7693,7 @@ pub fn run<'pool, 'storage>(
                                 .files
                                 .as_ref()
                                 .expect("live files")
-                                .pidfd_pid(pidfd as usize);
+                                .pidfd_pid(pidfd as usize, tgid.get());
                             match target_pid {
                                 Err(e) => e,
                                 Ok(pid) => {
@@ -8785,10 +8908,11 @@ fn resolve_exec_image(
     current_pid: u32,
     current_exec_path: &[u8],
     input: &mut gensokyo::exec::Input,
+    (euid, egid): (u32, u32),
 ) -> Result<(crate::file::Node, u64, Vec<u8>), i64> {
     use gensokyo::exec::{script_header, MAX_SCRIPT_DEPTH, SCRIPT_HEADER_BYTES};
     let mut resolved = resolve_proc_exe(original_path, current_pid, current_exec_path)?;
-    let (mut node, mut size) = open_exec_image(view, &resolved)?;
+    let (mut node, mut size) = open_exec_image(view, &resolved, euid, egid)?;
     let mut header = [0; SCRIPT_HEADER_BYTES];
     for depth in 0..=MAX_SCRIPT_DEPTH {
         let len = size.min(SCRIPT_HEADER_BYTES as u64) as usize;
@@ -8809,7 +8933,7 @@ fn resolve_exec_image(
         let path =
             files.resolve_path(view, gensokyo::exec::copy_bytes(script.interpreter)?, -100)?;
         let path = resolve_proc_exe(&path, current_pid, current_exec_path)?;
-        (node, size) = open_exec_image(view, &path)?;
+        (node, size) = open_exec_image(view, &path, euid, egid)?;
         input.redirect_script(&script, depth != 0)?;
         resolved = path;
     }
@@ -8821,6 +8945,8 @@ fn resolve_exec_image(
 fn open_exec_image(
     fs: &mut Option<&mut dyn crate::file::FileSystem>,
     path: &[u8],
+    euid: u32,
+    egid: u32,
 ) -> Result<(crate::file::Node, u64), i64> {
     let fs = fs.as_deref_mut().ok_or(-2i64)?;
     let node = fs.lookup(path).map_err(crate::file::fs_error)?;
@@ -8830,6 +8956,18 @@ fn open_exec_image(
     let metadata = fs.metadata(&node).map_err(crate::file::fs_error)?.1;
     if metadata.mode & 0o111 == 0 {
         return Err(-13);
+    }
+    if euid != 0 {
+        let shift = if euid == metadata.uid {
+            6
+        } else if egid == metadata.gid {
+            3
+        } else {
+            0
+        };
+        if ((metadata.mode >> shift) & 1) == 0 {
+            return Err(-13);
+        }
     }
     if metadata.mode & 0o6000 != 0 {
         return Err(-95);

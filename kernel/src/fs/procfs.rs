@@ -1048,7 +1048,14 @@ impl FileSystem for ReadOnlyProc<'_> {
     }
 
     fn mount_id(&self, path: &[u8]) -> usize {
-        self.lower.mount_id(path)
+        let trimmed = path.strip_suffix(b"/").unwrap_or(path);
+        if trimmed == b"/proc" || trimmed.starts_with(b"/proc/") {
+            usize::MAX - 1
+        } else if trimmed == b"/dev" || trimmed.starts_with(b"/dev/") {
+            usize::MAX - 2
+        } else {
+            self.lower.mount_id(path)
+        }
     }
 
     fn mount_tmpfs(&mut self, source: &[u8], target: &[u8], readonly: bool) -> Result<(), FsError> {

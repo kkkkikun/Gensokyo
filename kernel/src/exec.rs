@@ -176,8 +176,18 @@ impl Input {
     }
 
     pub fn capture(m: &impl Memory, path: usize, argv: usize, env: usize) -> Result<Self, i64> {
+        Self::capture_at(m, path, argv, env, false)
+    }
+
+    pub fn capture_at(
+        m: &impl Memory,
+        path: usize,
+        argv: usize,
+        env: usize,
+        allow_empty: bool,
+    ) -> Result<Self, i64> {
         let path = string(m, path, 4096, -36)?;
-        if path.is_empty() {
+        if path.is_empty() && !allow_empty {
             return Err(-2);
         }
         let (mut count, mut bytes) = (0, 0);
@@ -285,5 +295,15 @@ mod tests {
         assert!(!is_proc_self_exe(b"/proc//exe", 7));
         assert!(!is_proc_self_exe(b"/proc/abc/exe", 7));
         assert!(!is_proc_self_exe(b"/proc/9999999999999/exe", 7));
+    }
+
+    #[test]
+    fn capture_at_allows_empty_path_only_when_requested() {
+        let mut m = Mem(alloc::vec![0; 64]);
+        m.0[8] = 0;
+        assert_eq!(Input::capture(&m, 8, 0, 0).err(), Some(-2));
+        let empty = Input::capture_at(&m, 8, 0, 0, true).unwrap();
+        assert!(empty.path.is_empty());
+        assert_eq!(empty.argv.len(), 1);
     }
 }

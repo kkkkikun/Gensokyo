@@ -223,6 +223,10 @@ impl EpollInstance {
         }
     }
 
+    pub fn entries(&self) -> &[EpollEntry] {
+        &self.entries
+    }
+
     pub fn entries_mut(&mut self) -> &mut [EpollEntry] {
         &mut self.entries
     }

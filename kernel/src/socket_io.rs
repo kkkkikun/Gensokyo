@@ -917,9 +917,11 @@ impl<'a> Files<'a> {
                         return Ok(0);
                     }
                 }
-                self.network
-                    .borrow_mut()
-                    .bind(socket, Address::read(space, a[1], a[2])?)?;
+                let addr = Address::read(space, a[1], a[2])?;
+                if addr.port != 0 && addr.port < 1024 && !self.cred.cap_net_bind_service {
+                    return Err(-13);
+                }
+                self.network.borrow_mut().bind(socket, addr)?;
                 Ok(0)
             }
             201 => {

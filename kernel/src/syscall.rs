@@ -347,6 +347,7 @@ pub const SYS_MUNLOCKALL: usize = 231;
 pub const SYS_CLONE: usize = 220;
 pub const SYS_CLONE3: usize = 435;
 pub const SYS_WAIT4: usize = 260;
+pub const SYS_EXECVEAT: usize = 281;
 pub const SYS_MEMBARRIER: usize = 283;
 
 /// Bad file descriptor.
@@ -674,6 +675,7 @@ fn dispatch_inner(request: &SyscallRequest, user: &mut UserAddressSpace<'_, '_>)
         | SYS_SEMTIMEDOP
         | SYS_SEMOP
         | 221
+        | SYS_EXECVEAT
         | 261
         | 278
         | SYS_MEMBARRIER => SyscallOutcome::Thread(ThreadRequest {
