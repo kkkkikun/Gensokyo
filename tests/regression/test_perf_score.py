@@ -137,7 +137,8 @@ T: 1 (11) P:99 I:1500 C: 0 Min:1000000 Act: 0 Avg: 0 Max: 0
         ]
         data["tenth"] = 2701
         report = PERF.scoreboard(data)
-        self.assertIn("658.08", report)
+        expected_ref = f"{sum(sum(v) for v in data['reference'].values()):.2f}"
+        self.assertIn(expected_ref, report)
         self.assertIn("2711.00", report)
         self.assertIn("91.56", report)
         self.assertIn("| iozone | 145.95 | 10.53 |", report)
