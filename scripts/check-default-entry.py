@@ -233,6 +233,12 @@ ADDED_LTP = (
     "sendmmsg02", "settimeofday02", "shmctl01", "shmctl03",
     "shmget02", "shmget03", "truncate03", "truncate03_64",
     "utime06", "utimes01",
+    "bind02", "bind03", "clone301", "epoll_ctl04",
+    "epoll_ctl05", "execve02", "execve04", "execve05",
+    "execveat01", "execveat02", "fchdir03", "keyctl08",
+    "madvise01", "mincore03", "open_by_handle_at02", "pipe2_02",
+    "prctl02", "rename09", "rename12", "rmdir03",
+    "sched_rr_get_interval02", "setrlimit04", "setxattr02",
 )
 
 EXTRA_LTP_MUSL = (
@@ -246,6 +252,7 @@ EXTRA_LTP_GLIBC = (
     "mallopt01", "nice04",
     "readlink03", "readlinkat02", "sbrk01", "sched_setscheduler04",
     "setgroups03", "sigtimedwait01", "sigwaitinfo01",
+    "pathconf02", "recvmmsg01",
 )
 EXPECTED_LTP = [
     "exit01",
