@@ -1,4 +1,34 @@
-# 最新换手（2026-12-14，Phase 26，lmbench 专项突破与全量 24 组验收通过）
+# 最新换手（2026-12-15，Phase 27 + Phase 28，LTP 余量扩容与官网 `d8b430b` 三项回退根治全绿）
+
+同一 WSL 工作树 `/home/kikun/Competition/core/Gensokyo`，`HEAD = d8b430b`（官网实测 `2613.18`，已录回 `docs/performance-scores.json`/`.md`），暂存区为空；**Phase 27（LTP 满分余量扩容）与 Phase 28（官网三项回退修复）全部改动均留在未提交工作树**，预存未跟踪文件 `72`、`73` 保持原样，无在途后台或远端任务。未经用户明确授权不得执行 `git add`/`git commit`/`git push`。
+
+- **最终候选快照**：`git diff -- kernel/src | sha256sum` = `79828481b4c8d18b6437d1ab97f2a0fdc530db2f4713a29bd91aa54d305ab369`；全量 24 组双架构验收快照 `run.FXqJIsDX`（`logs/default-entry.jqKOi6IB`，复用固定只读双盘 `run.FXpNzNAV`）。
+- **Phase 28 核心修复**：
+  1. `kernel/src/fs/ramfs.rs`、`kernel/src/fs/overlay.rs`：`PageSource::Frames` 节点上限由 `256` 扩至 **`8192`**（`Heap` 维持 `256`），根治官方 `lmbench` `lat_fs` 打爆 256 节点引发的 `-ENOSPC` 倍增超时与跨组节点耗尽（`run.FXqJIsDX` LA64 `lmbench-glibc` `0k` 实测 `234` 文件平滑通过），新增 1 项宿主单测。
+  2. `kernel/src/process.rs`：恢复 `any_rt_waiters && current_prio == 0` 下 `fast_budget = 0`，并新增零堆 `rt_procs: [u16; 8]` 同进程提示（含 RT 线程进程的辅助/新建线程获 `eff_prio = 1` 且维持 `fast_budget = 0`），消除 `cyclictest` `2–4.7 ms` 延迟毛刺且达成三列 `STRESS_P8` 全员 8/8 满额采样。
+  3. `kernel/src/process.rs`：将 `CLONE_THREAD` 的 `started: false` 与创建者游标保留限定至高争用（`thread_high > 16`），收复 `glibc-rv libcbench` `b_pthread_createjoin_serial1/2` 回退。
+- **验证结论（离线比值不等同官网最终得分）**：
+  - 本地门禁：`fmt --check`、**364/364** Rust 单测、**36/36** Python 回归、6 组 Clippy `-D warnings` 零告警全通过。
+  - 定向 ABBA（对照 `d8b430b`）：RV64 `run.gHiMz5Tn`（`STRESS_P8` 8/8 满额且 16 线程 `Max = 204–298 µs`、`glibc-rv pthread_createjoin_serial1 +35.6% / serial2 +19.8%`）、LA64 `run.rvh7qIE3`（退出 `0`，`STRESS_P8` 8/8 满额且 `Max = 2515 → 101–227 µs (+1007.9%)`、`glibc-la pthread_createjoin_serial2 +29.6%`）。
+  - 远端安全探针与全量回归：`ramfs-frame-check`（`run.rzJMZu6s`，退出 `0`）、`pthread-check`（`run.HK9og9rB`，退出 `0`）、`default-entry-check run.FXpNzNAV`（`run.FXqJIsDX`，双架构 **24/24 PASS**：RV64 `1812 s` / LA64 `1634 s`，`ltp-musl = 10,153`、`ltp-glibc = 10,334`，四列 **`20,487/0/0`**、`balanced=true`；整盘对比 `d8b430b` `cyclictest +145.0%`；对比 `7789382` 加权指数 **`127.81 (+27.81%)`**、`lmbench +68.3%` 四列完整正值、`libcbench +10.4%` 四列全正、`netperf +6.1%`、`iozone +3.6%`、`iperf +1.3%`）。详录见 [Phase 28 阶段记录](stages/2026-12-15-phase28-official-regression-fix.md) 与 [Phase 27 阶段记录](stages/2026-12-15-phase27-ltp-margin.md)。
+- **待确认**：请用户审阅 Phase 27 + Phase 28 未提交改动，决定是否按模块拆分提交并推送至官网实测。
+
+---
+
+# 历史换手（2026-12-15，Phase 27，LTP 满分余量扩容与全量 24 组验收通过）
+
+同一 WSL 工作树 `/home/kikun/Competition/core/Gensokyo`，`HEAD = d8b430b`（Phase 19–26 已推送至 `origin/main`），暂存区为空；**Phase 27 全部冷路径 ABI、启动计划、校验脚本与文档改动均留在未提交工作树**，预存未跟踪文件 `72`、`73` 保持原样，无在途后台或远端任务。未经用户明确授权不得执行 `git add`/`git commit`/`git push`。
+
+- **候选快照**：最终全量回归远端快照 `run.z9XsjKUo`（源码归档 `18e3a354143e76cc2aebc8f88722df0984cba62605de633610306d26c723136f`、`kernel-rv` `70672a8629b0...`、`kernel-la` `26c11f3c675e...`，复用固定只读双盘 `run.FXpNzNAV`）。
+- **核心改动（零性能热路径侵入）**：为 `ltp-musl`/`ltp-glibc` 补充 `/bin/cp` 绑定；冷路径新增 `SYS_EXECVEAT (281)` 与 `execve` 非 root `X_OK`/`ETXTBSY` 校验、补齐 `PR_CAPBSET_DROP`/`PR_SET_SECUREBITS`、`FsCred` `cap_dac_read_search`/`cap_net_bind_service`、`open_by_handle_at` 能力/空句柄/陈旧 `mount_fd`/符号链接校验、`xattr` `user.*` 特殊文件 `ENODATA`/`EPERM` 区分、`unlinkat`/`renameat2` `S_ISVTX` 粘滞位校验、`epoll_ctl` 环路与 4 层深度限制、`.builtin_trusted_keys` 保留前缀、`SCHED_FIFO` `sched_rr_get_interval` 零时间片、`/proc/self` `pidfd_pid` 及 `/proc`/`/dev` 独立 `mount_id`；将 23 项四列全绿新版 `Summary:` 用例纳入 `ltp-musl`（`762 -> 785`）与 `ltp-glibc`，另将 2 项 glibc 独享全绿用例纳入 `ltp-glibc`（`776 -> 801`），同步更新 `scripts/check-default-entry.py` 并新增 2 项宿主单测。
+- **验证结论（离线自测不等同官网最终得分）**：
+  - 本地门禁：`fmt --check`、**363/363** Rust 单测、**36/36** Python 回归、RV64/LA64 `default`/`contest`/`contest,perf-profile` Clippy `-D warnings` 零告警、启动计划一致性校验全通过。
+  - 远端探针与全量回归：`pthread-check`（`run.ror8eMvV`，退出 `0`，含 `abi-probe` 堆峰值门禁）；修复首轮全量回归 `run.6J4HHWvd` 暴露的 `getxattr02` `-ENODATA` 后，最终树 `default-entry-check run.FXpNzNAV`（`run.z9XsjKUo`，`logs/default-entry.tZ9Zn8xS`）双架构 **24/24 PASS**：RV64 `1735 s`（`ltp-musl 5,064/0`、`ltp-glibc 5,142/0`）、LA64 `1649 s`（`ltp-musl 5,089/0`、`ltp-glibc 5,192/0`），双架构合计 **`ltp-musl = 10,153`**（余量 `+153`，原 `+11`）、**`ltp-glibc = 10,334`**（余量 `+334`），四列 LTP **`20,487/0/0`**（`+316`），堆帧均 `balanced=true`，只读双盘哈希不变。详录见 [Phase 27 阶段记录](stages/2026-12-15-phase27-ltp-margin.md)。
+- **待确认**：请用户审阅 Phase 27 未提交改动，决定是否按模块拆分提交并推送至官网实测。
+
+---
+
+# 历史换手（2026-12-14，Phase 26，lmbench 专项突破与全量 24 组验收通过）
 
 同一 WSL 工作树 `/home/kikun/Competition/core/Gensokyo`，`HEAD = 7789382`（最后一次官网实测 `2662.88`、`lmbench 198.67`），暂存区为空；**Phase 19–26 全部内核、测试与文档改动均留在未提交工作树**，预存未跟踪文件 `72`、`73` 保持原样，无在途后台任务。未经用户明确授权不得执行 `git add`/`git commit`/`git push`。
 
