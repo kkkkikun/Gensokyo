@@ -1,4 +1,21 @@
-# 最新换手（2026-12-16，Phase 29，`lmbench` 上下文切换 / 文件系统 / 信号 / `execve` 与 `cyclictest` 实时路径优化全绿）
+# 最新换手（2026-12-16，Phase 30，`lmbench` `lat_fs` 配额异常根治与 `lat_ctx`/`Pipe latency`/`lat_fs`/LA64 `fork` 专项冲刺全绿）
+
+同一 WSL 工作树 `/home/kikun/Competition/core/Gensokyo`，`HEAD = fc040f1`（官网实测 `2662.63`，功能 `2094/2094` 全满分、`cyclictest = 17.92` 新高、`lmbench` 三列健康 `+11.95` 但 `musl-rv` 异常跌至 `28.80`，已录回 `docs/performance-scores.json`/`.md`），暂存区为空；**Phase 30 全部内核、测试与文档改动均留在未提交工作树**，预存未跟踪文件 `72`、`73` 保持原样，无在途后台或远端任务。未经用户明确授权不得执行 `git add`/`git commit`/`git push`。
+
+- **最终候选快照**：`git diff -- kernel/src | sha256sum` = `20229e277f03b8f4df65225505164faccbaa050f761fd7344b731fe7cfee7187`；全量 24 组双架构验收快照 `run.d1RPrHdi`（`logs/default-entry.IO9Y0USY`，源码归档 `3552ef62d7954f0bbf2e6453cfeb77dac29c814e3d1e18433e2d89745d6d1c33`，`kernel-rv` `5b26e238eabd...`，`kernel-la` `b2f2dc9a580a...`，复用固定只读双盘 `run.FXpNzNAV`）。
+- **Phase 30 核心改动**：
+  1. `lat_fs` 配额根治、零 `Vec` 单页文件与 `O(1)` 堆/目录快路径（`fs/{ramfs,overlay}.rs`、`mm/heap.rs`、`file.rs`、`process.rs`、`arch/{riscv64,loongarch64}/trap.S`、`tests/user/proc-stat.c`）：帧后端 RAMFS 配额扩至 `65536` 节点、`data_capacity = 256 MiB + 12 KiB`、`file_bytes = 256 MiB`（消除 `lat_fs` 撞配额与 LTP `fsync02` `EFBIG`）；`FilePages::Inline1`（零结构膨胀，消除 `1k`/`4k` 文件两次 `Vec` 分配/释放，+1 单测）；`Heap` `dealloc_cursor` + 突发 `alloc_hint`（+1 单测）；`NodePath::Inline(30 B)`、`SliceCache` 单槽路径页缓存、`MaybeUninit` 单趟路径拷贝、`no_specials` 切片缓存、`DirContents::find_with_slot`/`remove_at_slot` 单次哈希删项、`trap.S` `unlinkat`/`openat`/`close` 调用者保存 Express 通道与 16 KiB `express_write_cross_multi`（覆盖 `lat_fs 10k`）。
+  2. 陷内零退栈直接管道切换（`process.rs`、`user.rs`、`pipe.rs`、`file.rs`、`arch/{riscv64,loongarch64}/trap.rs`）：`try_in_trap_pipe_switch` 在无活跃/等待 RT 线程时直接于 `handle_user_trap` 内完成对端零 `RefCell` 管道读、`ActiveRoots::switch_in_trap` 切根/ASID、预灌 `user_va_page` 与 `non_ram_fd_mask = 1 << b_rd_fd`（阻塞 `read` 3 指令跳过冗余 Express）；`id_cache`/`pipe_read_cache` 扩至 128 槽消除 `96p` 碰撞；`ExpressFdKind::Pipe` 消除二次 FD 查找。
+  3. LoongArch64 `fork`/`execve` 与 STLB 重填优化（`mm/paging.rs`、`paging.rs`、`mm/user.rs`、`user_elf.rs`、`arch/loongarch64/paging.{S,rs}`）：零堆 `KernelSharePlan` + `PageTables::new_with_shared_high` 共享内核 `PGDH` + `RawTables::last_page` `O(1)` 缓存；`activate()` 与 `.Lrefill_block` 维护 `CSR_TLBREHI.PS = 12` 不变量并按 `COUNT_REFILLS` 在 `contest` 下关停重填计数累加。
+- **验证结论（离线比值不等同官网最终得分）**：
+  - 本地门禁：`fmt --check`、**367/367** Rust 单测、**36/36** Python 回归、6 组 Clippy `-D warnings` 零告警全通过。
+  - 双架构同机 ABBA（`run.jRMYSWwg`，vs `fc040f1`，`lmbench,cyclictest`）：LA64 `1k/4k remove` **`315k–337k`（`+68.3%～+73.4%`）**、RV64 `1k/4k remove` **`217k–231k`（`+56.6%～+85.5%`）**；`lat_ctx 2..96p` 与 `Pipe latency` 双架构全线提速 **`+16%～+52.1%`**（LA64 `2p 10.78–10.98 µs`、`Pipe latency 22.18–22.80 µs`；RV64 `2..96p 20.94–22.42 µs`、`Pipe latency 39.06–42.56 µs`）；`Simple open/close` **`+29.9%～+40.1%`**；LA64 `fork+exit` **`+7.5%～+18.3%`**。
+  - 远端安全探针与全量回归：`ramfs-frame-check`（`run.38JukBhM`，退出 `0`）、`pthread-check`（`run.HaxlCapA`，退出 `0`，含 `abi-probe < 1.4 MiB` 与 `pipe-probe` 64-call 公平性）、`proc-stat-check`（`run.DZ4BuE2X`，退出 `0`，256 MiB / 2×128 MiB 配额复验）、最终全量 24 组双架构回归 `default-entry-check run.FXpNzNAV`（`run.d1RPrHdi`，双架构 **24/24 PASS**：RV64 `1688 s` / LA64 `1641 s`，`libctest-musl = 217/217`，`ltp-musl = 10,153`、`ltp-glibc = 10,334`，四列 **`20,487/0/0`**，`balanced=true`，只读双盘哈希不变；整盘对比 `run.uJ7y02Cz` 加权指数 **`102.01 (+2.01%)`**：`lmbench +5.5%` 四列全正、`cyclictest +5.7%`、`iperf +1.5%`、`netperf +0.8%`、`libcbench +0.5%`、`iozone -1.5%` 无系统性回退）。详录见 [Phase 30 阶段记录](stages/2026-12-16-phase30-lmbench-sprint-and-latfs-quota.md)。
+- **待确认**：请用户审阅 Phase 30 未提交改动，决定是否按模块拆分提交并推送至官网实测。
+
+---
+
+# 历史换手（2026-12-16，Phase 29，`lmbench` 上下文切换 / 文件系统 / 信号 / `execve` 与 `cyclictest` 实时路径优化全绿）
 
 同一 WSL 工作树 `/home/kikun/Competition/core/Gensokyo`，`HEAD = 8f44ca8`（官网实测 `2668.48`，功能 `2094/2094` 全满分，已录回 `docs/performance-scores.json`/`.md` 并更新榜首 `lmbench = 253.81`），暂存区为空；**Phase 29 全部内核、测试与文档改动均留在未提交工作树**，预存未跟踪文件 `72`、`73` 保持原样，无在途后台或远端任务。未经用户明确授权不得执行 `git add`/`git commit`/`git push`。
 

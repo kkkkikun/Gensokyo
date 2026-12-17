@@ -401,3 +401,7 @@
 [LA 原 pipe-io 阶段](stages/2026-11-25-pipe-io.md)与[管道探测设计](design/pipe-io.md)记录 `pipe03`/`09`/`12` 原 ELF 依据、基线 `run.DZqqSQWO`、`F_GETPIPE_SZ`/`FIONREAD` 实现与 `proc-stat.c` 边界探针、`ltp-probe`/`platform-*` 临时目录回收修复，以及同一冻结快照五轮串行验证（`run.Ozt2fCJw`、`run.erztRlrP`、`run.gby6xQfo`、`run.aIdlSU8G`、`run.nNXSJUO8`）和 Conventional Commits 草案。
 
 [LA 原 pipe-sig 阶段](stages/2026-11-25-pipe-sig.md)与[futex 与捕获 SIGPIPE 设计](design/futex-sigpipe.md)记录 `pipe02`/`08`/`11`/`13` 反汇编与 Linux 实测规则、基线 `run.6io3hMlz` 与 3 次中间失败（`run.uu9TdWqF`/`run.poCu0w5s`/`run.GFe0ywPk`）、`futex(98)`/`CAUGHT_SIGNALS` 实现与 `proc-stat.c`/`abi-compat.c` 探针、同一冻结快照六轮串行验收（`run.EQd0dtX4`、`run.EqvDs9FP`、`run.RQS0M7uL`、`run.LzQzKVav`、`run.GKKTsmMo`、`run.CsmLnGms`）、`pipe13` 100 并发子进程堆上限实证及 Conventional Commits 草案。
+
+## 2026-12-16 Phase 30 `lmbench` 专项冲刺与 `lat_fs` 配额根治
+
+[Phase 30 阶段记录](stages/2026-12-16-phase30-lmbench-sprint-and-latfs-quota.md)记录官网 `fc040f1` `lmbench musl-rv` `lat_fs` 配额异常根因、帧后端 65536 节点 / 256 MiB 对齐、`FilePages::Inline1`、`Heap` `O(1)` 游标/突发提示、陷内零退栈直接管道切换、`trap.S` `unlinkat`/`openat`/`close` Express 通道、LA64 `KernelSharePlan` 与 `CSR_TLBREHI.PS = 12` 精简、三处中间缺陷修复及同机 ABBA（`run.jRMYSWwg`）与全量 24 组双架构回归（`run.d1RPrHdi`，双架构 24/24 PASS，LTP `20,487/0/0`，`balanced=true`）。
