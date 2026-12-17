@@ -33,6 +33,17 @@ pub fn record_io_wake_hint(thread_idx: u16) {
     }
 }
 
+/// Read the most recently recorded I/O wakeup hint without consuming it.
+#[inline]
+pub fn peek_io_wake_hint() -> Option<usize> {
+    let v = IO_WAKE_HINT.load(Ordering::Relaxed);
+    if v == NO_WAITER {
+        None
+    } else {
+        Some(v as usize)
+    }
+}
+
 /// Consume the most recently recorded I/O wakeup hint, if any.
 #[inline]
 pub fn take_io_wake_hint() -> Option<usize> {

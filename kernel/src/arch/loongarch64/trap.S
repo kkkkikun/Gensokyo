@@ -500,11 +500,37 @@ loongarch64_trap_entry:
     b .Lasm_copy_aligned_128
 
 .Lcheck_id_sys:
-    # Pure-assembly express lane for getpid(172), getppid(173), gettid(178).
-    # Reject all other syscall/fault numbers in 3 ALU insns with zero CSR read.
+    # Pure-assembly express lane for getpid(172), getppid(173), gettid(178),
+    # plus caller-saved Rust express lane for unlinkat(35), openat(56), close(57).
     addi.d $t1, $r11, -172
     li.d $t2, 6
+    bgeu $t2, $t1, .Ltry_id_sys
+    li.d $t0, 35
+    beq $r11, $t0, .Ltry_fs_meta
+    addi.d $t1, $r11, -56
+    li.d $t2, 1
     bltu $t2, $t1, .Luser_full_from_scratch
+.Ltry_fs_meta:
+    csrrd $t0, 0x5
+    # Check Ecode == 11 (SYS) and no latched TI pending (ESTAT.IS[11] == 0).
+    bstrpick.d $t1, $t0, 21, 16
+    addi.d $t1, $t1, -11
+    bnez $t1, .Luser_full_from_scratch
+    andi $t1, $t0, 0x800
+    bnez $t1, .Luser_full_from_scratch
+    la.local $t6, EXPRESS_ASM_CTX
+    ld.bu $t1, $t6, {ctx_enabled}
+    beqz $t1, .Luser_full_from_scratch
+    # Every 256th express call falls through to full trap for watchdog check.
+    ld.bu $t1, $t6, {ctx_stride}
+    addi.d $t1, $t1, 1
+    andi $t1, $t1, 255
+    st.b $t1, $t6, {ctx_stride}
+    beqz $t1, .Luser_full_from_scratch
+    ld.d $t1, $t6, {ctx_budget}
+    beqz $t1, .Luser_full_from_scratch
+    b .Lexpress_rust_from_scratch
+.Ltry_id_sys:
     csrrd $t0, 0x5
     # Check Ecode == 11 (SYS) and no latched TI pending (ESTAT.IS[11] == 0).
     bstrpick.d $t1, $t0, 21, 16

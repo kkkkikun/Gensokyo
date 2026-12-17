@@ -396,23 +396,38 @@ fn handle_user_trap(frame: &mut TrapFrame) -> usize {
         ))]
         {
             let nr = frame.registers[11];
-            if crate::process::take_express_pre_wait() {
-                frame.era += 4;
-                frame.save_user_context();
-                crate::user::record_process_event(crate::user::UserEvent::File {
-                    request: crate::syscall::FileRequest {
-                        number: nr,
-                        args: [
-                            frame.registers[4],
-                            frame.registers[5],
-                            frame.registers[6],
-                            frame.registers[7],
-                            frame.registers[8],
-                            frame.registers[9],
-                        ],
-                    },
-                });
-                return TERMINATE;
+            let pre_wait = crate::process::take_express_pre_wait();
+            if pre_wait || (nr == 63 && gensokyo::pipe::peek_io_wake_hint().is_some()) {
+                let request = crate::syscall::FileRequest {
+                    number: nr,
+                    args: [
+                        frame.registers[4],
+                        frame.registers[5],
+                        frame.registers[6],
+                        frame.registers[7],
+                        frame.registers[8],
+                        frame.registers[9],
+                    ],
+                };
+                // SAFETY: sole hart with CRMD.IE=0 inside user trap.
+                if unsafe {
+                    crate::process::try_in_trap_pipe_switch(
+                        &mut frame.registers,
+                        &mut frame.era,
+                        request,
+                        pre_wait,
+                        super::user::user_fp_enabled(),
+                        core::ptr::addr_of_mut!(super::user::LOONGARCH64_USER_FP_SOURCE),
+                    )
+                } {
+                    return RESUME;
+                }
+                if pre_wait {
+                    frame.era += 4;
+                    frame.save_user_context();
+                    crate::user::record_process_event(crate::user::UserEvent::File { request });
+                    return TERMINATE;
+                }
             }
             if matches!(nr, 129 | 130 | 131 | 139 | 226) {
                 if let Some(res) = try_in_trap_signal_syscall(frame, nr) {

@@ -569,11 +569,33 @@ riscv64_trap_entry:
     j .Lasm_copy_done
 
 .Lcheck_id_sys:
-    # Pure-assembly express lane for getpid(172), getppid(173), gettid(178).
-    # Reject all other syscall/fault numbers in 3 ALU insns with zero CSR read.
+    # Pure-assembly express lane for getpid(172), getppid(173), gettid(178),
+    # plus caller-saved Rust express lane for unlinkat(35), openat(56), close(57).
     addi t1, a7, -172
     li t2, 6
+    bleu t1, t2, .Ltry_id_sys
+    li t0, 35
+    beq a7, t0, .Ltry_fs_meta
+    addi t1, a7, -56
+    li t2, 1
     bgtu t1, t2, .Luser_full_from_scratch
+.Ltry_fs_meta:
+    csrr t0, scause
+    li t1, 8
+    bne t0, t1, .Luser_full_from_scratch
+    la t6, EXPRESS_ASM_CTX
+    lbu t1, {ctx_enabled}(t6)
+    beqz t1, .Luser_full_from_scratch
+    # Every 256th express call falls through to full trap for watchdog check.
+    lbu t1, {ctx_stride}(t6)
+    addi t1, t1, 1
+    andi t1, t1, 255
+    sb t1, {ctx_stride}(t6)
+    beqz t1, .Luser_full_from_scratch
+    ld t1, {ctx_budget}(t6)
+    beqz t1, .Luser_full_from_scratch
+    j .Lexpress_rust_from_scratch
+.Ltry_id_sys:
     csrr t0, scause
     li t1, 8
     bne t0, t1, .Luser_full_from_scratch

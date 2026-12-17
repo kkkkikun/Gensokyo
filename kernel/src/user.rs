@@ -196,6 +196,17 @@ pub(crate) unsafe fn active_context_dst() -> *mut crate::arch::user::UserContext
     }
 }
 
+/// Update the writable `UserContext` destination during an in-trap direct switch.
+///
+/// # Safety
+/// Sole hart with interrupts disabled inside a user trap; `ptr` must remain live
+/// and exclusively owned until the active user slice unwinds.
+#[inline]
+#[allow(dead_code)]
+pub(crate) unsafe fn set_active_context_dst(ptr: *mut crate::arch::user::UserContext) {
+    ACTIVE_CONTEXT_DST.store(ptr, Ordering::Relaxed);
+}
+
 /// Install the running user address space.
 ///
 /// # Safety
@@ -416,8 +427,8 @@ enum Entry {
 #[allow(dead_code)]
 pub struct ActiveRoots {
     kernel_roots: [PhysAddr; 2],
-    active_roots: [PhysAddr; 2],
-    active_asid: u16,
+    active_roots: core::cell::Cell<[PhysAddr; 2]>,
+    active_asid: core::cell::Cell<u16>,
 }
 
 #[allow(dead_code)]
@@ -426,8 +437,8 @@ impl ActiveRoots {
     pub fn new(kernel_roots: [PhysAddr; 2]) -> Self {
         Self {
             kernel_roots,
-            active_roots: kernel_roots,
-            active_asid: 0,
+            active_roots: core::cell::Cell::new(kernel_roots),
+            active_asid: core::cell::Cell::new(0),
         }
     }
 
@@ -436,12 +447,12 @@ impl ActiveRoots {
     /// # Safety
     /// `kernel_roots` must remain a complete, live kernel mapping on the sole
     /// hart with interrupts disabled.
-    pub unsafe fn restore_kernel(&mut self) {
-        if self.active_roots != self.kernel_roots || self.active_asid != 0 {
+    pub unsafe fn restore_kernel(&self) {
+        if self.active_roots.get() != self.kernel_roots || self.active_asid.get() != 0 {
             // SAFETY: caller upholds live kernel_roots on the sole hart with SIE=0.
             unsafe { crate::arch::paging::switch_roots_asid(self.kernel_roots, 0) };
-            self.active_roots = self.kernel_roots;
-            self.active_asid = 0;
+            self.active_roots.set(self.kernel_roots);
+            self.active_asid.set(0);
         }
     }
 
@@ -449,10 +460,37 @@ impl ActiveRoots {
     ///
     /// # Safety
     /// Same requirements as [`Self::restore_kernel`].
-    pub unsafe fn restore_if_active(&mut self, roots: [PhysAddr; 2]) {
-        if self.active_roots == roots {
+    pub unsafe fn restore_if_active(&self, roots: [PhysAddr; 2]) {
+        if self.active_roots.get() == roots {
             // SAFETY: caller upholds live kernel_roots on the sole hart with SIE=0.
             unsafe { self.restore_kernel() };
+        }
+    }
+
+    /// Switch hardware user roots and ASID directly inside a user trap handler
+    /// during an in-trap peer pipe handoff without unwinding to the scheduler.
+    ///
+    /// # Safety
+    /// Sole hart with interrupts disabled; `space_roots` shares the live kernel
+    /// half and `asid` is a valid current-generation non-zero ASID with clean TLB.
+    #[inline]
+    pub unsafe fn switch_in_trap(&self, space_roots: [PhysAddr; 2], asid: u16) {
+        let prev_roots = self.active_roots.get();
+        if prev_roots != space_roots || self.active_asid.get() != asid {
+            #[cfg(target_arch = "loongarch64")]
+            unsafe {
+                crate::arch::paging::switch_roots_asid_pgdh(
+                    space_roots,
+                    asid,
+                    prev_roots[1] != space_roots[1],
+                );
+            }
+            #[cfg(not(target_arch = "loongarch64"))]
+            unsafe {
+                crate::arch::paging::switch_roots_asid(space_roots, asid);
+            }
+            self.active_roots.set(space_roots);
+            self.active_asid.set(asid);
         }
     }
 
@@ -463,7 +501,7 @@ impl ActiveRoots {
     /// plus the caller must restore `kernel_roots` before mutating or dropping
     /// `space`.
     pub unsafe fn enter_user_slice(
-        &mut self,
+        &self,
         space: *mut UserAddressSpace<'_, '_>,
         context_dst: *mut crate::arch::user::UserContext,
         entry: usize,
@@ -492,7 +530,7 @@ impl ActiveRoots {
     /// for the duration of the slice and the caller must restore `kernel_roots`
     /// before mutating or dropping `space`.
     pub unsafe fn resume_user(
-        &mut self,
+        &self,
         space: *mut UserAddressSpace<'_, '_>,
         context: *mut crate::arch::user::UserContext,
     ) -> UserEvent {
@@ -501,7 +539,7 @@ impl ActiveRoots {
     }
 
     unsafe fn run_cached(
-        &mut self,
+        &self,
         space: *mut UserAddressSpace<'_, '_>,
         context_dst: *mut crate::arch::user::UserContext,
         entry: Entry,
@@ -525,7 +563,8 @@ impl ActiveRoots {
         };
         let tlb_dirty = unsafe { (*space).take_tlb_dirty() };
         let pending_va_flush = unsafe { (*space).take_pending_va_flush() };
-        if self.active_roots != space_roots || self.active_asid != asid {
+        let prev_roots = self.active_roots.get();
+        if prev_roots != space_roots || self.active_asid.get() != asid {
             // SAFETY: `space_roots` shares the live kernel half and covers the
             // user slice; sole hart with interrupts disabled.
             #[cfg(target_arch = "loongarch64")]
@@ -533,15 +572,15 @@ impl ActiveRoots {
                 crate::arch::paging::switch_roots_asid_pgdh(
                     space_roots,
                     asid,
-                    self.active_roots[1] != space_roots[1],
+                    prev_roots[1] != space_roots[1],
                 );
             }
             #[cfg(not(target_arch = "loongarch64"))]
             unsafe {
                 crate::arch::paging::switch_roots_asid(space_roots, asid);
             }
-            self.active_roots = space_roots;
-            self.active_asid = asid;
+            self.active_roots.set(space_roots);
+            self.active_asid.set(asid);
         }
         if !fresh_asid {
             if tlb_dirty {
