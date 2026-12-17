@@ -14,10 +14,12 @@ loongarch64_tlb_refill:
     st.d $t3, $t0, 16
     st.d $t4, $t0, 24
     st.d $t5, $t0, 32
+.if {count_refills}
     la.local $t1, loongarch64_refill_count
     ld.d $t2, $t1, 0
     addi.d $t2, $t2, 1
     st.d $t2, $t1, 0
+.endif
     csrrd $t0, 0x89
     csrrd $t1, 0x1b
     li.d $t5, 0x0000fffffffff000
@@ -87,7 +89,12 @@ loongarch64_tlb_refill:
     li.d $t2, 21
     bstrins.d $t1, $t2, 5, 0
     csrwr $t1, 0x8e
-    b .Lrefill_tlbfill
+    tlbfill
+    # Restore TLBREHI.PS = 12 (4 KiB) immediately after the rare 2 MiB MTLB
+    # fill so every hot 4 KiB refill enters with PS = 12 intact.
+    li.d $t2, 12
+    csrwr $t2, 0x8e
+    b .Lrefill_done
 .Lrefill_block_4k:
     # Edge fallback: fill a single 2 MiB software leaf as a 4 KiB TLB pair so
     # adjacent blocks with different sizes/permissions never alias.
@@ -109,14 +116,13 @@ loongarch64_tlb_refill:
     move $t3, $zero
     move $t4, $zero
 .Lrefill_install_4k:
+    # Invariant: `activate()` initializes CSR_TLBREHI.PS (0x8e[5:0]) = 12, and
+    # `.Lrefill_block` restores PS = 12 immediately after installing a 2 MiB
+    # entry. Hardware only updates TLBREHI.VPPN on TLB refill exceptions.
     csrwr $t3, 0x8c
     csrwr $t4, 0x8d
-    csrrd $t1, 0x8e
-    li.d $t2, 12
-    bstrins.d $t1, $t2, 5, 0
-    csrwr $t1, 0x8e
-.Lrefill_tlbfill:
     tlbfill
+.Lrefill_done:
     la.local $t0, LOONGARCH64_REFILL_SCRATCH
     ld.d $t1, $t0, 0
     ld.d $t2, $t0, 8

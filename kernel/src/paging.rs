@@ -28,6 +28,7 @@ pub(crate) struct RawTables<'a, 'b> {
     pages: [PhysAddr; MAX_TABLES],
     len: usize,
     active: bool,
+    last_page: core::cell::Cell<PhysAddr>,
 }
 
 impl RawTables<'_, '_> {
@@ -39,9 +40,16 @@ impl RawTables<'_, '_> {
         }
     }
 
+    #[inline]
     fn pointer(&self, page: PhysAddr, index: usize) -> Result<*mut u64, PageError> {
-        if index >= 512 || !self.pages[..self.len].contains(&page) {
+        if index >= 512 {
             return Err(PageError::InvalidTable);
+        }
+        if self.last_page.get() != page {
+            if !self.pages[..self.len].contains(&page) {
+                return Err(PageError::InvalidTable);
+            }
+            self.last_page.set(page);
         }
         Ok((self.table_va(page) + index * 8) as *mut u64)
     }
@@ -88,6 +96,7 @@ impl TableStore for RawTables<'_, '_> {
 pub struct KernelPaging<'a, 'b> {
     tables: PageTables,
     store: RawTables<'a, 'b>,
+    share_plan: core::cell::Cell<Option<gensokyo::paging::KernelSharePlan>>,
 }
 
 /// # Safety
@@ -103,6 +112,7 @@ pub unsafe fn initialize<'a, 'b>(
         pages: [PhysAddr(0); MAX_TABLES],
         len: 0,
         active: false,
+        last_page: core::cell::Cell::new(PhysAddr(usize::MAX)),
     };
     let mut tables = PageTables::new(crate::arch::paging::FORMAT, &mut store)?;
     let text_start = core::ptr::addr_of!(kernel_text_start) as usize;
@@ -191,7 +201,11 @@ pub unsafe fn initialize<'a, 'b>(
     store.active = true;
     crate::println!("Gensokyo: paging enabled (arch={})", crate::arch::NAME);
     crate::arch::paging::report_state();
-    Ok(KernelPaging { tables, store })
+    Ok(KernelPaging {
+        tables,
+        store,
+        share_plan: core::cell::Cell::new(None),
+    })
 }
 
 fn map_identity(
@@ -244,6 +258,21 @@ impl<'a, 'b> KernelPaging<'a, 'b> {
         (&self.tables, &self.store)
     }
 
+    /// Return a cached zero-heap snapshot of immutable kernel mappings for O(1)
+    /// `fork`/`execve` user address-space creation. Invalidated on any kernel
+    /// MMIO mapping mutation (`map_device`/`map_rtc`/`map_pci_window`).
+    #[allow(dead_code)]
+    pub(crate) fn share_plan(&self) -> Option<gensokyo::paging::KernelSharePlan> {
+        if let Some(plan) = self.share_plan.get() {
+            return Some(plan);
+        }
+        let plan = self
+            .tables
+            .capture_kernel_share(&self.store, gensokyo::mm::user::USER_VA_END)?;
+        self.share_plan.set(Some(plan));
+        Some(plan)
+    }
+
     /// Map a device window into the kernel half of the address space.
     ///
     /// The window is mapped as device memory: it is readable and writable,
@@ -287,6 +316,7 @@ impl<'a, 'b> KernelPaging<'a, 'b> {
             end,
             Permissions::DEVICE,
         );
+        self.share_plan.set(None);
         crate::arch::paging::flush();
         result
     }
@@ -302,6 +332,7 @@ impl<'a, 'b> KernelPaging<'a, 'b> {
             PAGE_SIZE,
             Permissions::DEVICE,
         );
+        self.share_plan.set(None);
         crate::arch::paging::flush();
         result
     }
@@ -334,6 +365,7 @@ impl<'a, 'b> KernelPaging<'a, 'b> {
             size,
             Permissions::DEVICE,
         );
+        self.share_plan.set(None);
         crate::arch::paging::flush();
         result
     }

@@ -12,7 +12,8 @@ static ASID_GEN: AtomicU16 = AtomicU16::new(1);
 pub const FORMAT: Format = Format::LoongArch48;
 pub const MMIO: &[(usize, usize)] = &[(0x1fe00000, 4096), (0x100e0000, 4096)];
 
-global_asm!(include_str!("paging.S"));
+const COUNT_REFILLS: usize = if cfg!(feature = "contest") { 0 } else { 1 };
+global_asm!(include_str!("paging.S"), count_refills = const COUNT_REFILLS);
 
 #[no_mangle]
 static mut loongarch64_refill_count: usize = 0;
@@ -56,6 +57,7 @@ pub unsafe fn activate(roots: [PhysAddr; 2]) {
             "csrwr $zero, 0x180", "csrwr $zero, 0x181",
             "csrwr $zero, 0x182", "csrwr $zero, 0x183",
             "li.d {scratch}, 12", "csrwr {scratch}, 0x1e",
+            "li.d {scratch}, 12", "csrwr {scratch}, 0x8e",
             "invtlb 0, $zero, $zero", "li.d {scratch}, 16", "csrwr {scratch}, 0x0", "ibar 0",
             low = inout(reg) low => _, high = inout(reg) high => _,
             entry = inout(reg) entry => _, scratch = out(reg) _, options(nostack),
@@ -202,7 +204,9 @@ pub fn report_state() {
         let count = core::ptr::addr_of!(loongarch64_refill_count).read_volatile();
         assert_eq!(crmd & 0x1f, 16);
         assert_eq!(dmw0 | dmw1 | dmw2 | dmw3, 0);
-        assert!(count > 0);
+        if COUNT_REFILLS != 0 {
+            assert!(count > 0);
+        }
         crate::println!(
             "  paging-state crmd={:#x} pgdl={:#x} pgdh={:#x} dmw=0 refills={}",
             crmd,

@@ -412,17 +412,25 @@ pub(crate) fn prepare_image<'pool, 'storage>(
         heap_limit = heap_limit.min(USER_VA_END - USER_STACK_BYTES as usize);
     }
 
-    let (tables, store) = kernel.kernel_half();
     let free_before = pool.free_frames();
-    let mut space =
-        UserAddressSpace::new(crate::arch::paging::FORMAT, pool, ram).map_err(|error| {
+    let mut space = if let Some(plan) = kernel.share_plan() {
+        UserAddressSpace::new_sharing_kernel(&plan, pool, ram).map_err(|error| {
             image_log!("Gensokyo: user elf: no user address space: {:?}", error);
             "no user address space"
+        })?
+    } else {
+        let (tables, store) = kernel.kernel_half();
+        let mut s =
+            UserAddressSpace::new(crate::arch::paging::FORMAT, pool, ram).map_err(|error| {
+                image_log!("Gensokyo: user elf: no user address space: {:?}", error);
+                "no user address space"
+            })?;
+        s.share_kernel_half(tables, store).map_err(|error| {
+            image_log!("Gensokyo: user elf: no kernel half: {:?}", error);
+            "no kernel half"
         })?;
-    space.share_kernel_half(tables, store).map_err(|error| {
-        image_log!("Gensokyo: user elf: no kernel half: {:?}", error);
-        "no kernel half"
-    })?;
+        s
+    };
     let mut scratch: Option<Vec<u8>> = match source {
         #[cfg(feature = "user-elf")]
         ImageSource::Memory(bytes) => {

@@ -793,12 +793,65 @@ impl Format {
     }
 }
 
+/// Zero-heap cached template of immutable kernel mappings copied into every
+/// new user address space (`fork` and `execve`), avoiding O(tables × 512) scans
+/// of kernel page tables on every process creation.
+#[derive(Clone, Copy)]
+pub struct KernelSharePlan {
+    format: Format,
+    /// Shared kernel high-half root (`PGDH` on LoongArch48, unused on Sv39).
+    pgdh_root: PhysAddr,
+    /// Non-zero entries in `roots[0][1..512]` (Sv39 L2 / LoongArch48 PGDL L3).
+    root_entries: [(u16, u64); 16],
+    root_len: usize,
+    /// Whether `PGDL L3[0]` is present in LoongArch48.
+    has_l3_0: bool,
+    /// Non-zero entries in `PGDL L3[0] L2[1..512]` (LoongArch48 kernel RAM).
+    l2_entries: [(u16, u64); 16],
+    l2_len: usize,
+    /// Kernel leaf mappings inside `[0, 1 GiB)` (platform MMIO windows).
+    low_leaves: [(usize, PhysAddr, usize, Permissions); 16],
+    low_len: usize,
+}
+
+impl KernelSharePlan {
+    /// Return the borrowed `PGDH` root on `LoongArch48`, or `None` on `Sv39`.
+    #[inline]
+    pub fn borrowed_high_root(&self) -> Option<PhysAddr> {
+        if self.format == Format::LoongArch48 {
+            Some(self.pgdh_root)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub fn format(&self) -> Format {
+        self.format
+    }
+}
+
 impl PageTables {
     pub fn new(format: Format, store: &mut impl TableStore) -> Result<Self, PageError> {
+        Self::new_with_shared_high(format, store, None)
+    }
+
+    /// Create user page tables, optionally borrowing an immutable kernel `PGDH`
+    /// root on `LoongArch48` so user spaces never allocate/zero/free a duplicate
+    /// 4 KiB high-half root table and `CSR_PGDH` never changes across switches.
+    pub fn new_with_shared_high(
+        format: Format,
+        store: &mut impl TableStore,
+        shared_high: Option<PhysAddr>,
+    ) -> Result<Self, PageError> {
         let low = store.allocate_table()?;
         format.check_physical(low, PAGE_SIZE)?;
         let high = if format == Format::LoongArch48 {
-            store.allocate_table()?
+            if let Some(pgdh) = shared_high {
+                pgdh
+            } else {
+                store.allocate_table()?
+            }
         } else {
             low
         };
@@ -1183,6 +1236,182 @@ impl PageTables {
                 let child = source.format.physical(entry);
                 self.copy_level(store, source, source_store, child, level - 1, address)?;
             }
+        }
+        Ok(())
+    }
+
+    fn collect_low_leaves(
+        source: &PageTables,
+        source_store: &impl TableStore,
+        table: PhysAddr,
+        level: usize,
+        base: usize,
+        out: &mut [(usize, PhysAddr, usize, Permissions); 16],
+        len: &mut usize,
+    ) -> Option<()> {
+        let span = 1usize << (12 + 9 * level);
+        for index in 0..512 {
+            let entry = source_store.read(table, index).ok()?;
+            if entry & 1 == 0 {
+                continue;
+            }
+            let address = base + index * span;
+            if source.format.leaf(entry, level) {
+                if *len >= out.len() {
+                    return None;
+                }
+                let size = 1usize << (12 + 9 * level);
+                let canonical = source.format.canonicalize(address);
+                out[*len] = (
+                    canonical,
+                    source.format.physical(entry),
+                    size,
+                    source.format.permissions(entry),
+                );
+                *len += 1;
+            } else {
+                if level == 0 {
+                    return None;
+                }
+                let child = source.format.physical(entry);
+                Self::collect_low_leaves(
+                    source,
+                    source_store,
+                    child,
+                    level - 1,
+                    address,
+                    out,
+                    len,
+                )?;
+            }
+        }
+        Some(())
+    }
+
+    /// Snapshot immutable kernel mappings above/below `user_va_end` (1 GiB) into
+    /// a fixed-capacity zero-heap [`KernelSharePlan`]. Returns `None` if any
+    /// slot count exceeds the inline capacity so callers fall back cleanly.
+    pub fn capture_kernel_share(
+        &self,
+        source_store: &impl TableStore,
+        user_va_end: usize,
+    ) -> Option<KernelSharePlan> {
+        if user_va_end != (1usize << 30) {
+            return None;
+        }
+        let mut plan = KernelSharePlan {
+            format: self.format,
+            pgdh_root: self.roots[1],
+            root_entries: [(0, 0); 16],
+            root_len: 0,
+            has_l3_0: false,
+            l2_entries: [(0, 0); 16],
+            l2_len: 0,
+            low_leaves: [(0, PhysAddr(0), 0, Permissions::READ); 16],
+            low_len: 0,
+        };
+        for idx in 1..512 {
+            let entry = source_store.read(self.roots[0], idx).ok()?;
+            if entry & 1 != 0 {
+                if plan.root_len >= plan.root_entries.len() {
+                    return None;
+                }
+                plan.root_entries[plan.root_len] = (idx as u16, entry);
+                plan.root_len += 1;
+            }
+        }
+        match self.format {
+            Format::Sv39 => {
+                let slot0 = source_store.read(self.roots[0], 0).ok()?;
+                if slot0 & 1 != 0 {
+                    if self.format.leaf(slot0, 2) {
+                        plan.low_leaves[0] = (
+                            0,
+                            self.format.physical(slot0),
+                            1 << 30,
+                            self.format.permissions(slot0),
+                        );
+                        plan.low_len = 1;
+                    } else {
+                        let child = self.format.physical(slot0);
+                        Self::collect_low_leaves(
+                            self,
+                            source_store,
+                            child,
+                            1,
+                            0,
+                            &mut plan.low_leaves,
+                            &mut plan.low_len,
+                        )?;
+                    }
+                }
+            }
+            Format::LoongArch48 => {
+                let l3_0 = source_store.read(self.roots[0], 0).ok()?;
+                if l3_0 & 1 != 0 {
+                    plan.has_l3_0 = true;
+                    let src_l2 = self.format.physical(l3_0);
+                    for idx in 1..512 {
+                        let entry = source_store.read(src_l2, idx).ok()?;
+                        if entry & 1 != 0 {
+                            if plan.l2_len >= plan.l2_entries.len() {
+                                return None;
+                            }
+                            plan.l2_entries[plan.l2_len] = (idx as u16, entry);
+                            plan.l2_len += 1;
+                        }
+                    }
+                    let l2_0 = source_store.read(src_l2, 0).ok()?;
+                    if l2_0 & 1 != 0 {
+                        if self.format.leaf(l2_0, 2) {
+                            plan.low_leaves[0] = (
+                                0,
+                                self.format.physical(l2_0),
+                                1 << 30,
+                                self.format.permissions(l2_0),
+                            );
+                            plan.low_len = 1;
+                        } else {
+                            let child = self.format.physical(l2_0);
+                            Self::collect_low_leaves(
+                                self,
+                                source_store,
+                                child,
+                                1,
+                                0,
+                                &mut plan.low_leaves,
+                                &mut plan.low_len,
+                            )?;
+                        }
+                    }
+                }
+            }
+        }
+        Some(plan)
+    }
+
+    /// Apply a pre-captured [`KernelSharePlan`] in O(non-zero entries) without
+    /// scanning kernel page tables.
+    pub fn apply_kernel_share(
+        &mut self,
+        store: &mut impl TableStore,
+        plan: &KernelSharePlan,
+    ) -> Result<(), PageError> {
+        if plan.format != self.format {
+            return Err(PageError::InvalidAddress);
+        }
+        for &(idx, entry) in &plan.root_entries[..plan.root_len] {
+            store.write(self.roots[0], usize::from(idx), entry)?;
+        }
+        if self.format == Format::LoongArch48 && plan.has_l3_0 {
+            let dst_l2 = store.allocate_table()?;
+            store.write(self.roots[0], 0, self.format.pointer(dst_l2)?)?;
+            for &(idx, entry) in &plan.l2_entries[..plan.l2_len] {
+                store.write(dst_l2, usize::from(idx), entry)?;
+            }
+        }
+        for &(va, pa, size, perms) in &plan.low_leaves[..plan.low_len] {
+            self.map(store, VirtAddr(va), pa, size, perms)?;
         }
         Ok(())
     }

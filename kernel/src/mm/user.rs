@@ -280,6 +280,7 @@ impl TableStore for OwnedTableStore<'_, '_> {
         // mapping of that RAM.
         unsafe { phys::zero_identity(self.ram, address, PAGE_SIZE) };
         self.pages.push(owned);
+        self.last_owned.set(address);
         Ok(address)
     }
 
@@ -673,6 +674,48 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
         })
     }
 
+    /// Construct a new user address space with kernel mappings applied in O(1)
+    /// from a pre-captured [`crate::paging::KernelSharePlan`], borrowing `PGDH`
+    /// on `LoongArch48` without allocating a duplicate high-half root frame.
+    pub fn new_sharing_kernel(
+        plan: &crate::paging::KernelSharePlan,
+        pool: &'pool FramePool<'storage>,
+        ram: &'pool IdentityRam,
+    ) -> Result<Self, UserError> {
+        let mut store = OwnedTableStore::new(pool, ram);
+        let mut tables =
+            PageTables::new_with_shared_high(plan.format(), &mut store, plan.borrowed_high_root())
+                .map_err(UserError::Page)?;
+        tables
+            .apply_kernel_share(&mut store, plan)
+            .map_err(UserError::Page)?;
+        store.borrowed_kernel = true;
+        Ok(Self {
+            tables,
+            store,
+            pages: Vec::new(),
+            mmap_cursor: MMAP_BASE,
+            peak_resident_pages: 0,
+            signal_restorer: None,
+            heap: None,
+            refused_breaks: 0,
+            tlb_dirty: false,
+            asid: 0,
+            asid_gen: 0,
+            has_shared_file_pages: false,
+            mlock_future: false,
+            mlock_future_onfault: false,
+            current_sp: 0,
+            tlb_tag: core::cell::Cell::new(alloc_tlb_tag()),
+            #[cfg(feature = "user-probe")]
+            frame_budget: None,
+            #[cfg(feature = "user-probe")]
+            fail_next_unmap: false,
+            #[cfg(feature = "user-probe")]
+            vm_table_budget: None,
+        })
+    }
+
     /// Publish the kernel half of `kernel_tables` into this space.
     ///
     /// The copy shares the kernel's data frames and keeps their `U=0` bits, so
@@ -698,6 +741,13 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
     #[inline]
     pub fn signal_restorer(&self) -> Option<usize> {
         self.signal_restorer
+    }
+
+    /// Return whether this space has any pending full-ASID or targeted-VA TLB
+    /// invalidation (read-only check for in-trap direct switch eligibility).
+    #[inline]
+    pub fn needs_tlb_flush(&self) -> bool {
+        self.tlb_dirty || (self.asid != 0 && PENDING_VA_ASID.load(Ordering::Relaxed) == self.asid)
     }
 
     /// Return and clear whether any PTE in this space was mutated in place
@@ -1665,12 +1715,36 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
         kernel_tables: &PageTables,
         kernel_store: &impl TableStore,
     ) -> Result<Self, UserError> {
+        self.fork_cow_inner(None, kernel_tables, kernel_store)
+    }
+
+    /// Fast COW fork using a pre-captured [`crate::paging::KernelSharePlan`].
+    pub fn fork_cow_with_plan(
+        &mut self,
+        plan: Option<&crate::paging::KernelSharePlan>,
+        kernel_tables: &PageTables,
+        kernel_store: &impl TableStore,
+    ) -> Result<Self, UserError> {
+        self.fork_cow_inner(plan, kernel_tables, kernel_store)
+    }
+
+    fn fork_cow_inner(
+        &mut self,
+        plan: Option<&crate::paging::KernelSharePlan>,
+        kernel_tables: &PageTables,
+        kernel_store: &impl TableStore,
+    ) -> Result<Self, UserError> {
         if self.retired_frames() != 0 {
             return Err(UserError::HeapInvariant);
         }
         self.clear_tlb_cache();
-        let mut child = Self::new(self.tables.format(), self.store.pool, self.store.ram)?;
-        child.share_kernel_half(kernel_tables, kernel_store)?;
+        let mut child = if let Some(share_plan) = plan {
+            Self::new_sharing_kernel(share_plan, self.store.pool, self.store.ram)?
+        } else {
+            let mut c = Self::new(self.tables.format(), self.store.pool, self.store.ram)?;
+            c.share_kernel_half(kernel_tables, kernel_store)?;
+            c
+        };
         child.has_shared_file_pages = self.has_shared_file_pages;
         let eager = self.eager_anonymous();
         let mut resident = 0usize;
