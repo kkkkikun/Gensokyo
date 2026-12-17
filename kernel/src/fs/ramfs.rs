@@ -135,15 +135,34 @@ enum Contents {
     Symlink(Vec<u8>),
     Fifo,
 }
-/// Invariant: `ptrs.len() == backing.len()` at all times, and every byte in
-/// `[0, length)` is initialized (written or zeroed). Splitting the 8-byte raw
-/// page pointer array from the 32-byte ownership backing gives `idx << 3`
-/// indexing (no multiply-by-40), 5x denser L1 cache packing, and a flat table
-/// readable directly from the express trap-entry assembly fast path.
+/// Backing page storage for a regular RAM file.
+///
+/// Small files (`<= 4 KiB`: `Empty` or `Inline1`) store their page pointer and
+/// ownership backing inline with zero `Vec` heap allocation/deallocation
+/// (eliminating 2 allocs + 2 deallocs per `lat_fs 1k/4k` file), while larger
+/// files promote to split `ptrs`/`backing` `Vec`s (`idx << 3` dense L1 layout
+/// directly readable from the express trap-entry assembly fast path).
+#[derive(Default)]
+enum FilePages {
+    #[default]
+    Empty,
+    Inline1 {
+        ptr: NonNull<u8>,
+        backing: FilePageBacking,
+    },
+    Multi {
+        ptrs: Vec<NonNull<u8>>,
+        backing: Vec<FilePageBacking>,
+    },
+}
+
+const _: () = assert!(core::mem::size_of::<FilePages>() <= 56);
+
+/// Invariant: every byte in `[0, length)` is initialized (written or zeroed),
+/// and `length <= capacity()`.
 #[derive(Default)]
 struct FileData {
-    ptrs: Vec<NonNull<u8>>,
-    backing: Vec<FilePageBacking>,
+    pages: FilePages,
     length: usize,
 }
 impl FileData {
@@ -152,32 +171,138 @@ impl FileData {
         self.length
     }
     #[inline(always)]
+    fn page_count(&self) -> usize {
+        match &self.pages {
+            FilePages::Empty => 0,
+            FilePages::Inline1 { .. } => 1,
+            FilePages::Multi { ptrs, .. } => ptrs.len(),
+        }
+    }
+    #[inline(always)]
     fn capacity(&self) -> usize {
-        self.ptrs.len() * FRAME_SIZE
+        self.page_count() * FRAME_SIZE
+    }
+    #[inline(always)]
+    fn ptrs_slice(&self) -> &[NonNull<u8>] {
+        match &self.pages {
+            FilePages::Empty => &[],
+            FilePages::Inline1 { ptr, .. } => core::slice::from_ref(ptr),
+            FilePages::Multi { ptrs, .. } => ptrs.as_slice(),
+        }
+    }
+    #[inline(always)]
+    fn backing_slice(&self) -> &[FilePageBacking] {
+        match &self.pages {
+            FilePages::Empty => &[],
+            FilePages::Inline1 { backing, .. } => core::slice::from_ref(backing),
+            FilePages::Multi { backing, .. } => backing.as_slice(),
+        }
+    }
+    #[inline(always)]
+    fn ptr_at(&self, index: usize) -> NonNull<u8> {
+        match &self.pages {
+            FilePages::Inline1 { ptr, .. } => {
+                assert_eq!(index, 0);
+                *ptr
+            }
+            FilePages::Multi { ptrs, .. } => ptrs[index],
+            FilePages::Empty => panic!("page index out of bounds on empty file"),
+        }
+    }
+    /// # Safety
+    /// Caller must ensure `index < self.page_count()`.
+    #[inline(always)]
+    unsafe fn ptr_at_unchecked(&self, index: usize) -> NonNull<u8> {
+        match &self.pages {
+            FilePages::Inline1 { ptr, .. } => *ptr,
+            FilePages::Multi { ptrs, .. } => unsafe { *ptrs.get_unchecked(index) },
+            FilePages::Empty => unsafe { core::hint::unreachable_unchecked() },
+        }
+    }
+    /// Ensure `self.pages` is `Multi` with room for at least `additional` new
+    /// pages, leaving existing contents untouched on allocation failure.
+    fn ensure_multi_for(
+        &mut self,
+        additional: usize,
+    ) -> Result<(&mut Vec<NonNull<u8>>, &mut Vec<FilePageBacking>)> {
+        if !matches!(self.pages, FilePages::Multi { .. }) {
+            let cur = self.page_count();
+            let want = cur.checked_add(additional).ok_or(Error::Overflow)?;
+            let mut ptrs = Vec::new();
+            let mut backing = Vec::new();
+            ptrs.try_reserve(want).map_err(|_| Error::NoMemory)?;
+            backing.try_reserve(want).map_err(|_| Error::NoMemory)?;
+            let old = core::mem::replace(&mut self.pages, FilePages::Empty);
+            if let FilePages::Inline1 { ptr, backing: b } = old {
+                ptrs.push(ptr);
+                backing.push(b);
+            }
+            self.pages = FilePages::Multi { ptrs, backing };
+        }
+        let FilePages::Multi { ptrs, backing } = &mut self.pages else {
+            unreachable!("just promoted to Multi");
+        };
+        Ok((ptrs, backing))
+    }
+    fn promote_shared_range(&mut self, start: usize, end: usize) -> Result<()> {
+        if start >= end {
+            return Ok(());
+        }
+        match &mut self.pages {
+            FilePages::Empty => Ok(()),
+            FilePages::Inline1 { ptr, backing } => {
+                debug_assert!(start == 0 && end == 1);
+                promote_backing_shared(*ptr, backing)?;
+                Ok(())
+            }
+            FilePages::Multi { ptrs, backing } => {
+                for idx in start..end {
+                    promote_backing_shared(ptrs[idx], &mut backing[idx])?;
+                }
+                Ok(())
+            }
+        }
+    }
+    fn truncate_pages(&mut self, pages: usize) {
+        match &mut self.pages {
+            FilePages::Empty => {}
+            FilePages::Inline1 { .. } => {
+                if pages == 0 {
+                    self.pages = FilePages::Empty;
+                }
+            }
+            FilePages::Multi { ptrs, backing } => {
+                ptrs.truncate(pages);
+                backing.truncate(pages);
+                if pages == 0 {
+                    self.pages = FilePages::Empty;
+                }
+            }
+        }
     }
     #[inline(always)]
     fn page_view(&self, index: usize) -> PageView {
-        // SAFETY: `ptrs[index]` is a live, sole-hart-owned `FRAME_SIZE` page.
-        unsafe { PageView::new(self.ptrs[index]) }
+        // SAFETY: `ptr_at(index)` is a live, sole-hart-owned `FRAME_SIZE` page.
+        unsafe { PageView::new(self.ptr_at(index)) }
     }
     #[inline(always)]
     fn read_page(&self, index: usize, offset: usize, out: &mut [u8]) {
         assert!(offset <= FRAME_SIZE && out.len() <= FRAME_SIZE - offset);
-        let ptr = self.ptrs[index].as_ptr();
+        let ptr = self.ptr_at(index).as_ptr();
         // SAFETY: live page backing, checked bounds, disjoint output slice.
         unsafe { phys::fast_copy_nonoverlapping(ptr.add(offset), out.as_mut_ptr(), out.len()) };
     }
     #[inline(always)]
     fn write_page(&self, index: usize, offset: usize, input: &[u8]) {
         assert!(offset <= FRAME_SIZE && input.len() <= FRAME_SIZE - offset);
-        let ptr = self.ptrs[index].as_ptr();
+        let ptr = self.ptr_at(index).as_ptr();
         // SAFETY: live page backing, checked bounds, disjoint input slice.
         unsafe { phys::fast_copy_nonoverlapping(input.as_ptr(), ptr.add(offset), input.len()) };
     }
     #[inline(always)]
     fn zero_page(&self, index: usize, offset: usize, len: usize) {
         assert!(offset <= FRAME_SIZE && len <= FRAME_SIZE - offset);
-        let ptr = self.ptrs[index].as_ptr();
+        let ptr = self.ptr_at(index).as_ptr();
         // SAFETY: live page backing, checked bounds, exclusive sole-hart access.
         unsafe { phys::fast_zero_bytes(ptr.add(offset), len) };
     }
@@ -315,8 +440,17 @@ impl DirContents {
 
     #[inline]
     fn find(&self, name: &[u8]) -> Option<usize> {
+        self.find_with_slot(name).map(|(idx, _)| idx)
+    }
+
+    #[inline]
+    fn find_with_slot(&self, name: &[u8]) -> Option<(usize, usize)> {
         if self.buckets.is_empty() {
-            return self.entries.iter().position(|e| e.name.as_slice() == name);
+            return self
+                .entries
+                .iter()
+                .position(|e| e.name.as_slice() == name)
+                .map(|idx| (idx, 0));
         }
         let mask = self.buckets.len() - 1;
         let mut slot = hash_dir_name(name) & mask;
@@ -327,7 +461,7 @@ impl DirContents {
             }
             let idx = (raw - 1) as usize;
             if self.entries[idx].name.as_slice() == name {
-                return Some(idx);
+                return Some((idx, slot));
             }
             slot = (slot + 1) & mask;
         }
@@ -388,6 +522,18 @@ impl DirContents {
         while self.buckets[pos] != target {
             pos = (pos + 1) & mask;
         }
+        self.remove_at_slot(index, pos)
+    }
+
+    /// Remove `entries[index]` whose hash bucket slot `pos` was already located
+    /// by `find_with_slot`, avoiding a second hash+probe on every `unlink`.
+    fn remove_at_slot(&mut self, index: usize, pos: usize) -> Entry {
+        if self.buckets.is_empty() {
+            return self.entries.swap_remove(index);
+        }
+        let mask = self.buckets.len() - 1;
+        let target = (index + 1) as u32;
+        debug_assert_eq!(self.buckets[pos], target);
         let removed = self.entries.swap_remove(index);
         let old_last = self.entries.len();
         if index < old_last {
@@ -483,13 +629,14 @@ impl RawFileNode {
         let Contents::File(data) = contents else {
             return (core::ptr::null(), core::ptr::null_mut(), 0, false);
         };
-        let ptrs = data.ptrs.as_ptr().cast::<*mut u8>();
-        let len_ptr = &mut data.length as *mut usize;
+        let ptrs_slice = data.ptrs_slice();
+        let ptrs = ptrs_slice.as_ptr().cast::<*mut u8>();
         let cap = if raw_node.mappings.get() == 0 {
-            data.ptrs.len() * FRAME_SIZE
+            ptrs_slice.len() * FRAME_SIZE
         } else {
             0
         };
+        let len_ptr = &mut data.length as *mut usize;
         let now = raw_node.quota.now.get();
         let synced = raw_node.mtime.get() == now && raw_node.ctime.get() == now;
         (ptrs, len_ptr, cap, synced)
@@ -537,8 +684,8 @@ impl RawFileNode {
         let n = count.min(data.length - start);
         let page_off = start & (FRAME_SIZE - 1);
         if page_off + n <= FRAME_SIZE {
-            // SAFETY: `start + n <= data.length <= data.ptrs.len() * FRAME_SIZE`.
-            let src = unsafe { data.ptrs.get_unchecked(start >> 12).as_ptr().add(page_off) };
+            // SAFETY: `start + n <= data.length <= data.capacity()`.
+            let src = unsafe { data.ptr_at_unchecked(start >> 12).as_ptr().add(page_off) };
             // SAFETY: disjoint validated buffers of length `n`.
             unsafe { phys::fast_copy_nonoverlapping(src, dst, n) };
             return Some(n);
@@ -560,7 +707,7 @@ impl RawFileNode {
             let page_off = at & (FRAME_SIZE - 1);
             let step = (FRAME_SIZE - page_off).min(total - done);
             // SAFETY: `at + step <= start + total <= data.length <= capacity`.
-            let src = unsafe { data.ptrs.get_unchecked(at >> 12).as_ptr().add(page_off) };
+            let src = unsafe { data.ptr_at_unchecked(at >> 12).as_ptr().add(page_off) };
             // SAFETY: disjoint validated buffers of length `step`.
             unsafe { phys::fast_copy_nonoverlapping(src, dst.add(done), step) };
             done += step;
@@ -608,8 +755,8 @@ impl RawFileNode {
         }
         let page_off = start & (FRAME_SIZE - 1);
         if page_off + count <= FRAME_SIZE {
-            // SAFETY: `end <= data.capacity()`, so `start >> 12 < data.ptrs.len()`.
-            let dst = unsafe { data.ptrs.get_unchecked(start >> 12).as_ptr().add(page_off) };
+            // SAFETY: `end <= data.capacity()`, so `start >> 12 < data.page_count()`.
+            let dst = unsafe { data.ptr_at_unchecked(start >> 12).as_ptr().add(page_off) };
             // SAFETY: disjoint validated buffers of length `count`.
             unsafe { phys::fast_copy_nonoverlapping(src, dst, count) };
         } else {
@@ -633,7 +780,8 @@ impl RawFileNode {
             return None;
         }
         let needed_pages = end.div_ceil(FRAME_SIZE);
-        let min_growth = needed_pages.checked_sub(data.ptrs.len())?;
+        let old_len = data.page_count();
+        let min_growth = needed_pages.checked_sub(old_len)?;
         if min_growth == 0 || min_growth > 16 {
             return None;
         }
@@ -643,7 +791,13 @@ impl RawFileNode {
         if min_charge > available_quota {
             return None;
         }
-        let old_len = data.ptrs.len();
+        // Zero-Vec fast path for single-page files (`lat_fs 1k/4k`).
+        if old_len == 0 && needed_pages == 1 {
+            let (ptr, backing) = allocate_page_unzeroed(raw_node.quota.source)?;
+            data.pages = FilePages::Inline1 { ptr, backing };
+            raw_node.quota.bytes.set(existing + FRAME_SIZE);
+            return Some(());
+        }
         if matches!(raw_node.quota.source, PageSource::Frames(..)) {
             let target_growth = if old_len >= SPECULATIVE_MIN_PAGES
                 && available_quota - min_charge >= SPECULATIVE_HEADROOM
@@ -658,49 +812,54 @@ impl RawFileNode {
             } else {
                 min_growth
             };
-            let reserve = if data.ptrs.try_reserve(target_growth).is_ok()
-                && data.backing.try_reserve(target_growth).is_ok()
-            {
-                target_growth
-            } else {
-                data.ptrs.try_reserve(min_growth).ok()?;
-                data.backing.try_reserve(min_growth).ok()?;
-                min_growth
-            };
+            let (reserve, ptrs, backing) =
+                if let Ok((ptrs, backing)) = data.ensure_multi_for(target_growth) {
+                    if ptrs.try_reserve(target_growth).is_ok()
+                        && backing.try_reserve(target_growth).is_ok()
+                    {
+                        (target_growth, ptrs, backing)
+                    } else {
+                        ptrs.try_reserve(min_growth).ok()?;
+                        backing.try_reserve(min_growth).ok()?;
+                        (min_growth, ptrs, backing)
+                    }
+                } else {
+                    let (ptrs, backing) = data.ensure_multi_for(min_growth).ok()?;
+                    ptrs.try_reserve(min_growth).ok()?;
+                    backing.try_reserve(min_growth).ok()?;
+                    (min_growth, ptrs, backing)
+                };
             let got =
                 raw_node
                     .quota
                     .source
                     .allocate_exclusive_batch_unzeroed(reserve, |ptr, frame| {
-                        data.ptrs.push(ptr);
-                        data.backing.push(FilePageBacking::Exclusive(frame));
+                        ptrs.push(ptr);
+                        backing.push(FilePageBacking::Exclusive(frame));
                     });
             if got < min_growth {
-                data.ptrs.truncate(old_len);
-                data.backing.truncate(old_len);
+                ptrs.truncate(old_len);
+                backing.truncate(old_len);
                 return None;
             }
-            raw_node
-                .quota
-                .bytes
-                .set(existing + data.ptrs.len() * FRAME_SIZE);
+            let new_pages = ptrs.len();
+            raw_node.quota.bytes.set(existing + new_pages * FRAME_SIZE);
             return Some(());
         }
-        data.ptrs.try_reserve(min_growth).ok()?;
-        data.backing.try_reserve(min_growth).ok()?;
+        let (ptrs, backing) = data.ensure_multi_for(min_growth).ok()?;
+        ptrs.try_reserve(min_growth).ok()?;
+        backing.try_reserve(min_growth).ok()?;
         for _ in 0..min_growth {
-            let Some((ptr, backing)) = allocate_page_unzeroed(raw_node.quota.source) else {
-                data.ptrs.truncate(old_len);
-                data.backing.truncate(old_len);
+            let Some((ptr, b)) = allocate_page_unzeroed(raw_node.quota.source) else {
+                ptrs.truncate(old_len);
+                backing.truncate(old_len);
                 return None;
             };
-            data.ptrs.push(ptr);
-            data.backing.push(backing);
+            ptrs.push(ptr);
+            backing.push(b);
         }
-        raw_node
-            .quota
-            .bytes
-            .set(existing + data.ptrs.len() * FRAME_SIZE);
+        let new_pages = ptrs.len();
+        raw_node.quota.bytes.set(existing + new_pages * FRAME_SIZE);
         Some(())
     }
 
@@ -712,7 +871,7 @@ impl RawFileNode {
             let page_off = at & (FRAME_SIZE - 1);
             let step = (FRAME_SIZE - page_off).min(total - done);
             // SAFETY: `start + total <= data.capacity()`.
-            let dst = unsafe { data.ptrs.get_unchecked(at >> 12).as_ptr().add(page_off) };
+            let dst = unsafe { data.ptr_at_unchecked(at >> 12).as_ptr().add(page_off) };
             // SAFETY: disjoint validated buffers of length `step`.
             unsafe { phys::fast_copy_nonoverlapping(src.add(done), dst, step) };
             done += step;
@@ -781,8 +940,9 @@ impl Handle {
                 if end > self.0.quota.limits.file_bytes {
                     return None;
                 }
+                let old_pages = data.page_count();
                 let new_pages = end.div_ceil(FRAME_SIZE);
-                if new_pages != data.ptrs.len() + 1 {
+                if new_pages != old_pages + 1 {
                     return None;
                 }
                 let existing = self.0.quota.bytes.get() - data.capacity();
@@ -790,11 +950,17 @@ impl Handle {
                 if charge > self.0.quota.limits.data_capacity - existing {
                     return None;
                 }
-                data.ptrs.try_reserve(1).ok()?;
-                data.backing.try_reserve(1).ok()?;
-                let (ptr, backing) = allocate_page_unzeroed(self.0.quota.source)?;
-                data.ptrs.push(ptr);
-                data.backing.push(backing);
+                if old_pages == 0 {
+                    let (ptr, backing) = allocate_page_unzeroed(self.0.quota.source)?;
+                    data.pages = FilePages::Inline1 { ptr, backing };
+                } else {
+                    let (ptrs, backing) = data.ensure_multi_for(1).ok()?;
+                    ptrs.try_reserve(1).ok()?;
+                    backing.try_reserve(1).ok()?;
+                    let (ptr, b) = allocate_page_unzeroed(self.0.quota.source)?;
+                    ptrs.push(ptr);
+                    backing.push(b);
+                }
                 self.0.quota.bytes.set(existing + charge);
             }
             data.length = end;
@@ -844,9 +1010,7 @@ impl Handle {
         let visible_pages = data.length.div_ceil(FRAME_SIZE);
         let first_page = start / FRAME_SIZE;
         let promote_end = visible_pages.min(first_page.saturating_add(count));
-        for idx in first_page.min(visible_pages)..promote_end {
-            promote_backing_shared(data.ptrs[idx], &mut data.backing[idx])?;
-        }
+        data.promote_shared_range(first_page.min(visible_pages), promote_end)?;
         // Rc::try_new drops its value on failure; precharge for balanced Drop.
         self.0.mappings.set(
             self.0
@@ -857,7 +1021,7 @@ impl Handle {
         );
         let lease = Rc::try_new(MappingLease(self.clone())).map_err(|_| Error::NoMemory)?;
         // A reserved page wholly past EOF still faults on access.
-        let visible = &data.backing[..visible_pages];
+        let visible = &data.backing_slice()[..visible_pages];
         for index in 0..count {
             let page = visible.get(first_page + index).map(|b| match b {
                 FilePageBacking::Shared(rc) => Rc::clone(rc),
@@ -921,7 +1085,7 @@ impl RamFs {
 
     pub fn with_backing(limits: Limits, now: Timestamp, source: PageSource) -> Result<Self> {
         let (max_nodes, max_bytes) = if matches!(source, PageSource::Frames(..)) {
-            (8192, 128 * 1024 * 1024)
+            (65536, 384 * 1024 * 1024)
         } else {
             (256, 16 * 1024 * 1024)
         };
@@ -1262,13 +1426,13 @@ impl RamFs {
         let Contents::Directory(dir) = &mut *contents else {
             return Err(Error::NotDirectory);
         };
-        let index = dir.find(name).ok_or(Error::NotFound)?;
+        let (index, slot) = dir.find_with_slot(name).ok_or(Error::NotFound)?;
         let node = &dir.entries[index].node.0;
         Self::check_removal(node, expected)?;
         node.link_count.set(node.link_count.get().saturating_sub(1));
         let now = self.quota.now.get();
         node.ctime.set(now);
-        dir.remove_at(index);
+        dir.remove_at_slot(index, slot);
         parent.0.mtime.set(now);
         parent.0.ctime.set(now);
         Ok(())
@@ -1499,52 +1663,52 @@ impl RamFs {
         if charge > self.quota.limits.data_capacity - existing {
             return Err(Error::NoSpace);
         }
-        if pages > data.ptrs.len() {
-            let growth = pages - data.ptrs.len();
-            if growth == 1 {
-                data.ptrs.try_reserve(1).map_err(|_| Error::NoMemory)?;
-                data.backing.try_reserve(1).map_err(|_| Error::NoMemory)?;
+        let old_len = data.page_count();
+        if pages > old_len {
+            let growth = pages - old_len;
+            if old_len == 0 && growth == 1 {
                 let (ptr, backing) =
                     allocate_page_unzeroed(self.quota.source).ok_or(Error::NoMemory)?;
-                data.ptrs.push(ptr);
-                data.backing.push(backing);
+                data.pages = FilePages::Inline1 { ptr, backing };
+            } else if growth == 1 {
+                let (ptrs, backing) = data.ensure_multi_for(1)?;
+                ptrs.try_reserve(1).map_err(|_| Error::NoMemory)?;
+                backing.try_reserve(1).map_err(|_| Error::NoMemory)?;
+                let (ptr, b) = allocate_page_unzeroed(self.quota.source).ok_or(Error::NoMemory)?;
+                ptrs.push(ptr);
+                backing.push(b);
             } else if matches!(self.quota.source, PageSource::Frames(..)) {
-                data.ptrs.try_reserve(growth).map_err(|_| Error::NoMemory)?;
-                data.backing
-                    .try_reserve(growth)
-                    .map_err(|_| Error::NoMemory)?;
-                let old_len = data.ptrs.len();
+                let (ptrs, backing) = data.ensure_multi_for(growth)?;
+                ptrs.try_reserve(growth).map_err(|_| Error::NoMemory)?;
+                backing.try_reserve(growth).map_err(|_| Error::NoMemory)?;
                 let got =
                     self.quota
                         .source
                         .allocate_exclusive_batch_unzeroed(growth, |ptr, frame| {
-                            data.ptrs.push(ptr);
-                            data.backing.push(FilePageBacking::Exclusive(frame));
+                            ptrs.push(ptr);
+                            backing.push(FilePageBacking::Exclusive(frame));
                         });
                 if got < growth {
-                    data.ptrs.truncate(old_len);
-                    data.backing.truncate(old_len);
+                    ptrs.truncate(old_len);
+                    backing.truncate(old_len);
                     return Err(Error::NoMemory);
                 }
             } else {
-                data.ptrs.try_reserve(growth).map_err(|_| Error::NoMemory)?;
-                data.backing
-                    .try_reserve(growth)
-                    .map_err(|_| Error::NoMemory)?;
-                let old_len = data.ptrs.len();
+                let (ptrs, backing) = data.ensure_multi_for(growth)?;
+                ptrs.try_reserve(growth).map_err(|_| Error::NoMemory)?;
+                backing.try_reserve(growth).map_err(|_| Error::NoMemory)?;
                 for _ in 0..growth {
-                    let Some((ptr, backing)) = allocate_page_unzeroed(self.quota.source) else {
-                        data.ptrs.truncate(old_len);
-                        data.backing.truncate(old_len);
+                    let Some((ptr, b)) = allocate_page_unzeroed(self.quota.source) else {
+                        ptrs.truncate(old_len);
+                        backing.truncate(old_len);
                         return Err(Error::NoMemory);
                     };
-                    data.ptrs.push(ptr);
-                    data.backing.push(backing);
+                    ptrs.push(ptr);
+                    backing.push(b);
                 }
             }
         } else {
-            data.ptrs.truncate(pages);
-            data.backing.truncate(pages);
+            data.truncate_pages(pages);
         }
         self.quota.bytes.set(existing + charge);
         Ok(())
@@ -2392,7 +2556,7 @@ mod tests {
         assert_eq!(
             RamFs::with_backing(
                 Limits {
-                    nodes: 8193,
+                    nodes: 65537,
                     ..Limits::default()
                 },
                 Timestamp::default(),
@@ -2403,9 +2567,9 @@ mod tests {
         );
         let mut fs = RamFs::with_backing(
             Limits {
-                nodes: 512,
-                data_capacity: 16 * 1024 * 1024,
-                file_bytes: 16 * 1024 * 1024,
+                nodes: 65536,
+                data_capacity: 256 * 1024 * 1024 + 12288,
+                file_bytes: 128 * 1024 * 1024,
             },
             Timestamp::default(),
             PageSource::Frames(pool, ram),
@@ -2509,6 +2673,63 @@ mod tests {
                 fs.remove(&root, &entry.name, Kind::File).unwrap();
             }
         }
+        assert_eq!(fs.usage().nodes, 1);
+    }
+
+    #[test]
+    fn inline_single_page_file_promotes_to_multi_and_supports_express_and_shared() {
+        let mut fs = RamFs::new(
+            Limits {
+                nodes: 16,
+                data_capacity: 64 * 1024,
+                file_bytes: 32 * 1024,
+            },
+            Timestamp::default(),
+        )
+        .unwrap();
+        let root = fs.root();
+        let h = fs.create(&root, b"small", Kind::File, 0o644).unwrap();
+        let raw = h.raw_file_node().unwrap();
+        // Empty -> Inline1 via express_write_at (1 KiB).
+        let payload = [0x5au8; 1024];
+        let written = unsafe { RawFileNode::express_write_at(raw, 0, payload.as_ptr(), 1024) };
+        assert_eq!(written, Some(1024));
+        assert_eq!(fs.usage().data_capacity, FRAME_SIZE);
+        let (ptrs, len_ptr, cap, _) = unsafe { RawFileNode::express_meta(raw) };
+        assert!(!ptrs.is_null());
+        assert_eq!(unsafe { *len_ptr }, 1024);
+        assert_eq!(cap, FRAME_SIZE);
+        let mut out = [0u8; 1024];
+        assert_eq!(
+            unsafe { RawFileNode::express_read_at(raw, 0, out.as_mut_ptr(), 1024) },
+            Some(1024)
+        );
+        assert_eq!(out, payload);
+        // Shared mapping directly on Inline1 promotes the inline backing in place.
+        let shared = h.shared_pages(0, FRAME_SIZE, false).unwrap();
+        assert_eq!(shared.len(), 1);
+        assert!(!shared[0].beyond_eof());
+        drop(shared);
+        // Grow from Inline1 -> Multi past 4 KiB via express_write_at.
+        let second = [0xa5u8; 4096];
+        assert_eq!(
+            unsafe { RawFileNode::express_write_at(raw, 1024, second.as_ptr(), 4096) },
+            Some(4096)
+        );
+        assert_eq!(fs.usage().data_capacity, 2 * FRAME_SIZE);
+        let mut verify = [0u8; 5120];
+        assert_eq!(fs.read_at(&h, 0, &mut verify).unwrap(), 5120);
+        assert_eq!(&verify[..1024], &payload);
+        assert_eq!(&verify[1024..], &second);
+        // Truncate back to 0 releases all backing pages and quota.
+        fs.truncate(&h, 0).unwrap();
+        assert_eq!(fs.usage().data_capacity, 0);
+        // Re-grow to Inline1 via fast_write_at and drop cleanly.
+        assert_eq!(h.fast_write_at(0, b"ok"), Some(2));
+        assert_eq!(fs.usage().data_capacity, FRAME_SIZE);
+        drop(h);
+        fs.remove(&root, b"small", Kind::File).unwrap();
+        assert_eq!(fs.usage().data_capacity, 0);
         assert_eq!(fs.usage().nodes, 1);
     }
 }

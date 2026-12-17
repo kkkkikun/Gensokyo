@@ -29,6 +29,13 @@ pub struct HeapStats {
 
 pub struct Heap<'arena> {
     head: *mut FreeNode,
+    /// Last inserted/coalesced free node in the address-ordered list (or null).
+    /// Accelerates sequential/clustered frees (e.g. `lat_fs remove`) to O(1).
+    dealloc_cursor: *mut FreeNode,
+    /// Predecessor of the most recently split free block (null = `head`), valid
+    /// only while `alloc_hint_valid` is true (cleared on any `deallocate`).
+    alloc_hint_prev: *mut FreeNode,
+    alloc_hint_valid: bool,
     start: usize,
     end: usize,
     free: usize,
@@ -78,6 +85,9 @@ impl<'arena> Heap<'arena> {
         };
         Ok(Self {
             head,
+            dealloc_cursor: null_mut(),
+            alloc_hint_prev: null_mut(),
+            alloc_hint_valid: false,
             start,
             end,
             free: end - start,
@@ -95,11 +105,65 @@ impl<'arena> Heap<'arena> {
         let Some((size, alignment)) = request(layout) else {
             return null_mut();
         };
-        let mut link = &mut self.head as *mut *mut FreeNode;
         // SAFETY: list links reference only aligned, initialized free nodes in
         // this exclusive arena. Nodes are copied, not borrowed across mutation.
         // All splits use 16-byte units, so no unusable prefix/suffix is lost.
         unsafe {
+            // O(1) burst bump path: when consecutive allocations occur with no
+            // intervening frees, try the remaining suffix of the last split block
+            // directly instead of rescanning small prefix holes.
+            if self.alloc_hint_valid {
+                let prev = self.alloc_hint_prev;
+                let link = if prev.is_null() {
+                    &mut self.head as *mut *mut FreeNode
+                } else {
+                    core::ptr::addr_of_mut!((*prev).next)
+                };
+                let node = *link;
+                if !node.is_null() {
+                    let hole = node.read();
+                    let begin = node as usize;
+                    let end = begin + hole.size;
+                    if let Some(start) = align_up(begin, alignment) {
+                        if let Some(stop) = start.checked_add(size) {
+                            if stop <= end {
+                                let mut next = hole.next;
+                                if stop < end {
+                                    let suffix = stop as *mut FreeNode;
+                                    suffix.write(FreeNode {
+                                        size: end - stop,
+                                        next,
+                                    });
+                                    next = suffix;
+                                }
+                                if start > begin {
+                                    node.write(FreeNode {
+                                        size: start - begin,
+                                        next,
+                                    });
+                                } else {
+                                    *link = next;
+                                }
+                                if self.dealloc_cursor == node {
+                                    self.dealloc_cursor = null_mut();
+                                }
+                                if stop < end {
+                                    self.alloc_hint_prev = if start > begin { node } else { prev };
+                                    self.alloc_hint_valid = true;
+                                } else {
+                                    self.alloc_hint_valid = false;
+                                }
+                                self.free -= size;
+                                self.min_free = self.min_free.min(self.free);
+                                self.allocations += 1;
+                                return start as *mut u8;
+                            }
+                        }
+                    }
+                }
+            }
+            let mut prev_node: *mut FreeNode = null_mut();
+            let mut link = &mut self.head as *mut *mut FreeNode;
             while !(*link).is_null() {
                 let node = *link;
                 let hole = node.read();
@@ -112,6 +176,7 @@ impl<'arena> Heap<'arena> {
                     return null_mut();
                 };
                 if stop > end {
+                    prev_node = node;
                     link = core::ptr::addr_of_mut!((*node).next);
                     continue;
                 }
@@ -131,6 +196,15 @@ impl<'arena> Heap<'arena> {
                     });
                 } else {
                     *link = next;
+                }
+                if self.dealloc_cursor == node {
+                    self.dealloc_cursor = null_mut();
+                }
+                if stop < end {
+                    self.alloc_hint_prev = if start > begin { node } else { prev_node };
+                    self.alloc_hint_valid = true;
+                } else {
+                    self.alloc_hint_valid = false;
                 }
                 self.free -= size;
                 self.min_free = self.min_free.min(self.free);
@@ -155,12 +229,17 @@ impl<'arena> Heap<'arena> {
         if start < self.start || end > self.end || start % alignment != 0 || self.allocations == 0 {
             return Err(HeapError::InvalidFree);
         }
-        let mut previous: *mut FreeNode = null_mut();
-        let mut next = self.head;
-        // SAFETY: existing free nodes satisfy the arena/list invariant. The
+        // SAFETY: existing free nodes satisfy the arena/list invariant, and
+        // `dealloc_cursor` is either null or a live `FreeNode` in the list. The
         // caller supplies a dead allocated block; overlap checks run before its
         // contents are reused for metadata. Adjacent nodes have no live clients.
         unsafe {
+            let (mut previous, mut next) =
+                if !self.dealloc_cursor.is_null() && (self.dealloc_cursor as usize) < start {
+                    (self.dealloc_cursor, (*self.dealloc_cursor).next)
+                } else {
+                    (null_mut(), self.head)
+                };
             while !next.is_null() && (next as usize) < start {
                 previous = next;
                 next = (*next).next;
@@ -179,13 +258,17 @@ impl<'arena> Heap<'arena> {
             node.write(released);
             if previous.is_null() {
                 self.head = node;
+                self.dealloc_cursor = node;
             } else if previous as usize + (*previous).size == start {
                 (*previous).size += released.size;
                 (*previous).next = released.next;
+                self.dealloc_cursor = previous;
             } else {
                 (*previous).next = node;
+                self.dealloc_cursor = node;
             }
         }
+        self.alloc_hint_valid = false;
         self.free += size;
         self.allocations -= 1;
         Ok(())
@@ -324,6 +407,52 @@ mod tests {
         let initial = heap.stats();
         let huge = Layout::from_size_align(isize::MAX as usize - 15, 16).unwrap();
         assert!(heap.allocate(huge).is_null());
+        assert_eq!(heap.stats(), initial);
+    }
+
+    #[test]
+    fn cursor_and_burst_hint_preserve_coalescing_and_reject_double_free() {
+        let mut arena = vec![MaybeUninit::uninit(); 131072];
+        let mut heap = Heap::new(&mut arena).unwrap();
+        let initial = heap.stats();
+        let layout = Layout::from_size_align(128, 16).unwrap();
+        let obstacle_layout = Layout::from_size_align(64, 16).unwrap();
+        let mut items = Vec::new();
+        let mut obstacles = Vec::new();
+        // Create interleaved obstacles + bursts to simulate `lat_fs` dir/node layout.
+        for group in 0..16usize {
+            let obs = heap.allocate(obstacle_layout);
+            assert!(!obs.is_null());
+            obstacles.push(obs);
+            for i in 0..24usize {
+                let p = heap.allocate(layout);
+                assert!(!p.is_null());
+                unsafe { p.write_bytes(((group + i) & 0xff) as u8, 128) };
+                items.push(p);
+            }
+        }
+        // Free items in forward order (exercises `dealloc_cursor` O(1) path).
+        for &p in &items {
+            unsafe { heap.deallocate(p, layout).unwrap() };
+        }
+        // Double-free must still be rejected.
+        assert_eq!(
+            unsafe { heap.deallocate(items[0], layout) },
+            Err(HeapError::InvalidFree)
+        );
+        // Re-allocate burst and free in reverse order (exercises `next == cursor` merge).
+        let mut rev = Vec::new();
+        for _ in 0..128 {
+            let p = heap.allocate(layout);
+            assert!(!p.is_null());
+            rev.push(p);
+        }
+        for &p in rev.iter().rev() {
+            unsafe { heap.deallocate(p, layout).unwrap() };
+        }
+        for &obs in &obstacles {
+            unsafe { heap.deallocate(obs, obstacle_layout).unwrap() };
+        }
         assert_eq!(heap.stats(), initial);
     }
 }

@@ -112,6 +112,9 @@ pub(crate) struct SliceCache {
     regular: [u64; fd::MAX_FDS / 64],
     regular_dirty: bool,
     cwd_validated: bool,
+    /// Single-slot cached readable user page `(tlb_tag, va_page, pa_page)` for
+    /// zero-walk path string reads in `fast_abs_path` and `fast_at_path`.
+    path_page: (u64, usize, usize),
 }
 
 impl SliceCache {
@@ -122,6 +125,7 @@ impl SliceCache {
             regular: [0; fd::MAX_FDS / 64],
             regular_dirty: false,
             cwd_validated: false,
+            path_page: (u64::MAX, usize::MAX, 0),
         }
     }
 
@@ -156,26 +160,31 @@ impl SliceCache {
             self.regular_dirty = false;
         }
         self.cwd_validated = false;
+        if self.path_page.1 != usize::MAX {
+            self.path_page.1 = usize::MAX;
+        }
     }
 }
 
 /// Path storage for open `Target::Node` descriptions. `Inline` avoids heap
-/// allocation for short paths `<= 23` bytes (`lat_fs` / temp files) while
-/// capping `size_of::<NodePath>()` at `<= 32` B (saving 40+ KiB in `OpenFiles`);
-/// `Shared` lets repeated `openat`/`close` hits clone an `Rc`.
+/// allocation for paths `<= 30` bytes (covering `lat_fs` depth-1/depth-2 paths
+/// like `/var/tmp/lat_fs.XXXXXX/0/99`) while keeping `size_of::<NodePath>()`
+/// strictly `<= 32` B (zero growth in `OpenFiles`); `Shared` lets repeated
+/// `openat`/`close` hits clone an `Rc`.
 #[derive(Clone)]
 pub enum NodePath {
     Owned(Vec<u8>),
     Shared(Rc<Vec<u8>>),
-    Inline { bytes: [u8; 23], len: u8 },
+    Inline { bytes: [u8; 30], len: u8 },
 }
 
 const _: () = assert!(core::mem::size_of::<NodePath>() <= 32);
 
 impl NodePath {
+    #[inline]
     fn from_slice(path: &[u8]) -> Option<Self> {
-        if path.len() <= 23 {
-            let mut bytes = [0u8; 23];
+        if path.len() <= 30 {
+            let mut bytes = [0u8; 30];
             bytes[..path.len()].copy_from_slice(path);
             Some(Self::Inline {
                 bytes,
@@ -1959,15 +1968,42 @@ impl<'a> Files<'a> {
         Ok(out)
     }
 
+    /// Resolve a single readable user page slice `[ptr, ptr + max_in_page)`
+    /// using the 1-slot `SliceCache::path_page` translation cache.
+    #[inline(always)]
+    fn cached_user_path_slice<'s>(
+        space: &UserAddressSpace<'_, '_>,
+        path_ptr: usize,
+        max_in_page: usize,
+        path_page: &mut (u64, usize, usize),
+    ) -> Option<&'s [u8]> {
+        let va_page = path_ptr & !(PAGE_SIZE - 1);
+        let page_off = path_ptr & (PAGE_SIZE - 1);
+        let tag = space.tlb_tag();
+        let pa_base = if path_page.1 == va_page && path_page.0 == tag {
+            path_page.2
+        } else {
+            let pa_rw = space.resolve_private_read_page(path_ptr, max_in_page)?;
+            let base = pa_rw & !(PAGE_SIZE - 1);
+            *path_page = (tag, va_page, base);
+            base
+        };
+        // SAFETY: `pa_base` is a validated readable private user page matching
+        // current `space.tlb_tag()`, sole hart with SIE=0, and
+        // `page_off + max_in_page <= PAGE_SIZE`.
+        Some(unsafe { core::slice::from_raw_parts((pa_base + page_off) as *const u8, max_in_page) })
+    }
+
     /// Stack-allocated zero-heap helper for absolute non-`/proc` paths in the
     /// trap fast path. Rejects relative paths, `chroot` prefixes, non-root
     /// callers, `/proc` paths, `/..` or `/.` components, `//`, and paths
     /// crossing a page boundary so the normal slow path handles all edge cases.
     fn fast_abs_path<'p>(
         &self,
-        space: &mut UserAddressSpace<'_, '_>,
+        space: &UserAddressSpace<'_, '_>,
         path_ptr: usize,
-        buf: &'p mut [u8; 256],
+        buf: &'p mut [core::mem::MaybeUninit<u8>; 256],
+        path_page: &mut (u64, usize, usize),
     ) -> Option<&'p [u8]> {
         if self.cred.fsuid != 0 || path_ptr == 0 {
             return None;
@@ -1976,34 +2012,50 @@ impl<'a> Files<'a> {
         if max_in_page < 2 {
             return None;
         }
-        let len = match space.try_with_private_read_slice(path_ptr, max_in_page, |src| {
-            let nul = src.iter().position(|&b| b == 0)?;
-            if nul < 2 || src[0] != b'/' || src[nul - 1] == b'/' {
-                return None;
-            }
-            buf[..nul].copy_from_slice(&src[..nul]);
-            Some(nul)
-        }) {
-            Ok(Some(Some(n))) => n,
-            _ => return None,
-        };
-        let path = &buf[..len];
-        if path.starts_with(b"/proc") || path.windows(2).any(|w| w == b"/." || w == b"//") {
+        let src = Self::cached_user_path_slice(space, path_ptr, max_in_page, path_page)?;
+        if src[0] != b'/' {
             return None;
         }
-        Some(path)
+        let mut i = 1usize;
+        let mut prev = b'/';
+        while i < src.len() {
+            let b = src[i];
+            if b == 0 {
+                if i < 2 || prev == b'/' {
+                    return None;
+                }
+                if i >= 5 && &src[..5] == b"/proc" {
+                    return None;
+                }
+                // SAFETY: `i <= max_in_page <= buf.len()`; copying initialized
+                // bytes from `src[..i]` into `buf[..i]` (disjoint stack buffer).
+                unsafe {
+                    core::ptr::copy_nonoverlapping(src.as_ptr(), buf.as_mut_ptr().cast::<u8>(), i);
+                }
+                // SAFETY: `buf[..i]` was just initialized above.
+                return Some(unsafe { core::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), i) });
+            }
+            if prev == b'/' && (b == b'/' || b == b'.') {
+                return None;
+            }
+            prev = b;
+            i += 1;
+        }
+        None
     }
 
     /// Stack-allocated zero-heap helper for absolute OR `AT_FDCWD` simple
     /// relative paths (no `.`/`..`/`//`/`/proc`) in in-trap create/unlink fast paths.
+    #[allow(clippy::too_many_arguments)]
     fn fast_at_path<'p>(
         &self,
         fs: &mut Option<&mut dyn FileSystem>,
-        space: &mut UserAddressSpace<'_, '_>,
+        space: &UserAddressSpace<'_, '_>,
         dirfd: i32,
         path_ptr: usize,
-        buf: &'p mut [u8; 256],
+        buf: &'p mut [core::mem::MaybeUninit<u8>; 256],
         cwd_validated: &mut bool,
+        path_page: &mut (u64, usize, usize),
     ) -> Option<&'p [u8]> {
         if self.cred.fsuid != 0 || path_ptr == 0 {
             return None;
@@ -2012,61 +2064,85 @@ impl<'a> Files<'a> {
         if max_in_page < 2 {
             return None;
         }
-        let mut raw_buf = [0u8; 256];
-        let len = match space.try_with_private_read_slice(path_ptr, max_in_page, |src| {
-            let nul = src.iter().position(|&b| b == 0)?;
-            if nul == 0 || src[nul - 1] == b'/' {
+        let src = Self::cached_user_path_slice(space, path_ptr, max_in_page, path_page)?;
+        let dst_base = buf.as_mut_ptr().cast::<u8>();
+        let first = *src.first()?;
+        if first == 0 {
+            return None;
+        }
+        if first == b'/' {
+            let mut i = 1usize;
+            let mut prev = b'/';
+            while i < src.len() {
+                let b = src[i];
+                if b == 0 {
+                    if i < 2 || prev == b'/' {
+                        return None;
+                    }
+                    if i >= 5 && &src[..5] == b"/proc" {
+                        return None;
+                    }
+                    // SAFETY: `i <= max_in_page <= 256`, disjoint stack `buf`.
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(src.as_ptr(), dst_base, i);
+                    }
+                    // SAFETY: `buf[..i]` was initialized above.
+                    return Some(unsafe { core::slice::from_raw_parts(dst_base, i) });
+                }
+                if prev == b'/' && (b == b'/' || b == b'.') {
+                    return None;
+                }
+                prev = b;
+                i += 1;
+            }
+            None
+        } else {
+            if dirfd != AT_FDCWD || self.cwd.starts_with(b"/proc") {
                 return None;
             }
-            raw_buf[..nul].copy_from_slice(&src[..nul]);
-            Some(nul)
-        }) {
-            Ok(Some(Some(n))) => n,
-            _ => return None,
-        };
-        let raw = &raw_buf[..len];
-        if raw[0] == b'/' {
-            if len < 2
-                || raw.starts_with(b"/proc")
-                || raw.windows(2).any(|w| w == b"/." || w == b"//")
-            {
+            let cwd = &self.cwd;
+            let need_slash = !cwd.ends_with(b"/");
+            let prefix = cwd.len() + usize::from(need_slash);
+            if prefix >= buf.len() {
                 return None;
             }
-            buf[..len].copy_from_slice(raw);
-            return Some(&buf[..len]);
+            let limit = src.len().min(buf.len() - prefix);
+            let mut i = 0usize;
+            let mut prev = b'/';
+            while i < limit {
+                let b = src[i];
+                if b == 0 {
+                    if i == 0 || prev == b'/' {
+                        return None;
+                    }
+                    // SAFETY: `prefix + i <= buf.len() == 256`, disjoint stack `buf`.
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(cwd.as_ptr(), dst_base, cwd.len());
+                        if need_slash {
+                            dst_base.add(cwd.len()).write(b'/');
+                        }
+                        core::ptr::copy_nonoverlapping(src.as_ptr(), dst_base.add(prefix), i);
+                    }
+                    let total = prefix + i;
+                    // SAFETY: `buf[..total]` was initialized above.
+                    let slice = unsafe { core::slice::from_raw_parts(dst_base, total) };
+                    if total >= 5 && &slice[..5] == b"/proc" {
+                        return None;
+                    }
+                    if !*cwd_validated {
+                        Self::validate_directory(fs, &self.cwd, self.cwd_node.as_ref()).ok()?;
+                        *cwd_validated = true;
+                    }
+                    return Some(slice);
+                }
+                if prev == b'/' && (b == b'/' || b == b'.') {
+                    return None;
+                }
+                prev = b;
+                i += 1;
+            }
+            None
         }
-        if dirfd != AT_FDCWD
-            || raw == b"."
-            || raw == b".."
-            || raw.starts_with(b"./")
-            || raw.starts_with(b"../")
-            || raw.windows(2).any(|w| w == b"/." || w == b"//")
-            || self.cwd.starts_with(b"/proc")
-        {
-            return None;
-        }
-        if !*cwd_validated {
-            Self::validate_directory(fs, &self.cwd, self.cwd_node.as_ref()).ok()?;
-            *cwd_validated = true;
-        }
-        let cwd = &self.cwd;
-        let need_slash = !cwd.ends_with(b"/");
-        let total = cwd.len() + usize::from(need_slash) + len;
-        if total > buf.len() {
-            return None;
-        }
-        buf[..cwd.len()].copy_from_slice(cwd);
-        let mut pos = cwd.len();
-        if need_slash {
-            buf[pos] = b'/';
-            pos += 1;
-        }
-        buf[pos..pos + len].copy_from_slice(raw);
-        let path = &buf[..total];
-        if path.starts_with(b"/proc") {
-            return None;
-        }
-        Some(path)
     }
 
     /// Returns true if any inotify watch, fanotify mark, or memfd seal is
@@ -2077,6 +2153,14 @@ impl<'a> Files<'a> {
         self.shared.inotify_hub.borrow().has_watches()
             || self.shared.fanotify_hub.borrow().has_marks()
             || !self.shared.memfd_seals.borrow().is_empty()
+    }
+
+    /// Returns true if any named FIFO or `mknod` special entry is currently
+    /// registered in this process family. Computed once per slice since neither
+    /// can be added in-trap.
+    #[inline]
+    pub fn has_fast_specials(&self) -> bool {
+        !self.shared.fifos.borrow().is_empty() || !self.shared.mknod_specials.borrow().is_empty()
     }
 
     /// Current `RLIMIT_FSIZE` soft limit cached for express file writes.
@@ -2114,6 +2198,7 @@ impl<'a> Files<'a> {
         locks_empty: bool,
         allow_ipc_fast: bool,
         no_hooks: bool,
+        no_specials: bool,
         pre_wait: &mut Option<Option<u64>>,
         cache: &mut SliceCache,
     ) -> Option<i64> {
@@ -2128,6 +2213,7 @@ impl<'a> Files<'a> {
                     nofile,
                     locks_empty,
                     no_hooks,
+                    no_specials,
                     cache,
                 );
             }
@@ -2639,9 +2725,37 @@ impl<'a> Files<'a> {
         }
     }
 
+    /// Caller-saved express `close(fd)` fast path for non-`/proc` descriptors.
+    #[inline]
+    pub(crate) fn try_express_close(
+        &mut self,
+        fd: i32,
+        locks_empty: bool,
+        allow_ipc_fast: bool,
+        no_hooks: bool,
+    ) -> Option<i64> {
+        if fd < 0 || !locks_empty || !no_hooks {
+            return None;
+        }
+        let descriptor = fd as usize;
+        // SAFETY: sole hart, SIE=0, no active `RefCell` borrow on `OpenFiles`.
+        let desc_ptr = unsafe { self.table.raw_description_ptr(descriptor)? };
+        let can_fast_close = match unsafe { &(*desc_ptr).object } {
+            Target::Node { node, .. } => !matches!(node, Node::Proc(_)),
+            Target::Socket(_) => true,
+            Target::Pipe(_) => allow_ipc_fast,
+            _ => false,
+        };
+        if !can_fast_close {
+            return None;
+        }
+        self.table.close(descriptor).ok()?;
+        Some(0)
+    }
+
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    fn dispatch_fast_path_io(
+    pub(crate) fn dispatch_fast_path_io(
         &mut self,
         pool: &'a fd::OpenFiles<Target>,
         fs: &mut Option<&mut dyn FileSystem>,
@@ -2650,6 +2764,7 @@ impl<'a> Files<'a> {
         nofile: usize,
         locks_empty: bool,
         no_hooks: bool,
+        no_specials: bool,
         cache: &mut SliceCache,
     ) -> Option<i64> {
         let a = request.args;
@@ -2660,13 +2775,12 @@ impl<'a> Files<'a> {
                 if (a[2] as u32) != 0
                     || !no_hooks
                     || !locks_empty
+                    || !no_specials
                     || self.cred.fsuid != 0
-                    || !self.shared.fifos.borrow().is_empty()
-                    || !self.shared.mknod_specials.borrow().is_empty()
                 {
                     return None;
                 }
-                let mut path_buf = [0u8; 256];
+                let mut path_buf = [core::mem::MaybeUninit::<u8>::uninit(); 256];
                 let path = self.fast_at_path(
                     fs,
                     space,
@@ -2674,6 +2788,7 @@ impl<'a> Files<'a> {
                     a[1],
                     &mut path_buf,
                     &mut cache.cwd_validated,
+                    &mut cache.path_page,
                 )?;
                 let filesystem = fs.as_deref_mut()?;
                 if let Some((base, name)) = split_fast_parent(path) {
@@ -2684,6 +2799,7 @@ impl<'a> Files<'a> {
                         cache.invalidate_path();
                         return match res {
                             Some(Ok(())) => Some(0),
+                            Some(Err(FsError::NotFound)) => Some(-2),
                             _ => None,
                         };
                     }
@@ -2710,14 +2826,15 @@ impl<'a> Files<'a> {
                 const O_NOATIME: u32 = 0x40000;
                 const O_CLOEXEC: u32 = 0x80000;
                 let flags = a[2] as u32;
-                if flags & 3 == 3 || !no_hooks || !self.shared.fifos.borrow().is_empty() {
+                if flags & 3 == 3 || !no_hooks || !no_specials {
                     return None;
                 }
                 if flags & !(3 | O_NONBLOCK | O_LARGEFILE | O_NOATIME | O_CLOEXEC) == 0
                     && self.cred.fsuid == 0
                 {
-                    let mut path_buf = [0u8; 256];
-                    let path = self.fast_abs_path(space, a[1], &mut path_buf)?;
+                    let mut path_buf = [core::mem::MaybeUninit::<u8>::uninit(); 256];
+                    let path =
+                        self.fast_abs_path(space, a[1], &mut path_buf, &mut cache.path_page)?;
                     let filesystem = fs.as_deref_mut()?;
                     let ResolvedSlice {
                         node,
@@ -2775,11 +2892,10 @@ impl<'a> Files<'a> {
                     || !locks_empty
                     || self.cred.fsuid != 0
                     || self.cred.fsgid != 0
-                    || !self.shared.mknod_specials.borrow().is_empty()
                 {
                     return None;
                 }
-                let mut path_buf = [0u8; 256];
+                let mut path_buf = [core::mem::MaybeUninit::<u8>::uninit(); 256];
                 let path = self.fast_at_path(
                     fs,
                     space,
@@ -2787,6 +2903,7 @@ impl<'a> Files<'a> {
                     a[1],
                     &mut path_buf,
                     &mut cache.cwd_validated,
+                    &mut cache.path_page,
                 )?;
                 let filesystem = fs.as_deref_mut()?;
                 // Single-pass O(1) pure-RAMFS directory open/create fast path
@@ -2804,28 +2921,33 @@ impl<'a> Files<'a> {
                             let want_creat = flags & O_CREAT != 0;
                             let want_excl = flags & O_EXCL != 0;
                             let want_trunc = flags & O_TRUNC != 0 && flags & 3 != 0;
-                            if let Some(Ok((node, created))) = filesystem.ram_dir_open_create(
+                            match filesystem.ram_dir_open_create(
                                 dir_handle, name, want_creat, want_excl, want_trunc, mode,
                             ) {
-                                if created {
-                                    cache.invalidate_path();
+                                Some(Ok((node, created))) => {
+                                    if created {
+                                        cache.invalidate_path();
+                                    }
+                                    let fd = self
+                                        .table
+                                        .open_limited(
+                                            pool,
+                                            Target::Node {
+                                                node,
+                                                path: stored_path,
+                                            },
+                                            flags & !(O_CREAT | O_EXCL | O_TRUNC | O_CLOEXEC),
+                                            flags & O_CLOEXEC != 0,
+                                            nofile,
+                                        )
+                                        .ok()?;
+                                    return Some(fd as i64);
                                 }
-                                let fd = self
-                                    .table
-                                    .open_limited(
-                                        pool,
-                                        Target::Node {
-                                            node,
-                                            path: stored_path,
-                                        },
-                                        flags & !(O_CREAT | O_EXCL | O_TRUNC | O_CLOEXEC),
-                                        flags & O_CLOEXEC != 0,
-                                        nofile,
-                                    )
-                                    .ok()?;
-                                return Some(fd as i64);
+                                Some(Err(FsError::NoSpace)) => return Some(-28),
+                                Some(Err(FsError::AlreadyExists)) => return Some(-17),
+                                Some(Err(FsError::NotFound)) => return Some(-2),
+                                _ => return None,
                             }
-                            return None;
                         }
                     }
                 }
@@ -2907,8 +3029,8 @@ impl<'a> Files<'a> {
                         return Self::write_stat(space, a[2], device, &data).ok();
                     }
                 }
-                let mut path_buf = [0u8; 256];
-                let path = self.fast_abs_path(space, a[1], &mut path_buf)?;
+                let mut path_buf = [core::mem::MaybeUninit::<u8>::uninit(); 256];
+                let path = self.fast_abs_path(space, a[1], &mut path_buf, &mut cache.path_page)?;
                 let filesystem = fs.as_deref_mut()?;
                 let ResolvedSlice { node, .. } = SliceLookup::resolve(
                     &mut cache.path,
@@ -2954,8 +3076,8 @@ impl<'a> Files<'a> {
                     let (device, data) = self.stat_target(fs, &description.object).ok()?;
                     return Self::write_statx(space, a[4], device, &data).ok();
                 }
-                let mut path_buf = [0u8; 256];
-                let path = self.fast_abs_path(space, a[1], &mut path_buf)?;
+                let mut path_buf = [core::mem::MaybeUninit::<u8>::uninit(); 256];
+                let path = self.fast_abs_path(space, a[1], &mut path_buf, &mut cache.path_page)?;
                 let filesystem = fs.as_deref_mut()?;
                 let ResolvedSlice { node, .. } = SliceLookup::resolve(
                     &mut cache.path,
@@ -3907,8 +4029,10 @@ impl<'a> Files<'a> {
         if fd < 0 {
             return None;
         }
-        let description = self.table.description(fd as usize).ok()?;
-        let Target::Pipe(pipe) = &description.object else {
+        // SAFETY: sole hart with SIE=0, non-reentrant handoff with no active
+        // `RefCell` borrow on `OpenFiles::slots`.
+        let desc_ptr = unsafe { self.table.raw_description_ptr(fd as usize)? };
+        let Target::Pipe(pipe) = (unsafe { &(*desc_ptr).object }) else {
             return None;
         };
         if !pipe.is_reader() || pipe.readable_bytes() == 0 {

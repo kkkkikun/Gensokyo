@@ -1411,19 +1411,22 @@ static void test_loopback_sockets(void)
 
 static void test_boot_file_quota(void)
 {
-    const long capacity = 48 * 1024 * 1024;
+    const long half = 128 * 1024 * 1024;
+    const long file_limit = 256 * 1024 * 1024;
     const char *paths[] = {"/tmp/quota-a", "/tmp/quota-b", "/tmp/quota-c"};
     long files[3];
     for (int i = 0; i < 3; ++i) {
         files[i] = call(56, -100, (long)paths[i], 0xc2, 0600);
         require(files[i] >= 0, "create quota fixture file");
     }
-    require(call(46, files[0], capacity, 0, 0) == 0, "allocate per-file quota");
-    require(call(68, files[0], (long)"x", 1, capacity - 1) == 1,
+    require(call(46, files[0], file_limit, 0, 0) == 0, "allocate per-file quota");
+    require(call(68, files[0], (long)"x", 1, file_limit - 1) == 1,
             "write last byte of per-file quota");
-    require(call(46, files[0], capacity + 1, 0, 0) == -27, "per-file limit");
-    require(call(46, files[1], capacity, 0, 0) == 0, "allocate remaining boot quota");
+    require(call(46, files[0], file_limit + 1, 0, 0) == -27, "per-file limit");
     require(call(64, files[2], (long)"x", 1, 0) == -28, "aggregate frame-backed quota");
+    require(call(46, files[0], half, 0, 0) == 0, "shrink first file to half quota");
+    require(call(46, files[1], half, 0, 0) == 0, "allocate remaining boot quota");
+    require(call(64, files[2], (long)"x", 1, 0) == -28, "aggregate two-file quota");
     require(call(46, files[1], 0, 0, 0) == 0
                 && call(64, files[2], (long)"x", 1, 0) == 1,
             "released capacity is reusable");
