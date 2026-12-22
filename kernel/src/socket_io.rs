@@ -42,6 +42,7 @@ const COW_MIN_BYTES: usize = 4 * PAGE_SIZE;
 const QUEUE_CAP: usize = 1024;
 const DATAGRAM_POOL_CAP: usize = 1024;
 type Endpoint = Rc<RefCell<Socket>>;
+type CachedDatagramRoute = (Address, u64, Weak<RefCell<Socket>>, *const RefCell<Socket>);
 
 /// Power-of-two contiguous ring buffer for connected loopback streams, paired
 /// with an optional FIFO queue of read-only COW frames for zero-copy page-aligned
@@ -420,7 +421,7 @@ enum State {
         peer: Option<Address>,
         rx: VecDeque<Datagram>,
         free_bufs: Vec<Vec<u8>>,
-        cached_route: Option<(Address, u64, Weak<RefCell<Socket>>)>,
+        cached_route: Option<CachedDatagramRoute>,
     },
     Fresh,
     Listener {
@@ -496,6 +497,113 @@ impl Socket {
         self.timeout.is_some()
     }
 
+    #[inline(always)]
+    pub(crate) fn is_datagram(&self) -> bool {
+        self.datagram
+    }
+
+    /// Zero-walk caller-saved express UDP send for connected loopback datagram
+    /// sockets with a valid cached route (`iperf3` UDP `write(64)`).
+    /// Supports both single-page (`tail.is_empty()`) and 2-page-straddling user
+    /// buffers. Uses the `DATAGRAM_ROUTE_GEN`-guarded raw peer pointer to avoid
+    /// per-packet `Weak::upgrade` refcount churn (safe because `Drop for Socket`
+    /// bumps `DATAGRAM_ROUTE_GEN` before any datagram socket frees).
+    #[inline]
+    pub(crate) fn try_express_udp_write(&self, head: &[u8], tail: &[u8]) -> Option<(usize, bool)> {
+        let len = head.len().checked_add(tail.len())?;
+        if !self.datagram || self.local.port == 0 || len > 65507 {
+            return None;
+        }
+        let cur_gen = DATAGRAM_ROUTE_GEN.load(Ordering::Relaxed);
+        let (from, receiver_ptr) = match &self.state {
+            State::Datagram {
+                peer: Some(dest),
+                cached_route: Some((dst, gen, _, raw)),
+                ..
+            } if *dst == *dest && *gen == cur_gen => {
+                let from = Address {
+                    ip: if self.local.ip == 0 {
+                        dest.ip
+                    } else {
+                        self.local.ip
+                    },
+                    port: self.local.port,
+                };
+                (from, *raw)
+            }
+            _ => return None,
+        };
+        // SAFETY: `DATAGRAM_ROUTE_GEN` increments in `Drop for Socket`, bind,
+        // and disconnect on the sole hart with SIE=0; matching `cur_gen` proves
+        // `receiver_ptr` points to a live `RefCell<Socket>`. `try_borrow_mut()`
+        // rejects self-loop aliasing cleanly.
+        let mut receiver = unsafe { &*receiver_ptr }.try_borrow_mut().ok()?;
+        let State::Datagram { rx, free_bufs, .. } = &mut receiver.state else {
+            return None;
+        };
+        if rx.len() >= QUEUE_CAP {
+            return None;
+        }
+        let mut bytes = free_bufs.pop().unwrap_or_default();
+        if bytes.len() < len {
+            if bytes.capacity() < len {
+                bytes.try_reserve_exact(len - bytes.len()).ok()?;
+            }
+            bytes.resize(len, 0);
+        } else {
+            bytes.truncate(len);
+        }
+        if !head.is_empty() {
+            phys::fast_copy_slice(&mut bytes[..head.len()], head);
+        }
+        if !tail.is_empty() {
+            phys::fast_copy_slice(&mut bytes[head.len()..len], tail);
+        }
+        if rx.len() == rx.capacity() && rx.try_reserve(1).is_err() {
+            if free_bufs.len() < DATAGRAM_POOL_CAP && bytes.capacity() <= 65536 {
+                free_bufs.push(bytes);
+            }
+            return None;
+        }
+        rx.push_back(Datagram { from, bytes });
+        let near_full = rx.len() >= QUEUE_CAP - 64;
+        receiver.notify_read_waiter();
+        Some((len, near_full))
+    }
+
+    /// Zero-walk caller-saved express UDP receive (`iperf3` UDP `read(63)`).
+    /// Supports both single-page (`tail.is_empty()`) and 2-page-straddling user
+    /// buffers. Returns `Some(copied_bytes)` when a datagram is immediately
+    /// queued, or `None` when empty so the caller falls back cleanly.
+    #[inline]
+    pub(crate) fn try_express_udp_read(
+        &mut self,
+        head: &mut [u8],
+        tail: &mut [u8],
+    ) -> Option<usize> {
+        if !self.datagram {
+            return None;
+        }
+        let State::Datagram { rx, free_bufs, .. } = &mut self.state else {
+            return None;
+        };
+        let pkt = rx.pop_front()?;
+        let total_dst = head.len().saturating_add(tail.len());
+        let count = total_dst.min(pkt.bytes.len());
+        let n1 = count.min(head.len());
+        if n1 != 0 {
+            phys::fast_copy_slice(&mut head[..n1], &pkt.bytes[..n1]);
+        }
+        let n2 = count - n1;
+        if n2 != 0 {
+            phys::fast_copy_slice(&mut tail[..n2], &pkt.bytes[n1..count]);
+        }
+        if free_bufs.len() < DATAGRAM_POOL_CAP && pkt.bytes.capacity() <= 65536 {
+            free_bufs.push(pkt.bytes);
+        }
+        Some(count)
+    }
+
     #[inline]
     fn notify_read_waiter(&mut self) {
         let w = core::mem::replace(&mut self.read_waiter, u16::MAX);
@@ -511,6 +619,11 @@ impl Socket {
 
 impl Drop for Socket {
     fn drop(&mut self) {
+        if self.datagram {
+            // Invalidate all cached datagram peer route pointers before this
+            // `RefCell<Socket>` allocation is freed.
+            DATAGRAM_ROUTE_GEN.fetch_add(1, Ordering::Relaxed);
+        }
         // Wake any peer blocked on recv/send when this end closes so O(1)
         // direct handoff can dispatch EOF/EPIPE without waiting for a full scan.
         if let State::Connected { peer, .. } = &self.state {
@@ -1670,7 +1783,7 @@ impl<'a> Files<'a> {
                 };
                 match &s.state {
                     State::Datagram {
-                        cached_route: Some((dst, gen, weak)),
+                        cached_route: Some((dst, gen, weak, _)),
                         ..
                     } if *dst == destination && *gen == cur_gen => {
                         weak.upgrade().map(|recv| (from, recv))
@@ -1691,7 +1804,8 @@ impl<'a> Files<'a> {
                 drop(net);
                 if let Some(r) = &recv {
                     if let State::Datagram { cached_route, .. } = &mut socket.borrow_mut().state {
-                        *cached_route = Some((destination, new_gen, Rc::downgrade(r)));
+                        *cached_route =
+                            Some((destination, new_gen, Rc::downgrade(r), Rc::as_ptr(r)));
                     }
                 }
                 (from, recv)

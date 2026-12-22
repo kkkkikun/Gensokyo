@@ -276,6 +276,45 @@ pub(super) unsafe fn capture_trap_fp(
     (crate::signal_frame::TrapFpRef::ZERO, false)
 }
 
+/// Park active hardware FP state before an in-trap direct context switch so the
+/// incoming peer resumes with `FS = Off` and restores its own saved FP lazily
+/// only if it executes an FP instruction. Returns `true` iff `sstatus` changed.
+///
+/// # Safety
+/// Sole hart in S-mode with interrupts disabled while handling a user trap;
+/// `RISCV64_USER_FP_SOURCE` must still point to the outgoing thread's `UserContext`.
+#[inline]
+#[cfg(all(
+    any(feature = "user-elf", feature = "disk-elf"),
+    not(feature = "user-probe")
+))]
+pub(super) unsafe fn park_user_fp_for_switch(sstatus: &mut usize) -> bool {
+    let fp_live = unsafe { core::ptr::addr_of!(RISCV64_USER_FP_ENABLED).read() != 0 };
+    if !fp_live && (*sstatus & SSTATUS_FS_MASK) == 0 {
+        return false;
+    }
+    let src = unsafe { core::ptr::addr_of!(RISCV64_USER_FP_SOURCE).read() } as *mut UserContext;
+    if fp_live && !src.is_null() {
+        if (*sstatus & SSTATUS_FS_MASK) == SSTATUS_FS_DIRTY {
+            unsafe {
+                riscv64_save_user_fp(
+                    core::ptr::addr_of_mut!((*src).fregisters).cast::<u64>(),
+                    core::ptr::addr_of_mut!((*src).fcsr),
+                );
+                (*src).fp_enabled = 1;
+            }
+        } else if unsafe { (*src).fp_enabled > 1 } {
+            unsafe { (*src).fp_enabled = 1 };
+        }
+    }
+    unsafe {
+        core::ptr::addr_of_mut!(RISCV64_USER_FP_ENABLED).write(0);
+        core::ptr::addr_of_mut!(RISCV64_USER_FP_TRAPPED).write(0);
+    }
+    *sstatus &= !SSTATUS_FS_MASK;
+    true
+}
+
 pub(super) unsafe fn activate_user_fp() -> usize {
     // SAFETY: sole hart with SIE=0; source pointer is live until unwind.
     unsafe { core::ptr::addr_of_mut!(RISCV64_USER_FP_TRAPPED).write(1) };

@@ -255,6 +255,36 @@ pub(super) unsafe fn capture_trap_fp() -> crate::signal_frame::TrapFpRef {
     crate::signal_frame::TrapFpRef::ZERO
 }
 
+/// Park active hardware scalar FP state into the outgoing thread's `UserContext`
+/// and leave `EUEN.FPE = 0` before an in-trap direct context switch so the
+/// incoming peer restores its own FP lazily only if it executes an FP instruction.
+///
+/// # Safety
+/// Sole hart in PLV0 with interrupts disabled while handling a PLV3 trap;
+/// `LOONGARCH64_USER_FP_SOURCE` must still point to the outgoing thread's `UserContext`.
+#[inline]
+#[cfg(all(
+    any(feature = "user-elf", feature = "disk-elf"),
+    not(feature = "user-probe")
+))]
+pub(super) unsafe fn park_user_fp_for_switch() {
+    if !user_fp_enabled() {
+        return;
+    }
+    let src = unsafe { core::ptr::addr_of!(LOONGARCH64_USER_FP_SOURCE).read() } as *mut UserContext;
+    if !src.is_null() {
+        unsafe {
+            loongarch64_save_user_fp(
+                core::ptr::addr_of_mut!((*src).fregisters).cast::<u64>(),
+                core::ptr::addr_of_mut!((*src).fcsr),
+                core::ptr::addr_of_mut!((*src).fcc),
+            );
+            (*src).fp_enabled = 1;
+            core::ptr::addr_of_mut!(LOONGARCH64_USER_FP_ENABLED).write(0);
+        }
+    }
+}
+
 pub(super) unsafe fn activate_user_fp() {
     let src =
         unsafe { core::ptr::addr_of!(LOONGARCH64_USER_FP_SOURCE).read() } as *const UserContext;

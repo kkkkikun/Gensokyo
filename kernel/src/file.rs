@@ -115,6 +115,9 @@ pub(crate) struct SliceCache {
     /// Single-slot cached readable user page `(tlb_tag, va_page, pa_page)` for
     /// zero-walk path string reads in `fast_abs_path` and `fast_at_path`.
     path_page: (u64, usize, usize),
+    /// Single-slot cached private user page `(tlb_tag, va_page, pa_rw)` (bit 0
+    /// set iff writable) for zero-walk `pselect6` fd_set/timeout/sigmask access.
+    select_page: (u64, usize, usize),
 }
 
 impl SliceCache {
@@ -126,6 +129,7 @@ impl SliceCache {
             regular_dirty: false,
             cwd_validated: false,
             path_page: (u64::MAX, usize::MAX, 0),
+            select_page: (u64::MAX, usize::MAX, 0),
         }
     }
 
@@ -3095,8 +3099,50 @@ impl<'a> Files<'a> {
         }
     }
 
+    #[inline(always)]
+    fn select_read_ptr(
+        space: &UserAddressSpace<'_, '_>,
+        addr: usize,
+        len: usize,
+        select_page: &mut (u64, usize, usize),
+    ) -> Option<*const u8> {
+        let off = addr & (PAGE_SIZE - 1);
+        if off + len > PAGE_SIZE {
+            return None;
+        }
+        let va_page = addr & !(PAGE_SIZE - 1);
+        let tag = space.tlb_tag();
+        if select_page.0 == tag && select_page.1 == va_page {
+            return Some(((select_page.2 & !(PAGE_SIZE - 1)) + off) as *const u8);
+        }
+        let pa_rw = space.resolve_private_read_page(addr, len)?;
+        *select_page = (tag, va_page, pa_rw);
+        Some(((pa_rw & !(PAGE_SIZE - 1)) + off) as *const u8)
+    }
+
+    #[inline(always)]
+    fn select_write_ptr(
+        space: &mut UserAddressSpace<'_, '_>,
+        addr: usize,
+        len: usize,
+        select_page: &mut (u64, usize, usize),
+    ) -> Option<*mut u8> {
+        let off = addr & (PAGE_SIZE - 1);
+        if off + len > PAGE_SIZE {
+            return None;
+        }
+        let va_page = addr & !(PAGE_SIZE - 1);
+        let tag = space.tlb_tag();
+        if select_page.0 == tag && select_page.1 == va_page && (select_page.2 & 1) != 0 {
+            return Some(((select_page.2 & !(PAGE_SIZE - 1)) + off) as *mut u8);
+        }
+        let pa_rw = space.resolve_private_write_page(addr, len)?;
+        *select_page = (tag, va_page, pa_rw);
+        Some(((pa_rw & !(PAGE_SIZE - 1)) + off) as *mut u8)
+    }
+
     #[inline(never)]
-    fn dispatch_fast_pselect6(
+    pub(crate) fn dispatch_fast_pselect6(
         &self,
         space: &mut UserAddressSpace<'_, '_>,
         a: [usize; 6],
@@ -3121,27 +3167,26 @@ impl<'a> Files<'a> {
         let usable = (count as usize).min(gensokyo::fd::MAX_FDS);
         // Require no sigmask swap: either NULL or { sigset_ptr: NULL, size }.
         if a[5] != 0 {
-            let mask_ptr = match space.try_with_private_read_slice(a[5], 8, |src| {
-                u64::from_le_bytes(src.try_into().unwrap())
-            }) {
-                Ok(Some(v)) => v,
-                _ => return None,
-            };
+            let p = Self::select_read_ptr(space, a[5], 8, &mut cache.select_page)?;
+            // SAFETY: `p` is validated readable private user RAM of length 8.
+            let mask_ptr = unsafe { core::ptr::read_unaligned(p as *const u64) };
             if mask_ptr != 0 {
                 return None;
             }
         }
         let zero_timeout = if a[4] != 0 {
-            match space.try_with_private_read_slice(a[4], 16, |src| {
-                let sec = i64::from_le_bytes(src[..8].try_into().unwrap());
-                let nsec = i64::from_le_bytes(src[8..16].try_into().unwrap());
-                (sec, nsec)
-            }) {
-                Ok(Some((sec, nsec))) if sec >= 0 && (0..1_000_000_000).contains(&nsec) => {
-                    sec == 0 && nsec == 0
-                }
-                _ => return None,
+            let p = Self::select_read_ptr(space, a[4], 16, &mut cache.select_page)?;
+            // SAFETY: `p` is validated readable private user RAM of length 16.
+            let (sec, nsec) = unsafe {
+                (
+                    core::ptr::read_unaligned(p as *const i64),
+                    core::ptr::read_unaligned(p.add(8) as *const i64),
+                )
+            };
+            if sec < 0 || !(0..1_000_000_000).contains(&nsec) {
+                return None;
             }
+            sec == 0 && nsec == 0
         } else {
             false
         };
@@ -3160,30 +3205,27 @@ impl<'a> Files<'a> {
         let mut req_r = 0u64;
         let mut req_w = 0u64;
         let mut req_e = 0u64;
+        let mut out_r: *mut u8 = core::ptr::null_mut();
+        let mut out_w: *mut u8 = core::ptr::null_mut();
+        let mut out_e: *mut u8 = core::ptr::null_mut();
         if usable != 0 {
             if a[1] != 0 {
-                req_r = match space.try_with_private_read_slice(a[1], 8, |src| {
-                    u64::from_le_bytes(src.try_into().unwrap()) & mask
-                }) {
-                    Ok(Some(v)) => v,
-                    _ => return None,
-                };
+                let p = Self::select_write_ptr(space, a[1], 8, &mut cache.select_page)?;
+                out_r = p;
+                // SAFETY: `p` is validated writable (and readable) private user RAM of length 8.
+                req_r = unsafe { core::ptr::read_unaligned(p as *const u64) } & mask;
             }
             if a[2] != 0 {
-                req_w = match space.try_with_private_read_slice(a[2], 8, |src| {
-                    u64::from_le_bytes(src.try_into().unwrap()) & mask
-                }) {
-                    Ok(Some(v)) => v,
-                    _ => return None,
-                };
+                let p = Self::select_write_ptr(space, a[2], 8, &mut cache.select_page)?;
+                out_w = p;
+                // SAFETY: `p` is validated writable (and readable) private user RAM of length 8.
+                req_w = unsafe { core::ptr::read_unaligned(p as *const u64) } & mask;
             }
             if a[3] != 0 {
-                req_e = match space.try_with_private_read_slice(a[3], 8, |src| {
-                    u64::from_le_bytes(src.try_into().unwrap()) & mask
-                }) {
-                    Ok(Some(v)) => v,
-                    _ => return None,
-                };
+                let p = Self::select_write_ptr(space, a[3], 8, &mut cache.select_page)?;
+                out_e = p;
+                // SAFETY: `p` is validated writable (and readable) private user RAM of length 8.
+                req_e = unsafe { core::ptr::read_unaligned(p as *const u64) } & mask;
             }
         }
         let mut rdy_r = 0u64;
@@ -3195,10 +3237,40 @@ impl<'a> Files<'a> {
             let bit_index = wanted.trailing_zeros();
             let bit = 1u64 << bit_index;
             wanted &= !bit;
-            let events = match self.poll_events(bit_index as i32) {
-                Ok(ev) if ev & NVAL == 0 => ev,
-                _ => return None,
+            // SAFETY: sole hart, SIE=0, no active `RefCell` borrow on `OpenFiles`.
+            let desc_ptr = unsafe { self.table.raw_description_ptr(bit_index as usize)? };
+            let events = match unsafe { &(*desc_ptr).object } {
+                Target::Socket(socket) => socket.borrow().events(),
+                Target::Pipe(pipe) => {
+                    let ready = pipe.readiness();
+                    let mut ev = 0u16;
+                    if ready.readable {
+                        ev |= IN | RDNORM;
+                    }
+                    if ready.writable {
+                        ev |= OUT | WRNORM;
+                    }
+                    if ready.hangup {
+                        ev |= HUP;
+                    }
+                    if ready.error {
+                        ev |= ERR;
+                    }
+                    ev
+                }
+                Target::Node { node, .. }
+                    if node.is_regular() && node.memory_device().is_none() =>
+                {
+                    IN | OUT | RDNORM | WRNORM
+                }
+                _ => match self.poll_events(bit_index as i32) {
+                    Ok(ev) if ev & NVAL == 0 => ev,
+                    _ => return None,
+                },
             };
+            if events & NVAL != 0 {
+                return None;
+            }
             if req_r & bit != 0 && events & EVENTS[0] != 0 {
                 rdy_r |= bit;
                 ready_count += 1;
@@ -3216,25 +3288,17 @@ impl<'a> Files<'a> {
             return None;
         }
         if usable != 0 {
-            if a[1] != 0 {
-                let b = rdy_r.to_le_bytes();
-                match space.try_with_private_write_slice(a[1], 8, |dst| dst.copy_from_slice(&b)) {
-                    Ok(Some(())) => {}
-                    _ => return None,
+            // SAFETY: `out_r`/`out_w`/`out_e` were validated writable private user
+            // pointers of length 8 above before any fd readiness query.
+            unsafe {
+                if !out_r.is_null() {
+                    core::ptr::write_unaligned(out_r as *mut u64, rdy_r);
                 }
-            }
-            if a[2] != 0 {
-                let b = rdy_w.to_le_bytes();
-                match space.try_with_private_write_slice(a[2], 8, |dst| dst.copy_from_slice(&b)) {
-                    Ok(Some(())) => {}
-                    _ => return None,
+                if !out_w.is_null() {
+                    core::ptr::write_unaligned(out_w as *mut u64, rdy_w);
                 }
-            }
-            if a[3] != 0 {
-                let b = rdy_e.to_le_bytes();
-                match space.try_with_private_write_slice(a[3], 8, |dst| dst.copy_from_slice(&b)) {
-                    Ok(Some(())) => {}
-                    _ => return None,
+                if !out_e.is_null() {
+                    core::ptr::write_unaligned(out_e as *mut u64, rdy_e);
                 }
             }
         }

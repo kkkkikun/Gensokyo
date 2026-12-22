@@ -52,6 +52,8 @@ extern "C" fn riscv64_express_io(
     a1: usize,
     a2: usize,
     a3: usize,
+    a4: usize,
+    a5: usize,
     nr: usize,
 ) -> ExpressReturn {
     #[cfg(all(
@@ -59,7 +61,7 @@ extern "C" fn riscv64_express_io(
         not(feature = "user-probe")
     ))]
     {
-        let res = crate::process::try_express_io(a0, a1, a2, a3, nr);
+        let res = crate::process::try_express_io(a0, a1, a2, a3, a4, a5, nr);
         ExpressReturn {
             val: res.val,
             ok: res.ok,
@@ -70,7 +72,7 @@ extern "C" fn riscv64_express_io(
         not(feature = "user-probe")
     )))]
     {
-        let _ = (a0, a1, a2, a3, nr);
+        let _ = (a0, a1, a2, a3, a4, a5, nr);
         ExpressReturn { val: 0, ok: 0 }
     }
 }
@@ -439,17 +441,24 @@ fn handle_user_trap(frame: &mut TrapFrame) -> usize {
                     ],
                 };
                 // SAFETY: sole hart with SIE=0 inside user trap.
+                let mut fs_changed = false;
                 if unsafe {
                     crate::process::try_in_trap_pipe_switch(
                         &mut frame.registers,
                         &mut frame.sepc,
                         request,
                         pre_wait,
-                        core::ptr::addr_of!(super::user::RISCV64_USER_FP_ENABLED).read() != 0,
                         core::ptr::addr_of_mut!(super::user::RISCV64_USER_FP_SOURCE),
+                        || {
+                            fs_changed = super::user::park_user_fp_for_switch(&mut frame.sstatus);
+                        },
                     )
                 } {
-                    return RESUME;
+                    return if fs_changed {
+                        RESUME_WITH_SSTATUS
+                    } else {
+                        RESUME
+                    };
                 }
                 if pre_wait {
                     frame.sepc += 4;

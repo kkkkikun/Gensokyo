@@ -53,6 +53,8 @@ extern "C" fn loongarch64_express_io(
     a1: usize,
     a2: usize,
     a3: usize,
+    a4: usize,
+    a5: usize,
     nr: usize,
 ) -> ExpressReturn {
     #[cfg(all(
@@ -60,7 +62,7 @@ extern "C" fn loongarch64_express_io(
         not(feature = "user-probe")
     ))]
     {
-        let res = crate::process::try_express_io(a0, a1, a2, a3, nr);
+        let res = crate::process::try_express_io(a0, a1, a2, a3, a4, a5, nr);
         ExpressReturn {
             val: res.val,
             ok: res.ok,
@@ -71,7 +73,7 @@ extern "C" fn loongarch64_express_io(
         not(feature = "user-probe")
     )))]
     {
-        let _ = (a0, a1, a2, a3, nr);
+        let _ = (a0, a1, a2, a3, a4, a5, nr);
         ExpressReturn { val: 0, ok: 0 }
     }
 }
@@ -416,8 +418,8 @@ fn handle_user_trap(frame: &mut TrapFrame) -> usize {
                         &mut frame.era,
                         request,
                         pre_wait,
-                        super::user::user_fp_enabled(),
                         core::ptr::addr_of_mut!(super::user::LOONGARCH64_USER_FP_SOURCE),
+                        || super::user::park_user_fp_for_switch(),
                     )
                 } {
                     return RESUME;

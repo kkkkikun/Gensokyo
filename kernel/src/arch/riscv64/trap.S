@@ -570,10 +570,22 @@ riscv64_trap_entry:
 
 .Lcheck_id_sys:
     # Pure-assembly express lane for getpid(172), getppid(173), gettid(178),
-    # plus caller-saved Rust express lane for unlinkat(35), openat(56), close(57).
+    # plus caller-saved Rust express lane for clock_gettime(113), pselect6(72),
+    # futex(98), rt_sigprocmask(135), gettimeofday(169), openat(56), close(57),
+    # and unlinkat(35).
     addi t1, a7, -172
     li t2, 6
     bleu t1, t2, .Ltry_id_sys
+    li t0, 113
+    beq a7, t0, .Ltry_fs_meta
+    li t0, 72
+    beq a7, t0, .Ltry_fs_meta
+    li t0, 98
+    beq a7, t0, .Ltry_fs_meta
+    li t0, 135
+    beq a7, t0, .Ltry_fs_meta
+    li t0, 169
+    beq a7, t0, .Ltry_fs_meta
     li t0, 35
     beq a7, t0, .Ltry_fs_meta
     addi t1, a7, -56
@@ -701,7 +713,8 @@ riscv64_trap_entry:
     ld t1, 0(t1)
     ld gp, {kernel_gp}(t1)
     ld tp, {kernel_tp}(t1)
-    mv a4, a7
+    ld a5, 15*8(sp)
+    mv a6, a7
     call riscv64_express_io
     beqz a1, .Lexpress_fallback
     # Rust express HIT: advance sepc by 4, re-arm sscratch from sp+frame_size,

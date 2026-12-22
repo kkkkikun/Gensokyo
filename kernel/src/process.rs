@@ -628,11 +628,21 @@ struct FastFileCtx {
     /// under `CALL_QUANTUM_SHARED` (`ready_snapshot in 3..=8`), keeping 64-call
     /// fairness for UDP/pipe/cyclictest while regular RAM-file express I/O uses 1.
     shared_heavy_cost: usize,
+    /// Earliest sleeping RT thread wakeup deadline (`0` = none). Checked on
+    /// fast/express syscalls of `SCHED_OTHER` threads so RT wakeups are never
+    /// delayed past their deadline while avoiding 1-call scheduler thrashing.
+    rt_deadline: u64,
+    /// True when zero threads across the family are in `State::FutexWaiting`,
+    /// allowing `FUTEX_WAKE` to return `0` inline in the express trap lane.
+    no_futex_waiters: bool,
     pre_wait: Option<Option<u64>>,
     cache: crate::file::SliceCache,
     /// Rust-side companion pointers for `crate::user::EXPRESS_ASM_CTX`.
     cached_desc: *mut gensokyo::fd::Description<crate::file::Target>,
     cached_ram_node: *const gensokyo::fs::ramfs::RawFileNode,
+    /// Cached connected datagram socket fd/description for zero-lookup express UDP I/O.
+    cached_udp_fd: usize,
+    cached_udp_desc: *mut gensokyo::fd::Description<crate::file::Target>,
     /// Secondary user data page slot (LRU partner to `EXPRESS_ASM_CTX.user_va_page`)
     /// so cross-page 4 KiB glibc stdio and 2-iov musl readv/writev hit 100%.
     cached_user2_va_page: usize,
@@ -667,10 +677,14 @@ static FAST_FILE_CTX: FastFileCell = FastFileCell(core::cell::UnsafeCell::new(Fa
     no_hooks: false,
     no_specials: false,
     shared_heavy_cost: 1,
+    rt_deadline: 0,
+    no_futex_waiters: true,
     pre_wait: None,
     cache: crate::file::SliceCache::new(),
     cached_desc: core::ptr::null_mut(),
     cached_ram_node: core::ptr::null(),
+    cached_udp_fd: crate::user::EXPRESS_INVALID_FD,
+    cached_udp_desc: core::ptr::null_mut(),
     cached_user2_va_page: usize::MAX,
     cached_user2_pa_rw: 0,
     sig_cache: crate::signal_frame::SignalFastCache::new(),
@@ -689,6 +703,8 @@ unsafe fn invalidate_express_cached_fd(
     asm.mtime_synced = 0;
     ctx.cached_desc = core::ptr::null_mut();
     ctx.cached_ram_node = core::ptr::null();
+    ctx.cached_udp_fd = crate::user::EXPRESS_INVALID_FD;
+    ctx.cached_udp_desc = core::ptr::null_mut();
 }
 
 #[inline(always)]
@@ -754,6 +770,8 @@ impl FastFileGuard {
         no_hooks: bool,
         no_specials: bool,
         shared_heavy_cost: usize,
+        rt_deadline: u64,
+        no_futex_waiters: bool,
     ) -> Self {
         // SAFETY: sole hart, SIE=0, no nested trap touches FAST_FILE_CTX or EXPRESS_ASM_CTX.
         let fsize_limit = unsafe { (*files).fsize_limit() };
@@ -766,6 +784,7 @@ impl FastFileGuard {
                 && no_hooks
                 && budget > 0
                 && !fatal_alarm
+                && rt_deadline == 0
                 && cfg!(all(
                     any(feature = "user-elf", feature = "disk-elf"),
                     not(feature = "user-probe"),
@@ -797,9 +816,13 @@ impl FastFileGuard {
             ctx.no_hooks = no_hooks;
             ctx.no_specials = no_specials;
             ctx.shared_heavy_cost = shared_heavy_cost;
+            ctx.rt_deadline = rt_deadline;
+            ctx.no_futex_waiters = no_futex_waiters;
             ctx.pre_wait = None;
             ctx.cached_desc = core::ptr::null_mut();
             ctx.cached_ram_node = core::ptr::null();
+            ctx.cached_udp_fd = crate::user::EXPRESS_INVALID_FD;
+            ctx.cached_udp_desc = core::ptr::null_mut();
             ctx.cached_user2_va_page = usize::MAX;
             ctx.cached_user2_pa_rw = 0;
             ctx.sig_cache.reset();
@@ -896,6 +919,7 @@ impl ExpressResult {
 enum ExpressFdKind {
     CachedRam,
     Pipe(*mut gensokyo::fd::Description<crate::file::Target>),
+    Udp(*mut gensokyo::fd::Description<crate::file::Target>),
     Other,
 }
 
@@ -914,10 +938,14 @@ unsafe fn populate_express_fd_cache(
     };
     let desc = unsafe { &mut *desc_ptr };
     let crate::file::Target::Node { node, .. } = &desc.object else {
-        // Keep pipes off `non_ram_fd_mask` and return `desc_ptr` directly so
-        // `try_express_io` avoids a second fd-table lookup on pipe read/write.
-        if matches!(&desc.object, crate::file::Target::Pipe(_)) {
-            return ExpressFdKind::Pipe(desc_ptr);
+        // Keep pipes and datagram sockets off `non_ram_fd_mask` and return
+        // `desc_ptr` directly so `try_express_io` avoids a second fd-table lookup.
+        match &desc.object {
+            crate::file::Target::Pipe(_) => return ExpressFdKind::Pipe(desc_ptr),
+            crate::file::Target::Socket(socket) if socket.borrow().is_datagram() => {
+                return ExpressFdKind::Udp(desc_ptr);
+            }
+            _ => {}
         }
         if fd < 64 {
             asm.non_ram_fd_mask |= 1u64 << fd;
@@ -1078,7 +1106,8 @@ unsafe fn resolve_express_iov_slow(
     Some((pa_page + (addr & (PAGE - 1))) as *const u8)
 }
 
-/// Cold fallback for multi-file-page or >4 KiB cross-page express reads.
+/// Cold fallback for multi-file-page or >4 KiB cross-page express reads (up to
+/// 64 KiB, covering `lmbench bw_file_rd` and `glibc` stdio reads).
 #[inline(never)]
 unsafe fn express_read_cross_multi(
     ctx: &mut FastFileCtx,
@@ -1089,12 +1118,17 @@ unsafe fn express_read_cross_multi(
     count: usize,
 ) -> Option<usize> {
     const PAGE: usize = gensokyo::mm::paging::PAGE_SIZE;
-    let mut segs = [(core::ptr::null_mut::<u8>(), 0usize); 3];
+    let file_len = unsafe { *asm.file_len_ptr } as u64;
+    if pos >= file_len {
+        return None;
+    }
+    let avail = (file_len - pos).min(count as u64) as usize;
+    let mut segs = [(core::ptr::null_mut::<u8>(), 0usize); 17];
     let mut nsegs = 0usize;
     let mut off = 0usize;
-    while off < count {
+    while off < avail {
         let addr = buf + off;
-        let chunk = (count - off).min(PAGE - (addr & (PAGE - 1)));
+        let chunk = (avail - off).min(PAGE - (addr & (PAGE - 1)));
         let dst = match lookup_cached_write_page(ctx, asm, addr) {
             Some(p) => p,
             None => unsafe { resolve_express_write_slow(ctx, asm, space, addr, chunk)? },
@@ -1102,6 +1136,17 @@ unsafe fn express_read_cross_multi(
         segs[nsegs] = (dst, chunk);
         nsegs += 1;
         off += chunk;
+    }
+    if ((pos as usize) & (PAGE - 1)) == 0 && (buf & (PAGE - 1)) == 0 && (avail & (PAGE - 1)) == 0 {
+        let base_page = (pos as usize) >> 12;
+        let file_ptrs = asm.file_ptrs;
+        for (i, &(dst, _)) in segs[..nsegs].iter().enumerate() {
+            // SAFETY: `pos + avail <= file_len`, all `segs` are validated writable
+            // private user pages disjoint from RAMFS backing pages.
+            let src = unsafe { *file_ptrs.add(base_page + i) };
+            unsafe { gensokyo::mm::phys::fast_copy_nonoverlapping(src, dst, PAGE) };
+        }
+        return Some(avail);
     }
     let raw_node = ctx.cached_ram_node;
     let mut done = 0usize;
@@ -1126,8 +1171,9 @@ unsafe fn express_read_cross_multi(
     Some(done)
 }
 
-/// Outlined cross-page express read (`count <= 8192`, e.g. glibc 4 KiB
-/// unaligned stdio buffers) on a cached regular RAM file using 2-slot LRU cache.
+/// Outlined cross-page express read (`count <= 65536`, covering glibc 4 KiB
+/// unaligned stdio buffers and `lmbench bw_file_rd` 64 KiB reads) on a cached
+/// regular RAM file using 2-slot LRU cache.
 /// Pre-resolves every touched user page before copying any byte so a trailing
 /// guard page faults cleanly without partially modifying earlier bytes.
 #[inline(never)]
@@ -1140,7 +1186,7 @@ unsafe fn express_read_cross(
     count: usize,
 ) -> Option<usize> {
     const PAGE: usize = gensokyo::mm::paging::PAGE_SIZE;
-    if count > 8192 || buf.checked_add(count).is_none() {
+    if count > 65536 || buf.checked_add(count).is_none() {
         return None;
     }
     // Lean 2-user-page / 1-file-page fast path (100% of glibc 4 KiB fread/freread).
@@ -1801,13 +1847,364 @@ unsafe fn express_fs_meta(
     ExpressResult::handled(val)
 }
 
+/// Outlined caller-saved express lane for `clock_gettime` (113) and
+/// `gettimeofday` (169) using the 2-slot user page cache (zero page-table walks).
+#[inline(never)]
+unsafe fn express_clock_rust(
+    ctx: &mut FastFileCtx,
+    asm: &mut crate::user::ExpressAsmCtx,
+    a0: usize,
+    a1: usize,
+    nr: usize,
+    prof_t0: u64,
+) -> ExpressResult {
+    const PAGE: usize = gensokyo::mm::paging::PAGE_SIZE;
+    let (dst_va, sec, sub) = if nr == 113 {
+        let clock_id = a0 as u32 as i32;
+        if !matches!(clock_id, 0..=9) || a1 == 0 || (a1 & (PAGE - 1)) + 16 > PAGE {
+            return ExpressResult::FALLBACK;
+        }
+        let res = if matches!(clock_id, 0 | 5 | 8) {
+            crate::wall_clock::now()
+        } else {
+            crate::arch::time::CLOCK.now_timespec_signed()
+        };
+        let Ok((s, ns)) = res else {
+            return ExpressResult::FALLBACK;
+        };
+        (a1, s, ns)
+    } else {
+        if a0 == 0 || a1 != 0 || (a0 & (PAGE - 1)) + 16 > PAGE {
+            return ExpressResult::FALLBACK;
+        }
+        let Ok((s, ns)) = crate::wall_clock::now() else {
+            return ExpressResult::FALLBACK;
+        };
+        (a0, s, ns / 1_000)
+    };
+    let space = unsafe { &mut *ctx.space };
+    let Some(dst) = (match lookup_cached_write_page(ctx, asm, dst_va) {
+        Some(p) => Some(p),
+        None => unsafe { resolve_express_write_slow(ctx, asm, space, dst_va, 16) },
+    }) else {
+        return ExpressResult::FALLBACK;
+    };
+    // SAFETY: `dst` is validated writable private user RAM of length 16.
+    unsafe {
+        core::ptr::write_unaligned(dst as *mut i64, sec);
+        core::ptr::write_unaligned(dst.add(8) as *mut i64, sub);
+    }
+    crate::perf_prof::record_fast_syscall(nr, crate::perf_prof::now().wrapping_sub(prof_t0));
+    ExpressResult::handled(0)
+}
+
+/// Outlined caller-saved express lane for immediately-ready `pselect6` (72)
+/// (`iperf3` UDP/TCP, `lmbench Select on 100 fd's`, `netperf`).
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn express_pselect6_rust(
+    ctx: &mut FastFileCtx,
+    asm: &mut crate::user::ExpressAsmCtx,
+    a0: usize,
+    a1: usize,
+    a2: usize,
+    a3: usize,
+    a4: usize,
+    a5: usize,
+    prof_t0: u64,
+) -> ExpressResult {
+    let files = unsafe { &*ctx.files };
+    let space = unsafe { &mut *ctx.space };
+    let Some(val) = files.dispatch_fast_pselect6(space, [a0, a1, a2, a3, a4, a5], &mut ctx.cache)
+    else {
+        return ExpressResult::FALLBACK;
+    };
+    // Charge 1 unit when ready so `iperf` UDP batches cleanly without thrashing
+    // on `single_waiter = 8` (watchdog stride still bounds every 256 calls).
+    let cost = if ctx.shared_heavy_cost > 1 { 2 } else { 1 };
+    asm.budget = asm.budget.saturating_sub(cost);
+    crate::perf_prof::record_fast_syscall(72, crate::perf_prof::now().wrapping_sub(prof_t0));
+    ExpressResult::handled(val)
+}
+
+/// Caller-saved express handler for `rt_sigprocmask(135)` when no signals are
+/// pending and `set`/`oldset` fit within single user pages.
+#[inline(never)]
+unsafe fn express_sigprocmask_rust(
+    ctx: &mut FastFileCtx,
+    asm: &mut crate::user::ExpressAsmCtx,
+    a0: usize,
+    a1: usize,
+    a2: usize,
+    a3: usize,
+    prof_t0: u64,
+) -> ExpressResult {
+    const PAGE: usize = gensokyo::mm::paging::PAGE_SIZE;
+    if a3 != 8 || ctx.signals.is_null() || ctx.thread_signals.is_null() {
+        return ExpressResult::FALLBACK;
+    }
+    let sig = unsafe { &*ctx.signals };
+    let thread_sig = unsafe { &mut *ctx.thread_signals };
+    if sig.pending_mask() != 0 || thread_sig.pending_mask() != 0 {
+        return ExpressResult::FALLBACK;
+    }
+    let how = a0 as u32 as i32;
+    let incoming = if a1 != 0 {
+        if !matches!(how, 0..=2) || (a1 & (PAGE - 1)) + 8 > PAGE {
+            return ExpressResult::FALLBACK;
+        }
+        let space = unsafe { &*ctx.space };
+        let Some(src) = (match lookup_cached_read_page(ctx, asm, a1) {
+            Some(p) => Some(p),
+            None => unsafe { resolve_express_read_slow(ctx, asm, space, a1, 8) },
+        }) else {
+            return ExpressResult::FALLBACK;
+        };
+        // SAFETY: `src` is validated readable user RAM of length 8.
+        Some(unsafe { core::ptr::read_unaligned(src as *const u64) })
+    } else {
+        None
+    };
+    let old_dst = if a2 != 0 {
+        if (a2 & (PAGE - 1)) + 8 > PAGE {
+            return ExpressResult::FALLBACK;
+        }
+        let space = unsafe { &mut *ctx.space };
+        let Some(dst) = (match lookup_cached_write_page(ctx, asm, a2) {
+            Some(p) => Some(p),
+            None => unsafe { resolve_express_write_slow(ctx, asm, space, a2, 8) },
+        }) else {
+            return ExpressResult::FALLBACK;
+        };
+        dst
+    } else {
+        core::ptr::null_mut()
+    };
+    let Ok(old_mask) =
+        gensokyo::task::signal::SignalState::apply_sigprocmask_raw(thread_sig, how, incoming)
+    else {
+        return ExpressResult::FALLBACK;
+    };
+    if !old_dst.is_null() {
+        // SAFETY: `old_dst` is validated private-writable user RAM of length 8.
+        unsafe { core::ptr::write_unaligned(old_dst as *mut u64, old_mask) };
+    }
+    asm.budget = asm.budget.saturating_sub(ctx.shared_heavy_cost);
+    crate::perf_prof::record_fast_syscall(135, crate::perf_prof::now().wrapping_sub(prof_t0));
+    ExpressResult::handled(0)
+}
+
+/// Caller-saved express handler for non-blocking `futex(98)` fast cases:
+/// - `FUTEX_WAKE` / `FUTEX_WAKE_BITSET` when zero threads in the family are
+///   in `State::FutexWaiting` (validates `uaddr` and returns `0` inline);
+/// - `FUTEX_WAIT` / `FUTEX_WAIT_BITSET` (`timeout == NULL`) when `*uaddr != val`
+///   (returns `-EAGAIN` inline without scheduler round-trip).
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn express_futex_rust(
+    ctx: &mut FastFileCtx,
+    asm: &mut crate::user::ExpressAsmCtx,
+    a0: usize,
+    a1: usize,
+    a2: usize,
+    a3: usize,
+    a5: usize,
+    prof_t0: u64,
+) -> ExpressResult {
+    const PAGE: usize = gensokyo::mm::paging::PAGE_SIZE;
+    if (a0 & 3) != 0 || (a0 & (PAGE - 1)) + 4 > PAGE {
+        return ExpressResult::FALLBACK;
+    }
+    let op_raw = a1 as u32 as i32;
+    let cmd = op_raw & !0x80;
+    let is_wake = (cmd == 1 || (cmd == 10 && (a5 as u32) != 0)) && (op_raw & !0x80) == cmd;
+    let is_wait = (cmd == 0 || (cmd == 9 && (a5 as u32) != 0)) && (op_raw & !0x80) == cmd;
+    if is_wake {
+        if !ctx.no_futex_waiters || (a2 as u32 as i32) < 0 {
+            return ExpressResult::FALLBACK;
+        }
+        let space = unsafe { &*ctx.space };
+        let valid = match lookup_cached_read_page(ctx, asm, a0) {
+            Some(_) => true,
+            None => unsafe { resolve_express_read_slow(ctx, asm, space, a0, 4) }.is_some(),
+        };
+        if !valid {
+            return ExpressResult::FALLBACK;
+        }
+        asm.budget = asm.budget.saturating_sub(ctx.shared_heavy_cost);
+        crate::perf_prof::record_fast_syscall(98, crate::perf_prof::now().wrapping_sub(prof_t0));
+        return ExpressResult::handled(0);
+    }
+    if is_wait && a3 == 0 {
+        let space = unsafe { &*ctx.space };
+        let Some(ptr) = (match lookup_cached_read_page(ctx, asm, a0) {
+            Some(p) => Some(p),
+            None => unsafe { resolve_express_read_slow(ctx, asm, space, a0, 4) },
+        }) else {
+            return ExpressResult::FALLBACK;
+        };
+        // SAFETY: `ptr` is validated 4-byte-aligned readable user RAM.
+        let cur = unsafe { core::ptr::read_unaligned(ptr as *const u32) };
+        if cur != a2 as u32 {
+            asm.budget = asm.budget.saturating_sub(ctx.shared_heavy_cost);
+            crate::perf_prof::record_fast_syscall(
+                98,
+                crate::perf_prof::now().wrapping_sub(prof_t0),
+            );
+            return ExpressResult::handled(-11);
+        }
+    }
+    ExpressResult::FALLBACK
+}
+
+/// Handle a caller-saved express UDP `write(64)` or `read(63)` (including
+/// 2-page-straddling user buffers) against a cached datagram descriptor.
+#[inline(never)]
+unsafe fn express_udp_io(
+    ctx: &mut FastFileCtx,
+    asm: &mut crate::user::ExpressAsmCtx,
+    desc_ptr: *mut gensokyo::fd::Description<crate::file::Target>,
+    a1: usize,
+    a2: usize,
+    nr: usize,
+    prof_t0: u64,
+) -> ExpressResult {
+    const PAGE: usize = gensokyo::mm::paging::PAGE_SIZE;
+    if !matches!(nr, 63 | 64) || a2 == 0 || a2 > PAGE || a1.checked_add(a2).is_none() {
+        return ExpressResult::FALLBACK;
+    }
+    let desc = unsafe { &*desc_ptr };
+    let crate::file::Target::Socket(socket) = &desc.object else {
+        return ExpressResult::FALLBACK;
+    };
+    let page_off = a1 & (PAGE - 1);
+    let head_len = a2.min(PAGE - page_off);
+    let tail_len = a2 - head_len;
+    if nr == 64 && (desc.status_flags & 3) != 0 {
+        let space = unsafe { &*ctx.space };
+        let Some(p1) = (match lookup_cached_read_page(ctx, asm, a1) {
+            Some(p) => Some(p),
+            None => unsafe { resolve_express_read_slow(ctx, asm, space, a1, head_len) },
+        }) else {
+            return ExpressResult::FALLBACK;
+        };
+        let tail_slice: &[u8] = if tail_len != 0 {
+            let va2 = a1 + head_len;
+            let Some(p2) = (match lookup_cached_read_page(ctx, asm, va2) {
+                Some(p) => Some(p),
+                None => unsafe { resolve_express_read_slow(ctx, asm, space, va2, tail_len) },
+            }) else {
+                return ExpressResult::FALLBACK;
+            };
+            // SAFETY: `p2` is validated readable user RAM of length `tail_len`.
+            unsafe { core::slice::from_raw_parts(p2, tail_len) }
+        } else {
+            &[]
+        };
+        // SAFETY: `p1` is validated readable user RAM of length `head_len`.
+        let head_slice = unsafe { core::slice::from_raw_parts(p1, head_len) };
+        if let Some((n, near_full)) = socket
+            .borrow()
+            .try_express_udp_write(head_slice, tail_slice)
+        {
+            if near_full {
+                asm.budget = 0;
+            } else {
+                let cost = if ctx.shared_heavy_cost > 1 { 2 } else { 1 };
+                asm.budget = asm.budget.saturating_sub(cost);
+            }
+            crate::perf_prof::record_fast_syscall(
+                nr,
+                crate::perf_prof::now().wrapping_sub(prof_t0),
+            );
+            return ExpressResult::handled(n as i64);
+        }
+        return ExpressResult::FALLBACK;
+    }
+    if nr == 63 && (desc.status_flags & 3) != 1 {
+        let space = unsafe { &mut *ctx.space };
+        let Some(p1) = (match lookup_cached_write_page(ctx, asm, a1) {
+            Some(p) => Some(p),
+            None => unsafe { resolve_express_write_slow(ctx, asm, space, a1, head_len) },
+        }) else {
+            return ExpressResult::FALLBACK;
+        };
+        let tail_slice: &mut [u8] = if tail_len != 0 {
+            let va2 = a1 + head_len;
+            let Some(p2) = (match lookup_cached_write_page(ctx, asm, va2) {
+                Some(p) => Some(p),
+                None => unsafe { resolve_express_write_slow(ctx, asm, space, va2, tail_len) },
+            }) else {
+                return ExpressResult::FALLBACK;
+            };
+            // SAFETY: `p2` is validated writable user RAM of length `tail_len`,
+            // on a distinct physical page from `p1`.
+            unsafe { core::slice::from_raw_parts_mut(p2, tail_len) }
+        } else {
+            &mut []
+        };
+        // SAFETY: `p1` is validated writable user RAM of length `head_len`.
+        let head_slice = unsafe { core::slice::from_raw_parts_mut(p1, head_len) };
+        if let Some(n) = socket
+            .borrow_mut()
+            .try_express_udp_read(head_slice, tail_slice)
+        {
+            let cost = if ctx.shared_heavy_cost > 1 { 2 } else { 1 };
+            asm.budget = asm.budget.saturating_sub(cost);
+            crate::perf_prof::record_fast_syscall(
+                nr,
+                crate::perf_prof::now().wrapping_sub(prof_t0),
+            );
+            return ExpressResult::handled(n as i64);
+        }
+    }
+    ExpressResult::FALLBACK
+}
+
+/// Dispatch non-`62..=70` caller-saved express syscalls (`clock_gettime`,
+/// `gettimeofday`, `pselect6`, `rt_sigprocmask`, `futex`, `unlinkat`, `openat`,
+/// `close`) out-of-line so `riscv64_express_io`/`loongarch64_express_io` stay
+/// compact for `iozone` and `lmbench` I/O.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn express_non_io_rust(
+    ctx: &mut FastFileCtx,
+    asm: &mut crate::user::ExpressAsmCtx,
+    a0: usize,
+    a1: usize,
+    a2: usize,
+    a3: usize,
+    a4: usize,
+    a5: usize,
+    nr: usize,
+    prof_t0: u64,
+) -> ExpressResult {
+    match nr {
+        113 | 169 => unsafe { express_clock_rust(ctx, asm, a0, a1, nr, prof_t0) },
+        72 => unsafe { express_pselect6_rust(ctx, asm, a0, a1, a2, a3, a4, a5, prof_t0) },
+        135 => unsafe { express_sigprocmask_rust(ctx, asm, a0, a1, a2, a3, prof_t0) },
+        98 => unsafe { express_futex_rust(ctx, asm, a0, a1, a2, a3, a5, prof_t0) },
+        35 | 56 | 57 => unsafe { express_fs_meta(ctx, asm, a0, a1, a2, a3, nr, prof_t0) },
+        _ => ExpressResult::FALLBACK,
+    }
+}
+
 /// Rust express syscall entry invoked from `trap.S` on pure-asm cache misses,
 /// file growth, cross-page/unaligned buffers, `readv`/`writev`, `unlinkat`/
-/// `openat`/`close`, or `perf-profile`.
+/// `openat`/`close`, `pselect6`, `clock_gettime`/`gettimeofday`, UDP I/O, or
+/// `perf-profile`.
 ///
 /// Uses direct branches to outlined handlers (no jump table, minimal prologue).
 #[inline(always)]
-pub fn try_express_io(a0: usize, a1: usize, a2: usize, a3: usize, nr: usize) -> ExpressResult {
+pub fn try_express_io(
+    a0: usize,
+    a1: usize,
+    a2: usize,
+    a3: usize,
+    a4: usize,
+    a5: usize,
+    nr: usize,
+) -> ExpressResult {
     // SAFETY: sole hart, SIE=0; pointers in `FAST_FILE_CTX` and `EXPRESS_ASM_CTX`
     // are non-null only while `FastFileGuard` is live on `run_family`'s stack.
     unsafe {
@@ -1822,21 +2219,32 @@ pub fn try_express_io(a0: usize, a1: usize, a2: usize, a3: usize, nr: usize) -> 
         }
         let prof_t0 = crate::perf_prof::now();
         let ctx = &mut *FAST_FILE_CTX.0.get();
+        if ctx.rt_deadline != 0 && crate::arch::time::ticks() >= ctx.rt_deadline {
+            return ExpressResult::FALLBACK;
+        }
         if ctx.files.is_null() || asm.budget == 0 || !ctx.no_hooks {
             return ExpressResult::FALLBACK;
         }
-        if nr == 35 || nr == 56 || nr == 57 {
-            return express_fs_meta(ctx, asm, a0, a1, a2, a3, nr, prof_t0);
+        if nr.wrapping_sub(62) > 8 {
+            return express_non_io_rust(ctx, asm, a0, a1, a2, a3, a4, a5, nr, prof_t0);
         }
         let fd_i32 = a0 as u32 as i32;
         if fd_i32 < 0 {
             return ExpressResult::FALLBACK;
         }
         let fd = fd_i32 as usize;
+        if fd == ctx.cached_udp_fd && !ctx.cached_udp_desc.is_null() {
+            return express_udp_io(ctx, asm, ctx.cached_udp_desc, a1, a2, nr, prof_t0);
+        }
         if fd != asm.cached_fd {
             const PAGE: usize = gensokyo::mm::paging::PAGE_SIZE;
             match populate_express_fd_cache(ctx, asm, fd) {
                 ExpressFdKind::CachedRam => {}
+                ExpressFdKind::Udp(desc_ptr) => {
+                    ctx.cached_udp_fd = fd;
+                    ctx.cached_udp_desc = desc_ptr;
+                    return express_udp_io(ctx, asm, desc_ptr, a1, a2, nr, prof_t0);
+                }
                 ExpressFdKind::Pipe(desc_ptr) => {
                     // Lightweight caller-saved-only pipe read/write for single-page
                     // transfers (e.g. `lmbench lat_ctx`, `Pipe latency`, `hackbench`).
@@ -2126,10 +2534,10 @@ pub unsafe fn try_in_trap_pipe_switch(
     frame_pc: &mut usize,
     a_req: crate::syscall::FileRequest,
     already_pre_wait: bool,
-    fp_live: bool,
     fp_source_slot: *mut usize,
+    park_a_fp: impl FnOnce(),
 ) -> bool {
-    if a_req.number != 63 || fp_live {
+    if a_req.number != 63 {
         return false;
     }
     let state_ptr = unsafe { *DIRECT_SWITCH_CTX.0.get() };
@@ -2171,15 +2579,9 @@ pub unsafe fn try_in_trap_pipe_switch(
         if req.number != 63 {
             return false;
         }
-        let Some(b_ctx) = bt.context.as_ref() else {
-            return false;
-        };
-        #[cfg(target_arch = "riscv64")]
-        if b_ctx.fp_enabled > 1 {
+        if bt.context.is_none() {
             return false;
         }
-        #[cfg(not(target_arch = "riscv64"))]
-        let _ = b_ctx;
         let Some(bp) = family.processes[bt.proc_idx].as_ref() else {
             return false;
         };
@@ -2202,15 +2604,9 @@ pub unsafe fn try_in_trap_pipe_switch(
         let Some(at) = family.threads[a_idx].as_ref() else {
             return false;
         };
-        let Some(a_ctx) = at.context.as_ref() else {
-            return false;
-        };
-        #[cfg(target_arch = "riscv64")]
-        if a_ctx.fp_enabled > 1 {
+        if at.context.is_none() {
             return false;
         }
-        #[cfg(not(target_arch = "riscv64"))]
-        let _ = a_ctx;
         at.proc_idx
     };
     // When `read` bypassed `trap_express` directly via `non_ram_fd_mask`,
@@ -2356,6 +2752,9 @@ pub unsafe fn try_in_trap_pipe_switch(
     gensokyo::task::current::publish(identity);
 
     // Switch hardware root/ASID and update all trap-visible globals for Thread B.
+    // Park Thread A's live hardware FP (if any) BEFORE pointing `fp_source_slot`
+    // at Thread B so any dirty FP regs are saved into Thread A's own `UserContext`.
+    park_a_fp();
     unsafe {
         family.active_roots.switch_in_trap(b_roots, b_asid);
         crate::user::set_active_user_space(b_space_ptr);
@@ -2379,6 +2778,8 @@ pub unsafe fn try_in_trap_pipe_switch(
         ctx.pre_wait = None;
         ctx.cached_desc = core::ptr::null_mut();
         ctx.cached_ram_node = core::ptr::null();
+        ctx.cached_udp_fd = crate::user::EXPRESS_INVALID_FD;
+        ctx.cached_udp_desc = core::ptr::null_mut();
         ctx.cached_user2_va_page = usize::MAX;
         ctx.cached_user2_pa_rw = 0;
         ctx.cache.reset();
@@ -2453,6 +2854,9 @@ pub fn try_fast_file_syscall(request: crate::syscall::FileRequest) -> Option<i64
             return None;
         }
         ctx.pre_wait = None;
+        if ctx.rt_deadline != 0 && crate::arch::time::ticks() >= ctx.rt_deadline {
+            return None;
+        }
         if ctx.files.is_null() || asm.budget == 0 {
             return None;
         }
@@ -2511,6 +2915,9 @@ pub fn try_fast_memory_syscall(request: crate::syscall::MemoryRequest) -> Option
     unsafe {
         let ctx = &mut *FAST_FILE_CTX.0.get();
         let asm = &mut *crate::user::EXPRESS_ASM_CTX.0.get();
+        if ctx.rt_deadline != 0 && crate::arch::time::ticks() >= ctx.rt_deadline {
+            return None;
+        }
         if ctx.files.is_null() || ctx.space.is_null() || asm.budget == 0 {
             return None;
         }
@@ -2542,6 +2949,9 @@ pub fn try_fast_page_fault(fault: crate::user::UserFault) -> bool {
     unsafe {
         let ctx = &mut *FAST_FILE_CTX.0.get();
         let asm = &mut *crate::user::EXPRESS_ASM_CTX.0.get();
+        if ctx.rt_deadline != 0 && crate::arch::time::ticks() >= ctx.rt_deadline {
+            return false;
+        }
         if ctx.space.is_null() || asm.budget == 0 {
             return false;
         }
@@ -3157,13 +3567,11 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
         thread.state = State::Ready;
     }
 
-    fn wake_futex_address(&mut self, proc_idx: usize, address: usize) {
+    fn wake_futex_address(&mut self, proc_idx: usize, address: usize) -> Option<usize> {
         if !address.is_multiple_of(4) {
-            return;
+            return None;
         }
-        let Some(process) = self.processes[proc_idx].as_ref() else {
-            return;
-        };
+        let process = self.processes[proc_idx].as_ref()?;
         let private = FutexKey::Private {
             pid: process.tgid,
             incarnation: process.incarnation,
@@ -3173,7 +3581,7 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
         };
         if let Some(index) = self.first_futex_waiter(private, None, u32::MAX) {
             self.resume_futex_waiter(index);
-            return;
+            return Some(index);
         }
         let shared = self
             .futex_target(proc_idx, address, false)
@@ -3181,13 +3589,13 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
             .map(|target| target.key);
         if let Some(index) = self.first_futex_waiter(private, shared, u32::MAX) {
             self.resume_futex_waiter(index);
+            return Some(index);
         }
+        None
     }
 
-    fn finish_thread_and_wake(&mut self, thread_idx: usize, shared_mm: bool) {
-        let Some(thread) = self.threads[thread_idx].as_mut() else {
-            return;
-        };
+    fn finish_thread_and_wake(&mut self, thread_idx: usize, shared_mm: bool) -> Option<usize> {
+        let thread = self.threads[thread_idx].as_mut()?;
         let proc_idx = thread.proc_idx;
         let tid = thread.tid.get();
         let mut wakes = [0usize; 32];
@@ -3205,9 +3613,15 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
                     }
                 });
         }
+        let mut first_woken = None;
         for &addr in &wakes[..wake_count] {
-            self.wake_futex_address(proc_idx, addr);
+            if let Some(idx) = self.wake_futex_address(proc_idx, addr) {
+                if first_woken.is_none() {
+                    first_woken = Some(idx);
+                }
+            }
         }
+        first_woken
     }
 
     fn child_signal_interested(&self, parent_idx: usize) -> bool {
@@ -3379,7 +3793,7 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
         }
     }
 
-    fn exit_thread(&mut self, thread_idx: usize, code: i32) {
+    fn exit_thread(&mut self, thread_idx: usize, code: i32) -> Option<usize> {
         let proc_idx = self.threads[thread_idx]
             .as_ref()
             .expect("exiting thread")
@@ -3387,7 +3801,7 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
         let shared_mm = self.processes[proc_idx]
             .as_ref()
             .is_some_and(|p| p.live_threads > 1);
-        self.finish_thread_and_wake(thread_idx, shared_mm);
+        let woken = self.finish_thread_and_wake(thread_idx, shared_mm);
         let thread = self.threads[thread_idx].take().expect("exiting thread");
         self.trim_thread_high();
         let process = self.processes[proc_idx]
@@ -3401,6 +3815,9 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
         process.live_threads -= 1;
         if process.live_threads == 0 {
             self.finish_process(proc_idx, UserEnd::Exited(code));
+            None
+        } else {
+            woken
         }
     }
 
@@ -5479,7 +5896,7 @@ pub fn run<'pool, 'storage>(
     // excessive interleaving/context switches and syscall-loop starvation.
     const CALL_QUANTUM_SOLO: usize = 4096;
     const CALL_QUANTUM_SINGLE: usize = 512;
-    const CALL_QUANTUM_PAIR: usize = 512;
+    const CALL_QUANTUM_PAIR: usize = 896;
     const CALL_QUANTUM_SHARED: usize = 896;
     const CALL_QUANTUM_CONTENDED: usize = 16;
     let mut completed_calls = 0usize;
@@ -5505,12 +5922,24 @@ pub fn run<'pool, 'storage>(
     #[allow(unused_mut)]
     let mut min_timer_deadline: Option<u64> = None;
     let mut any_waiters = false;
+    let mut any_futex_waiters = false;
     let mut any_rt_waiters = false;
     let mut any_child_wait = false;
     let mut rt_slots = [0u16; 64];
     let mut rt_len = 0usize;
     let mut rt_overflow = false;
     let mut rt_proc_ready = false;
+    let mut rt_dl_saved: Option<u64> = None;
+    let mut other_fast_turns: u8 = 0;
+    // Non-preemptible kernel-window reservation (~100 us) before an active
+    // SCHED_FIFO/SCHED_RR wakeup so SCHED_OTHER background load (e.g. hackbench)
+    // cannot start an unpreemptible scan/syscall across an imminent RT deadline.
+    #[cfg(target_arch = "riscv64")]
+    const RT_GUARD_TICKS: u64 = 1_000;
+    #[cfg(target_arch = "loongarch64")]
+    const RT_GUARD_TICKS: u64 = 10_000;
+    #[cfg(not(any(target_arch = "riscv64", target_arch = "loongarch64")))]
+    const RT_GUARD_TICKS: u64 = 0;
     loop {
         let sched_t0 = crate::perf_prof::now();
         let mut index = if let Some(fast_idx) = fast_resume.take() {
@@ -5530,9 +5959,9 @@ pub fn run<'pool, 'storage>(
             // hackbench), check only the RT list first so an RT wakeup skips
             // scanning 400+ non-RT threads/processes.
             let mut fast_rt_selected: Option<usize> = None;
+            let mut rt_dl_min: Option<u64> = None;
             if rt_len > 0 && !rt_overflow && !any_timers {
                 let mut best_rt_prio = 0i32;
-                let mut rt_dl_min: Option<u64> = None;
                 let mut has_rt_sleep = false;
                 for &slot in &rt_slots[..rt_len] {
                     let ridx = slot as usize;
@@ -5567,17 +5996,79 @@ pub fn run<'pool, 'storage>(
                 }
                 if let Some(ridx) = fast_rt_selected {
                     any_rt_waiters = has_rt_sleep;
+                    rt_dl_saved = rt_dl_min;
                     #[cfg(feature = "disk-suite")]
                     crate::arch::watchdog::publish_alarm(rt_dl_min, None);
                     // Selected directly in O(rt_len).
                     let _ = ridx;
+                } else if has_rt_sleep
+                    && rt_dl_min.is_some_and(|dl| dl > now && dl - now <= RT_GUARD_TICKS)
+                {
+                    // Within the final RT guard window before an imminent
+                    // SCHED_FIFO/SCHED_RR wakeup: wait cleanly until the exact
+                    // deadline rather than entering an unpreemptible SCHED_OTHER
+                    // scan or syscall.
+                    let dl = rt_dl_min.expect("checked Some");
+                    let mut spin = 0u32;
+                    while crate::arch::time::ticks() < dl {
+                        core::hint::spin_loop();
+                        spin = spin.wrapping_add(1);
+                        #[cfg(feature = "disk-suite")]
+                        if (spin & 255) == 0 && crate::arch::watchdog::expired().is_some() {
+                            break;
+                        }
+                    }
+                    continue;
+                } else if has_rt_sleep
+                    && !rt_proc_ready
+                    && !family.wait_event_dirty
+                    && family.zombie_count == 0
+                    && other_fast_turns < 8
+                    && rt_dl_min.is_some_and(|dl| now.saturating_add(RT_GUARD_TICKS) < dl)
+                {
+                    // O(1) background SCHED_OTHER dispatch while RT threads sleep
+                    // (e.g. hackbench 400 threads alongside cyclictest P:99): avoids
+                    // 3x O(400) scans (~60 us) between RT wakeups and preempts
+                    // `RT_GUARD_TICKS` before `rt_dl_min` so RT wakes on time.
+                    let bound = family.thread_high;
+                    if bound > 0 {
+                        let start = cursor % bound;
+                        for off in 0..bound {
+                            let idx = (start + off) % bound;
+                            let Some(t) = family.threads[idx].as_ref() else {
+                                continue;
+                            };
+                            if t.sched_priority == 0
+                                && matches!(t.state, State::Ready)
+                                && t.signals.pending_mask() == 0
+                                && family.processes[t.proc_idx].as_ref().is_some_and(|p| {
+                                    p.stopped_signal.is_none() && p.signals.pending_mask() == 0
+                                })
+                            {
+                                let preempt_dl =
+                                    rt_dl_min.map(|dl| dl.saturating_sub(RT_GUARD_TICKS));
+                                fast_rt_selected = Some(idx);
+                                cursor = idx + 1;
+                                other_fast_turns += 1;
+                                any_rt_waiters = true;
+                                rt_dl_saved = preempt_dl;
+                                #[cfg(feature = "disk-suite")]
+                                crate::arch::watchdog::publish_alarm(preempt_dl, None);
+                                break;
+                            }
+                        }
+                    }
                 }
             }
             if let Some(ridx) = fast_rt_selected {
                 ridx
             } else {
+                other_fast_turns = 0;
                 direct_io_handoffs = 0;
                 gensokyo::pipe::clear_io_wake_hint();
+                if let Some(dl) = rt_dl_min {
+                    rt_dl_saved = Some(dl.saturating_sub(RT_GUARD_TICKS));
+                }
                 if any_child_wait && family.wait_event_dirty {
                     family.wait_event_dirty = false;
                     family.wake_waiters();
@@ -5657,8 +6148,17 @@ pub fn run<'pool, 'storage>(
                 let mut rt_procs = [0u16; 8];
                 let mut rt_procs_len = 0usize;
                 any_waiters = false;
+                any_futex_waiters = false;
                 any_child_wait = false;
+                let mut rt_expired_mid_scan = false;
                 for index in 0..family.thread_high {
+                    if (index & 31) == 31
+                        && !any_rt_ready
+                        && rt_dl_saved.is_some_and(|dl| crate::arch::time::ticks() >= dl)
+                    {
+                        rt_expired_mid_scan = true;
+                        break;
+                    }
                     let signal = {
                         let Some(thread) = family.threads[index].as_mut() else {
                             continue;
@@ -5699,6 +6199,7 @@ pub fn run<'pool, 'storage>(
                                     thread.state = State::Ready;
                                 } else {
                                     any_waiters = true;
+                                    any_futex_waiters = true;
                                     if deadline.is_some() {
                                         has_timed_waiters = true;
                                     }
@@ -5799,6 +6300,9 @@ pub fn run<'pool, 'storage>(
                             .proc_idx;
                         family.stop_process(proc_idx, Some(index), UserEnd::Signaled(signal));
                     }
+                }
+                if rt_expired_mid_scan {
+                    continue;
                 }
                 // Retry owned blocking SysV IPC requests on the kernel root.
                 if has_ipc_wait && !any_rt_ready {
@@ -5916,8 +6420,13 @@ pub fn run<'pool, 'storage>(
                         // before servicing any ready request. Avoid an emulated
                         // clock read per blocked descriptor on large run queues.
                         if rt_earliest_deadline.is_some_and(|dl| {
+                            if offset & 7 == 0
+                                && crate::arch::time::ticks().saturating_add(RT_GUARD_TICKS) >= dl
+                            {
+                                rt_expired_mid_scan = true;
+                                return true;
+                            }
                             serviced_under_rt >= 2
-                                || (offset & 7 == 0 && crate::arch::time::ticks() >= dl)
                         }) {
                             break;
                         }
@@ -5940,7 +6449,10 @@ pub fn run<'pool, 'storage>(
                                 continue;
                             }
                             let started = crate::arch::time::ticks();
-                            if rt_earliest_deadline.is_some_and(|dl| started >= dl) {
+                            if rt_earliest_deadline
+                                .is_some_and(|dl| started.saturating_add(RT_GUARD_TICKS) >= dl)
+                            {
+                                rt_expired_mid_scan = true;
                                 break;
                             }
                             serviced_under_rt += 1;
@@ -5989,6 +6501,9 @@ pub fn run<'pool, 'storage>(
                             }
                         }
                     }
+                }
+                if rt_expired_mid_scan {
+                    continue;
                 }
                 if has_random_wait && !any_rt_ready {
                     for index in 0..family.thread_high {
@@ -6130,16 +6645,23 @@ pub fn run<'pool, 'storage>(
                     core::hint::spin_loop();
                     continue;
                 };
-                // A long waiter scan may cross an RT deadline. Re-enter
-                // selection before restoring a lower priority user context.
-                // The next pass wakes expired sleepers using a fresh timestamp.
+                // A long waiter scan may cross an RT deadline or enter its guard
+                // window. Re-enter selection before restoring a SCHED_OTHER context.
                 if best_prio <= 1
-                    && rt_earliest_deadline.is_some_and(|dl| crate::arch::time::ticks() >= dl)
+                    && rt_earliest_deadline.is_some_and(|dl| {
+                        crate::arch::time::ticks().saturating_add(RT_GUARD_TICKS) >= dl
+                    })
                 {
                     continue;
                 }
                 ready_snapshot = ready_count;
                 any_rt_waiters = any_waiters && rt_waiter;
+                let rt_preempt_dl = if best_prio <= 1 {
+                    rt_earliest_deadline.map(|dl| dl.saturating_sub(RT_GUARD_TICKS))
+                } else {
+                    rt_earliest_deadline
+                };
+                rt_dl_saved = rt_preempt_dl;
                 #[cfg(feature = "disk-suite")]
                 {
                     // The due-timer pass above already folded both timer classes
@@ -6169,10 +6691,15 @@ pub fn run<'pool, 'storage>(
                         last_slice_thread = None;
                         None
                     };
-                    let earliest = [timer_earliest, waiter_earliest, slice_deadline]
-                        .into_iter()
-                        .flatten()
-                        .min();
+                    let earliest = [
+                        timer_earliest,
+                        waiter_earliest,
+                        slice_deadline,
+                        rt_preempt_dl,
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .min();
                     let current_thread = family.threads[index].as_ref().expect("ready thread");
                     let current_proc = family.processes[current_thread.proc_idx]
                         .as_ref()
@@ -6310,13 +6837,20 @@ pub fn run<'pool, 'storage>(
             CALL_QUANTUM_SOLO
         };
         let remaining = quantum_limit.saturating_sub(completed_calls);
-        // Disable in-trap fast syscall batching for SCHED_OTHER threads while
-        // any RT waiter exists so every background syscall returns through the
-        // scheduler and catches impending RT wakeups without multi-ms tail spikes.
-        let fast_budget = if any_rt_waiters && current_prio == 0 {
-            0
+        // When RT threads are sleeping, bound SCHED_OTHER fast batching with an
+        // explicit `rt_deadline` check on every fast/express syscall so background
+        // stress neither thrashes the O(N) scheduler every call nor overruns an RT wakeup.
+        let (fast_budget, slice_rt_deadline) = if any_rt_waiters && current_prio == 0 {
+            if let Some(dl) = rt_dl_saved {
+                if crate::arch::time::ticks() >= dl {
+                    continue;
+                }
+                (remaining.min(4), dl)
+            } else {
+                (0, 0)
+            }
         } else {
-            remaining
+            (remaining, 0)
         };
         let locks_empty = family.locks.is_empty();
         // SAFETY: `files_pointer` points to the active process's `Files` while
@@ -6377,6 +6911,8 @@ pub fn run<'pool, 'storage>(
                     no_hooks,
                     no_specials,
                     shared_heavy_cost,
+                    slice_rt_deadline,
+                    !any_futex_waiters,
                 )
             };
             let _switch_guard = if can_direct_switch {
@@ -6459,6 +6995,9 @@ pub fn run<'pool, 'storage>(
         );
         if !fast_continue_event {
             user_identity_clear();
+            if !matches!(event, UserEvent::Yielded) {
+                other_fast_turns = 16;
+            }
         }
         // Under heavy contention a thread creator keeps only the remainder of
         // its existing quantum so spawned RT setup threads and RT wakeups run
@@ -6754,6 +7293,12 @@ pub fn run<'pool, 'storage>(
             }
             UserEvent::Thread { request } if request.number == crate::syscall::SYS_FUTEX => {
                 family.service_futex(index, request);
+                if family.threads[index]
+                    .as_ref()
+                    .is_some_and(|t| matches!(t.state, State::FutexWaiting { .. }))
+                {
+                    any_futex_waiters = true;
+                }
             }
             UserEvent::Thread { request } if request.number == 278 => {
                 family.service_random(index, request);
@@ -9275,7 +9820,22 @@ pub fn run<'pool, 'storage>(
                 }
             }
             UserEvent::ExitThread(code) => {
-                family.exit_thread(index, code);
+                if let Some(woken_idx) = family.exit_thread(index, code) {
+                    if rt_len == 0
+                        && !any_timers
+                        && !family.wait_event_dirty
+                        && family.zombie_count == 0
+                        && family.threads[woken_idx].as_ref().is_some_and(|t| {
+                            matches!(t.state, State::Ready)
+                                && t.signals.pending_mask() == 0
+                                && family.processes[t.proc_idx].as_ref().is_some_and(|p| {
+                                    p.stopped_signal.is_none() && p.signals.pending_mask() == 0
+                                })
+                        })
+                    {
+                        fast_resume = Some(woken_idx);
+                    }
+                }
             }
             UserEvent::Stopped(end) => {
                 #[cfg(feature = "disk-suite")]
@@ -9463,7 +10023,8 @@ pub fn run<'pool, 'storage>(
                     continue;
                 }
                 match t.state {
-                    State::ClockSleeping(sleep) if now_t < sleep.deadline => {}
+                    State::ClockSleeping(sleep)
+                        if now_t.saturating_add(RT_GUARD_TICKS) < sleep.deadline => {}
                     _ => return false,
                 }
             }

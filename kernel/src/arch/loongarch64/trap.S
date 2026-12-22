@@ -501,10 +501,22 @@ loongarch64_trap_entry:
 
 .Lcheck_id_sys:
     # Pure-assembly express lane for getpid(172), getppid(173), gettid(178),
-    # plus caller-saved Rust express lane for unlinkat(35), openat(56), close(57).
+    # plus caller-saved Rust express lane for clock_gettime(113), pselect6(72),
+    # futex(98), rt_sigprocmask(135), gettimeofday(169), unlinkat(35),
+    # openat(56), and close(57).
     addi.d $t1, $r11, -172
     li.d $t2, 6
     bgeu $t2, $t1, .Ltry_id_sys
+    li.d $t0, 113
+    beq $r11, $t0, .Ltry_fs_meta
+    li.d $t0, 72
+    beq $r11, $t0, .Ltry_fs_meta
+    li.d $t0, 98
+    beq $r11, $t0, .Ltry_fs_meta
+    li.d $t0, 135
+    beq $r11, $t0, .Ltry_fs_meta
+    li.d $t0, 169
+    beq $r11, $t0, .Ltry_fs_meta
     li.d $t0, 35
     beq $r11, $t0, .Ltry_fs_meta
     addi.d $t1, $r11, -56
@@ -640,7 +652,7 @@ loongarch64_trap_entry:
     ld.d $t1, $t1, 0
     ld.d $r21, $t1, {kernel_r21}
     ld.d $r2, $t1, {kernel_tp}
-    move $r8, $r11
+    move $r10, $r11
     bl loongarch64_express_io
     beqz $r5, .Lexpress_fallback
     # Rust express HIT: advance ERA by 4, re-arm SAVE0 from $sp+frame_size,

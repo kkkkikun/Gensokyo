@@ -1022,6 +1022,28 @@ impl SignalState {
         0
     }
 
+    /// Apply a pre-validated `rt_sigprocmask` mask update directly to `thread`
+    /// without going through `SignalMemory`, returning the previous mask.
+    #[inline]
+    pub fn apply_sigprocmask_raw(
+        thread: &mut ThreadSignals,
+        how: i32,
+        incoming: Option<u64>,
+    ) -> Result<u64, i64> {
+        let old = thread.mask;
+        if let Some(raw) = incoming {
+            let masked = raw & !UNMASKABLE_MASK;
+            let updated = match how {
+                SIG_BLOCK => old | masked,
+                SIG_UNBLOCK => old & !masked,
+                SIG_SETMASK => masked,
+                _ => return Err(-22),
+            };
+            thread.mask = updated;
+        }
+        Ok(old)
+    }
+
     fn take_default_for(&mut self, thread: &mut ThreadSignals, signal: u8) -> Option<u8> {
         let bit = 1u64 << (signal - 1);
         if thread.is_blocked(signal) || ((thread.pending & bit == 0) && (self.pending & bit == 0)) {
