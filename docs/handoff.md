@@ -1,4 +1,21 @@
-# 最新换手（2026-12-16，Phase 30，`lmbench` `lat_fs` 配额异常根治与 `lat_ctx`/`Pipe latency`/`lat_fs`/LA64 `fork` 专项冲刺全绿）
+# 最新换手（2026-12-22，Phase 31，UDP / `pselect6` / `futex` / `rt_sigprocmask` Express 通道、批量 `munmap`/`mprotect` 与 `cyclictest` RT 护窗优化）
+
+同一 WSL 工作树 `/home/kikun/Competition/core/Gensokyo`，`HEAD = 764aea4`（官网实测 `2701.11`，第 28 名，功能 `2094/2094` 全满分、`lmbench 232.29`、`libcbench 134.40`、`iozone 154.55`、`iperf 36.25`、`netperf 37.13`、`cyclictest 12.50`，已录回 `docs/performance-scores.json`/`.md`），暂存区为空；**Phase 31 全部内核、单测与文档改动均留在未提交工作树**，预存未跟踪文件 `72`、`73` 保持原样，无在途后台或远端任务。未经用户明确授权不得执行 `git add`/`git commit`/`git push`。
+
+- **最终候选快照**：`git diff -- kernel/src | sha256sum` = `1488e6d5ec6291e4c38e55e7f755547c15d78d80694849f8bc8f8f82da8872b3`；`kernel-rv` = `8dc3ac7a2b174461638ddcbb68d0fa77a0bc499f762c9f08f057ea12d87f863f`，`kernel-la` = `8447c165234ed30682e30a0ea1bc422fe92aa3c9f9353e4f524e0c2ccc4cf625`。
+- **Phase 31 核心改动**：
+  1. **6 参数调用者保存 Express ABI 与 UDP / `pselect6` / 时钟 / `rt_sigprocmask` / `futex` 快路径**（`arch/{riscv64,loongarch64}/trap.{S,rs}`、`socket_io.rs`、`file.rs`、`task/signal.rs`、`process.rs`）：扩展 Express 通道至 6 参数并路由 `clock_gettime`/`gettimeofday`/`pselect6`/`rt_sigprocmask`/`futex` 与 UDP `write`/`read`；无锁 `DATAGRAM_ROUTE_GEN` + `CachedDatagramRoute` 免 `Weak::upgrade()` 抖动并支持 2 页跨界 UDP；`SliceCache.select_page` 单趟 `pselect6`；`express_udp_io` 与 `express_non_io_rust` 拆冷 `#[inline(never)]` 消除 `riscv64_express_io`/`loongarch64_express_io` 栈帧膨胀。
+  2. **批量 `munmap` / 物理帧释放、`mprotect` 未映射快路径与 LA64 TLB/重填优化**（`mm/{mod,owned,user,user_vm}.rs`、`arch/loongarch64/paging.S`）：`FrameAllocator::deallocate_ranges`（+1 宿主单测）+ `OwnedTableStore::verify_owned_table`/`clear_slot_verified` 64 页批量释放；`protect_region` 连续未映射单趟 `partition_point` 零 PTE/TLB 快路径；LA64 按需零页精准 8 KiB `invtlb 0x5`；`loongarch64_tlb_refill` 4 KiB 热路径仅存 `$t1..$t3` + `bstrins.d` + 2 指令 `PLV != 0` 用户页退出（诚实保留并回退 `CSR.SAVE1..3` 负向实验）。
+  3. **`cyclictest` RT 护窗、惰性 FP 停泊与 64 KiB `express_read_cross`**（`process.rs`、`arch/{riscv64,loongarch64}/{user,trap}.rs`）：新增 `RT_GUARD_TICKS`（`100 µs`）约束 `SCHED_OTHER` 抢占、`fast_resume`、`direct_io_handoffs`、`try_fast_page_fault` 与扫描/重试中途退出；`park_user_fp_for_switch` 让活跃 FP 线程也可走陷内管道直切；`express_read_cross` 扩至 64 KiB（17 段）覆盖 `lmbench bw_file_rd`；`exit_thread` 直接唤醒交接首个 futex 等待者。
+- **验证结论（本地 WSL2 QEMU 9.2.1，离线 ABBA 不等同官网得分）**：
+  - 本地门禁与探针：`fmt --check`、**368/368** Rust 单测（`ramfs-probe` 370/370）、**36/36** Python 回归、6 组 Clippy `-D warnings` 零告警、14 项本地安全探针（含双架构 `ramfs-probe`、RV64 `abi`/`pipe`/`fp`/`pthread`/`readv`/`vm`/`times` 及双架构分页/OOM 自检）与 `make all` 全通过。
+  - 双架构 2 轮交错 ABBA（vs `764aea4`）：**`iperf +24.7%`**（4 列 UDP `+45.3%～+72.6%`）、**`netperf +4.2%`**、**`cyclictest +28.7%`**（`STRESS_P8 Avg` `glibc-la +69.2%` / `musl-rv +67.7%` / `glibc-rv +44.4%`）、**`libcbench +4.4%`**（LA64 `+10.3% / +13.3%`）、**`iozone +0.4%`**（拆冷后 `musl-rv +6.1%`、`musl-la +3.4%`，彻底消除 `express_udp_io` 内联回退）、专项 `lmbench`（`ENOUGH=5000`）**`Select +24.6%～+89.5%`** / **`bw_file_rd +9.8%～+27.1%`**；全部 12 次候选正常关机均 `heap balanced=true`、`frames balanced=true`。
+  - 本地官方只读原盘双架构回归（`logs/local/default-entry-p31/evidence/`，0 PANIC，原盘 SHA-256 不变）：双架构前 22 组经 `check-default-entry.py` 原始校验器全过（`libctest-musl = 217/217` × 2、`ltp-glibc LA64 = 5,192/0/0`，四列 LTP 合计 `20,484 passed / 0 broken`，仅 3 列 `epoll_wait04` 1097–1322 µs 及 `lmbench` `get_enough=1_000_000` 撞 3600 s 属已知 WSL2 宿主时钟抖动）。详录见 [Phase 31 阶段记录](stages/2026-12-22-phase31-udp-rt-mm-perf.md)。
+- **待确认**：请用户审阅 Phase 31 未提交改动，决定是否按模块拆分提交并推送至官网实测。
+
+---
+
+# 历史换手（2026-12-16，Phase 30，`lmbench` `lat_fs` 配额异常根治与 `lat_ctx`/`Pipe latency`/`lat_fs`/LA64 `fork` 专项冲刺全绿）
 
 同一 WSL 工作树 `/home/kikun/Competition/core/Gensokyo`，`HEAD = fc040f1`（官网实测 `2662.63`，功能 `2094/2094` 全满分、`cyclictest = 17.92` 新高、`lmbench` 三列健康 `+11.95` 但 `musl-rv` 异常跌至 `28.80`，已录回 `docs/performance-scores.json`/`.md`），暂存区为空；**Phase 30 全部内核、测试与文档改动均留在未提交工作树**，预存未跟踪文件 `72`、`73` 保持原样，无在途后台或远端任务。未经用户明确授权不得执行 `git add`/`git commit`/`git push`。
 
