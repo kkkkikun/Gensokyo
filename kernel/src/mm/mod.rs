@@ -254,6 +254,74 @@ impl<'a> FrameAllocator<'a> {
         Ok(())
     }
 
+    /// Release a batch of physical frame ranges under one borrow, coalescing
+    /// allocator cursor updates and region lookups on large `munmap` teardowns.
+    ///
+    /// # Safety
+    /// Same exclusive-ownership and inactive-mapping contract as [`Self::deallocate`]
+    /// for every frame in every range of `ranges`.
+    pub unsafe fn deallocate_ranges(&mut self, ranges: &[FrameRange]) -> Result<(), FreeError> {
+        let mut min_cursor = self.cursor;
+        let mut freed = 0usize;
+        let regions = self.regions.as_slice();
+        let mut cached_region = 0usize;
+        let mut cached_base = 0usize;
+        for range in ranges {
+            let mut addr = range.start.0;
+            for _ in 0..range.count {
+                if addr % FRAME_SIZE != 0 {
+                    self.allocated -= freed;
+                    self.cursor = min_cursor;
+                    return Err(FreeError::Unaligned);
+                }
+                let index = if let Some(r) = regions.get(cached_region) {
+                    if r.contains(addr) {
+                        cached_base + (addr - r.start) / FRAME_SIZE
+                    } else if let Some((ri, base, idx)) = self.index_of_with_region(addr) {
+                        cached_region = ri;
+                        cached_base = base;
+                        idx
+                    } else {
+                        self.allocated -= freed;
+                        self.cursor = min_cursor;
+                        return Err(FreeError::Unmanaged);
+                    }
+                } else {
+                    self.allocated -= freed;
+                    self.cursor = min_cursor;
+                    return Err(FreeError::Unmanaged);
+                };
+                let mask = 1u64 << (index % 64);
+                let word = &mut self.bitmap[index / 64];
+                if *word & mask == 0 {
+                    self.allocated -= freed;
+                    self.cursor = min_cursor;
+                    return Err(FreeError::NotAllocated);
+                }
+                *word &= !mask;
+                freed += 1;
+                if index < min_cursor {
+                    min_cursor = index;
+                }
+                addr += FRAME_SIZE;
+            }
+        }
+        self.allocated -= freed;
+        self.cursor = min_cursor;
+        Ok(())
+    }
+
+    fn index_of_with_region(&self, address: usize) -> Option<(usize, usize, usize)> {
+        let mut base = 0;
+        for (ri, region) in self.regions.as_slice().iter().enumerate() {
+            if region.contains(address) {
+                return Some((ri, base, base + (address - region.start) / FRAME_SIZE));
+            }
+            base += (region.end - region.start) / FRAME_SIZE;
+        }
+        None
+    }
+
     fn address_at(&self, mut index: usize) -> usize {
         for region in self.regions.as_slice() {
             let count = (region.end - region.start) / FRAME_SIZE;
@@ -424,5 +492,72 @@ mod tests {
         }
         assert_eq!(allocator.free_frames(), 74);
         assert_eq!(allocator.allocate(), Some(PhysAddr(0x1000)));
+    }
+
+    #[test]
+    fn batch_deallocate_ranges_handles_multi_region_and_errors() {
+        let mut storage = [0; 2];
+        let mut allocator = FrameAllocator::new(regions(), &mut storage).unwrap();
+        let mut first_region = alloc::vec::Vec::new();
+        for _ in 0..4 {
+            first_region.push(allocator.allocate().unwrap());
+        }
+        let cross = allocator.allocate_contiguous(4, 1).unwrap();
+        let second_region_base = PhysAddr(0x20_000);
+        // Drain until we allocate frames in the second region (0x20_000..0x2a_000).
+        let mut second_frames = alloc::vec::Vec::new();
+        while let Some(addr) = allocator.allocate() {
+            if addr.0 >= second_region_base.0 {
+                second_frames.push(addr);
+                if second_frames.len() == 3 {
+                    break;
+                }
+            }
+        }
+        assert_eq!(second_frames.len(), 3);
+        let free_before = allocator.free_frames();
+        let batch = [
+            FrameRange {
+                start: second_frames[0],
+                count: 3,
+            },
+            cross,
+            FrameRange {
+                start: first_region[1],
+                count: 2,
+            },
+        ];
+        // SAFETY: bookkeeping-only test, every released frame is exclusively owned here.
+        unsafe {
+            allocator.deallocate_ranges(&batch).unwrap();
+        }
+        assert_eq!(allocator.free_frames(), free_before + 9);
+        // Cursor must roll back to the lowest freed frame (`first_region[1]`).
+        assert_eq!(allocator.allocate(), Some(first_region[1]));
+        // Error paths reject unaligned, unmanaged, and already-free frames.
+        // SAFETY: invalid addresses are rejected before modifying bitmap state.
+        unsafe {
+            assert_eq!(
+                allocator.deallocate_ranges(&[FrameRange {
+                    start: PhysAddr(first_region[0].0 + 1),
+                    count: 1,
+                }]),
+                Err(FreeError::Unaligned)
+            );
+            assert_eq!(
+                allocator.deallocate_ranges(&[FrameRange {
+                    start: PhysAddr(0x10_000),
+                    count: 1,
+                }]),
+                Err(FreeError::Unmanaged)
+            );
+            assert_eq!(
+                allocator.deallocate_ranges(&[FrameRange {
+                    start: first_region[2],
+                    count: 1,
+                }]),
+                Err(FreeError::NotAllocated)
+            );
+        }
     }
 }

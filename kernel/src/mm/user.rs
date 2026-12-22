@@ -305,6 +305,28 @@ impl TableStore for OwnedTableStore<'_, '_> {
     }
 }
 
+impl OwnedTableStore<'_, '_> {
+    #[inline]
+    pub(super) fn verify_owned_table(&self, table: PhysAddr) -> Result<(), PageError> {
+        if self.owns(table) {
+            Ok(())
+        } else {
+            Err(PageError::InvalidTable)
+        }
+    }
+
+    /// Clear one PTE slot in a page table whose ownership was already verified
+    /// via [`Self::verify_owned_table`].
+    ///
+    /// # Safety
+    /// Caller must ensure `self.owns(table)` and `index < 512`. Sole hart, SIE=0.
+    #[inline(always)]
+    pub(super) unsafe fn clear_slot_verified(&mut self, table: PhysAddr, index: usize) {
+        // SAFETY: table ownership verified by caller, `index < 512`, RAM identity-mapped.
+        unsafe { phys::write_u64(self.ram, PhysAddr(table.0 + index * 8), 0) };
+    }
+}
+
 /// The policy that decides which user page encodings are accepted.
 ///
 /// The strict policy is the default of this kernel: a user page is readable,
@@ -2874,7 +2896,33 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
         }
         #[cfg(target_arch = "loongarch64")]
         {
-            self.record_va_flush(page_va, last_mapped_va);
+            // Only `page_va`'s 8 KiB STLB pair was filled with `V=0` on this fault.
+            // Interior prefaulted pairs were all unmapped `Reserved` pages so they
+            // cannot hold cached `V=0` STLB entries unless the trailing even page
+            // shares an 8 KiB pair with an already-mapped odd neighbor.
+            let trailing_buddy_mapped = if (last_mapped_va & PAGE_SIZE) == 0 {
+                let buddy_va = last_mapped_va + PAGE_SIZE;
+                if let Some(idx) = in_pages {
+                    let count = (last_mapped_va - page_va) / PAGE_SIZE;
+                    self.pages
+                        .get(idx + count + 1)
+                        .is_some_and(|p| p.address == buddy_va && p.mapped)
+                } else {
+                    let idx = in_heap.unwrap();
+                    let count = (last_mapped_va - page_va) / PAGE_SIZE;
+                    self.heap
+                        .as_ref()
+                        .and_then(|h| h.pages.get(idx + count + 1))
+                        .is_some_and(|p| p.address == buddy_va && p.mapped)
+                }
+            } else {
+                false
+            };
+            if trailing_buddy_mapped {
+                self.record_va_flush(page_va, last_mapped_va);
+            } else {
+                self.record_va_flush(page_va, page_va);
+            }
         }
         #[cfg(not(target_arch = "loongarch64"))]
         let _ = last_mapped_va;

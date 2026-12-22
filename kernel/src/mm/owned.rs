@@ -96,6 +96,22 @@ impl<'storage> FramePool<'storage> {
             .allocate_contiguous(count, alignment)?;
         Ok(OwnedFrames { pool: self, range })
     }
+
+    /// Release a batch of exclusively-owned frame ranges extracted via
+    /// [`OwnedFrames::into_raw_range`] under a single allocator borrow.
+    ///
+    /// # Safety
+    /// Every range in `ranges` must have been allocated from `self`, extracted
+    /// without double-dropping, and have no active mappings or DMA users.
+    pub(crate) unsafe fn deallocate_ranges(&self, ranges: &[FrameRange]) {
+        if ranges.is_empty() {
+            return;
+        }
+        let mut allocator = self.allocator.borrow_mut();
+        // SAFETY: forwarded from caller's exclusive-ownership contract.
+        unsafe { allocator.deallocate_ranges(ranges) }
+            .expect("owned frame batch allocation state corrupted");
+    }
 }
 
 impl OwnedFrames<'_, '_> {
@@ -104,6 +120,14 @@ impl OwnedFrames<'_, '_> {
     }
     pub fn address(&self) -> PhysAddr {
         self.range.start
+    }
+    /// Extract the raw range for deferred batch deallocation via
+    /// [`FramePool::deallocate_ranges`], suppressing individual `Drop`.
+    #[inline]
+    pub(crate) fn into_raw_range(self) -> FrameRange {
+        let range = self.range;
+        core::mem::forget(self);
+        range
     }
     /// Permanently retain these allocations in the pool. This descriptor does
     /// not release them on Drop. Used for the current active tables/static heap;

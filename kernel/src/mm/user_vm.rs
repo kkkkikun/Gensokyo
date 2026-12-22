@@ -1459,17 +1459,18 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
                     let base = va & L0_MASK;
                     let slot = (va >> 12) & 511;
                     if base == l0_base {
-                        self.tables
-                            .clear_l0_slot(&mut self.store, l0_table, slot)
-                            .map_err(UserError::Page)?;
+                        // SAFETY: `l0_table` ownership was verified when cached and `slot < 512`.
+                        unsafe { self.store.clear_slot_verified(l0_table, slot) };
                     } else if let Ok((table, _)) =
                         self.tables.find_l0_table(&self.store, VirtAddr(va))
                     {
+                        self.store
+                            .verify_owned_table(table)
+                            .map_err(UserError::Page)?;
                         l0_base = base;
                         l0_table = table;
-                        self.tables
-                            .clear_l0_slot(&mut self.store, l0_table, slot)
-                            .map_err(UserError::Page)?;
+                        // SAFETY: `l0_table` ownership just verified and `slot < 512`.
+                        unsafe { self.store.clear_slot_verified(l0_table, slot) };
                     } else {
                         self.tables
                             .unmap(&mut self.store, VirtAddr(va))
@@ -1484,9 +1485,41 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
                     }
                 }
             }
-            self.pages.drain(lo..hi);
+            // Batch-free `UserFrame::Private` physical frames under a single
+            // `FramePool` borrow per 64 pages instead of per-page `OwnedFrames::drop`.
+            let pool = self.store.pool;
+            let mut free_batch = [crate::mm::FrameRange {
+                start: PhysAddr(0),
+                count: 0,
+            }; 64];
+            let mut free_len = 0usize;
+            for page in self.pages.drain(lo..hi) {
+                if let UserFrame::Private(owned) = page.frame {
+                    free_batch[free_len] = owned.into_raw_range();
+                    free_len += 1;
+                    if free_len == free_batch.len() {
+                        // SAFETY: PTEs cleared above; frames were owned by `self.store.pool`.
+                        unsafe { pool.deallocate_ranges(&free_batch[..free_len]) };
+                        free_len = 0;
+                    }
+                }
+            }
             if let Some(h) = self.heap.as_mut() {
-                h.pages.drain(hlo..hhi);
+                for page in h.pages.drain(hlo..hhi) {
+                    if let UserFrame::Private(owned) = page.frame {
+                        free_batch[free_len] = owned.into_raw_range();
+                        free_len += 1;
+                        if free_len == free_batch.len() {
+                            // SAFETY: PTEs cleared above; frames were owned by `self.store.pool`.
+                            unsafe { pool.deallocate_ranges(&free_batch[..free_len]) };
+                            free_len = 0;
+                        }
+                    }
+                }
+            }
+            if free_len != 0 {
+                // SAFETY: PTEs cleared above; frames were owned by `self.store.pool`.
+                unsafe { pool.deallocate_ranges(&free_batch[..free_len]) };
             }
             if unmapped_count > 0 {
                 #[cfg(target_arch = "loongarch64")]
@@ -1635,6 +1668,36 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
             page.permissions = permissions;
             page.mapped = next_mapped;
             return Ok(());
+        }
+        // Contiguous unmapped fast path (e.g. `musl`/`glibc` `pthread_create`
+        // `mprotect(PROT_NONE -> RW)` on freshly reserved lazy thread stacks):
+        // one `partition_point`, zero binary searches, zero PTE/TLB work.
+        if !self.use_shadow_tables() && !self.eager_anonymous() {
+            let count = (end - address) / PAGE_SIZE;
+            let lo = self.pages.partition_point(|p| p.address < address);
+            let hi = lo + count;
+            if hi <= self.pages.len()
+                && self.pages[lo].address == address
+                && self.pages[hi - 1].address == end - PAGE_SIZE
+            {
+                let mut all_unmapped_contiguous = true;
+                for (i, p) in self.pages[lo..hi].iter().enumerate() {
+                    if p.address != address + i * PAGE_SIZE || p.mapped {
+                        all_unmapped_contiguous = false;
+                        break;
+                    }
+                    self.verify_owned_page(p)?;
+                    if permissions.write && !p.frame.may_write() {
+                        return Err(UserError::AccessDenied);
+                    }
+                }
+                if all_unmapped_contiguous {
+                    for p in &mut self.pages[lo..hi] {
+                        p.permissions = permissions;
+                    }
+                    return Ok(());
+                }
+            }
         }
         let mut reserved_to_promote = 0usize;
         for a in (address..end).step_by(PAGE_SIZE) {
