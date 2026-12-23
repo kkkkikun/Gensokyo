@@ -120,29 +120,38 @@ impl SignalInfo {
         }
     }
 
-    pub fn to_bytes(&self) -> [u8; SIGINFO_BYTES] {
-        let mut bytes = [0; SIGINFO_BYTES];
-        bytes[..4].copy_from_slice(&i32::from(self.number).to_le_bytes());
-        bytes[8..12].copy_from_slice(&self.code.to_le_bytes());
+    /// Write the non-zero fields of this `siginfo_t` into an already-zeroed
+    /// buffer of at least `SIGINFO_BYTES` bytes (avoids 128-byte memset+memcpy
+    /// on the hot in-trap signal delivery path).
+    #[inline(always)]
+    pub fn write_into_zeroed(&self, dst: &mut [u8]) {
+        debug_assert!(dst.len() >= SIGINFO_BYTES);
+        dst[..4].copy_from_slice(&i32::from(self.number).to_le_bytes());
+        dst[8..12].copy_from_slice(&self.code.to_le_bytes());
         if let Some(child) = self.child {
-            bytes[16..20].copy_from_slice(&child.pid.to_le_bytes());
-            bytes[20..24].copy_from_slice(&super::ROOT_UID.to_le_bytes());
+            dst[16..20].copy_from_slice(&child.pid.to_le_bytes());
+            dst[20..24].copy_from_slice(&super::ROOT_UID.to_le_bytes());
             let signal = child.wait_status & 0x7f;
             let status = if signal != 0 {
                 signal
             } else {
                 child.wait_status >> 8
             };
-            bytes[24..28].copy_from_slice(&status.to_le_bytes());
-            bytes[32..40].copy_from_slice(&child.user_time.to_le_bytes());
-            bytes[40..48].copy_from_slice(&child.system_time.to_le_bytes());
+            dst[24..28].copy_from_slice(&status.to_le_bytes());
+            dst[32..40].copy_from_slice(&child.user_time.to_le_bytes());
+            dst[40..48].copy_from_slice(&child.system_time.to_le_bytes());
         } else if let Some(addr) = self.addr {
-            bytes[16..24].copy_from_slice(&(addr as u64).to_le_bytes());
+            dst[16..24].copy_from_slice(&(addr as u64).to_le_bytes());
         } else if self.code != 0x80 {
             // SI_KERNEL has no sender payload.
-            bytes[16..20].copy_from_slice(&self.sender.to_le_bytes());
-            bytes[20..24].copy_from_slice(&super::ROOT_UID.to_le_bytes());
+            dst[16..20].copy_from_slice(&self.sender.to_le_bytes());
+            dst[20..24].copy_from_slice(&super::ROOT_UID.to_le_bytes());
         }
+    }
+
+    pub fn to_bytes(&self) -> [u8; SIGINFO_BYTES] {
+        let mut bytes = [0; SIGINFO_BYTES];
+        self.write_into_zeroed(&mut bytes);
         bytes
     }
 }
@@ -175,7 +184,7 @@ pub struct SigAction {
 }
 
 impl SigAction {
-    fn from_bytes(bytes: &[u8; SIGACTION_BYTES]) -> Self {
+    pub fn from_bytes(bytes: &[u8; SIGACTION_BYTES]) -> Self {
         Self {
             handler: u64::from_le_bytes(bytes[0..8].try_into().expect("handler")),
             flags: u64::from_le_bytes(bytes[8..16].try_into().expect("flags")),
@@ -183,7 +192,7 @@ impl SigAction {
         }
     }
 
-    fn to_bytes(self) -> [u8; SIGACTION_BYTES] {
+    pub fn to_bytes(self) -> [u8; SIGACTION_BYTES] {
         let mut out = [0u8; SIGACTION_BYTES];
         out[0..8].copy_from_slice(&self.handler.to_le_bytes());
         out[8..16].copy_from_slice(&self.flags.to_le_bytes());
@@ -698,6 +707,49 @@ impl SignalState {
             }
         }
         0
+    }
+
+    /// Apply a pre-validated `rt_sigaction` update without going through
+    /// `SignalMemory`, returning the previous `SigAction`.
+    #[inline]
+    pub fn apply_sigaction_raw(
+        &mut self,
+        signum: i32,
+        incoming: Option<SigAction>,
+    ) -> Result<SigAction, i64> {
+        if !(1..=MAX_SIGNALS as i32).contains(&signum) {
+            return Err(-22);
+        }
+        let sig = signum as u8;
+        if incoming.is_some() && matches!(sig, SIGKILL | SIGSTOP) {
+            return Err(-22);
+        }
+        if let Some(action) = incoming {
+            if !action.is_default() && self.actions.is_none() {
+                let Ok(table) = alloc_table() else {
+                    return Err(-12);
+                };
+                self.actions = Some(table);
+            }
+        }
+        let previous = self.action(sig);
+        if let Some(action) = incoming {
+            if let Some(table) = self.actions.as_mut() {
+                table[usize::from(sig - 1)] = action;
+            }
+            if sig == SIGCHLD && matches!(action.handler, SIG_DFL | SIG_IGN) {
+                self.discard_child_exit();
+            }
+            if action.handler == SIG_IGN {
+                self.pending &= !(1u64 << (sig - 1));
+                if sig == SIGINT {
+                    self.int_sender = 0;
+                } else if sig == SIGPIPE {
+                    self.pipe_sender = 0;
+                }
+            }
+        }
+        Ok(previous)
     }
 
     pub fn fork_copy_with_mask(&self, mask: u64) -> Result<Self, i64> {
