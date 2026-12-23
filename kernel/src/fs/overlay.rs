@@ -495,6 +495,23 @@ impl FileSystem for RootOverlay<'_> {
         if self.state.tmpfs_mounts.is_empty() {
             return false;
         }
+        // Zero-allocation fast path when `path` is already canonical (starts
+        // with `/`, no `//`, no `/.` segment, no trailing `/` except root).
+        let is_canon = !path.is_empty()
+            && path[0] == b'/'
+            && (path.len() == 1 || path[path.len() - 1] != b'/')
+            && !path
+                .windows(2)
+                .any(|w| w[0] == b'/' && (w[1] == b'/' || w[1] == b'.'));
+        if is_canon {
+            return self.state.tmpfs_mounts.iter().any(|m| {
+                m.readonly
+                    && (path == m.path.as_slice()
+                        || (path.len() > m.path.len()
+                            && path.starts_with(&m.path)
+                            && path[m.path.len()] == b'/'))
+            });
+        }
         // Normalize redundant slashes and `.` / `..` segments before prefix matching.
         let mut stack: Vec<&[u8]> = Vec::new();
         for seg in path.split(|&b| b == b'/') {
@@ -527,6 +544,21 @@ impl FileSystem for RootOverlay<'_> {
     fn is_path_nosymfollow(&self, path: &[u8]) -> bool {
         if self.state.tmpfs_mounts.is_empty() {
             return false;
+        }
+        let is_canon = !path.is_empty()
+            && path[0] == b'/'
+            && (path.len() == 1 || path[path.len() - 1] != b'/')
+            && !path
+                .windows(2)
+                .any(|w| w[0] == b'/' && (w[1] == b'/' || w[1] == b'.'));
+        if is_canon {
+            return self.state.tmpfs_mounts.iter().any(|m| {
+                m.nosymfollow
+                    && (path == m.path.as_slice()
+                        || (path.len() > m.path.len()
+                            && path.starts_with(&m.path)
+                            && path[m.path.len()] == b'/'))
+            });
         }
         let mut stack: Vec<&[u8]> = Vec::new();
         for seg in path.split(|&b| b == b'/') {

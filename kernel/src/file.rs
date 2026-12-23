@@ -167,6 +167,9 @@ impl SliceCache {
         if self.path_page.1 != usize::MAX {
             self.path_page.1 = usize::MAX;
         }
+        if self.select_page.1 != usize::MAX {
+            self.select_page.1 = usize::MAX;
+        }
     }
 }
 
@@ -1846,6 +1849,151 @@ impl<'a> Files<'a> {
         }
     }
 
+    /// Caller-saved express `fstat(80)` writing directly into a pre-validated
+    /// 128-byte user RAM destination pointer (zero extra page-table walk).
+    #[inline(never)]
+    pub(crate) unsafe fn dispatch_express_fstat(
+        &self,
+        fs: &mut Option<&mut dyn FileSystem>,
+        fd: usize,
+        dst: *mut u8,
+    ) -> Option<i64> {
+        // SAFETY: sole hart, SIE=0, no active `RefCell` borrow on `OpenFiles`.
+        let desc_ptr = unsafe { self.table.raw_description_ptr(fd)? };
+        let obj = unsafe { &(*desc_ptr).object };
+        if let Target::Node { node, .. } = obj {
+            if matches!(node, Node::Proc(_)) {
+                return None;
+            }
+        }
+        let (device, data) = self.stat_target(fs, obj).ok()?;
+        let out = metadata::stat_bytes(&data, device)?;
+        // SAFETY: caller validated `dst` points to 128 writable user bytes.
+        unsafe { gensokyo::mm::phys::fast_copy_nonoverlapping(out.as_ptr(), dst, out.len()) };
+        Some(0)
+    }
+
+    /// Caller-saved express `newfstatat(79)` for cached absolute paths (e.g.
+    /// `lmbench Simple stat`) writing directly to a pre-validated user pointer.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) unsafe fn dispatch_express_fstatat(
+        &self,
+        fs: &mut Option<&mut dyn FileSystem>,
+        space: &UserAddressSpace<'_, '_>,
+        dirfd: i32,
+        path_va: usize,
+        flags: u32,
+        dst: *mut u8,
+        cache: &mut SliceCache,
+    ) -> Option<i64> {
+        if flags & !(AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT | AT_EMPTY_PATH) != 0 || path_va == 0 {
+            return None;
+        }
+        let max_in_page = (PAGE_SIZE - (path_va & (PAGE_SIZE - 1))).min(256);
+        if max_in_page == 0 {
+            return None;
+        }
+        let first_slice =
+            Self::cached_user_path_slice(space, path_va, max_in_page, &mut cache.path_page)?;
+        let (device, data) = if first_slice[0] == 0 {
+            if flags & AT_EMPTY_PATH == 0 || dirfd < 0 {
+                return None;
+            }
+            // SAFETY: sole hart, SIE=0, no active `RefCell` borrow on `OpenFiles`.
+            let desc_ptr = unsafe { self.table.raw_description_ptr(dirfd as usize)? };
+            let obj = unsafe { &(*desc_ptr).object };
+            if let Target::Node { node, .. } = obj {
+                if matches!(node, Node::Proc(_)) {
+                    return None;
+                }
+            }
+            self.stat_target(fs, obj).ok()?
+        } else {
+            let mut path_buf = [core::mem::MaybeUninit::<u8>::uninit(); 256];
+            let path = self.fast_abs_path(space, path_va, &mut path_buf, &mut cache.path_page)?;
+            let filesystem = fs.as_deref_mut()?;
+            let ResolvedSlice { node, .. } = SliceLookup::resolve(
+                &mut cache.path,
+                filesystem,
+                path,
+                flags & AT_SYMLINK_NOFOLLOW == 0,
+            )?;
+            if matches!(node, Node::Proc(_)) {
+                return None;
+            }
+            filesystem.metadata(&node).ok()?
+        };
+        let out = metadata::stat_bytes(&data, device)?;
+        // SAFETY: caller validated `dst` points to 128 writable user bytes.
+        unsafe { gensokyo::mm::phys::fast_copy_nonoverlapping(out.as_ptr(), dst, out.len()) };
+        Some(0)
+    }
+
+    /// Caller-saved express `statx(291)` for cached absolute paths or
+    /// `AT_EMPTY_PATH` fds (`musl-la`, `glibc-rv`, `glibc-la` `Simple stat` /
+    /// `Simple fstat`) writing directly to a pre-validated 256-byte user pointer.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) unsafe fn dispatch_express_statx(
+        &self,
+        fs: &mut Option<&mut dyn FileSystem>,
+        space: &UserAddressSpace<'_, '_>,
+        dirfd: i32,
+        path_va: usize,
+        flags: u32,
+        mask: u32,
+        dst: *mut u8,
+        cache: &mut SliceCache,
+    ) -> Option<i64> {
+        if flags & !(AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT | AT_EMPTY_PATH | AT_STATX_SYNC_TYPE)
+            != 0
+            || (flags & AT_STATX_SYNC_TYPE) == AT_STATX_SYNC_TYPE
+            || mask & STATX_RESERVED != 0
+            || path_va == 0
+        {
+            return None;
+        }
+        let max_in_page = (PAGE_SIZE - (path_va & (PAGE_SIZE - 1))).min(256);
+        if max_in_page == 0 {
+            return None;
+        }
+        let first_slice =
+            Self::cached_user_path_slice(space, path_va, max_in_page, &mut cache.path_page)?;
+        let (device, data) = if first_slice[0] == 0 {
+            if flags & AT_EMPTY_PATH == 0 || dirfd < 0 {
+                return None;
+            }
+            // SAFETY: sole hart, SIE=0, no active `RefCell` borrow on `OpenFiles`.
+            let desc_ptr = unsafe { self.table.raw_description_ptr(dirfd as usize)? };
+            let obj = unsafe { &(*desc_ptr).object };
+            if let Target::Node { node, .. } = obj {
+                if matches!(node, Node::Proc(_)) {
+                    return None;
+                }
+            }
+            self.stat_target(fs, obj).ok()?
+        } else {
+            let mut path_buf = [core::mem::MaybeUninit::<u8>::uninit(); 256];
+            let path = self.fast_abs_path(space, path_va, &mut path_buf, &mut cache.path_page)?;
+            let filesystem = fs.as_deref_mut()?;
+            let ResolvedSlice { node, .. } = SliceLookup::resolve(
+                &mut cache.path,
+                filesystem,
+                path,
+                flags & AT_SYMLINK_NOFOLLOW == 0,
+            )?;
+            if matches!(node, Node::Proc(_)) {
+                return None;
+            }
+            filesystem.metadata(&node).ok()?
+        };
+        let out = metadata::statx_bytes(&data, device)?;
+        // SAFETY: caller validated `dst` points to 256 writable user bytes.
+        unsafe { gensokyo::mm::phys::fast_copy_nonoverlapping(out.as_ptr(), dst, out.len()) };
+        Some(0)
+    }
+
     fn write_stat_bytes(
         space: &mut UserAddressSpace<'_, '_>,
         address: usize,
@@ -3137,7 +3285,7 @@ impl<'a> Files<'a> {
             return Some(((select_page.2 & !(PAGE_SIZE - 1)) + off) as *mut u8);
         }
         let pa_rw = space.resolve_private_write_page(addr, len)?;
-        *select_page = (tag, va_page, pa_rw);
+        *select_page = (space.tlb_tag(), va_page, pa_rw);
         Some(((pa_rw & !(PAGE_SIZE - 1)) + off) as *mut u8)
     }
 
@@ -3326,28 +3474,26 @@ impl<'a> Files<'a> {
         const EVENTS: [u16; 3] = [IN | RDNORM | HUP | ERR, OUT | WRNORM | ERR, PRI];
         let words = usable.div_ceil(64);
         let width = words * 8;
-        let mut requested = [[0u64; FD_WORDS]; 3];
         let tail_bits = usable % 64;
         let tail_mask = if tail_bits == 0 {
             u64::MAX
         } else {
             (1u64 << tail_bits) - 1
         };
+        let mut out_ptrs = [core::ptr::null_mut::<u8>(); 3];
+        let mut requested = [[0u64; FD_WORDS]; 3];
         let addrs = [a[1], a[2], a[3]];
-        for (addr, set) in addrs.into_iter().zip(&mut requested) {
+        for (set_idx, addr) in addrs.into_iter().enumerate() {
             if addr != 0 {
-                match space.try_with_private_read_slice(addr, width, |src| {
-                    for (wi, slot) in set.iter_mut().take(words).enumerate() {
-                        let off = wi * 8;
-                        let mut v = u64::from_le_bytes(src[off..off + 8].try_into().unwrap());
-                        if wi + 1 == words {
-                            v &= tail_mask;
-                        }
-                        *slot = v;
+                let p = Self::select_write_ptr(space, addr, width, &mut cache.select_page)?;
+                out_ptrs[set_idx] = p;
+                for wi in 0..words {
+                    // SAFETY: `p` is validated writable (and readable) private user RAM of `width` bytes.
+                    let mut v = unsafe { core::ptr::read_unaligned(p.add(wi * 8) as *const u64) };
+                    if wi + 1 == words {
+                        v &= tail_mask;
                     }
-                }) {
-                    Ok(Some(())) => {}
-                    _ => return None,
+                    requested[set_idx][wi] = v;
                 }
             }
         }
@@ -3386,16 +3532,13 @@ impl<'a> Files<'a> {
         if ready_count == 0 && !zero_timeout {
             return None;
         }
-        for (addr, set) in addrs.into_iter().zip(&ready) {
-            if addr != 0 {
-                match space.try_with_private_write_slice(addr, width, |dst| {
-                    for (wi, &v) in set.iter().take(words).enumerate() {
-                        let off = wi * 8;
-                        dst[off..off + 8].copy_from_slice(&v.to_le_bytes());
+        for (set_idx, p) in out_ptrs.into_iter().enumerate() {
+            if !p.is_null() {
+                for wi in 0..words {
+                    // SAFETY: `p` was validated writable private user RAM of `width` bytes above.
+                    unsafe {
+                        core::ptr::write_unaligned(p.add(wi * 8) as *mut u64, ready[set_idx][wi]);
                     }
-                }) {
-                    Ok(Some(())) => {}
-                    _ => return None,
                 }
             }
         }
@@ -4081,6 +4224,9 @@ impl<'a> Files<'a> {
         request: crate::syscall::FileRequest,
         cache: &mut (u64, usize, usize),
     ) -> Option<i64> {
+        if request.number == 207 {
+            return self.fast_socket_handoff_recv(space, request, cache);
+        }
         if request.number != 63 {
             return None;
         }
@@ -4110,19 +4256,110 @@ impl<'a> Files<'a> {
         } else {
             let pa_rw = space.resolve_private_write_page(a[1], count)?;
             let base = pa_rw & !(PAGE_SIZE - 1);
-            *cache = (tag, va_page, base);
+            *cache = (space.tlb_tag(), va_page, base);
             base
         };
         // SAFETY: `pa_base` is a validated private-writable user page matching
         // current `space.tlb_tag()`, sole hart with SIE=0, disjoint from pipe ring.
         let dst =
             unsafe { core::slice::from_raw_parts_mut((pa_base + page_off) as *mut u8, count) };
-        let got = match pipe.peek(dst) {
+        let got = match pipe.take_into(dst) {
             Ok(n) if n > 0 => n,
             _ => return None,
         };
-        pipe.discard(got).ok()?;
         Some(got as i64)
+    }
+
+    /// Out-of-line socket receive completion for direct in-trap `recvfrom(207)`
+    /// handoffs (`netperf` `TCP_RR` / `UDP_RR`) so `try_in_trap_pipe_switch`
+    /// keeps a minimal prologue for pipe context switches.
+    #[inline(never)]
+    fn fast_socket_handoff_recv(
+        &self,
+        space: &mut UserAddressSpace<'_, '_>,
+        request: crate::syscall::FileRequest,
+        cache: &mut (u64, usize, usize),
+    ) -> Option<i64> {
+        let a = request.args;
+        let count = a[2];
+        if a[3] != 0
+            || count == 0
+            || count > PAGE_SIZE
+            || (a[1] & (PAGE_SIZE - 1)) + count > PAGE_SIZE
+        {
+            return None;
+        }
+        let fd = a[0] as u32 as i32;
+        if fd < 0 {
+            return None;
+        }
+        // SAFETY: sole hart with SIE=0, non-reentrant handoff with no active
+        // `RefCell` borrow on `OpenFiles::slots`.
+        let desc_ptr = unsafe { self.table.raw_description_ptr(fd as usize)? };
+        let Target::Socket(socket) = (unsafe { &(*desc_ptr).object }) else {
+            return None;
+        };
+        let va_page = a[1] & !(PAGE_SIZE - 1);
+        let page_off = a[1] & (PAGE_SIZE - 1);
+        let tag = space.tlb_tag();
+        let pa_base = if cache.0 == tag && cache.1 == va_page {
+            cache.2
+        } else {
+            let pa_rw = space.resolve_private_write_page(a[1], count)?;
+            let base = pa_rw & !(PAGE_SIZE - 1);
+            *cache = (space.tlb_tag(), va_page, base);
+            base
+        };
+        let mut sock = socket.try_borrow_mut().ok()?;
+        if sock.is_datagram() {
+            let (addr_dst, len_dst, copy_addr_len) = if a[4] != 0 {
+                if a[5] == 0
+                    || (a[4] & (PAGE_SIZE - 1)) + 16 > PAGE_SIZE
+                    || (a[5] & (PAGE_SIZE - 1)) + 4 > PAGE_SIZE
+                {
+                    return None;
+                }
+                let lp = space.resolve_private_write_page(a[5], 4)?;
+                let len_ptr = ((lp & !(PAGE_SIZE - 1)) + (a[5] & (PAGE_SIZE - 1))) as *mut u8;
+                // SAFETY: `len_ptr` is validated writable user RAM of length 4.
+                let user_len =
+                    usize::try_from(unsafe { core::ptr::read_unaligned(len_ptr as *const i32) })
+                        .ok()?
+                        .min(16);
+                let ap = space.resolve_private_write_page(a[4], user_len.max(1))?;
+                let addr_ptr = ((ap & !(PAGE_SIZE - 1)) + (a[4] & (PAGE_SIZE - 1))) as *mut u8;
+                (addr_ptr, len_ptr, user_len)
+            } else {
+                (core::ptr::null_mut(), core::ptr::null_mut(), 0)
+            };
+            // SAFETY: `pa_base` validated writable user RAM for `count` bytes.
+            let dst =
+                unsafe { core::slice::from_raw_parts_mut((pa_base + page_off) as *mut u8, count) };
+            let (got, from_bytes) = sock.try_express_udp_read_with_addr(dst, &mut [])?;
+            if !addr_dst.is_null() {
+                // SAFETY: validated writable user RAM for `copy_addr_len <= 16` and `4` bytes.
+                unsafe {
+                    if copy_addr_len != 0 {
+                        core::ptr::copy_nonoverlapping(
+                            from_bytes.as_ptr(),
+                            addr_dst,
+                            copy_addr_len,
+                        );
+                    }
+                    core::ptr::write_unaligned(len_dst as *mut u32, 16);
+                }
+            }
+            Some(got as i64)
+        } else {
+            if a[4] != 0 {
+                return None;
+            }
+            // SAFETY: `pa_base` validated writable user RAM for `count` bytes.
+            let dst =
+                unsafe { core::slice::from_raw_parts_mut((pa_base + page_off) as *mut u8, count) };
+            let got = sock.try_express_stream_read(dst, &mut [])?;
+            Some(got as i64)
+        }
     }
 
     /// Retry scalar pipe read (`63`) or write (`64`) on the scheduler's

@@ -15,7 +15,7 @@ use crate::mm::{
     owned::OwnedFrames,
     paging::PAGE_SIZE,
     phys::{self, IdentityRam},
-    user::UserAddressSpace,
+    user::{UserAddressSpace, UserL0Cursor},
 };
 
 /// Minimum page-aligned transfer size (16 KiB) to engage zero-copy COW pipe pages.
@@ -623,25 +623,77 @@ impl Endpoint {
         }
         let lead_len = ring.cow_lead.len();
         let tail_len = ring.cow_tail.len();
-        if lead_len == 0 && tail_len == 0 && (buf & (PAGE_SIZE - 1)) == 0 {
+        if lead_len == 0 && tail_len == 0 {
             let n_pages = (count / PAGE_SIZE).min(ring.cow_pages.len());
             if n_pages == 0 {
                 return Ok(None);
             }
-            // SAFETY: caller upholds same-pool lifetime contract.
-            return match unsafe { space.try_install_cow_pages(buf, &ring.cow_pages, n_pages) } {
-                Ok(true) => {
-                    for _ in 0..n_pages {
-                        ring.cow_pages.pop_front();
+            if (buf & (PAGE_SIZE - 1)) == 0 {
+                // SAFETY: caller upholds same-pool lifetime contract.
+                return match unsafe { space.try_install_cow_pages(buf, &ring.cow_pages, n_pages) } {
+                    Ok(true) => {
+                        for _ in 0..n_pages {
+                            ring.cow_pages.pop_front();
+                        }
+                        let page_bytes = n_pages * PAGE_SIZE;
+                        ring.cow_bytes -= page_bytes;
+                        let w = self.shared.write_waiter.replace(NO_WAITER);
+                        record_io_wake_hint(w);
+                        Ok(Some(page_bytes))
                     }
-                    let page_bytes = n_pages * PAGE_SIZE;
-                    ring.cow_bytes -= page_bytes;
-                    let w = self.shared.write_waiter.replace(NO_WAITER);
-                    record_io_wake_hint(w);
-                    Ok(Some(page_bytes))
-                }
-                _ => Ok(None),
+                    _ => Ok(None),
+                };
+            }
+            // Mismatched page offset (e.g. `lmbench bw_pipe`: writer `valloc(64K)`
+            // offset=0, reader `valloc(68K)+128` offset=128): zero-copy page
+            // remapping is impossible, so stream directly from `cow_pages` into
+            // pre-validated destination pages in ONE pass instead of materializing
+            // into `ring.bytes` and copying twice.
+            const MAX_DIRECT_COW_PAGES: usize = 16;
+            let take_pages = n_pages.min(MAX_DIRECT_COW_PAGES);
+            let off = buf & (PAGE_SIZE - 1);
+            let first_chunk = PAGE_SIZE - off;
+            let mut dst_bases =
+                [core::mem::MaybeUninit::<usize>::uninit(); MAX_DIRECT_COW_PAGES + 1];
+            let mut cursor = UserL0Cursor::new();
+            let Some(b0) = cursor.resolve_private_write_page_base(space, buf, first_chunk) else {
+                return Ok(None);
             };
+            dst_bases[0].write(b0);
+            for (i, slot) in dst_bases.iter_mut().enumerate().take(take_pages).skip(1) {
+                let va = (buf & !(PAGE_SIZE - 1)) + i * PAGE_SIZE;
+                let Some(bi) = cursor.resolve_private_write_page_base(space, va, PAGE_SIZE) else {
+                    return Ok(None);
+                };
+                slot.write(bi);
+            }
+            let last_va = (buf & !(PAGE_SIZE - 1)) + take_pages * PAGE_SIZE;
+            let Some(blast) = cursor.resolve_private_write_page_base(space, last_va, off) else {
+                return Ok(None);
+            };
+            dst_bases[take_pages].write(blast);
+            for i in 0..take_pages {
+                let page = ring.cow_pages.pop_front().expect("checked take_pages");
+                let src = phys::phys_to_virt(page.address()) as *const u8;
+                // SAFETY: `dst_bases[0..=take_pages]` were all initialized above.
+                let (b_cur, b_next) =
+                    unsafe { (dst_bases[i].assume_init(), dst_bases[i + 1].assume_init()) };
+                let d1 = (b_cur + off) as *mut u8;
+                let d2 = b_next as *mut u8;
+                // SAFETY: `src` is a live owned RAM frame (`PAGE_SIZE` bytes),
+                // `d1..d1+first_chunk` and `d2..d2+off` are validated private-
+                // writable user RAM pages disjoint from the read-only COW frame
+                // on the sole hart with SIE=0.
+                unsafe {
+                    phys::fast_copy_nonoverlapping(src, d1, first_chunk);
+                    phys::fast_copy_nonoverlapping(src.add(first_chunk), d2, off);
+                }
+            }
+            let page_bytes = take_pages * PAGE_SIZE;
+            ring.cow_bytes -= page_bytes;
+            let w = self.shared.write_waiter.replace(NO_WAITER);
+            record_io_wake_hint(w);
+            return Ok(Some(page_bytes));
         }
         // Matching-offset unaligned read consuming the entire COW chunk atomically.
         if count < ring.cow_bytes || ((buf + lead_len) & (PAGE_SIZE - 1)) != 0 {
@@ -695,6 +747,62 @@ impl Endpoint {
         }
     }
 
+    /// Single-borrow read + discard for already-validated private-writable user
+    /// buffers (`lat_pipe` / `lat_ctx` in-trap handoff and express small pipe read).
+    /// Avoids the double `RefCell` borrow of `peek` + `discard`.
+    #[inline]
+    pub fn take_into(&self, out: &mut [u8]) -> Result<usize, Error> {
+        if !self.readable {
+            return Err(Error::BadEnd);
+        }
+        if out.is_empty() {
+            return Ok(0);
+        }
+        let mut ring = self.shared.ring.borrow_mut();
+        if ring.cow_bytes != 0 {
+            let cap = self.shared.capacity.get();
+            ring.materialize_cow(cap)?;
+        }
+        if ring.length == 0 {
+            return if self.shared.writers.get() != 0 {
+                Err(Error::WouldBlock)
+            } else {
+                Ok(0)
+            };
+        }
+        let count = out.len().min(ring.length);
+        let cap = ring.bytes.len();
+        let first = count.min(cap - ring.head);
+        if count <= 8 && first == count {
+            // Fast small-token copy (1-byte `lat_pipe` / 4-byte `lat_ctx`).
+            // SAFETY: `ring.head + count <= cap == ring.bytes.len()`, disjoint `out`.
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    ring.bytes.as_ptr().add(ring.head),
+                    out.as_mut_ptr(),
+                    count,
+                );
+            }
+        } else {
+            phys::fast_copy_slice(&mut out[..first], &ring.bytes[ring.head..ring.head + first]);
+            if first < count {
+                phys::fast_copy_slice(&mut out[first..count], &ring.bytes[..count - first]);
+            }
+        }
+        ring.length -= count;
+        let end = ring.head + count;
+        ring.head = if ring.length == 0 {
+            0
+        } else if end >= cap {
+            end - cap
+        } else {
+            end
+        };
+        let w = self.shared.write_waiter.replace(NO_WAITER);
+        record_io_wake_hint(w);
+        Ok(count)
+    }
+
     pub fn discard(&self, count: usize) -> Result<(), Error> {
         if !self.readable {
             return Err(Error::BadEnd);
@@ -736,6 +844,27 @@ impl Endpoint {
         }
         let mut ring = self.shared.ring.borrow_mut();
         let cap = self.shared.capacity.get();
+        // Fast path for small token writes into an already-allocated empty byte
+        // ring (1-byte `lat_pipe`, 4-byte `lat_ctx`, `hackbench`).
+        if ring.length == 0
+            && ring.cow_bytes == 0
+            && input.len() <= 8
+            && input.len() <= ring.bytes.len()
+        {
+            // SAFETY: `input.len() <= ring.bytes.len()`, disjoint buffers.
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    input.as_ptr(),
+                    ring.bytes.as_mut_ptr(),
+                    input.len(),
+                );
+            }
+            ring.head = 0;
+            ring.length = input.len();
+            let r = self.shared.read_waiter.replace(NO_WAITER);
+            record_io_wake_hint(r);
+            return Ok(input.len());
+        }
         let free = cap.saturating_sub(ring.total_len());
         if free == 0 || (atomic && input.len() > free) {
             return Err(Error::WouldBlock);
@@ -886,5 +1015,24 @@ mod tests {
         read.discard(94).unwrap();
         drop(write);
         assert_eq!(read.readable_bytes(), 0);
+    }
+
+    #[test]
+    fn take_into_and_small_empty_write_preserve_fifo() {
+        let (read, write) = pair().unwrap();
+        // Prime backing ring, then exercise small empty-ring fast write + take_into.
+        assert_eq!(write.write(b"a", true), Ok(1));
+        let mut buf = [0u8; 8];
+        assert_eq!(read.take_into(&mut buf[..1]), Ok(1));
+        assert_eq!(buf[0], b'a');
+        for i in 0u8..32 {
+            let src = [i, i.wrapping_add(1), i.wrapping_add(2), i.wrapping_add(3)];
+            assert_eq!(write.write(&src, true), Ok(4));
+            assert_eq!(read.take_into(&mut buf[..4]), Ok(4));
+            assert_eq!(&buf[..4], &src);
+        }
+        assert_eq!(read.take_into(&mut buf[..1]), Err(Error::WouldBlock));
+        drop(write);
+        assert_eq!(read.take_into(&mut buf[..1]), Ok(0));
     }
 }

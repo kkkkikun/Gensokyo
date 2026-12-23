@@ -21,6 +21,11 @@ use gensokyo::{
 /// validates its cached route without borrowing `self.network`.
 static DATAGRAM_ROUTE_GEN: AtomicU64 = AtomicU64::new(1);
 
+/// Monotonic generation bumped whenever any stream `Socket` drops so connected
+/// loopback sockets can dereference their cached peer `*const RefCell<Socket>`
+/// on hot `sendto`/`recvfrom`/`events` paths without per-call `Weak::upgrade`.
+static STREAM_PEER_GEN: AtomicU64 = AtomicU64::new(1);
+
 /// Total live kernel-heap bytes currently allocated across all `StreamRing`
 /// byte buffers. Updated on growth and in `Drop for StreamRing`.
 static STREAM_HEAP_BYTES: AtomicUsize = AtomicUsize::new(0);
@@ -431,6 +436,8 @@ enum State {
     Connected {
         remote: Address,
         peer: Weak<RefCell<Socket>>,
+        peer_raw: *const RefCell<Socket>,
+        peer_gen: u64,
         rx: StreamRing,
     },
 }
@@ -484,16 +491,16 @@ impl Socket {
         .map_err(|_| -12)
     }
 
-    pub(super) fn set_read_waiter(&mut self, idx: u16) {
+    pub(crate) fn set_read_waiter(&mut self, idx: u16) {
         self.read_waiter = idx;
     }
 
-    pub(super) fn set_write_waiter(&mut self, idx: u16) {
+    pub(crate) fn set_write_waiter(&mut self, idx: u16) {
         self.write_waiter = idx;
     }
 
     #[inline]
-    pub(super) fn has_timeout(&self) -> bool {
+    pub(crate) fn has_timeout(&self) -> bool {
         self.timeout.is_some()
     }
 
@@ -502,36 +509,81 @@ impl Socket {
         self.datagram
     }
 
-    /// Zero-walk caller-saved express UDP send for connected loopback datagram
-    /// sockets with a valid cached route (`iperf3` UDP `write(64)`).
+    /// Zero-walk caller-saved express UDP send for connected or unconnected
+    /// loopback datagram sockets with a valid cached route (`iperf3` UDP
+    /// `write(64)` and `netperf` `UDP_STREAM`/`UDP_RR` `sendto(206)`).
     /// Supports both single-page (`tail.is_empty()`) and 2-page-straddling user
     /// buffers. Uses the `DATAGRAM_ROUTE_GEN`-guarded raw peer pointer to avoid
     /// per-packet `Weak::upgrade` refcount churn (safe because `Drop for Socket`
     /// bumps `DATAGRAM_ROUTE_GEN` before any datagram socket frees).
     #[inline]
     pub(crate) fn try_express_udp_write(&self, head: &[u8], tail: &[u8]) -> Option<(usize, bool)> {
+        self.try_express_udp_write_to(None, head, tail)
+    }
+
+    /// Express UDP send with optional explicit 16-byte `sockaddr_in` destination
+    /// (for unconnected `sendto(206)` in `netperf` `UDP_STREAM`/`UDP_RR`).
+    #[inline]
+    pub(crate) fn try_express_udp_write_to(
+        &self,
+        dest_bytes: Option<&[u8; 16]>,
+        head: &[u8],
+        tail: &[u8],
+    ) -> Option<(usize, bool)> {
         let len = head.len().checked_add(tail.len())?;
         if !self.datagram || self.local.port == 0 || len > 65507 {
             return None;
         }
         let cur_gen = DATAGRAM_ROUTE_GEN.load(Ordering::Relaxed);
-        let (from, receiver_ptr) = match &self.state {
-            State::Datagram {
-                peer: Some(dest),
-                cached_route: Some((dst, gen, _, raw)),
-                ..
-            } if *dst == *dest && *gen == cur_gen => {
-                let from = Address {
-                    ip: if self.local.ip == 0 {
-                        dest.ip
-                    } else {
-                        self.local.ip
-                    },
-                    port: self.local.port,
-                };
-                (from, *raw)
+        let (from, receiver_ptr) = if let Some(raw) = dest_bytes {
+            if u16::from_le_bytes([raw[0], raw[1]]) != 2 {
+                return None;
             }
-            _ => return None,
+            let target_dest = Address {
+                port: u16::from_be_bytes([raw[2], raw[3]]),
+                ip: u32::from_be_bytes([raw[4], raw[5], raw[6], raw[7]]),
+            }
+            .routed();
+            if !target_dest.local() || target_dest.port == 0 {
+                return None;
+            }
+            match &self.state {
+                State::Datagram {
+                    cached_route: Some((dst, gen, _, raw_ptr)),
+                    ..
+                } if *dst == target_dest && *gen == cur_gen => {
+                    let from = Address {
+                        ip: if self.local.ip == 0 {
+                            target_dest.ip
+                        } else {
+                            self.local.ip
+                        },
+                        port: self.local.port,
+                    };
+                    (from, *raw_ptr)
+                }
+                _ => return None,
+            }
+        } else {
+            // Single-match fast path for connected UDP (`iperf3 -u` `write`).
+            match &self.state {
+                State::Datagram {
+                    peer: Some(target_dest),
+                    cached_route: Some((dst, gen, _, raw_ptr)),
+                    ..
+                } if *dst == *target_dest && *gen == cur_gen => {
+                    let from = Address {
+                        ip: if self.local.ip == 0 {
+                            target_dest.ip
+                        } else {
+                            self.local.ip
+                        },
+                        port: self.local.port,
+                    };
+                    (from, *raw_ptr)
+                }
+                _ => return None,
+            }
         };
         // SAFETY: `DATAGRAM_ROUTE_GEN` increments in `Drop for Socket`, bind,
         // and disconnect on the sole hart with SIE=0; matching `cur_gen` proves
@@ -545,19 +597,21 @@ impl Socket {
             return None;
         }
         let mut bytes = free_bufs.pop().unwrap_or_default();
-        if bytes.len() < len {
-            if bytes.capacity() < len {
-                bytes.try_reserve_exact(len - bytes.len()).ok()?;
+        if bytes.capacity() < len {
+            bytes.clear();
+            bytes.try_reserve_exact(len).ok()?;
+        }
+        // SAFETY: `bytes.capacity() >= len`; `head` + `tail` initialize every
+        // byte in `0..len` before `set_len(len)` exposes them.
+        unsafe {
+            let dst = bytes.as_mut_ptr();
+            if !head.is_empty() {
+                phys::fast_copy_nonoverlapping(head.as_ptr(), dst, head.len());
             }
-            bytes.resize(len, 0);
-        } else {
-            bytes.truncate(len);
-        }
-        if !head.is_empty() {
-            phys::fast_copy_slice(&mut bytes[..head.len()], head);
-        }
-        if !tail.is_empty() {
-            phys::fast_copy_slice(&mut bytes[head.len()..len], tail);
+            if !tail.is_empty() {
+                phys::fast_copy_nonoverlapping(tail.as_ptr(), dst.add(head.len()), tail.len());
+            }
+            bytes.set_len(len);
         }
         if rx.len() == rx.capacity() && rx.try_reserve(1).is_err() {
             if free_bufs.len() < DATAGRAM_POOL_CAP && bytes.capacity() <= 65536 {
@@ -567,7 +621,9 @@ impl Socket {
         }
         rx.push_back(Datagram { from, bytes });
         let near_full = rx.len() >= QUEUE_CAP - 64;
-        receiver.notify_read_waiter();
+        if receiver.read_waiter != u16::MAX {
+            receiver.notify_read_waiter();
+        }
         Some((len, near_full))
     }
 
@@ -604,6 +660,198 @@ impl Socket {
         Some(count)
     }
 
+    /// Express UDP receive also returning the sender's encoded 16-byte
+    /// `sockaddr_in` for `recvfrom(207)` with a non-NULL `src_addr` (`netperf` `UDP_RR`).
+    #[inline]
+    pub(crate) fn try_express_udp_read_with_addr(
+        &mut self,
+        head: &mut [u8],
+        tail: &mut [u8],
+    ) -> Option<(usize, [u8; 16])> {
+        if !self.datagram {
+            return None;
+        }
+        let State::Datagram { rx, free_bufs, .. } = &mut self.state else {
+            return None;
+        };
+        let pkt = rx.pop_front()?;
+        let from_bytes = pkt.from.bytes();
+        let total_dst = head.len().saturating_add(tail.len());
+        let count = total_dst.min(pkt.bytes.len());
+        let n1 = count.min(head.len());
+        if n1 != 0 {
+            phys::fast_copy_slice(&mut head[..n1], &pkt.bytes[..n1]);
+        }
+        let n2 = count - n1;
+        if n2 != 0 {
+            phys::fast_copy_slice(&mut tail[..n2], &pkt.bytes[n1..count]);
+        }
+        if free_bufs.len() < DATAGRAM_POOL_CAP && pkt.bytes.capacity() <= 65536 {
+            free_bufs.push(pkt.bytes);
+        }
+        Some((count, from_bytes))
+    }
+
+    /// Zero-walk caller-saved express TCP send for connected loopback stream
+    /// sockets when the peer ring has byte-buffer capacity (`netperf` `sendto`).
+    /// Accepts a 1- or 2-page split `(head, tail)` so page-crossing 1 KiB ring
+    /// buffers stay on the express lane.
+    /// Returns `Some(Ok(n))` on write, `Some(Err(()))` when the peer ring is
+    /// currently full (and records `waiter_idx` as `write_waiter` on `self`
+    /// if provided), or `None` when full fallback is required.
+    #[inline]
+    pub(crate) fn try_express_stream_write(
+        &mut self,
+        head: &[u8],
+        tail: &[u8],
+        waiter_idx: Option<u16>,
+    ) -> Option<Result<usize, ()>> {
+        let total = head.len().saturating_add(tail.len());
+        if self.datagram || self.shut_wr || total == 0 {
+            return None;
+        }
+        let cur_gen = STREAM_PEER_GEN.load(Ordering::Relaxed);
+        let (peer_raw, fast_live, peer_weak) = match &self.state {
+            State::Connected {
+                peer,
+                peer_raw,
+                peer_gen,
+                ..
+            } => (*peer_raw, *peer_gen == cur_gen, peer),
+            _ => return None,
+        };
+        let mut upgraded = None;
+        let peer_cell: &RefCell<Socket> = if fast_live {
+            // SAFETY: `STREAM_PEER_GEN` increments in `Drop for Socket` for all
+            // stream sockets on the sole hart with SIE=0; matching `cur_gen`
+            // proves `peer_raw` still points to a live `RefCell<Socket>`.
+            unsafe { &*peer_raw }
+        } else {
+            let rc = peer_weak.upgrade()?;
+            let ptr = Rc::as_ptr(&rc);
+            upgraded = Some(rc);
+            if let State::Connected {
+                peer_raw: pr,
+                peer_gen: pg,
+                ..
+            } = &mut self.state
+            {
+                *pr = ptr;
+                *pg = cur_gen;
+            }
+            // SAFETY: `upgraded` keeps the `Rc` alive for the remainder of this function.
+            unsafe { &*ptr }
+        };
+        let mut peer_s = peer_cell.try_borrow_mut().ok()?;
+        if peer_s.shut_rd {
+            return None;
+        }
+        let State::Connected { rx, .. } = &mut peer_s.state else {
+            return None;
+        };
+        if rx.has_cow() {
+            return None;
+        }
+        let avail = rx.writable_bytes();
+        if avail == 0 {
+            drop(peer_s);
+            drop(upgraded);
+            if let Some(w) = waiter_idx {
+                self.write_waiter = w;
+            }
+            return Some(Err(()));
+        }
+        let count = total.min(avail);
+        rx.ensure_capacity(rx.len() + count).ok()?;
+        let n1 = count.min(head.len());
+        rx.push_slice(&head[..n1]);
+        if count > n1 {
+            rx.push_slice(&tail[..count - n1]);
+        }
+        peer_s.notify_read_waiter();
+        drop(peer_s);
+        drop(upgraded);
+        Some(Ok(count))
+    }
+
+    /// Zero-walk caller-saved express TCP receive for connected loopback stream
+    /// sockets when bytes are immediately queued (`netperf` `recvfrom`).
+    /// Accepts a 1- or 2-page split `(head, tail)`.
+    #[inline]
+    pub(crate) fn try_express_stream_read(
+        &mut self,
+        head: &mut [u8],
+        tail: &mut [u8],
+    ) -> Option<usize> {
+        let total = head.len().saturating_add(tail.len());
+        if self.datagram || total == 0 {
+            return None;
+        }
+        if self.shut_rd {
+            return Some(0);
+        }
+        let cur_gen = STREAM_PEER_GEN.load(Ordering::Relaxed);
+        let State::Connected {
+            rx,
+            peer,
+            peer_raw,
+            peer_gen,
+            ..
+        } = &mut self.state
+        else {
+            return None;
+        };
+        if rx.has_cow() {
+            return None;
+        }
+        let queued = rx.byte_len();
+        if queued == 0 {
+            return if *peer_gen != cur_gen && peer.upgrade().is_none() {
+                Some(0)
+            } else {
+                None
+            };
+        }
+        let count = total.min(queued);
+        let (s1, s2) = rx.as_slices();
+        let copy_span = |mut off: usize, mut dst: &mut [u8]| {
+            if off < s1.len() {
+                let take = dst.len().min(s1.len() - off);
+                phys::fast_copy_slice(&mut dst[..take], &s1[off..off + take]);
+                dst = &mut dst[take..];
+                off += take;
+            }
+            if !dst.is_empty() {
+                let s2_off = off - s1.len();
+                phys::fast_copy_slice(dst, &s2[s2_off..s2_off + dst.len()]);
+            }
+        };
+        let n1 = count.min(head.len());
+        copy_span(0, &mut head[..n1]);
+        if count > n1 {
+            copy_span(n1, &mut tail[..count - n1]);
+        }
+        rx.discard(count);
+        if *peer_gen == cur_gen {
+            // SAFETY: matching `STREAM_PEER_GEN` on sole hart with SIE=0 proves
+            // `*peer_raw` is a live `RefCell<Socket>`.
+            if let Ok(mut peer_s) = unsafe { &**peer_raw }.try_borrow_mut() {
+                if peer_s.write_waiter != u16::MAX {
+                    peer_s.notify_write_waiter();
+                }
+            }
+        } else if let Some(peer_rc) = peer.upgrade() {
+            *peer_raw = Rc::as_ptr(&peer_rc);
+            *peer_gen = cur_gen;
+            if let Ok(mut peer_s) = peer_rc.try_borrow_mut() {
+                if peer_s.write_waiter != u16::MAX {
+                    peer_s.notify_write_waiter();
+                }
+            }
+        }
+        Some(count)
+    }
+
     #[inline]
     fn notify_read_waiter(&mut self) {
         let w = core::mem::replace(&mut self.read_waiter, u16::MAX);
@@ -623,6 +871,9 @@ impl Drop for Socket {
             // Invalidate all cached datagram peer route pointers before this
             // `RefCell<Socket>` allocation is freed.
             DATAGRAM_ROUTE_GEN.fetch_add(1, Ordering::Relaxed);
+        } else {
+            // Invalidate all cached stream peer raw pointers before freeing.
+            STREAM_PEER_GEN.fetch_add(1, Ordering::Relaxed);
         }
         // Wake any peer blocked on recv/send when this end closes so O(1)
         // direct handoff can dispatch EOF/EPIPE without waiting for a full scan.
@@ -691,17 +942,37 @@ impl Socket {
         let (read, write, hup) = match &self.state {
             State::Datagram { rx, .. } => (!rx.is_empty(), true, false),
             State::Listener { pending, .. } => (!pending.is_empty(), false, false),
-            State::Connected { peer, rx, .. } => match peer.upgrade() {
-                Some(peer) => {
-                    let peer_ref = peer.borrow();
+            State::Connected {
+                peer,
+                peer_raw,
+                peer_gen,
+                rx,
+                ..
+            } => {
+                let cur_gen = STREAM_PEER_GEN.load(Ordering::Relaxed);
+                if *peer_gen == cur_gen {
+                    // SAFETY: matching `STREAM_PEER_GEN` on sole hart with SIE=0 proves
+                    // `*peer_raw` points to a live `RefCell<Socket>`.
+                    let peer_ref = unsafe { &**peer_raw }.borrow();
                     let writable = !self.shut_wr
                         && !peer_ref.shut_rd
                         && matches!(&peer_ref.state, State::Connected { rx, .. } if rx.writable_bytes() > 0);
                     let readable = !rx.is_empty() || peer_ref.shut_wr || self.shut_rd;
                     (readable, writable, peer_ref.shut_wr && self.shut_wr)
+                } else {
+                    match peer.upgrade() {
+                        Some(peer) => {
+                            let peer_ref = peer.borrow();
+                            let writable = !self.shut_wr
+                                && !peer_ref.shut_rd
+                                && matches!(&peer_ref.state, State::Connected { rx, .. } if rx.writable_bytes() > 0);
+                            let readable = !rx.is_empty() || peer_ref.shut_wr || self.shut_rd;
+                            (readable, writable, peer_ref.shut_wr && self.shut_wr)
+                        }
+                        None => (true, true, true),
+                    }
                 }
-                None => (true, true, true),
-            },
+            }
             State::Fresh => (false, false, false),
         };
         (if read { IN | RDNORM } else { 0 })
@@ -885,14 +1156,19 @@ impl<'a> Files<'a> {
                     .map_err(fd_error)?;
                 let left = Socket::new(1, false)?;
                 let right = Socket::new(1, false)?;
+                let stream_gen = STREAM_PEER_GEN.load(Ordering::Relaxed);
                 left.borrow_mut().state = State::Connected {
                     remote: Address::default(),
                     peer: Rc::downgrade(&right),
+                    peer_raw: Rc::as_ptr(&right),
+                    peer_gen: stream_gen,
                     rx: StreamRing::new(),
                 };
                 right.borrow_mut().state = State::Connected {
                     remote: Address::default(),
                     peer: Rc::downgrade(&left),
+                    peer_raw: Rc::as_ptr(&left),
+                    peer_gen: stream_gen,
                     rx: StreamRing::new(),
                 };
                 let status = 2 | (ty & NONBLOCK);
@@ -1192,18 +1468,23 @@ impl<'a> Files<'a> {
                 }
                 let accepted = Socket::new(2, false)?;
                 let local = network.autobind(socket, destination.ip)?;
+                let stream_gen = STREAM_PEER_GEN.load(Ordering::Relaxed);
                 {
                     let mut s = accepted.borrow_mut();
                     s.local = destination;
                     s.state = State::Connected {
                         remote: local,
                         peer: Rc::downgrade(socket),
+                        peer_raw: Rc::as_ptr(socket),
+                        peer_gen: stream_gen,
                         rx: StreamRing::new(),
                     };
                 }
                 socket.borrow_mut().state = State::Connected {
                     remote: destination,
                     peer: Rc::downgrade(&accepted),
+                    peer_raw: Rc::as_ptr(&accepted),
+                    peer_gen: stream_gen,
                     rx: StreamRing::new(),
                 };
                 let mut listener = listener.borrow_mut();
@@ -1671,7 +1952,9 @@ impl<'a> Files<'a> {
                 }
                 (pos, Some(from))
             }
-            State::Connected { remote, peer, rx } => {
+            State::Connected {
+                remote, peer, rx, ..
+            } => {
                 if total_cap == 0 {
                     (0, Some(*remote))
                 } else if rx.is_empty() {
@@ -1989,7 +2272,9 @@ impl<'a> Files<'a> {
                 }
                 Ok(count as i64)
             }
-            State::Connected { remote, peer, rx } => {
+            State::Connected {
+                remote, peer, rx, ..
+            } => {
                 if a[2] == 0 {
                     return Ok(0);
                 }
