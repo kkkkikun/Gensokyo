@@ -71,6 +71,17 @@
        "libcbench": [36.93673182898225, 35.629942579971505, 32.78205613579703, 29.055648208322378],
        "lmbench": [58.70189214548479, 57.60271983127641, 60.49197011924312, 55.49555752268933],
        "netperf": [9.521707051608413, 9.21825072912763, 9.514098148618196, 8.872248763809997]
+     }},
+    {"version": "9109112", "total": 2667.391573926107, "functional": 2090,
+     "ltp_raw": [5181, 5142, 5078, 5064],
+     "note": "Phase 31 under official judge switch to QEMU -icount shift=3,align=off,sleep=off -rtc base=utc,clock=vm (125 MIPS deterministic clock): libctest 430 (clocale_mbfuncs hits 5s hard timeout on musl-rv/musl-la), cyclictest +11.09 to 23.59 (STRESS_P8 starved to 1/8 threads), iozone auto_read/reread -36.5% (clock_gettime evicted user_va_page); not directly comparable to pre-icount wall-clock runs",
+     "scores": {
+       "cyclictest": [7.967082082808442, 7.9563231455321155, 0.0, 7.665168263646789],
+       "iozone": [37.174930142725664, 37.104833730215, 36.872194216436384, 36.962249858168704],
+       "iperf": [8.767759359370404, 8.76808616726186, 8.766847557610202, 8.767364138228999],
+       "libcbench": [31.519512544396868, 30.286457375012326, 28.99348371518904, 27.278236072655012],
+       "lmbench": [52.94319609054633, 54.46627988232514, 54.200163509702016, 54.33664046217338],
+       "netperf": [9.143712407818501, 9.15687557566804, 9.130668433515783, 9.16350919509977]
      }}
   ]
 }
