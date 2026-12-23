@@ -3795,4 +3795,47 @@ impl UserL0Cursor {
         self.l0_base = usize::MAX;
         space.try_with_private_write_slice(address, len, f)
     }
+
+    /// Resolve a single-page writable user address `[address, address + len)` to
+    /// its direct-map kernel virtual page base (`phys_to_virt(page_pa)`) using
+    /// the cached L0 page-table frame. Returns `None` on unmapped, COW, shared,
+    /// or non-writable pages without mutating page tables.
+    #[inline]
+    pub fn resolve_private_write_page_base(
+        &mut self,
+        space: &mut UserAddressSpace<'_, '_>,
+        address: usize,
+        len: usize,
+    ) -> Option<usize> {
+        if !space.has_shared_file_pages && len > 0 && (address & (PAGE_SIZE - 1)) + len <= PAGE_SIZE
+        {
+            if validate_user_range(address, len).is_err() {
+                return None;
+            }
+            let base = address & Self::L0_MASK;
+            let slot = (address >> 12) & 511;
+            if base != self.l0_base {
+                if let Ok((table, _)) = space.tables.find_l0_table(&space.store, VirtAddr(address))
+                {
+                    self.l0_base = base;
+                    self.l0_table = table;
+                }
+            }
+            if base == self.l0_base {
+                if let Ok((page_pa, perms)) =
+                    space
+                        .tables
+                        .translate_l0_slot(&space.store, self.l0_table, slot)
+                {
+                    if perms.user && !perms.device && perms.write {
+                        return Some(phys::phys_to_virt(page_pa));
+                    }
+                }
+            }
+        }
+        self.l0_base = usize::MAX;
+        space
+            .resolve_private_write_page(address, len)
+            .map(|pa_rw| pa_rw & !(PAGE_SIZE - 1))
+    }
 }

@@ -99,6 +99,35 @@ pub unsafe fn fast_copy_nonoverlapping(src: *const u8, dst: *mut u8, len: usize)
     unsafe { core::ptr::copy_nonoverlapping(src, dst, len) };
 }
 
+/// Fast overlapping left-shift (`dst < src`) for 8-byte-aligned buffers where
+/// the gap `src - dst >= 32` bytes (e.g. `UserAddressSpace::unmap_region`
+/// shifting remaining `UserPage` entries down without `compiler_builtins::memmove`).
+///
+/// Because `copy_aligned_256` and `copy_aligned_128` load and store strictly
+/// ascending 32-byte blocks (`r0..r3`), every store at `dst + k` stays at least
+/// 32 bytes behind subsequent loads at `src + k + 32`.
+///
+/// # Safety
+/// `src` must be valid for reads of `len` bytes, `dst` valid for writes of
+/// `len` bytes, both 8-byte aligned, `len % 8 == 0`, and `dst.add(32) <= src`.
+#[inline(always)]
+pub unsafe fn fast_shift_left_aligned(dst: *mut u8, src: *const u8, len: usize) {
+    debug_assert!((dst as usize).is_multiple_of(8));
+    debug_assert!((src as usize).is_multiple_of(8));
+    debug_assert!(len.is_multiple_of(8));
+    debug_assert!((src as usize) >= (dst as usize).saturating_add(32));
+    #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+    if len >= 64 {
+        // SAFETY: both pointers are 8-byte aligned and `src - dst >= 32`;
+        // `fast_copy_large` executes strictly ascending <=32-byte load/store
+        // groups on both RV64 and LA64, so no unread source byte is overwritten.
+        unsafe { fast_copy_large(src, dst, len) };
+        return;
+    }
+    // SAFETY: caller guarantees valid source/destination ranges of `len` bytes.
+    unsafe { core::ptr::copy(src, dst, len) };
+}
+
 #[cfg(target_arch = "loongarch64")]
 #[inline(never)]
 unsafe fn fast_copy_large(src: *const u8, dst: *mut u8, len: usize) {
@@ -461,12 +490,12 @@ unsafe fn fast_zero_large(dst: *mut u8, len: usize) {
 unsafe fn copy_aligned_256(src: *const u8, dst: *mut u8, bulk: usize) {
     debug_assert!(bulk != 0 && bulk % 256 == 0);
     // SAFETY: caller guarantees 8-byte aligned, non-overlapping ranges of `bulk` bytes.
-    // 32 x 8B loads/stores per branch (4 iterations per 1 KiB); `.balign 512`
-    // guarantees the loop body never crosses a 4 KiB page boundary in QEMU TCG.
+    // 32 x 8B loads/stores per branch (4 iterations per 1 KiB). Do NOT emit
+    // `.balign 256`/`.balign 512` before the loop label: inline padding `nop`s
+    // execute on every call and waste up to ~120 instructions under `-icount`.
     let end = unsafe { dst.add(bulk) };
     unsafe {
         core::arch::asm!(
-            ".balign 512",
             "1:",
             "ld {r0}, 0({s})",
             "ld {r1}, 8({s})",
@@ -557,7 +586,6 @@ unsafe fn copy_aligned_128(src: *const u8, dst: *mut u8, bulk: usize) {
     let end = unsafe { dst.add(bulk) };
     unsafe {
         core::arch::asm!(
-            ".balign 256",
             "1:",
             "ld {r0}, 0({s})",
             "ld {r1}, 8({s})",
@@ -670,7 +698,6 @@ unsafe fn zero_aligned_128(dst: *mut u8, bulk: usize) {
     let end = unsafe { dst.add(bulk) };
     unsafe {
         core::arch::asm!(
-            ".balign 256",
             "1:",
             "sd zero, 0({d})",
             "sd zero, 8({d})",
@@ -706,7 +733,6 @@ unsafe fn copy_aligned_256(src: *const u8, dst: *mut u8, bulk: usize) {
     let end = unsafe { dst.add(bulk) };
     unsafe {
         core::arch::asm!(
-            ".balign 512",
             "1:",
             "ld.d {r0}, {s}, 0",
             "ld.d {r1}, {s}, 8",
@@ -796,7 +822,6 @@ unsafe fn copy_aligned_128(src: *const u8, dst: *mut u8, bulk: usize) {
     let end = unsafe { dst.add(bulk) };
     unsafe {
         core::arch::asm!(
-            ".balign 256",
             "1:",
             "ld.d {r0}, {s}, 0",
             "ld.d {r1}, {s}, 8",
@@ -853,7 +878,6 @@ unsafe fn zero_aligned_128(dst: *mut u8, bulk: usize) {
     let end = unsafe { dst.add(bulk) };
     unsafe {
         core::arch::asm!(
-            ".balign 256",
             "1:",
             "st.d $zero, {d}, 0",
             "st.d $zero, {d}, 8",
@@ -1036,6 +1060,28 @@ mod tests {
                 assert!(dst[d_off..d_off + len].iter().all(|&b| b == 0));
                 assert!(dst[..d_off].iter().all(|&b| b == 0x55));
                 assert!(dst[d_off + len..].iter().all(|&b| b == 0x55));
+            }
+        }
+    }
+
+    #[test]
+    fn fast_shift_left_aligned_preserves_overlapping_tail() {
+        let mut words = [0u64; 128];
+        for (i, w) in words.iter_mut().enumerate() {
+            *w = 0x1000_0000_0000_0000u64 + (i as u64) * 0x0102_0304_0506_0709;
+        }
+        for gap_words in [4usize, 5, 8, 16, 33] {
+            for len_words in [0usize, 1, 7, 8, 16, 32, 64, 90] {
+                if gap_words + len_words > words.len() {
+                    continue;
+                }
+                let mut buf = words;
+                let expected = buf[gap_words..gap_words + len_words].to_vec();
+                let dst = buf.as_mut_ptr().cast::<u8>();
+                let src = unsafe { dst.add(gap_words * 8) as *const u8 };
+                // SAFETY: 8-byte aligned, `src - dst >= 32`, `len % 8 == 0`, in-bounds.
+                unsafe { fast_shift_left_aligned(dst, src, len_words * 8) };
+                assert_eq!(&buf[..len_words], expected.as_slice());
             }
         }
     }

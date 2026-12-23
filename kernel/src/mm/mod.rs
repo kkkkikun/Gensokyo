@@ -264,35 +264,38 @@ impl<'a> FrameAllocator<'a> {
         let mut min_cursor = self.cursor;
         let mut freed = 0usize;
         let regions = self.regions.as_slice();
-        let mut cached_region = 0usize;
+        if regions.is_empty() {
+            return if ranges.iter().all(|r| r.count == 0) {
+                Ok(())
+            } else {
+                Err(FreeError::Unmanaged)
+            };
+        }
         let mut cached_base = 0usize;
+        let mut cur_start = regions[0].start;
+        let mut cur_end = regions[0].end;
         for range in ranges {
             let mut addr = range.start.0;
             for _ in 0..range.count {
-                if addr % FRAME_SIZE != 0 {
+                if (addr & (FRAME_SIZE - 1)) != 0 {
                     self.allocated -= freed;
                     self.cursor = min_cursor;
                     return Err(FreeError::Unaligned);
                 }
-                let index = if let Some(r) = regions.get(cached_region) {
-                    if r.contains(addr) {
-                        cached_base + (addr - r.start) / FRAME_SIZE
-                    } else if let Some((ri, base, idx)) = self.index_of_with_region(addr) {
-                        cached_region = ri;
-                        cached_base = base;
-                        idx
-                    } else {
-                        self.allocated -= freed;
-                        self.cursor = min_cursor;
-                        return Err(FreeError::Unmanaged);
-                    }
+                let index = if addr >= cur_start && addr < cur_end {
+                    cached_base + ((addr - cur_start) >> 12)
+                } else if let Some((ri, base, idx)) = self.index_of_with_region(addr) {
+                    cached_base = base;
+                    cur_start = regions[ri].start;
+                    cur_end = regions[ri].end;
+                    idx
                 } else {
                     self.allocated -= freed;
                     self.cursor = min_cursor;
                     return Err(FreeError::Unmanaged);
                 };
-                let mask = 1u64 << (index % 64);
-                let word = &mut self.bitmap[index / 64];
+                let mask = 1u64 << (index & 63);
+                let word = &mut self.bitmap[index >> 6];
                 if *word & mask == 0 {
                     self.allocated -= freed;
                     self.cursor = min_cursor;
