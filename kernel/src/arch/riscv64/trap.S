@@ -133,8 +133,14 @@ riscv64_trap_entry:
     bgtu t0, a6, .Lexpress_rust_from_scratch
     sub t0, a1, t5
     ld a6, {ctx_user_va_page}(t6)
-    bne t0, a6, .Lexpress_rust_from_scratch
+    bne t0, a6, 3f
     ld a6, {ctx_user_pa_rw}(t6)
+    j 4f
+3:
+    ld a6, {ctx_user2_va_page}(t6)
+    bne t0, a6, .Lexpress_rust_from_scratch
+    ld a6, {ctx_user2_pa_rw}(t6)
+4:
     andi t0, a6, 1
     beqz t0, .Lexpress_rust_from_scratch
     # Committed read hit: charge budget, advance fd offset if `read`, copy inline.
@@ -193,20 +199,32 @@ riscv64_trap_entry:
     srli a5, a5, 52
     add t0, a5, a2
     bgtu t0, a6, .Lexpress_rust_from_scratch
-    sub t0, a1, t5
-    ld a6, {ctx_user_va_page}(t6)
-    bne t0, a6, .Lexpress_rust_from_scratch
+    # Validate file_len/file_cap read-only before matching user page slots.
     ld t0, {ctx_file_len_ptr}(t6)
     ld a6, 0(t0)
-    bleu t4, a6, .Lasm_write_commit
+    bleu t4, a6, 2f
     bne t3, a6, .Lexpress_rust_from_scratch
     ld a6, {ctx_file_cap}(t6)
     bgtu t4, a6, .Lexpress_rust_from_scratch
-    sd t4, 0(t0)
+2:
+    sub t0, a1, t5
+    ld a6, {ctx_user_va_page}(t6)
+    bne t0, a6, 3f
+    ld a6, {ctx_user_pa_rw}(t6)
+    j .Lasm_write_commit
+3:
+    ld a6, {ctx_user2_va_page}(t6)
+    bne t0, a6, .Lexpress_rust_from_scratch
+    ld a6, {ctx_user2_pa_rw}(t6)
 .Lasm_write_commit:
-    # Committed write hit: charge budget, advance fd offset if `write`, copy inline.
+    # Committed write hit: charge budget, grow file_len if appending, advance fd offset if `write`.
     sub t1, t1, t2
     sd t1, {ctx_budget}(t6)
+    ld t0, {ctx_file_len_ptr}(t6)
+    ld t1, 0(t0)
+    bleu t4, t1, 1f
+    sd t4, 0(t0)
+1:
     li t0, 64
     bne a7, t0, 1f
     ld t1, {ctx_desc_offset_ptr}(t6)
@@ -218,7 +236,6 @@ riscv64_trap_entry:
     add t1, t1, t0
     ld t1, 0(t1)
     add t4, t1, a5
-    ld a6, {ctx_user_pa_rw}(t6)
     andi a6, a6, -2
     add t3, a6, t5
     mv a5, a2
@@ -569,28 +586,21 @@ riscv64_trap_entry:
     j .Lasm_copy_done
 
 .Lcheck_id_sys:
-    # Pure-assembly express lane for getpid(172), getppid(173), gettid(178),
-    # plus caller-saved Rust express lane for clock_gettime(113), pselect6(72),
-    # futex(98), rt_sigprocmask(135), gettimeofday(169), openat(56), close(57),
-    # and unlinkat(35).
+    # Keep 3-insn identity check (172..=178) first so `Simple syscall` stays minimal,
+    # then O(1) LUT dispatch for non-I/O syscalls (< 296): 0 = full trap,
+    # 1 = Rust express, 3 = guarded futex(98), 4 = pure-asm clock_gettime/gettimeofday.
     addi t1, a7, -172
     li t2, 6
     bleu t1, t2, .Ltry_id_sys
-    li t0, 113
-    beq a7, t0, .Ltry_fs_meta
-    li t0, 72
-    beq a7, t0, .Ltry_fs_meta
-    li t0, 98
-    beq a7, t0, .Ltry_fs_meta
-    li t0, 135
-    beq a7, t0, .Ltry_fs_meta
-    li t0, 169
-    beq a7, t0, .Ltry_fs_meta
-    li t0, 35
-    beq a7, t0, .Ltry_fs_meta
-    addi t1, a7, -56
-    li t2, 1
-    bgtu t1, t2, .Luser_full_from_scratch
+    li t0, 296
+    bgeu a7, t0, .Luser_full_from_scratch
+    la t0, EXPRESS_NON_IO_LUT
+    add t0, t0, a7
+    lbu t0, 0(t0)
+    beqz t0, .Luser_full_from_scratch
+    li t1, 3
+    beq t0, t1, .Ltry_futex_guard
+    bgtu t0, t1, .Ltry_asm_clock
 .Ltry_fs_meta:
     csrr t0, scause
     li t1, 8
@@ -607,6 +617,108 @@ riscv64_trap_entry:
     ld t1, {ctx_budget}(t6)
     beqz t1, .Luser_full_from_scratch
     j .Lexpress_rust_from_scratch
+.Ltry_futex_guard:
+    # Route only uncontended FUTEX_WAKE ((op as u32) & !0x80 == 1) when zero
+    # futex waiters exist; blocking FUTEX_WAIT / contended FUTEX_WAKE bypass
+    # Rust express directly so contended workloads pay zero double-trap cost.
+    slli t0, a1, 32
+    srli t0, t0, 32
+    andi t0, t0, -129
+    addi t0, t0, -1
+    bnez t0, .Luser_full_from_scratch
+    la t6, EXPRESS_ASM_CTX
+    lbu t0, {ctx_no_futex_waiters}(t6)
+    beqz t0, .Luser_full_from_scratch
+    j .Ltry_fs_meta
+.Ltry_asm_clock:
+    .option push
+    .option arch, +m
+    # Pure-assembly express lane for clock_gettime(113) and gettimeofday(169)
+    # when the 8B-aligned user output page hits `EXPRESS_ASM_CTX.clock_va_page`.
+    # Falls back to `.Lexpress_rust_from_scratch` on first page miss or edge cases.
+    csrr t0, scause
+    li t1, 8
+    bne t0, t1, .Luser_full_from_scratch
+    la t6, EXPRESS_ASM_CTX
+    lbu t1, {ctx_enabled}(t6)
+    beqz t1, .Luser_full_from_scratch
+    lbu t1, {ctx_stride}(t6)
+    addi t1, t1, 1
+    andi t1, t1, 255
+    sb t1, {ctx_stride}(t6)
+    beqz t1, .Luser_full_from_scratch
+    la t3, CLOCK_ASM_CTX
+    ld t4, {clk_tick_ns}(t3)
+    beqz t4, .Lexpress_rust_from_scratch
+    li t0, 113
+    bne a7, t0, .Lasm_gtod_prep
+    slli t0, a0, 32
+    srli t0, t0, 32
+    li t1, 9
+    bgtu t0, t1, .Lexpress_rust_from_scratch
+    mv t5, a1
+    # Realtime clock IDs: 0, 5, 8 (bitmask 0x121).
+    li t1, 0x121
+    srl t1, t1, t0
+    andi t2, t1, 1
+    j .Lasm_clock_check_dst
+.Lasm_gtod_prep:
+    bnez a1, .Lexpress_rust_from_scratch
+    mv t5, a0
+    li t2, 1
+.Lasm_clock_check_dst:
+    andi t0, t5, 7
+    bnez t0, .Lexpress_rust_from_scratch
+    slli t0, t5, 52
+    srli t0, t0, 52
+    li t1, 4080
+    bgtu t0, t1, .Lexpress_rust_from_scratch
+    sub t1, t5, t0
+    ld a5, {ctx_clock_va_page}(t6)
+    bne t1, a5, .Lexpress_rust_from_scratch
+    ld a5, {ctx_clock_pa_rw}(t6)
+    andi t1, a5, 1
+    beqz t1, .Lexpress_rust_from_scratch
+    addi a5, a5, -1
+    add t5, a5, t0
+    rdtime t0
+    ld a6, {clk_freq}(t3)
+    beqz t2, .Lasm_clock_mono
+    lbu t1, {clk_rt_valid}(t3)
+    beqz t1, .Lasm_clock_mono
+    ld t1, {clk_rt_tick}(t3)
+    bltu t0, t1, .Lexpress_rust_from_scratch
+    sub t0, t0, t1
+    divu t1, t0, a6
+    remu t0, t0, a6
+    mul t0, t0, t4
+    ld a5, {clk_rt_sec}(t3)
+    add t1, t1, a5
+    ld a5, {clk_rt_ns}(t3)
+    add t0, t0, a5
+    li a5, 1000000000
+    bltu t0, a5, .Lasm_clock_store
+    sub t0, t0, a5
+    addi t1, t1, 1
+    j .Lasm_clock_store
+.Lasm_clock_mono:
+    ld t1, {clk_origin}(t3)
+    bltu t0, t1, .Lexpress_rust_from_scratch
+    sub t0, t0, t1
+    divu t1, t0, a6
+    remu t0, t0, a6
+    mul t0, t0, t4
+.Lasm_clock_store:
+    li a5, 169
+    bne a7, a5, 1f
+    li a5, 1000
+    divu t0, t0, a5
+1:
+    sd t1, 0(t5)
+    sd t0, 8(t5)
+    li a0, 0
+    j .Lasm_express_done
+    .option pop
 .Ltry_id_sys:
     csrr t0, scause
     li t1, 8
@@ -681,8 +793,14 @@ riscv64_trap_entry:
     srli t5, t5, 52
     sub t0, a1, t5
     ld a6, {ctx_user_va_page}(t6)
-    bne t0, a6, .Lexpress_rust_from_scratch
+    bne t0, a6, 3f
     ld a6, {ctx_user_pa_rw}(t6)
+    j 4f
+3:
+    ld a6, {ctx_user2_va_page}(t6)
+    bne t0, a6, .Lexpress_rust_from_scratch
+    ld a6, {ctx_user2_pa_rw}(t6)
+4:
     andi t0, a6, 1
     beqz t0, .Lexpress_rust_from_scratch
     addi a6, a6, -1

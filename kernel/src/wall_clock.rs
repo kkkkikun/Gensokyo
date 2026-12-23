@@ -17,6 +17,7 @@ pub fn initialize(tick: u64, timestamp: Timespec) {
     NANOS.store(timestamp.nanoseconds(), Ordering::Relaxed);
     TICK.store(tick, Ordering::Relaxed);
     SECONDS.store(timestamp.seconds(), Ordering::Release);
+    crate::user::publish_clock_asm_realtime(tick, timestamp.seconds(), timestamp.nanoseconds());
 }
 
 fn anchor() -> Option<RealtimeAnchor> {
@@ -42,6 +43,7 @@ pub fn set_realtime(timestamp: Timespec) {
     NANOS.store(timestamp.nanoseconds(), Ordering::Relaxed);
     TICK.store(tick, Ordering::Relaxed);
     SECONDS.store(timestamp.seconds(), Ordering::Release);
+    crate::user::publish_clock_asm_realtime(tick, timestamp.seconds(), timestamp.nanoseconds());
 }
 
 #[cfg(any(feature = "user-elf", feature = "disk-elf"))]

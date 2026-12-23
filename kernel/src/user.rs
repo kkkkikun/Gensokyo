@@ -97,8 +97,12 @@ pub struct ExpressAsmCtx {
     pub file_cap: usize,
     pub user_va_page: usize,
     pub user_pa_rw: usize,
+    pub user2_va_page: usize,
+    pub user2_pa_rw: usize,
     pub iov_va_page: usize,
     pub iov_pa: usize,
+    pub clock_va_page: usize,
+    pub clock_pa_rw: usize,
     pub non_ram_fd_mask: u64,
     pub null_write_fd_mask: u64,
     pub zero_read_fd_mask: u64,
@@ -112,7 +116,7 @@ pub struct ExpressAsmCtx {
     pub enabled: u8,
     pub mtime_synced: u8,
     pub watchdog_stride: u8,
-    pub _pad: u8,
+    pub no_futex_waiters: u8,
 }
 
 #[allow(dead_code)]
@@ -142,8 +146,12 @@ pub static EXPRESS_ASM_CTX: ExpressAsmCell =
         file_cap: 0,
         user_va_page: usize::MAX,
         user_pa_rw: 0,
+        user2_va_page: usize::MAX,
+        user2_pa_rw: 0,
         iov_va_page: usize::MAX,
         iov_pa: 0,
+        clock_va_page: usize::MAX,
+        clock_pa_rw: 0,
         non_ram_fd_mask: 0,
         null_write_fd_mask: 0,
         zero_read_fd_mask: 0,
@@ -157,8 +165,99 @@ pub static EXPRESS_ASM_CTX: ExpressAsmCell =
         enabled: 0,
         mtime_synced: 0,
         watchdog_stride: 0,
-        _pad: 0,
+        no_futex_waiters: 0,
     }));
+
+/// Single-hart clock parameters read directly by `trap.S` `.Ltry_asm_clock`
+/// for pure-assembly `clock_gettime(113)` and `gettimeofday(169)`.
+/// `tick_ns == 0` disables the assembly path (non-integer ns/tick fallback).
+#[repr(C)]
+#[allow(dead_code)]
+pub struct ClockAsmCtx {
+    pub origin: u64,
+    pub freq: u64,
+    pub tick_ns: u64,
+    pub rt_tick: u64,
+    pub rt_sec: i64,
+    pub rt_ns: i64,
+    pub rt_valid: u8,
+    pub _pad: [u8; 7],
+}
+
+#[allow(dead_code)]
+pub struct ClockAsmCell(pub core::cell::UnsafeCell<ClockAsmCtx>);
+
+// SAFETY: updated only on the sole hart with S/PLV0 interrupts masked.
+unsafe impl Sync for ClockAsmCell {}
+
+#[no_mangle]
+#[allow(dead_code)]
+pub static CLOCK_ASM_CTX: ClockAsmCell = ClockAsmCell(core::cell::UnsafeCell::new(ClockAsmCtx {
+    origin: 0,
+    freq: 0,
+    tick_ns: 0,
+    rt_tick: 0,
+    rt_sec: 0,
+    rt_ns: 0,
+    rt_valid: 0,
+    _pad: [0; 7],
+}));
+
+/// Publish monotonic clock parameters for the pure-assembly clock fast path.
+pub fn publish_clock_asm_monotonic(freq: u64, origin: u64) {
+    let tick_ns = if freq != 0 && 1_000_000_000 % freq == 0 {
+        1_000_000_000 / freq
+    } else {
+        0
+    };
+    // SAFETY: sole hart, S/PLV0 interrupts disabled.
+    unsafe {
+        let clk = &mut *CLOCK_ASM_CTX.0.get();
+        clk.origin = origin;
+        clk.freq = freq;
+        clk.tick_ns = tick_ns;
+    }
+}
+
+/// Publish realtime anchor parameters for the pure-assembly clock fast path.
+#[allow(dead_code)]
+pub fn publish_clock_asm_realtime(tick: u64, sec: i64, ns: i64) {
+    // SAFETY: sole hart, S/PLV0 interrupts disabled.
+    unsafe {
+        let clk = &mut *CLOCK_ASM_CTX.0.get();
+        clk.rt_tick = tick;
+        clk.rt_sec = sec;
+        clk.rt_ns = ns;
+        clk.rt_valid = u8::from(sec >= 0 && (0..1_000_000_000).contains(&ns));
+    }
+}
+
+/// Compact dispatch table read by `trap.S` `.Lcheck_id_sys` for non-I/O
+/// syscalls `< 296` (after the 3-instruction `172..=178` identity check):
+/// - `0`: slow syscall -> `.Luser_full_from_scratch`
+/// - `1`: caller-saved Rust express lane (`.Ltry_fs_meta`)
+/// - `3`: `futex(98)` guarded in assembly by `no_futex_waiters` & `FUTEX_WAKE`
+/// - `4`: `clock_gettime(113)` / `gettimeofday(169)` pure-assembly fast lane
+#[no_mangle]
+#[allow(dead_code)]
+pub static EXPRESS_NON_IO_LUT: [u8; 296] = {
+    let mut lut = [0u8; 296];
+    lut[35] = 1; // unlinkat
+    lut[56] = 1; // openat
+    lut[57] = 1; // close
+    lut[72] = 1; // pselect6
+    lut[79] = 1; // newfstatat
+    lut[80] = 1; // fstat
+    lut[98] = 3; // futex (uncontended FUTEX_WAKE guard)
+    lut[113] = 4; // clock_gettime (pure-asm fast lane)
+    lut[134] = 1; // rt_sigaction
+    lut[135] = 1; // rt_sigprocmask
+    lut[169] = 4; // gettimeofday (pure-asm fast lane)
+    lut[206] = 1; // sendto
+    lut[207] = 1; // recvfrom
+    lut[291] = 1; // statx
+    lut
+};
 
 /// The user address space that is currently running.
 ///

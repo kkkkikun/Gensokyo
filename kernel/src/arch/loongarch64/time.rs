@@ -62,6 +62,7 @@ impl Clock {
             .store(timebase.origin_ticks(), Ordering::Relaxed);
         self.frequency
             .store(timebase.frequency(), Ordering::Release);
+        crate::user::publish_clock_asm_monotonic(timebase.frequency(), timebase.origin_ticks());
         Ok(())
     }
 

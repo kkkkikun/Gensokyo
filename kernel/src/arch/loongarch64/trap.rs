@@ -97,8 +97,12 @@ global_asm!(
     ctx_file_cap = const offset_of!(crate::user::ExpressAsmCtx, file_cap),
     ctx_user_va_page = const offset_of!(crate::user::ExpressAsmCtx, user_va_page),
     ctx_user_pa_rw = const offset_of!(crate::user::ExpressAsmCtx, user_pa_rw),
+    ctx_user2_va_page = const offset_of!(crate::user::ExpressAsmCtx, user2_va_page),
+    ctx_user2_pa_rw = const offset_of!(crate::user::ExpressAsmCtx, user2_pa_rw),
     ctx_iov_va_page = const offset_of!(crate::user::ExpressAsmCtx, iov_va_page),
     ctx_iov_pa = const offset_of!(crate::user::ExpressAsmCtx, iov_pa),
+    ctx_clock_va_page = const offset_of!(crate::user::ExpressAsmCtx, clock_va_page),
+    ctx_clock_pa_rw = const offset_of!(crate::user::ExpressAsmCtx, clock_pa_rw),
     ctx_non_ram_fd_mask = const offset_of!(crate::user::ExpressAsmCtx, non_ram_fd_mask),
     ctx_null_write_fd_mask = const offset_of!(crate::user::ExpressAsmCtx, null_write_fd_mask),
     ctx_zero_read_fd_mask = const offset_of!(crate::user::ExpressAsmCtx, zero_read_fd_mask),
@@ -112,6 +116,14 @@ global_asm!(
     ctx_enabled = const offset_of!(crate::user::ExpressAsmCtx, enabled),
     ctx_mtime_synced = const offset_of!(crate::user::ExpressAsmCtx, mtime_synced),
     ctx_stride = const offset_of!(crate::user::ExpressAsmCtx, watchdog_stride),
+    ctx_no_futex_waiters = const offset_of!(crate::user::ExpressAsmCtx, no_futex_waiters),
+    clk_origin = const offset_of!(crate::user::ClockAsmCtx, origin),
+    clk_freq = const offset_of!(crate::user::ClockAsmCtx, freq),
+    clk_tick_ns = const offset_of!(crate::user::ClockAsmCtx, tick_ns),
+    clk_rt_tick = const offset_of!(crate::user::ClockAsmCtx, rt_tick),
+    clk_rt_sec = const offset_of!(crate::user::ClockAsmCtx, rt_sec),
+    clk_rt_ns = const offset_of!(crate::user::ClockAsmCtx, rt_ns),
+    clk_rt_valid = const offset_of!(crate::user::ClockAsmCtx, rt_valid),
 );
 
 unsafe extern "C" {
