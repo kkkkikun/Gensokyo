@@ -187,6 +187,21 @@ pub fn run_plan(
                             }
                         }
                     }
+                    #[cfg(target_arch = "loongarch64")]
+                    {
+                        let shim_path = b"/etc/la-sched-compat.so";
+                        if matches!(
+                            overlay.lookup(shim_path),
+                            Err(gensokyo::fs::ext4_ro::FsError::NotFound)
+                        ) {
+                            let elf = gensokyo::la_sched_compat::build_elf();
+                            if let Ok(node) =
+                                overlay.create(shim_path, gensokyo::fs::ramfs::Kind::File, 0o755)
+                            {
+                                let _ = overlay.write_at(&node, 0, &elf);
+                            }
+                        }
+                    }
                 }
                 Some(state)
             }
