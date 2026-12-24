@@ -1,4 +1,21 @@
-# 最新换手（2026-12-23，Phase 32，官网 `-icount shift=3` 根因定性、三处回归修复与确定性指令数深度优化）
+# 最新换手（2026-12-24，Phase 33，Fat LTO / `opt-level = 3`、环回 UDP COW 零拷贝、`lmbench`/MM/`ext4` 优化与 `libctest-musl` 217/217 全绿）
+
+同一 WSL 工作树 `/home/kikun/Competition/core/Gensokyo`，`HEAD = c1bacb7`（已同步更新官网榜首 `2798.2255` 参照至 `docs/performance-scores.{json,md}` 与 `tests/regression/test_perf_score.py`），暂存区为空；**Phase 33 全部内核、配置、单测与文档改动均留在未提交工作树**，预存未跟踪文件 `72`、`73` 保持原样，无在途后台任务。未经用户明确授权不得执行 `git add`/`git commit`/`git push`。
+
+- **最终候选快照**：`git diff -- kernel/src | sha256sum` = `1399d8bfbfff1c5fcdd02aabb538a36cc2422ef0aaeb39286e821bef74a27bfc`；探针后洁净 `make all` 产物 `kernel-rv` = `03f5890c3dd1b2b8724925c76e62d0c207c7f8b2e31791981ce6b51817a5523f`，`kernel-la` = `116cbb40b1d24ee616d9f2ef49011494fa74eb6d8ed9f78ab3f8d6ed4d6bbf18`。
+- **Phase 33 核心改动（Batch 1–5）**：
+  1. **Fat LTO + `opt-level = 3` + 去帧指针与 `libctest-musl` 217/217 恢复**（`Cargo.toml`、`config/cargo.toml`、`boot_plan.rs`、`config/boot-plan{,-la}.conf`、`arch/{riscv64,loongarch64}/{boot,user,paging}.rs` 等）：开启 `opt-level = 3`、`lto = "fat"`、`codegen-units = 1` 并移除双架构 `force-frame-pointers=yes`，补齐大帧 `#[inline(never)]` 与汇编共享 FP 静变量 `#[used]`/`volatile`；`boot_plan.rs` 支持零分配 `'...'` 单引号参数（+1 单测），通过 `fd 3`（`3< "$s"` / `<&3`）以 `-t 30` 执行未修改原盘 `./runtest.exe` 清单，双架构 `libctest-musl` 均恢复至 **`217/217`**（收复 `+4` 功能分）。
+  2. **真实 `TCP_MAXSEG = 65483` 与盒装池化环回 UDP COW 零拷贝**（`socket_io.rs`、`file.rs`、`process.rs`）：默认 `tcp_maxseg = 65483`；`>= 16 KiB` 环回 UDP 内部整页零拷贝 COW 页赠予（保留首/尾页拷贝避免发端写故障 + `UDP_YIELD_HINT` `>= 256` 及时让渡），并改为 `Cow(Box<CowDatagram>)` + `free_cow_boxes` 池化使 `Datagram` 维持 `~32 B`、`netperf` 小包无退步且 `iperf` 达 **`4.603x (+360.3%)`**（`4.7–5.8 Gbps`，0% 丢包）。
+  3. **MM 批处理、256 B 清零、`futex` 单趟唤醒、直写 `stat*`/零拷贝路径切片与 `ext4` 直接读**（`mm/{user_vm,user,paging,phys}.rs`、`process.rs`、`fs/{metadata,ramfs,vfs,ext4_ro,ext4_file}.rs`、`file.rs`、`fd.rs`）：`madvise(MADV_DONTNEED)` L0 游标 + 64 帧批释放、`commit_mapped_pages` 验权 L0 游标 + RV64 `V=0->V=1` 免 `sfence.vma`、`map_shared_file_pages`/`map_file_private_direct` 免栈中转、`fast_zero_large` 256 B 展开、`RT_GUARD_TICKS = 150 µs`；`ever_shared_futex` + 单趟 `wake_futex_address`（同配 `private_flag: true/false`）+ 广播单趟 + `fast_resume`；直写 `core::ptr::write` `write_stat*_to_ptr`（+对齐/非对齐单测）+ `#[inline(always)] ramfs::Handle::write_stat*_direct` + `fast_abs_slice_from`/`resolve_node_ref` + `try_express_close(-EBADF)` + `OpenFiles` `O(1)` `live`/`free_hint`（+1 单测）；`ext4_ro` `locate_single_file_block` + 8 槽 `.bss` inode 缓存 + 单块直读。
+- **验证结论（本地 WSL2 QEMU 9.2.1 `-icount shift=3`，离线结果不等同官网得分）**：
+  - 静态与探针门禁：`fmt --check`、**371/371** Rust 单测、**36/36** Python 回归、6 组 Clippy `-D warnings`、`make all`（探针后洁净重建）、20 项本地探针（含双架构 `ramfs-probe`、`abi-probe` 根堆峰 `1,397,408 B < 1,400,000 B`、`pipe-probe` 64-call 公平性、`fp`/`pthread`/`thread`/`vm`/`msync`/`shared`/`exec`/`readv`/`nofile`/`metadata`/`fd`/`times`/`persistent` 及 `smoke.sh` 双架构分页/异常/OOM/ELF64 自检）全通过。
+  - 双架构完整 24 组官方只读原盘 `-icount shift=3` 回归（并行 `842 s`，0 PANIC/TRAP，`heap`/`frames balanced=true`［RV64 `248971->248971`、LA64 `248896->248896`］，只读双盘哈希不变）：**RV64 `DEFAULT ENTRY PASS`（24/24）与 LA64 `DEFAULT ENTRY PASS`（24/24）双架构全部严格通过**，`libctest-musl = 217/217 × 2`，四列 LTP 恢复全满 **`20,487 passed / 0 failed / 0 broken`**（`ltp-musl 10,153`、`ltp-glibc 10,334`，含 LA64 `futex_wake02`）。
+  - 双架构 `-icount shift=3` 性能对比（vs `c1bacb7`）：Weighted Perf Index **`129.85 (+29.85%)`**——**`lmbench 1.226x (+22.6%)`**（`simple_fstat +161%～+214%`、`simple_stat +111%～+122%`、`fork_sh +59%～+78%`；`extra_lmbench` 52/52 零回退：`lat_mmap +68.2%～+84.7%`、`bw_mmap_rd_o2c +22.5%～+29.5%`、`lat_fs +2.4%～+36.1%`）、**`iperf 4.603x (+360.3%)`**、**`netperf 1.074x (+7.4%)`**、**`libcbench 1.034x (+3.4%)`**、**`cyclictest 1.095x (+9.5%)`**（`glibc-la +38.6%`）、`iozone 0.984x (-1.6%)`（13 项 `auto_*` 全正）。详录见 [Phase 33 阶段记录](stages/2026-12-24-phase33-lto-cow-udp-mm-and-libctest.md)。
+- **待确认**：请用户审阅 Phase 33 未提交改动，决定是否按模块拆分提交并推送官网评测。
+
+---
+
+# 历史换手（2026-12-23，Phase 32，官网 `-icount shift=3` 根因定性、三处回归修复与确定性指令数深度优化）
 
 同一 WSL 工作树 `/home/kikun/Competition/core/Gensokyo`，`HEAD = 9109112`（官网 Run 14 实测 `2667.39`，已录回 `docs/performance-scores.json`/`.md`；实锤官网 QEMU 已切换至 `-icount shift=3,align=off,sleep=off -rtc base=utc,clock=vm`，`125 MIPS` 确定性时钟），暂存区为空；**Phase 32 全部内核、单测与文档改动均留在未提交工作树**，预存未跟踪文件 `72`、`73` 保持原样，无在途后台任务。未经用户明确授权不得执行 `git add`/`git commit`/`git push`。
 

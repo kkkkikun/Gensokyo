@@ -138,10 +138,11 @@ T: 1 (11) P:99 I:1500 C: 0 Min:1000000 Act: 0 Avg: 0 Max: 0
         data["tenth"] = 2701
         report = PERF.scoreboard(data)
         expected_ref = f"{sum(sum(v) for v in data['reference'].values()):.2f}"
+        expected_iozone_gap = f"{sum(data['reference']['iozone']) - 145.95:.2f}"
         self.assertIn(expected_ref, report)
         self.assertIn("2711.00", report)
         self.assertIn("91.56", report)
-        self.assertIn("| iozone | 145.95 | 10.53 |", report)
+        self.assertIn(f"| iozone | 145.95 | {expected_iozone_gap} |", report)
         self.assertIn("| iozone | — |", report.split("## b")[1])
         self.assertIn("| netperf | 0.00 |", report)
         for bad in ([1, 2], [0, 0, 0, -1], [0, 0, 0, float("nan")], 600):
