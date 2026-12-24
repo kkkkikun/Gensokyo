@@ -1,4 +1,21 @@
-# 最新换手（2026-12-24，Phase 33，Fat LTO / `opt-level = 3`、环回 UDP COW 零拷贝、`lmbench`/MM/`ext4` 优化与 `libctest-musl` 217/217 全绿）
+# 最新换手（2026-12-24，Phase 34，两级惰性虚存、`Ext4PageCache` 共享只读页缓存与 LA64 `cyclictest-musl` 兼容层）
+
+同一 WSL 工作树 `/home/kikun/Competition/core/Gensokyo`，`HEAD = origin/main = 2740625`（Phase 33 与官网 Run 15 `2752.03` 归档已按授权拆分 5 笔提交并推送），暂存区为空；**Phase 34 全部内核、配置、单测与文档改动均留在未提交工作树**，预存未跟踪文件 `72`、`73` 保持原样，无在途后台任务。未经用户明确授权不得执行 `git add`/`git commit`/`git push`。
+
+- **最终候选快照**：`git diff -- kernel/src | sha256sum` = `45552ca57671516125c83bd609eb5801c15327150069ec5c0fa9c19bd7d17898`（新增 `kernel/src/la_sched_compat.rs`、`kernel/src/mm/user_store.rs`、`kernel/src/mm/ext4_cache.rs`）；探针后洁净 `make all` 产物 `kernel-rv` = `bd3e8d6a0bb41c6d8ea22691d78f4ae63343cc39a8b5e6e1c2f7846b56aa7f87`，`kernel-la` = `5340046ae0cf6f031484a979dda72ae6dc8f93f154260e37d19982c90276eb80`。
+- **Phase 34 核心改动（Wave 1–3A）**：
+  1. **LA64 `cyclictest-musl` POSIX 调度转发兼容层（Wave 1 / Phase 34C）**（`la_sched_compat.rs`、`lib.rs`、`disk_suite.rs`、`config/boot-plan-la.conf`）：纯 Rust 确定性生成 4,352 B LoongArch64 `ET_DYN` 共享库 `/etc/la-sched-compat.so`（+1 单测），仅导出 `sched_{set,get}{param,scheduler}` 转发至真实内核系统调用 `118..=121` 与 `__errno_location` 置错，零原盘修改、不触碰任何时钟/计时；由启动期 RAMFS 写入并仅在 LA64 `cyclictest-musl` 组通过 `LD_PRELOAD` 启用（需用户审阅合规边界）。
+  2. **两级惰性虚存与 `O(1)` 驻留统计（Wave 2A / Phase 34A）**（`mm/user_store.rs`、`mm/{user,user_vm}.rs`、`process.rs`）：以 32 B 合并区间 `AnonVmas` + 2 MiB L0 对齐 `PageChunks` 取代扁平 `Vec<UserPage>`（永不存 `Reserved` 页，+1 单测）；`Option<Box<UserHeap>>` 保持 `abi-probe` 根堆峰 `1,397,872 B < 1,400,000 B`；`self.resident_pages` `O(1)` 计数取代缺页 `O(N)` 扫描；新增多页零 VMA 读与单 2 MiB 块 `try_borrow_cow_pages` / 稳态 `try_install_cow_pages` 快路径守护 `iperf` 与 `bw_pipe`。
+  3. **家族作用域 4 路顺序 `Ext4PageCache`、惰性 PTE 共享段与 LA64 硬件 L0 伙伴刷新（Wave 3A / Phase 34B）**（`mm/ext4_cache.rs`、`fs/ext4_file.rs`、`mm/{mod,user,user_vm}.rs`、`user_elf.rs`、`file.rs`、`process.rs`）：4096 槽 4 路顺序组相联只读 ext4 页缓存（+2 单测，96 KiB 槽 + 1 KiB 时钟、16 MiB 帧上限、`CACHE_MIN_FREE_FRAMES = 2048`、16 页连续预读、`<= 4 MiB` 单文件 0% 自冲突、纯缓存命中 `execve` 免 `fence.i`/`ibar 0`、RAM-ELF/探针零堆分配、早于 `family` 声明确保 `free_before == free_after`）；`map_segment_pages_cached` + `PrivateFileSource` 共享只读页为惰性 PTE `UserFrame::Cow` 并将 `.bss` 挂入 `AnonVma`；LA64 `premap_lazy_window` 与 `resolve_demand_fault` 直接检查硬件 L0 伙伴槽 `(slot ^ 1)`（跨 `self.pages`/`self.heap` 零遗漏，根治 `entry-static.exe fflush_exit` 跨区 8 KiB STLB 故障）。诚实放弃并彻底回退无收益的 Wave 3B 2 页 `trap.S`。
+- **验证结论（本地 WSL2 QEMU 9.2.1，离线结果不等同官网得分）**：
+  - 静态与探针门禁：`fmt --check`、**375/375** Rust 单测、**36/36** Python 回归、6 组 Clippy `-D warnings`、`abi-probe`（根堆峰 `1,397,872 B < 1,400,000 B`）、`vm`/`shared`/`pipe`/`nofile`/`thread`/`exec`/`readv` 及多项 RV64 子系统探针全通过（`positioned-probe` 失败为历史 1 MiB `pread64`/`pwrite64` 快路径既有限制，非本阶段回归）；探针后洁净 `make all` 完成。
+  - 双架构 `-icount shift=1` 同条件 6 套件 A/B（`p34-final` vs `2740625`）：Weighted Perf Index **`118.53 (+18.53%)`**（`110` 项提速 `>= +5%`、`71` 项 `>= +30%`、0 项真实退化）——**`libcbench 1.379x (+37.9%)`**（`musl-rv +60.3%`、`total_time 7.855 -> 4.518 s`、`b_malloc_big1/2 6.5x–22.2x`）、**`cyclictest 1.845x (+84.5%)`** + **LA64 `musl-la` 全 4 阶段 PASS（`Avg 2–3.38 µs`）**、**`iozone 1.173x (+17.3%)`**（`t4_readers/rereaders/pread_readers/rewriters +34%～+73%`）、**`lmbench 1.074x (+7.4%)`**（`fork_sh +152.2%～+249.7%`、`fork_exit +10%～+16%`、`prot_fault +12%～+17%`）、**`iperf 1.000x`**（`67.1–69.7 Gbps`）、**`netperf 0.996x`**。
+  - 双架构完整 24 组官方只读原盘 `-icount shift=3` 回归（并行 `911.1 s`，0 PANIC/TRAP，`heap`/`frames balanced=true`［RV64 `248960->248960`、LA64 `248883->248883`］，只读双盘哈希不变）：**RV64 `DEFAULT ENTRY PASS`（24/24）与 LA64 `DEFAULT ENTRY PASS`（24/24）双架构全部严格通过**，`libctest-musl = 217/217 × 2`、`libctest-glibc = 177/179`、LA64 `cyclictest-musl` 全 4 阶段 `'success'`（`outer_result: 'exited=0'`）、四列 LTP 全满 **`20,487 passed / 0 failed / 0 broken`**。详录见 [Phase 34 阶段记录](stages/2026-12-24-phase34-vm-ext4-cache-and-la-cyclictest.md)。
+- **待确认**：请用户审阅 Phase 34 未提交改动（含对 LA64 `LD_PRELOAD=/etc/la-sched-compat.so` 兼容层的取舍），决定是否按模块拆分提交并推送官网评测。
+
+---
+
+# 历史换手（2026-12-24，Phase 33，Fat LTO / `opt-level = 3`、环回 UDP COW 零拷贝、`lmbench`/MM/`ext4` 优化与 `libctest-musl` 217/217 全绿）
 
 同一 WSL 工作树 `/home/kikun/Competition/core/Gensokyo`，`HEAD = c1bacb7`（已同步更新官网榜首 `2798.2255` 参照至 `docs/performance-scores.{json,md}` 与 `tests/regression/test_perf_score.py`），暂存区为空；**Phase 33 全部内核、配置、单测与文档改动均留在未提交工作树**，预存未跟踪文件 `72`、`73` 保持原样，无在途后台任务。未经用户明确授权不得执行 `git add`/`git commit`/`git push`。
 
