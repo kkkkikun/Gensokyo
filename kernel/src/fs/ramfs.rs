@@ -94,9 +94,12 @@ struct Quota {
 enum FilePageBacking {
     /// Direct-mapped exclusive physical frame (zero `Rc` heap allocation).
     Exclusive(OwnedFrames<'static, 'static>),
+    /// Refcounted physical frame shared read-only with user `read()` COW buffers.
+    /// Any write, zero-clear, or `MAP_SHARED` promotion breaks COW first.
+    Cow(Rc<OwnedFrames<'static, 'static>>),
     /// Lazily promoted shared page backing (used for `mmap` leases or `PageSource::Heap`).
     Shared(Rc<SharedPage>),
-    /// Transient sentinel used only inside `promote_shared` after pre-allocating `Rc`.
+    /// Transient sentinel used only inside in-place backing transitions.
     Empty,
 }
 
@@ -110,10 +113,44 @@ fn allocate_page_unzeroed(source: PageSource) -> Option<(NonNull<u8>, FilePageBa
     }
 }
 
+/// Ensure a single backing page is uniquely owned (never `Cow`). If `strong_count == 1`,
+/// unwraps back to `Exclusive` with zero copy; if shared (`strong_count > 1`), allocates
+/// a fresh frame and copies all `FRAME_SIZE` bytes so active user COW readers remain
+/// strictly isolated.
+fn break_cow_page(
+    source: PageSource,
+    ptr: &mut NonNull<u8>,
+    backing: &mut FilePageBacking,
+) -> Result<()> {
+    let FilePageBacking::Cow(rc) = backing else {
+        return Ok(());
+    };
+    if Rc::strong_count(rc) == 1 {
+        let old = core::mem::replace(backing, FilePageBacking::Empty);
+        let FilePageBacking::Cow(rc) = old else {
+            unreachable!("checked Cow");
+        };
+        let frame = Rc::into_inner(rc).expect("unique cow rc");
+        *backing = FilePageBacking::Exclusive(frame);
+        return Ok(());
+    }
+    let (new_ptr, new_backing) = allocate_page_unzeroed(source).ok_or(Error::NoMemory)?;
+    // SAFETY: old `ptr` is live via `rc`, `new_ptr` is a distinct newly allocated
+    // exclusive `FRAME_SIZE` RAM page on the sole hart with SIE=0.
+    unsafe { phys::fast_copy_nonoverlapping(ptr.as_ptr(), new_ptr.as_ptr(), FRAME_SIZE) };
+    *ptr = new_ptr;
+    *backing = new_backing;
+    Ok(())
+}
+
 fn promote_backing_shared(
-    ptr: NonNull<u8>,
+    source: PageSource,
+    ptr: &mut NonNull<u8>,
     backing: &mut FilePageBacking,
 ) -> Result<Rc<SharedPage>> {
+    if matches!(backing, FilePageBacking::Cow(_)) {
+        break_cow_page(source, ptr, backing)?;
+    }
     if let FilePageBacking::Shared(rc) = backing {
         return Ok(Rc::clone(rc));
     }
@@ -124,7 +161,7 @@ fn promote_backing_shared(
     };
     Rc::get_mut(&mut slot)
         .expect("unique uninit rc")
-        .write(SharedPage::from_frame(ptr, frame));
+        .write(SharedPage::from_frame(*ptr, frame));
     // SAFETY: `slot` was just initialized with `SharedPage::from_frame`.
     let rc = unsafe { slot.assume_init() };
     *backing = FilePageBacking::Shared(Rc::clone(&rc));
@@ -166,6 +203,10 @@ const _: () = assert!(core::mem::size_of::<FilePages>() <= 56);
 struct FileData {
     pages: FilePages,
     length: usize,
+    /// Conservative flag set whenever any page in `pages` is `FilePageBacking::Cow`.
+    /// Gates COW-break checks on mutating paths and forces pure-asm writes to fall
+    /// back to Rust `express_write_at`.
+    has_cow_pages: bool,
 }
 impl FileData {
     #[inline(always)]
@@ -246,7 +287,35 @@ impl FileData {
         };
         Ok((ptrs, backing))
     }
-    fn promote_shared_range(&mut self, start: usize, end: usize) -> Result<()> {
+    fn break_cow_range(&mut self, source: PageSource, start: usize, end: usize) -> Result<()> {
+        if !self.has_cow_pages || start >= end {
+            return Ok(());
+        }
+        let n_pages = self.page_count();
+        let hi = end.min(n_pages);
+        if start >= hi {
+            return Ok(());
+        }
+        match &mut self.pages {
+            FilePages::Empty => {}
+            FilePages::Inline1 { ptr, backing } => {
+                break_cow_page(source, ptr, backing)?;
+                self.has_cow_pages = false;
+            }
+            FilePages::Multi { ptrs, backing } => {
+                for idx in start..hi {
+                    if matches!(backing[idx], FilePageBacking::Cow(_)) {
+                        break_cow_page(source, &mut ptrs[idx], &mut backing[idx])?;
+                    }
+                }
+                if start == 0 && hi == n_pages {
+                    self.has_cow_pages = false;
+                }
+            }
+        }
+        Ok(())
+    }
+    fn promote_shared_range(&mut self, source: PageSource, start: usize, end: usize) -> Result<()> {
         if start >= end {
             return Ok(());
         }
@@ -254,12 +323,13 @@ impl FileData {
             FilePages::Empty => Ok(()),
             FilePages::Inline1 { ptr, backing } => {
                 debug_assert!(start == 0 && end == 1);
-                promote_backing_shared(*ptr, backing)?;
+                promote_backing_shared(source, ptr, backing)?;
+                self.has_cow_pages = false;
                 Ok(())
             }
             FilePages::Multi { ptrs, backing } => {
                 for idx in start..end {
-                    promote_backing_shared(ptrs[idx], &mut backing[idx])?;
+                    promote_backing_shared(source, &mut ptrs[idx], &mut backing[idx])?;
                 }
                 Ok(())
             }
@@ -271,6 +341,7 @@ impl FileData {
             FilePages::Inline1 { .. } => {
                 if pages == 0 {
                     self.pages = FilePages::Empty;
+                    self.has_cow_pages = false;
                 }
             }
             FilePages::Multi { ptrs, backing } => {
@@ -278,6 +349,7 @@ impl FileData {
                 backing.truncate(pages);
                 if pages == 0 {
                     self.pages = FilePages::Empty;
+                    self.has_cow_pages = false;
                 }
             }
         }
@@ -368,6 +440,185 @@ impl SharedFilePage {
         self.page
             .as_ref()
             .map_or(crate::mm::PhysAddr(0), |p| unsafe { p.identity_address() })
+    }
+}
+
+/// Compact O(1) lease backing a contiguous `MAP_SHARED` RAM-file mapping.
+///
+/// Holding `lease` keeps `Node::mappings >= 1` for the entire lifetime of the
+/// mapping, so `FileData::length` and the backing page table `[..visible_pages]`
+/// stay strictly frozen (all resize/truncate/capacity changes return `EBUSY`).
+/// Per-page `SharedPage` promotion is deferred until a cold path (`page_at` or
+/// `slice_pages`) requests individual `SharedFilePage` handles.
+#[derive(Clone)]
+pub struct SharedFileMapping {
+    lease: Rc<MappingLease>,
+    first_page: usize,
+    visible_pages: usize,
+    pub writable: bool,
+}
+
+impl SharedFileMapping {
+    /// Count how many pages in a `mapped_pages`-page mapping lie within EOF.
+    #[inline]
+    pub fn in_eof_pages(&self, mapped_pages: usize) -> usize {
+        self.visible_pages
+            .saturating_sub(self.first_page)
+            .min(mapped_pages)
+    }
+
+    /// Return true iff relative page index `rel_page` lies wholly past EOF.
+    #[inline]
+    pub fn is_beyond_eof(&self, rel_page: usize) -> bool {
+        self.first_page
+            .checked_add(rel_page)
+            .is_none_or(|idx| idx >= self.visible_pages)
+    }
+
+    /// Translate relative page index `rel_page` to its canonical physical RAM
+    /// address without promoting or cloning any `Rc<SharedPage>`.
+    ///
+    /// # Safety
+    /// Caller must keep `self` alive while any hardware PTE references the
+    /// returned address and invalidate TLB entries before dropping `self`.
+    #[inline]
+    pub unsafe fn page_identity_address(&self, rel_page: usize) -> Option<crate::mm::PhysAddr> {
+        let idx = self.first_page.checked_add(rel_page)?;
+        if idx >= self.visible_pages {
+            return None;
+        }
+        let contents = self.lease.0 .0.contents.borrow();
+        let Contents::File(data) = &*contents else {
+            return None;
+        };
+        let ptr = data.ptrs_slice().get(idx)?;
+        Some(phys::virt_to_phys(ptr.as_ptr() as usize))
+    }
+
+    /// Fill `out` with canonical physical RAM addresses for contiguous in-EOF
+    /// pages starting at `rel_start` in a single `RefCell` borrow, returning
+    /// the number of addresses written (`<= out.len()`).
+    ///
+    /// # Safety
+    /// Same lifetime / TLB-invalidation contract as [`Self::page_identity_address`].
+    #[inline]
+    pub unsafe fn fill_identity_addresses(
+        &self,
+        rel_start: usize,
+        out: &mut [crate::mm::PhysAddr],
+    ) -> usize {
+        let Some(start) = self.first_page.checked_add(rel_start) else {
+            return 0;
+        };
+        if start >= self.visible_pages || out.is_empty() {
+            return 0;
+        }
+        let count = (self.visible_pages - start).min(out.len());
+        let contents = self.lease.0 .0.contents.borrow();
+        let Contents::File(data) = &*contents else {
+            return 0;
+        };
+        let ptrs = data.ptrs_slice();
+        let count = count.min(ptrs.len().saturating_sub(start));
+        for (dst, ptr) in out[..count].iter_mut().zip(&ptrs[start..start + count]) {
+            *dst = phys::virt_to_phys(ptr.as_ptr() as usize);
+        }
+        count
+    }
+
+    /// Borrow the canonical direct-mapped page pointers for up to `max_count`
+    /// contiguous in-EOF pages starting at `rel_start` in a single `RefCell`
+    /// borrow and pass them to `f`, returning the number of pages yielded.
+    ///
+    /// # Safety
+    /// Same lifetime / TLB-invalidation contract as [`Self::page_identity_address`].
+    #[inline]
+    pub unsafe fn with_in_eof_ptrs(
+        &self,
+        rel_start: usize,
+        max_count: usize,
+        f: impl FnOnce(&[NonNull<u8>]),
+    ) -> usize {
+        let Some(start) = self.first_page.checked_add(rel_start) else {
+            return 0;
+        };
+        if start >= self.visible_pages || max_count == 0 {
+            return 0;
+        }
+        let count = (self.visible_pages - start).min(max_count);
+        let contents = self.lease.0 .0.contents.borrow();
+        let Contents::File(data) = &*contents else {
+            return 0;
+        };
+        let ptrs = data.ptrs_slice();
+        let count = count.min(ptrs.len().saturating_sub(start));
+        f(&ptrs[start..start + count]);
+        count
+    }
+
+    /// Promote (if needed) and return a standalone [`SharedFilePage`] for one
+    /// relative page index (e.g. shared futex backing lease).
+    pub fn page_at(&self, rel_page: usize) -> Option<SharedFilePage> {
+        let idx = self.first_page.checked_add(rel_page)?;
+        if idx >= self.visible_pages {
+            return Some(SharedFilePage {
+                page: None,
+                _lease: self.lease.clone(),
+                writable: self.writable,
+            });
+        }
+        let mut contents = self.lease.0 .0.contents.try_borrow_mut().ok()?;
+        let Contents::File(data) = &mut *contents else {
+            return None;
+        };
+        data.promote_shared_range(self.lease.0 .0.quota.source, idx, idx + 1)
+            .ok()?;
+        let page = match data.backing_slice().get(idx)? {
+            FilePageBacking::Shared(rc) => Some(Rc::clone(rc)),
+            _ => return None,
+        };
+        Some(SharedFilePage {
+            page,
+            _lease: self.lease.clone(),
+            writable: self.writable,
+        })
+    }
+
+    /// Expand `[rel_start, rel_start + count)` into per-page [`SharedFilePage`]
+    /// handles for cold materialization paths (`mprotect`/`mlock`/partial `munmap`).
+    pub fn slice_pages(&self, rel_start: usize, count: usize) -> Result<Vec<SharedFilePage>> {
+        let mut out = Vec::new();
+        out.try_reserve_exact(count).map_err(|_| Error::NoMemory)?;
+        let start = self
+            .first_page
+            .checked_add(rel_start)
+            .ok_or(Error::Overflow)?;
+        let mut contents = self
+            .lease
+            .0
+             .0
+            .contents
+            .try_borrow_mut()
+            .map_err(|_| Error::Busy)?;
+        let Contents::File(data) = &mut *contents else {
+            return Err(Error::IsDirectory);
+        };
+        let promote_lo = start.min(self.visible_pages);
+        let promote_hi = self.visible_pages.min(start.saturating_add(count));
+        data.promote_shared_range(self.lease.0 .0.quota.source, promote_lo, promote_hi)?;
+        let visible = &data.backing_slice()[..self.visible_pages];
+        for i in 0..count {
+            let page = visible.get(start + i).map(|b| match b {
+                FilePageBacking::Shared(rc) => Rc::clone(rc),
+                _ => unreachable!("promoted visible range to Shared"),
+            });
+            out.push(SharedFilePage {
+                page,
+                _lease: self.lease.clone(),
+                writable: self.writable,
+            });
+        }
+        Ok(out)
     }
 }
 
@@ -640,8 +891,87 @@ impl RawFileNode {
         };
         let len_ptr = &mut data.length as *mut usize;
         let now = raw_node.quota.now.get();
-        let synced = raw_node.mtime.get() == now && raw_node.ctime.get() == now;
+        let synced =
+            !data.has_cow_pages && raw_node.mtime.get() == now && raw_node.ctime.get() == now;
         (ptrs, len_ptr, cap, synced)
+    }
+
+    /// Promote and borrow `count` contiguous full in-EOF 4 KiB pages starting at
+    /// `page_start` as refcounted read-only COW frames for zero-copy `read()`.
+    ///
+    /// Returns `false` without leaking or partially filling `out` if the file has
+    /// active `MAP_SHARED` leases, is not backed by `PageSource::Frames`, has any
+    /// `Shared` page in range, or is out of bounds / OOM.
+    ///
+    /// # Safety
+    /// `node` must point to a live regular-file `RawFileNode` on the sole hart
+    /// with SIE=0 and no active `RefCell` borrow on `node.0.contents`. Returned
+    /// `Rc<OwnedFrames<'static, 'static>>` handles must drop before the backing
+    /// `FramePool` drops.
+    pub unsafe fn try_borrow_cow_pages(
+        node: *const Self,
+        page_start: usize,
+        count: usize,
+        out: &mut [Option<Rc<OwnedFrames<'static, 'static>>>],
+    ) -> bool {
+        if count == 0 || count > out.len() {
+            return false;
+        }
+        // SAFETY: sole hart, SIE=0, no active borrow on `contents`.
+        let raw_node = unsafe { &(*node).0 };
+        if raw_node.mappings.get() != 0 || !matches!(raw_node.quota.source, PageSource::Frames(..))
+        {
+            return false;
+        }
+        let contents = unsafe { &mut *raw_node.contents.as_ptr() };
+        let Contents::File(data) = contents else {
+            return false;
+        };
+        let Some(page_end) = page_start.checked_add(count) else {
+            return false;
+        };
+        if page_end > data.length / FRAME_SIZE || page_end > data.page_count() {
+            return false;
+        }
+        let FilePages::Multi { backing, .. } = &mut data.pages else {
+            return false;
+        };
+        for b in &backing[page_start..page_end] {
+            if !matches!(b, FilePageBacking::Exclusive(_) | FilePageBacking::Cow(_)) {
+                return false;
+            }
+        }
+        for i in 0..count {
+            let slot_b = &mut backing[page_start + i];
+            let rc = match slot_b {
+                FilePageBacking::Cow(rc) => Rc::clone(rc),
+                FilePageBacking::Exclusive(_) => {
+                    let Ok(mut uninit) = Rc::<OwnedFrames<'static, 'static>>::try_new_uninit()
+                    else {
+                        for item in &mut out[..i] {
+                            *item = None;
+                        }
+                        return false;
+                    };
+                    let FilePageBacking::Exclusive(frame) =
+                        core::mem::replace(slot_b, FilePageBacking::Empty)
+                    else {
+                        unreachable!("checked Exclusive");
+                    };
+                    Rc::get_mut(&mut uninit)
+                        .expect("unique uninit rc")
+                        .write(frame);
+                    // SAFETY: `uninit` was just initialized with `frame`.
+                    let rc = unsafe { uninit.assume_init() };
+                    *slot_b = FilePageBacking::Cow(Rc::clone(&rc));
+                    data.has_cow_pages = true;
+                    rc
+                }
+                _ => unreachable!("pre-checked Exclusive/Cow"),
+            };
+            out[i] = Some(rc);
+        }
+        true
     }
 
     /// Current file byte length.
@@ -754,6 +1084,10 @@ impl RawFileNode {
                 Self::express_grow_pages(raw_node, data, end)?;
             }
             data.length = end;
+        }
+        if data.has_cow_pages {
+            data.break_cow_range(raw_node.quota.source, start >> 12, ((end - 1) >> 12) + 1)
+                .ok()?;
         }
         let page_off = start & (FRAME_SIZE - 1);
         if page_off + count <= FRAME_SIZE {
@@ -967,6 +1301,10 @@ impl Handle {
             }
             data.length = end;
         }
+        if data.has_cow_pages {
+            data.break_cow_range(self.0.quota.source, start >> 12, ((end - 1) >> 12) + 1)
+                .ok()?;
+        }
         let page_off = start & (FRAME_SIZE - 1);
         if page_off + input.len() <= FRAME_SIZE {
             data.write_page(start / FRAME_SIZE, page_off, input);
@@ -1007,12 +1345,19 @@ impl Handle {
         let tail_off = data.length % FRAME_SIZE;
         if tail_off != 0 {
             let last_idx = data.length / FRAME_SIZE;
+            if data.has_cow_pages {
+                data.break_cow_range(self.0.quota.source, last_idx, last_idx + 1)?;
+            }
             data.zero_page(last_idx, tail_off, FRAME_SIZE - tail_off);
         }
         let visible_pages = data.length.div_ceil(FRAME_SIZE);
         let first_page = start / FRAME_SIZE;
         let promote_end = visible_pages.min(first_page.saturating_add(count));
-        data.promote_shared_range(first_page.min(visible_pages), promote_end)?;
+        data.promote_shared_range(
+            self.0.quota.source,
+            first_page.min(visible_pages),
+            promote_end,
+        )?;
         // Rc::try_new drops its value on failure; precharge for balanced Drop.
         self.0.mappings.set(
             self.0
@@ -1036,6 +1381,52 @@ impl Handle {
             });
         }
         Ok(out)
+    }
+
+    /// Acquire a compact O(1) shared mapping lease covering `[offset, offset + length)`
+    /// without per-page `Vec` or `Rc<SharedPage>` allocation.
+    pub fn shared_mapping(
+        &self,
+        offset: u64,
+        length: usize,
+        writable: bool,
+    ) -> Result<SharedFileMapping> {
+        if offset % FRAME_SIZE as u64 != 0 || length == 0 || length > crate::mm::user::MAX_MAP_BYTES
+        {
+            return Err(Error::Invalid);
+        }
+        let start = usize::try_from(offset).map_err(|_| Error::Overflow)?;
+        start.checked_add(length).ok_or(Error::Overflow)?;
+        let mut contents = self.0.contents.try_borrow_mut().map_err(|_| Error::Busy)?;
+        let Contents::File(data) = &mut *contents else {
+            return Err(Error::IsDirectory);
+        };
+        if data.has_cow_pages {
+            let n = data.page_count();
+            data.break_cow_range(self.0.quota.source, 0, n)?;
+        }
+        let tail_off = data.length % FRAME_SIZE;
+        if tail_off != 0 {
+            let last_idx = data.length / FRAME_SIZE;
+            data.zero_page(last_idx, tail_off, FRAME_SIZE - tail_off);
+        }
+        let visible_pages = data.length.div_ceil(FRAME_SIZE);
+        let first_page = start / FRAME_SIZE;
+        // Rc::try_new drops its value on failure; precharge for balanced Drop.
+        self.0.mappings.set(
+            self.0
+                .mappings
+                .get()
+                .checked_add(1)
+                .ok_or(Error::Overflow)?,
+        );
+        let lease = Rc::try_new(MappingLease(self.clone())).map_err(|_| Error::NoMemory)?;
+        Ok(SharedFileMapping {
+            lease,
+            first_page,
+            visible_pages,
+            writable,
+        })
     }
     pub fn kind(&self) -> Kind {
         self.0.kind
@@ -1707,8 +2098,15 @@ impl RamFs {
         // User mappings of the last page can have written beyond the old EOF.
         // Clear that tail on growth, and the retained partial page on shrink.
         if length < old {
-            data.clear(length, data.capacity());
+            let cap = data.capacity();
+            if data.has_cow_pages && length < cap {
+                data.break_cow_range(self.quota.source, length >> 12, ((cap - 1) >> 12) + 1)?;
+            }
+            data.clear(length, cap);
         } else {
+            if data.has_cow_pages && old < length {
+                data.break_cow_range(self.quota.source, old >> 12, ((length - 1) >> 12) + 1)?;
+            }
             data.clear(old, length);
         }
         data.length = length;
@@ -1738,6 +2136,9 @@ impl RamFs {
         // [write_start, length) are about to be completely overwritten by the
         // caller.
         if write_start > old {
+            if data.has_cow_pages {
+                data.break_cow_range(self.quota.source, old >> 12, ((write_start - 1) >> 12) + 1)?;
+            }
             data.clear(old, write_start);
         }
         data.length = length;
@@ -1817,6 +2218,9 @@ impl RamFs {
         if end > data.len() {
             self.resize_for_write(data, start, end, &node.0)?;
         }
+        if data.has_cow_pages {
+            data.break_cow_range(self.quota.source, start >> 12, ((end - 1) >> 12) + 1)?;
+        }
         data.write(start, input);
         node.0.mtime.set(self.quota.now.get());
         node.0.ctime.set(self.quota.now.get());
@@ -1847,6 +2251,9 @@ impl RamFs {
         let old_len = data.len();
         if end > old_len {
             self.resize_for_write(data, start, end, &node.0)?;
+        }
+        if data.has_cow_pages {
+            data.break_cow_range(self.quota.source, start >> 12, ((end - 1) >> 12) + 1)?;
         }
         let mut done = 0usize;
         while done < count {
@@ -2821,5 +3228,99 @@ mod tests {
         fs.remove(&root, b"small", Kind::File).unwrap();
         assert_eq!(fs.usage().data_capacity, 0);
         assert_eq!(fs.usage().nodes, 1);
+    }
+
+    #[test]
+    fn cow_borrow_read_isolates_writes_and_shared_mappings_and_balances_frames() {
+        use crate::boot::{Region, Regions};
+        use crate::mm::{owned::FramePool, phys::IdentityRam, FrameAllocator};
+        use alloc::vec;
+
+        #[repr(C, align(4096))]
+        #[derive(Clone, Copy)]
+        struct AlignedPage([u8; FRAME_SIZE]);
+
+        let backing = vec![AlignedPage([0; FRAME_SIZE]); 32];
+        let start = backing.as_ptr() as usize;
+        let end = start + 32 * FRAME_SIZE;
+        let mut regions = Regions::default();
+        regions.push(Region { start, end }).unwrap();
+        let mut bitmap = [0u64; 1];
+        let alloc = FrameAllocator::new(regions, &mut bitmap).unwrap();
+        let pool = FramePool::new(alloc);
+        let baseline = pool.free_frames();
+        // SAFETY: `pool` and `backing` outlive `fs` and all borrowed `Rc`s inside the inner block.
+        let pool_static: &'static FramePool<'static> =
+            unsafe { &*core::ptr::from_ref(&pool).cast() };
+        let ram = unsafe { IdentityRam::new() };
+        let source = PageSource::Frames(pool_static, ram);
+        {
+            let mut fs = RamFs::with_backing(
+                Limits {
+                    nodes: 16,
+                    data_capacity: 64 * 1024,
+                    file_bytes: 32 * 1024,
+                },
+                Timestamp::default(),
+                source,
+            )
+            .unwrap();
+            let root = fs.root();
+            let h = fs.create(&root, b"cowfile", Kind::File, 0o644).unwrap();
+            let mut init = vec![0u8; 4 * FRAME_SIZE];
+            for p in 0..4usize {
+                init[p * FRAME_SIZE..(p + 1) * FRAME_SIZE].fill(0x20 + p as u8);
+            }
+            assert_eq!(fs.write_at(&h, 0, &init).unwrap(), init.len());
+            let raw = h.raw_file_node().unwrap();
+
+            // Borrow all 4 pages as COW frames.
+            let mut borrowed: [Option<Rc<OwnedFrames<'static, 'static>>>; 4] = [const { None }; 4];
+            assert!(unsafe { RawFileNode::try_borrow_cow_pages(raw, 0, 4, &mut borrowed) });
+            assert!(borrowed.iter().all(Option::is_some));
+            // `express_meta` must clear `mtime_synced` while any page is COW so pure-asm
+            // writes always route to Rust COW-break.
+            let (_, _, _, synced) = unsafe { RawFileNode::express_meta(raw) };
+            assert!(!synced);
+
+            // 1. Overwrite page 1 via `express_write_at` -> breaks COW.
+            let patch1 = [0xaa; 64];
+            assert_eq!(
+                unsafe {
+                    RawFileNode::express_write_at(raw, FRAME_SIZE as u64, patch1.as_ptr(), 64)
+                },
+                Some(64)
+            );
+            // 2. Overwrite page 2 via `write_at` -> breaks COW.
+            assert_eq!(
+                fs.write_at(&h, (2 * FRAME_SIZE) as u64, &[0xbb; 64])
+                    .unwrap(),
+                64
+            );
+            // 3. Acquire a compact `SharedFileMapping` -> breaks remaining COW pages (0 and 3).
+            let shm = h.shared_mapping(0, 4 * FRAME_SIZE, true).unwrap();
+            assert_eq!(shm.in_eof_pages(4), 4);
+            assert!(!shm.is_beyond_eof(3));
+            assert!(shm.is_beyond_eof(4));
+            // Mutate page 3 via the live file (simulating shared write).
+            let mut got3 = [0u8; 64];
+            assert_eq!(
+                fs.read_at(&h, (3 * FRAME_SIZE) as u64, &mut got3).unwrap(),
+                64
+            );
+            assert!(got3.iter().all(|&b| b == 0x23));
+            // Every previously borrowed COW `Rc` frame must still hold original bytes intact.
+            for (p, slot) in borrowed.iter().enumerate() {
+                let rc = slot.as_ref().unwrap();
+                let slice =
+                    unsafe { core::slice::from_raw_parts(rc.address().0 as *const u8, FRAME_SIZE) };
+                assert!(slice.iter().all(|&b| b == 0x20 + p as u8));
+            }
+            drop(shm);
+            drop(borrowed);
+            drop(h);
+            fs.remove(&root, b"cowfile", Kind::File).unwrap();
+        }
+        assert_eq!(pool.free_frames(), baseline);
     }
 }

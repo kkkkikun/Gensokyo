@@ -60,7 +60,14 @@ struct SliceParentDir {
     len: usize,
     handle: gensokyo::fs::ramfs::Handle,
     sgid: bool,
+    shared_path: Option<Rc<Vec<u8>>>,
 }
+
+type ResolvedParentDir<'a> = (
+    &'a gensokyo::fs::ramfs::Handle,
+    bool,
+    Option<&'a Rc<Vec<u8>>>,
+);
 
 impl SliceParentDir {
     #[inline]
@@ -68,7 +75,8 @@ impl SliceParentDir {
         slot: &'a mut Option<Self>,
         fs: &mut dyn FileSystem,
         dir_path: &[u8],
-    ) -> Option<(&'a gensokyo::fs::ramfs::Handle, bool)> {
+        need_shared_path: bool,
+    ) -> Option<ResolvedParentDir<'a>> {
         if dir_path.len() <= 1 || dir_path.len() > 128 {
             return None;
         }
@@ -84,10 +92,20 @@ impl SliceParentDir {
                 len: dir_path.len(),
                 handle,
                 sgid,
+                shared_path: None,
             });
         }
-        let entry = slot.as_ref()?;
-        Some((&entry.handle, entry.sgid))
+        let entry = slot.as_mut()?;
+        if need_shared_path && entry.shared_path.is_none() {
+            let mut owned = Vec::new();
+            if owned.try_reserve_exact(entry.len).is_ok() {
+                owned.extend_from_slice(&entry.bytes[..entry.len]);
+                if let Ok(rc) = Rc::try_new(owned) {
+                    entry.shared_path = Some(rc);
+                }
+            }
+        }
+        Some((&entry.handle, entry.sgid, entry.shared_path.as_ref()))
     }
 }
 
@@ -175,15 +193,23 @@ impl SliceCache {
 }
 
 /// Path storage for open `Target::Node` descriptions. `Inline` avoids heap
-/// allocation for paths `<= 30` bytes (covering `lat_fs` depth-1/depth-2 paths
-/// like `/var/tmp/lat_fs.XXXXXX/0/99`) while keeping `size_of::<NodePath>()`
-/// strictly `<= 32` B (zero growth in `OpenFiles`); `Shared` lets repeated
-/// `openat`/`close` hits clone an `Rc`.
+/// allocation for paths `<= 30` bytes, `Joined` combines a cached shared parent
+/// directory `Rc` with an inline `<= 15`-byte filename (zero per-file heap
+/// alloc for `lat_fs` paths like `/var/tmp/lat_fs_123_abcdef/0/99`) while
+/// keeping `size_of::<NodePath>()` strictly `<= 32` B (zero growth in `OpenFiles`).
 #[derive(Clone)]
 pub enum NodePath {
     Owned(Vec<u8>),
     Shared(Rc<Vec<u8>>),
-    Inline { bytes: [u8; 30], len: u8 },
+    Inline {
+        bytes: [u8; 30],
+        len: u8,
+    },
+    Joined {
+        parent: Rc<Vec<u8>>,
+        name: [u8; 15],
+        len: u8,
+    },
 }
 
 const _: () = assert!(core::mem::size_of::<NodePath>() <= 32);
@@ -205,18 +231,107 @@ impl NodePath {
             Some(Self::Owned(v))
         }
     }
-}
-
-impl core::ops::Deref for NodePath {
-    type Target = [u8];
 
     #[inline]
-    fn deref(&self) -> &[u8] {
-        match self {
-            Self::Owned(v) => v,
-            Self::Shared(s) => s,
-            Self::Inline { bytes, len } => &bytes[..usize::from(*len)],
+    fn from_parent_and_name(
+        parent: Option<&Rc<Vec<u8>>>,
+        name: &[u8],
+        full_path: &[u8],
+    ) -> Option<Self> {
+        if full_path.len() <= 30 {
+            let mut bytes = [0u8; 30];
+            bytes[..full_path.len()].copy_from_slice(full_path);
+            return Some(Self::Inline {
+                bytes,
+                len: full_path.len() as u8,
+            });
         }
+        if name.len() <= 15 {
+            if let Some(parent_rc) = parent {
+                let mut buf = [0u8; 15];
+                buf[..name.len()].copy_from_slice(name);
+                return Some(Self::Joined {
+                    parent: Rc::clone(parent_rc),
+                    name: buf,
+                    len: name.len() as u8,
+                });
+            }
+        }
+        Self::from_slice(full_path)
+    }
+
+    fn to_vec(&self) -> Vec<u8> {
+        match self {
+            Self::Owned(v) => v.clone(),
+            Self::Shared(s) => (**s).clone(),
+            Self::Inline { bytes, len } => bytes[..usize::from(*len)].to_vec(),
+            Self::Joined { parent, name, len } => {
+                let n = usize::from(*len);
+                let mut out = Vec::with_capacity(parent.len() + 1 + n);
+                out.extend_from_slice(parent);
+                out.push(b'/');
+                out.extend_from_slice(&name[..n]);
+                out
+            }
+        }
+    }
+
+    fn try_to_vec(&self) -> Result<Vec<u8>, i64> {
+        let mut out = Vec::new();
+        match self {
+            Self::Owned(v) => {
+                out.try_reserve_exact(v.len()).map_err(|_| -12)?;
+                out.extend_from_slice(v);
+            }
+            Self::Shared(s) => {
+                out.try_reserve_exact(s.len()).map_err(|_| -12)?;
+                out.extend_from_slice(s);
+            }
+            Self::Inline { bytes, len } => {
+                let n = usize::from(*len);
+                out.try_reserve_exact(n).map_err(|_| -12)?;
+                out.extend_from_slice(&bytes[..n]);
+            }
+            Self::Joined { parent, name, len } => {
+                let n = usize::from(*len);
+                out.try_reserve_exact(parent.len() + 1 + n)
+                    .map_err(|_| -12)?;
+                out.extend_from_slice(parent);
+                out.push(b'/');
+                out.extend_from_slice(&name[..n]);
+            }
+        }
+        Ok(out)
+    }
+
+    #[inline]
+    fn with_bytes<R>(&self, f: impl FnOnce(&[u8]) -> R) -> R {
+        match self {
+            Self::Owned(v) => f(v),
+            Self::Shared(s) => f(s),
+            Self::Inline { bytes, len } => f(&bytes[..usize::from(*len)]),
+            Self::Joined { parent, name, len } => {
+                let n = usize::from(*len);
+                let total = parent.len() + 1 + n;
+                if total <= 256 {
+                    let mut buf = [0u8; 256];
+                    buf[..parent.len()].copy_from_slice(parent);
+                    buf[parent.len()] = b'/';
+                    buf[parent.len() + 1..total].copy_from_slice(&name[..n]);
+                    f(&buf[..total])
+                } else {
+                    let owned = self.to_vec();
+                    f(&owned)
+                }
+            }
+        }
+    }
+
+    fn copy_prefix_into(&self, dst: &mut [u8]) {
+        self.with_bytes(|p| {
+            let n = p.len().min(dst.len());
+            dst[..n].copy_from_slice(&p[..n]);
+        });
     }
 }
 
@@ -556,20 +671,22 @@ impl<'a> Files<'a> {
             Target::PidFd { pid, .. } => Ok(*pid),
             Target::Node { node, path } if node.is_directory() => {
                 // Linux pidfd_send_signal(2) also accepts /proc/<pid> and /proc/self directory fds.
-                let trimmed = path.strip_suffix(b"/").unwrap_or(path);
-                if trimmed == b"/proc/self" {
-                    return Ok(caller_pid);
-                }
-                if let Some(rest) = trimmed.strip_prefix(b"/proc/") {
-                    if !rest.is_empty() && rest.iter().all(|b| b.is_ascii_digit()) {
-                        if let Ok(s) = core::str::from_utf8(rest) {
-                            if let Ok(pid) = s.parse::<u32>() {
-                                return Ok(pid);
+                path.with_bytes(|path_bytes| {
+                    let trimmed = path_bytes.strip_suffix(b"/").unwrap_or(path_bytes);
+                    if trimmed == b"/proc/self" {
+                        return Ok(caller_pid);
+                    }
+                    if let Some(rest) = trimmed.strip_prefix(b"/proc/") {
+                        if !rest.is_empty() && rest.iter().all(|b| b.is_ascii_digit()) {
+                            if let Ok(s) = core::str::from_utf8(rest) {
+                                if let Ok(pid) = s.parse::<u32>() {
+                                    return Ok(pid);
+                                }
                             }
                         }
                     }
-                }
-                Err(-9)
+                    Err(-9)
+                })
             }
             _ => Err(-9),
         }
@@ -1397,19 +1514,19 @@ impl<'a> Files<'a> {
                     return Err(-13);
                 }
                 if let Node::Memory(handle) = &node {
-                    let pages = handle
-                        .shared_pages(a[5] as u64, a[1], writable)
-                        .map_err(|e| match e {
+                    let mapping = handle.shared_mapping(a[5] as u64, a[1], writable).map_err(
+                        |e| match e {
                             gensokyo::fs::ramfs::Error::NoMemory => -12,
                             gensokyo::fs::ramfs::Error::NoSpace => -28,
                             gensokyo::fs::ramfs::Error::Busy => -16,
                             _ => -22,
-                        })?;
+                        },
+                    )?;
                     // SAFETY: canonical pages own full page-aligned allocations;
                     // family stopped users, invalidated TLBs and holds no byte
                     // borrow. Leases outlive leaves.
                     unsafe {
-                        space.map_shared_file_pages(address, a[1], permissions, replace, pages)
+                        space.map_shared_file_mapping(address, a[1], permissions, replace, mapping)
                     }
                     .map_err(error)?;
                     if permissions.execute {
@@ -1626,12 +1743,16 @@ impl<'a> Files<'a> {
             return Ok(raw);
         }
         let description;
+        let base_owned;
         let (base, base_node) = if dirfd == AT_FDCWD {
             (&self.cwd[..], self.cwd_node.as_ref())
         } else {
             description = self.table.description(dirfd as usize).map_err(fd_error)?;
             match &description.object {
-                Target::Node { node, path } if node.is_directory() => (&path[..], Some(node)),
+                Target::Node { node, path } if node.is_directory() => {
+                    base_owned = path.try_to_vec()?;
+                    (&base_owned[..], Some(node))
+                }
                 _ => return Err(-20),
             }
         };
@@ -1832,7 +1953,7 @@ impl<'a> Files<'a> {
                 let desc = self.table.description(fd_num).map_err(|_| -2i64)?;
                 link_buf = match &desc.object {
                     Target::Node { path, .. } => {
-                        Self::canonical(path).unwrap_or_else(|_| path.to_vec())
+                        path.with_bytes(|p| Self::canonical(p).unwrap_or_else(|_| p.to_vec()))
                     }
                     Target::Pipe(_) => b"pipe:[0]".to_vec(),
                     Target::Socket(_) => b"socket:[0]".to_vec(),
@@ -3140,10 +3261,43 @@ impl<'a> Files<'a> {
     ) -> Option<i64> {
         let a = request.args;
         match request.number {
+            34 => {
+                // Fast in-trap RAMFS mkdirat(dirfd, path, mode) (`lat_fs` subdir setup).
+                if !no_hooks || !no_specials || self.cred.fsuid != 0 || self.cred.fsgid != 0 {
+                    return None;
+                }
+                let mut path_buf = [core::mem::MaybeUninit::<u8>::uninit(); 256];
+                let path = self.fast_at_path(
+                    fs,
+                    space,
+                    a[0] as u32 as i32,
+                    a[1],
+                    &mut path_buf,
+                    &mut cache.cwd_validated,
+                    &mut cache.path_page,
+                )?;
+                let filesystem = fs.as_deref_mut()?;
+                let (base, name) = split_fast_parent(path)?;
+                let (dir_handle, has_sgid, _) =
+                    SliceParentDir::resolve(&mut cache.parent_dir, filesystem, base, false)?;
+                if has_sgid {
+                    return None;
+                }
+                let mode = (a[2] as u32) & 0o7777 & !self.umask;
+                let res = filesystem.ram_dir_mkdir(dir_handle, name, mode);
+                cache.invalidate_path();
+                match res {
+                    Some(Ok(())) => Some(0),
+                    Some(Err(FsError::AlreadyExists)) => Some(-17),
+                    Some(Err(FsError::NoSpace)) => Some(-28),
+                    _ => None,
+                }
+            }
             35 => {
-                // Fast in-trap regular-file unlinkat(dirfd, path, 0) for RAMFS
-                // workloads (e.g. lmbench lat_fs) when no watches/specials exist.
-                if (a[2] as u32) != 0
+                // Fast in-trap RAMFS unlinkat(dirfd, path, 0 | AT_REMOVEDIR) (`lat_fs`).
+                const AT_REMOVEDIR: u32 = 0x200;
+                let flags = a[2] as u32;
+                if (flags & !AT_REMOVEDIR) != 0
                     || !no_hooks
                     || !locks_empty
                     || !no_specials
@@ -3162,9 +3316,25 @@ impl<'a> Files<'a> {
                     &mut cache.path_page,
                 )?;
                 let filesystem = fs.as_deref_mut()?;
+                if flags == AT_REMOVEDIR {
+                    if path == self.cwd.as_slice() {
+                        return None;
+                    }
+                    let (base, name) = split_fast_parent(path)?;
+                    let (dir_handle, _, _) =
+                        SliceParentDir::resolve(&mut cache.parent_dir, filesystem, base, false)?;
+                    let res = filesystem.ram_dir_rmdir(dir_handle, name);
+                    cache.invalidate_path();
+                    return match res {
+                        Some(Ok(())) => Some(0),
+                        Some(Err(FsError::NotFound)) => Some(-2),
+                        Some(Err(FsError::DirectoryNotEmpty)) => Some(-39),
+                        _ => None,
+                    };
+                }
                 if let Some((base, name)) = split_fast_parent(path) {
-                    if let Some((dir_handle, _)) =
-                        SliceParentDir::resolve(&mut cache.parent_dir, filesystem, base)
+                    if let Some((dir_handle, _, _)) =
+                        SliceParentDir::resolve(&mut cache.parent_dir, filesystem, base, false)
                     {
                         let res = filesystem.ram_dir_unlink_file(dir_handle, name);
                         cache.invalidate_path();
@@ -3289,14 +3459,18 @@ impl<'a> Files<'a> {
                 // Single-pass O(1) pure-RAMFS directory open/create fast path
                 // (avoids 5 path walks, lower ext4 misses, and path heap alloc).
                 if let Some((base, name)) = split_fast_parent(path) {
-                    if let Some((dir_handle, has_sgid)) =
-                        SliceParentDir::resolve(&mut cache.parent_dir, filesystem, base)
-                    {
+                    if let Some((dir_handle, has_sgid, shared_dir_path)) = SliceParentDir::resolve(
+                        &mut cache.parent_dir,
+                        filesystem,
+                        base,
+                        path.len() > 30 && name.len() <= 15,
+                    ) {
                         if !has_sgid {
                             self.table
                                 .check_open_capacity_n_limited(pool, 1, nofile)
                                 .ok()?;
-                            let stored_path = NodePath::from_slice(path)?;
+                            let stored_path =
+                                NodePath::from_parent_and_name(shared_dir_path, name, path)?;
                             let mode = (a[3] as u32) & 0o7777 & !self.umask;
                             let want_creat = flags & O_CREAT != 0;
                             let want_excl = flags & O_EXCL != 0;
@@ -6920,13 +7094,9 @@ impl<'a> Files<'a> {
         }
         if written > 0 {
             if let Target::Node { path, .. } = &description.object {
-                self.inotify_emit(
-                    filesystem,
-                    path,
-                    Some(&node),
-                    gensokyo::inotify::IN_MODIFY,
-                    0,
-                );
+                path.with_bytes(|p| {
+                    self.inotify_emit(filesystem, p, Some(&node), gensokyo::inotify::IN_MODIFY, 0);
+                });
             }
         }
         Ok(written as i64)
@@ -7475,7 +7645,7 @@ impl<'a> Files<'a> {
                     match &description.object {
                         Target::Node { node, path } => {
                             let filesystem = fs.as_deref_mut().ok_or(-19)?;
-                            nosymfollow = filesystem.is_path_nosymfollow(path);
+                            nosymfollow = path.with_bytes(|p| filesystem.is_path_nosymfollow(p));
                             filesystem.statfs(node)
                         }
                         Target::Pipe(_) => Ok(metadata::StatFs {
@@ -7720,8 +7890,7 @@ impl<'a> Files<'a> {
                                 return Err(-22);
                             }
                             let mut file_name = [0u8; 64];
-                            let n = path.len().min(63);
-                            file_name[..n].copy_from_slice(&path[..n]);
+                            path.copy_prefix_into(&mut file_name[..63]);
                             *self.shared.loop0.borrow_mut() = Some(LoopDeviceState {
                                 backing: node.clone(),
                                 offset: 0,
@@ -7758,8 +7927,7 @@ impl<'a> Files<'a> {
                             let mut file_name = [0u8; 64];
                             file_name.copy_from_slice(&cfg[64..128]);
                             if file_name[0] == 0 {
-                                let n = path.len().min(63);
-                                file_name[..n].copy_from_slice(&path[..n]);
+                                path.copy_prefix_into(&mut file_name[..63]);
                             }
                             *self.shared.loop0.borrow_mut() = Some(LoopDeviceState {
                                 backing: node.clone(),
@@ -7929,13 +8097,15 @@ impl<'a> Files<'a> {
                 if !node.is_directory() {
                     return Err(-20);
                 }
-                if Self::validate_directory(fs, path, Some(node)).is_err() {
+                if path
+                    .with_bytes(|p| Self::validate_directory(fs, p, Some(node)))
+                    .is_err()
+                {
                     return Err(-2);
                 }
-                let entries = fs
-                    .as_deref_mut()
-                    .ok_or(-19)?
-                    .read_dir(node, path)
+                let filesystem = fs.as_deref_mut().ok_or(-19)?;
+                let entries = path
+                    .with_bytes(|p| filesystem.read_dir(node, p))
                     .map_err(fs_error)?;
                 let index = usize::try_from(description.offset).map_err(|_| -22)?;
                 if index >= entries.len() {
@@ -8029,7 +8199,7 @@ impl<'a> Files<'a> {
                 if !node.is_directory() {
                     return Err(-20);
                 }
-                let next_cwd = Self::canonical(path)?;
+                let next_cwd = path.with_bytes(Self::canonical)?;
                 let next_node = node.clone();
                 let (_, meta) = fs
                     .as_deref_mut()
@@ -8587,7 +8757,9 @@ impl<'a> Files<'a> {
                         let path_clone = path.clone();
                         drop(desc);
                         if let Some(filesystem) = fs.as_deref_mut() {
-                            self.inotify_emit(filesystem, &path_clone, Some(&node_clone), mask, 0);
+                            path_clone.with_bytes(|p| {
+                                self.inotify_emit(filesystem, p, Some(&node_clone), mask, 0);
+                            });
                         }
                     }
                 }
@@ -8716,13 +8888,15 @@ impl<'a> Files<'a> {
                     if let (Some(filesystem), Some((node_clone, path_bytes))) =
                         (fs.as_deref_mut(), info)
                     {
-                        self.inotify_emit(
-                            filesystem,
-                            &path_bytes,
-                            Some(&node_clone),
-                            gensokyo::inotify::IN_ACCESS,
-                            0,
-                        );
+                        path_bytes.with_bytes(|p| {
+                            self.inotify_emit(
+                                filesystem,
+                                p,
+                                Some(&node_clone),
+                                gensokyo::inotify::IN_ACCESS,
+                                0,
+                            );
+                        });
                     }
                 }
                 Ok(read as i64)
@@ -9865,7 +10039,7 @@ impl<'a> Files<'a> {
                         let Target::Node { node, path } = &desc.object else {
                             return Err(-22);
                         };
-                        (node.clone(), copy_bytes(path)?)
+                        (node.clone(), path.try_to_vec()?)
                     }
                 } else {
                     let resolved = self.resolve_path(fs, raw, dirfd)?;

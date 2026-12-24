@@ -282,6 +282,21 @@ pub trait FileSystem {
     ) -> Option<Result<(), FsError>> {
         None
     }
+    /// Single-pass O(1) subdirectory creation inside a handle returned by
+    /// [`Self::resolve_pure_ram_dir`].
+    fn ram_dir_mkdir(
+        &mut self,
+        _dir: &ramfs::Handle,
+        _name: &[u8],
+        _mode: u32,
+    ) -> Option<Result<(), FsError>> {
+        None
+    }
+    /// Single-pass O(1) empty subdirectory removal inside a handle returned by
+    /// [`Self::resolve_pure_ram_dir`].
+    fn ram_dir_rmdir(&mut self, _dir: &ramfs::Handle, _name: &[u8]) -> Option<Result<(), FsError>> {
+        None
+    }
     fn chmod(&mut self, _node: &Node, _mode: u32) -> Result<(), FsError> {
         Err(FsError::ReadOnly)
     }

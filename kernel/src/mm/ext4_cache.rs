@@ -42,6 +42,36 @@ const CACHE_SLOTS: usize = CACHE_SETS * CACHE_WAYS;
 const CACHE_MIN_FREE_FRAMES: usize = 2048;
 /// Maximum contiguous pages fetched in one ext4 `read_at` batch on cache miss.
 const READAHEAD_PAGES: usize = 16;
+/// Maximum number of full read-only ELF segments cached per family (LRU).
+const MAX_RO_SEGMENTS: usize = 8;
+/// Upper bound on pages per cached read-only ELF segment (matches startup cap).
+const MAX_RO_SEGMENT_PAGES: usize = 2048;
+
+/// Cached immutable read-only ELF loadable segment (e.g. `.text` / `.rodata`).
+///
+/// Retaining the segment's refcounted frames and pre-extracted physical page
+/// addresses once lets `execve`, `fork`, and `exit` share the entire segment
+/// with O(1) metadata ownership (`1 Rc::clone` / `1 Rc::drop`) and install all
+/// hardware L0 leaf PTEs in one tight direct-mapped loop.
+pub struct RoSegment<'pool, 'storage> {
+    pub frames: Box<[Rc<OwnedFrames<'pool, 'storage>>]>,
+    pub phys_addrs: Box<[usize]>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct RoSegmentKey {
+    owner: usize,
+    inode: u32,
+    seg_offset: u64,
+    vaddr_page_off: u16,
+    filesz: u64,
+    page_count: u32,
+}
+
+struct CachedRoSegment<'pool, 'storage> {
+    key: RoSegmentKey,
+    segment: Rc<RoSegment<'pool, 'storage>>,
+}
 
 struct CacheSlot<'pool, 'storage> {
     owner: usize,
@@ -78,6 +108,7 @@ pub struct Ext4PageCache<'pool, 'storage> {
     slots: Box<[CacheSlot<'pool, 'storage>]>,
     clock: Box<[u8]>,
     scratch: Vec<u8>,
+    ro_segments: Vec<CachedRoSegment<'pool, 'storage>>,
     populated_any: bool,
 }
 
@@ -94,6 +125,7 @@ impl<'pool, 'storage> Ext4PageCache<'pool, 'storage> {
             slots: slots.into_boxed_slice(),
             clock: clock.into_boxed_slice(),
             scratch: Vec::new(),
+            ro_segments: Vec::new(),
             populated_any: false,
         })
     }
@@ -362,6 +394,169 @@ impl<'pool, 'storage> Ext4PageCache<'pool, 'storage> {
         Ok(done)
     }
 
+    /// Return a cached [`RoSegment`] for an immutable read-only ELF segment
+    /// `(disk_node, seg_vaddr, seg_offset, filesz, page_count)`, or build and
+    /// cache it in the 8-entry LRU table.
+    ///
+    /// Full page-aligned in-file pages are shared directly with `self.slots`
+    /// without duplicating physical frames; partial leading/trailing or pure
+    /// zero tail pages are materialized once into immutable refcounted frames.
+    /// Returns `Ok(None)` when the segment exceeds the cap, when the frame pool
+    /// is at or below `CACHE_MIN_FREE_FRAMES`, or on metadata OOM so the caller
+    /// can fall back to the per-page loader.
+    #[allow(clippy::too_many_arguments)]
+    pub fn get_or_build_ro_segment(
+        &mut self,
+        fs: &mut dyn FileSystem,
+        pool: &'pool FramePool<'storage>,
+        ram: &IdentityRam,
+        disk_node: DiskNode,
+        seg_vaddr: u64,
+        seg_offset: u64,
+        filesz: u64,
+        page_count: usize,
+    ) -> Result<Option<Rc<RoSegment<'pool, 'storage>>>, FsError> {
+        let owner = disk_node.owner();
+        let inode = disk_node.number();
+        if owner == 0 || page_count == 0 || page_count > MAX_RO_SEGMENT_PAGES {
+            return Ok(None);
+        }
+        let key = RoSegmentKey {
+            owner,
+            inode,
+            seg_offset,
+            vaddr_page_off: (seg_vaddr & (PAGE_SIZE as u64 - 1)) as u16,
+            filesz,
+            page_count: page_count as u32,
+        };
+        if let Some(idx) = self.ro_segments.iter().position(|e| e.key == key) {
+            if idx != 0 {
+                self.ro_segments[..=idx].rotate_right(1);
+            }
+            return Ok(Some(Rc::clone(&self.ro_segments[0].segment)));
+        }
+        if pool.free_frames() <= CACHE_MIN_FREE_FRAMES {
+            return Ok(None);
+        }
+        let mut frames = Vec::new();
+        if frames.try_reserve_exact(page_count).is_err() {
+            return Ok(None);
+        }
+        let mut phys_addrs = Vec::new();
+        if phys_addrs.try_reserve_exact(page_count).is_err() {
+            return Ok(None);
+        }
+        let file_len = disk_node.size();
+        let file_low = u64::from(key.vaddr_page_off);
+        let file_high = file_low.saturating_add(filesz);
+        let batch_end_page = seg_offset
+            .saturating_add(filesz)
+            .div_ceil(PAGE_SIZE as u64)
+            .min(u32::MAX as u64) as u32;
+        for i in 0..page_count {
+            let rel_va = (i as u64) * (PAGE_SIZE as u64);
+            let low = rel_va.max(file_low);
+            let high = (rel_va + PAGE_SIZE as u64).min(file_high);
+            let rc = if low < high {
+                let lead = (low - rel_va) as usize;
+                let count = (high - low) as usize;
+                let offset = seg_offset + (low - file_low);
+                let direct_cacheable = lead == 0
+                    && (offset & (PAGE_SIZE as u64 - 1)) == 0
+                    && (count == PAGE_SIZE || offset + count as u64 == file_len);
+                if direct_cacheable {
+                    let Ok(page_idx) = u32::try_from(offset >> 12) else {
+                        return Ok(None);
+                    };
+                    let Some(hit) =
+                        self.get_or_load_page(fs, pool, ram, disk_node, page_idx, batch_end_page)?
+                    else {
+                        return Ok(None);
+                    };
+                    hit
+                } else {
+                    if pool.free_frames() <= CACHE_MIN_FREE_FRAMES {
+                        return Ok(None);
+                    }
+                    let Some(frame) = pool.allocate() else {
+                        return Ok(None);
+                    };
+                    let addr = frame.address();
+                    let trail_off = lead + count;
+                    if lead > 0 {
+                        // SAFETY: newly allocated exclusive frame; `[0..lead]` in bounds.
+                        unsafe { phys::zero_identity(ram, addr, lead) };
+                    }
+                    // SAFETY: newly allocated exclusive frame; `[lead..lead+count]` in bounds.
+                    unsafe {
+                        phys::with_identity_slice_mut(
+                            ram,
+                            crate::mm::PhysAddr(addr.0 + lead),
+                            count,
+                            |dst| -> Result<(), FsError> {
+                                let got = self.read_bytes(fs, pool, ram, disk_node, offset, dst)?;
+                                if got != count {
+                                    return Err(FsError::Corrupt("short ro segment read"));
+                                }
+                                Ok(())
+                            },
+                        )?;
+                    }
+                    if trail_off < PAGE_SIZE {
+                        // SAFETY: newly allocated exclusive frame; `[trail_off..PAGE_SIZE]` in bounds.
+                        unsafe {
+                            phys::zero_identity(
+                                ram,
+                                crate::mm::PhysAddr(addr.0 + trail_off),
+                                PAGE_SIZE - trail_off,
+                            );
+                        }
+                    }
+                    let Ok(rc) = Rc::try_new(frame) else {
+                        return Ok(None);
+                    };
+                    self.populated_any = true;
+                    rc
+                }
+            } else {
+                if pool.free_frames() <= CACHE_MIN_FREE_FRAMES {
+                    return Ok(None);
+                }
+                let Some(frame) = pool.allocate() else {
+                    return Ok(None);
+                };
+                // SAFETY: newly allocated exclusive frame; zeroed for pure BSS tail page.
+                unsafe { phys::zero_identity(ram, frame.address(), PAGE_SIZE) };
+                let Ok(rc) = Rc::try_new(frame) else {
+                    return Ok(None);
+                };
+                self.populated_any = true;
+                rc
+            };
+            phys_addrs.push(rc.address().0);
+            frames.push(rc);
+        }
+        let Ok(seg) = Rc::try_new(RoSegment {
+            frames: frames.into_boxed_slice(),
+            phys_addrs: phys_addrs.into_boxed_slice(),
+        }) else {
+            return Ok(None);
+        };
+        if self.ro_segments.len() >= MAX_RO_SEGMENTS {
+            self.ro_segments.pop();
+        }
+        if self.ro_segments.try_reserve(1).is_ok() {
+            self.ro_segments.insert(
+                0,
+                CachedRoSegment {
+                    key,
+                    segment: Rc::clone(&seg),
+                },
+            );
+        }
+        Ok(Some(seg))
+    }
+
     /// Count currently populated cache slots (for diagnostics and unit tests).
     #[cfg(test)]
     pub fn populated_slots(&self) -> usize {
@@ -596,6 +791,112 @@ mod tests {
             .expect("low water ok");
         assert!(res.is_none());
         assert_eq!(cache.populated_slots(), 0);
+        assert_eq!(pool.free_frames(), free_before);
+    }
+
+    #[test]
+    fn ext4_cache_builds_reuses_and_releases_ro_segments() {
+        let file_len = PAGE_SIZE * 3 + 500;
+        let mut payload = vec![0u8; file_len];
+        for (i, b) in payload.iter_mut().enumerate() {
+            *b = ((i * 29 + 7) & 0xff) as u8;
+        }
+        let disk = CountingMemDisk {
+            data: make_ext4_image(&payload),
+            reads: 0,
+        };
+        let mut fs = ReadOnlyVolume::open(disk).expect("open ext4");
+        let disk_node = fs.lookup(b"/blob").expect("lookup /blob");
+
+        let total_frames = CACHE_MIN_FREE_FRAMES + 64;
+        let mut backing = vec![0u8; (total_frames + 2) * FRAME_SIZE];
+        let base = (backing.as_mut_ptr() as usize).next_multiple_of(FRAME_SIZE);
+        let mut regions = Regions::default();
+        regions
+            .push(Region::from_size(base, total_frames * FRAME_SIZE).expect("region"))
+            .expect("push");
+        let mut bitmap = vec![0u64; total_frames.div_ceil(64)];
+        let alloc = FrameAllocator::new(regions, &mut bitmap).expect("alloc");
+        let pool = FramePool::new(alloc);
+        // SAFETY: `backing` is live aligned RAM owned by this test.
+        let ram = unsafe { IdentityRam::new() };
+        let free_before = pool.free_frames();
+
+        {
+            let mut cache = Ext4PageCache::try_new().expect("cache alloc");
+            // 1. Page-aligned RO segment with trailing EOF + 1 pure zero BSS page.
+            let seg1 = cache
+                .get_or_build_ro_segment(
+                    &mut fs,
+                    &pool,
+                    &ram,
+                    disk_node,
+                    0x10000,
+                    0,
+                    file_len as u64,
+                    5,
+                )
+                .expect("build seg1")
+                .expect("cached seg1");
+            assert_eq!(seg1.frames.len(), 5);
+            assert_eq!(seg1.phys_addrs.len(), 5);
+            assert!(cache.take_populated_any());
+            let reads_after_first = fs.device().reads;
+
+            // Second lookup hits LRU cache: identical Rc, zero disk reads, populated_any=false.
+            let seg1_hit = cache
+                .get_or_build_ro_segment(
+                    &mut fs,
+                    &pool,
+                    &ram,
+                    disk_node,
+                    0x20000, // same page_off=0, seg_offset=0, filesz, page_count
+                    0,
+                    file_len as u64,
+                    5,
+                )
+                .expect("hit seg1")
+                .expect("cached seg1 hit");
+            assert!(Rc::ptr_eq(&seg1, &seg1_hit));
+            assert_eq!(fs.device().reads, reads_after_first);
+            assert!(!cache.take_populated_any());
+
+            // Verify contents of all 5 pages including partial EOF and pure-zero page 4.
+            for i in 0..5usize {
+                let mut buf = [0u8; PAGE_SIZE];
+                // SAFETY: `seg1.frames[i]` owns a live frame in `backing`.
+                unsafe {
+                    phys::copy_from_identity(
+                        &ram,
+                        crate::mm::PhysAddr(seg1.phys_addrs[i]),
+                        &mut buf,
+                    )
+                };
+                let off = i * PAGE_SIZE;
+                let valid = file_len.saturating_sub(off).min(PAGE_SIZE);
+                if valid > 0 {
+                    assert_eq!(&buf[..valid], &payload[off..off + valid]);
+                }
+                assert!(buf[valid..].iter().all(|&b| b == 0));
+            }
+
+            // 2. Partial leading + partial trailing boundary RO segment (lead=128, len=600).
+            let seg2 = cache
+                .get_or_build_ro_segment(&mut fs, &pool, &ram, disk_node, 0x30080, 200, 600, 1)
+                .expect("build seg2")
+                .expect("cached seg2");
+            assert!(cache.take_populated_any());
+            let mut buf = [0u8; PAGE_SIZE];
+            // SAFETY: `seg2.frames[0]` owns a live frame in `backing`.
+            unsafe {
+                phys::copy_from_identity(&ram, crate::mm::PhysAddr(seg2.phys_addrs[0]), &mut buf)
+            };
+            assert!(buf[..128].iter().all(|&b| b == 0));
+            assert_eq!(&buf[128..728], &payload[200..800]);
+            assert!(buf[728..].iter().all(|&b| b == 0));
+
+            drop((seg1, seg1_hit, seg2));
+        }
         assert_eq!(pool.free_frames(), free_before);
     }
 }

@@ -1143,6 +1143,21 @@ impl FileSystem for ReadOnlyProc<'_> {
     ) -> Option<Result<(), FsError>> {
         self.lower.ram_dir_unlink_file(dir, name)
     }
+    fn ram_dir_mkdir(
+        &mut self,
+        dir: &super::ramfs::Handle,
+        name: &[u8],
+        mode: u32,
+    ) -> Option<Result<(), FsError>> {
+        self.lower.ram_dir_mkdir(dir, name, mode)
+    }
+    fn ram_dir_rmdir(
+        &mut self,
+        dir: &super::ramfs::Handle,
+        name: &[u8],
+    ) -> Option<Result<(), FsError>> {
+        self.lower.ram_dir_rmdir(dir, name)
+    }
     fn lookup(&mut self, path: &[u8]) -> Result<Node, FsError> {
         Ok(self.resolve_target(path)?.0)
     }

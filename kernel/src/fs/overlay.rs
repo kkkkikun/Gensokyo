@@ -802,6 +802,30 @@ impl FileSystem for RootOverlay<'_> {
                 .map_err(super::vfs::ram_error),
         )
     }
+    fn ram_dir_mkdir(
+        &mut self,
+        dir: &Handle,
+        name: &[u8],
+        mode: u32,
+    ) -> Option<Result<(), FsError>> {
+        Some(
+            self.state
+                .memory
+                .fs
+                .create(dir, name, Kind::Directory, mode)
+                .map(|_| ())
+                .map_err(super::vfs::ram_error),
+        )
+    }
+    fn ram_dir_rmdir(&mut self, dir: &Handle, name: &[u8]) -> Option<Result<(), FsError>> {
+        Some(
+            self.state
+                .memory
+                .fs
+                .remove(dir, name, Kind::Directory)
+                .map_err(super::vfs::ram_error),
+        )
+    }
     fn lookup(&mut self, path: &[u8]) -> Result<Node, FsError> {
         self.resolve_path(path, true, 0)
     }

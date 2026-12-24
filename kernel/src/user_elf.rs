@@ -1214,6 +1214,30 @@ fn map_segment_disk_cached<'pool, 'storage>(
         device: false,
     };
     let (first, last) = segment_page_range(segment).ok_or("the segment range overflowed")?;
+    if !permissions.write && (permissions.read || permissions.execute) && space.can_map_ro_segment()
+    {
+        let page_count = ((last - first) / PAGE_SIZE) as usize;
+        if let Some(ro_segment) = cache
+            .get_or_build_ro_segment(
+                filesystem,
+                pool,
+                ram,
+                disk_node,
+                segment.vaddr,
+                segment.offset,
+                segment.filesz,
+                page_count,
+            )
+            .map_err(|error| match error {
+                gensokyo::fs::ext4_ro::FsError::NoMemory => nomem_error,
+                _ => read_error,
+            })?
+        {
+            return space
+                .map_ro_segment(first as usize, permissions, ro_segment)
+                .map_err(|_| "the page could not be mapped");
+        }
+    }
     let file_low = segment.vaddr;
     let file_high = segment.vaddr + segment.filesz;
     let file_end_page = if segment.filesz == 0 {

@@ -21,8 +21,9 @@
 //!   `Reserved` page with that VMA's `(permissions, locked, lock_onfault)`.
 
 use super::phys;
-use super::{Permissions, UserError, UserFrame, UserPage, PAGE_SIZE};
-use alloc::vec::Vec;
+use super::{Permissions, PhysAddr, UserError, UserFrame, UserPage, PAGE_SIZE};
+use crate::mm::ext4_cache::RoSegment;
+use alloc::{rc::Rc, vec::Vec};
 
 pub(super) const CHUNK_SHIFT: usize = 21; // 2 MiB == 512 * 4 KiB (one L0 table)
 pub(super) const CHUNK_SIZE: usize = 1 << CHUNK_SHIFT;
@@ -357,6 +358,461 @@ impl AnonVmas {
             vmas: out,
             total_pages: self.total_pages,
         })
+    }
+}
+
+/// Compact O(1) VMA backing a contiguous `MAP_SHARED` RAM-file mapping outside
+/// `self.pages` and `self.anon_vmas`.
+///
+/// Hardware PTEs are installed lazily in batches by `resolve_demand_fault` and
+/// bounded by `[mapped_lo, mapped_hi)`. Cold metadata mutations (`mprotect`,
+/// `mlock`, `madvise`, partial `munmap`, `MAP_FIXED` overlap) materialize the
+/// overlapping VMA(s) into `self.pages` before running the standard page path.
+pub(super) struct SharedFileVma {
+    pub start: usize,
+    pub end: usize,
+    pub permissions: Permissions,
+    pub mapping: crate::fs::ramfs::SharedFileMapping,
+    /// Conservative `[mapped_lo, mapped_hi)` VA envelope of installed leaf PTEs
+    /// (`mapped_lo >= mapped_hi` means no hardware PTE is currently installed).
+    pub mapped_lo: usize,
+    pub mapped_hi: usize,
+}
+
+impl SharedFileVma {
+    #[inline]
+    pub fn page_count(&self) -> usize {
+        (self.end - self.start) / PAGE_SIZE
+    }
+
+    #[inline]
+    pub fn in_eof_pages(&self) -> usize {
+        self.mapping.in_eof_pages(self.page_count())
+    }
+
+    #[inline]
+    pub fn in_eof_end(&self) -> usize {
+        self.start + self.in_eof_pages() * PAGE_SIZE
+    }
+
+    #[inline]
+    pub fn visible(&self) -> bool {
+        self.permissions.read || self.permissions.write || self.permissions.execute
+    }
+
+    #[inline]
+    pub fn rel_page(&self, page_va: usize) -> usize {
+        (page_va - self.start) / PAGE_SIZE
+    }
+
+    #[inline]
+    pub fn is_beyond_eof(&self, page_va: usize) -> bool {
+        self.mapping.is_beyond_eof(self.rel_page(page_va))
+    }
+}
+
+pub(super) struct SharedFileVmas {
+    vmas: Vec<SharedFileVma>,
+    total_pages: usize,
+}
+
+impl SharedFileVmas {
+    pub const fn new() -> Self {
+        Self {
+            vmas: Vec::new(),
+            total_pages: 0,
+        }
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.vmas.is_empty()
+    }
+
+    #[inline]
+    pub fn total_pages(&self) -> usize {
+        self.total_pages
+    }
+
+    #[inline]
+    pub fn as_slice(&self) -> &[SharedFileVma] {
+        &self.vmas
+    }
+
+    #[inline]
+    pub fn find(&self, page_va: usize) -> Option<&SharedFileVma> {
+        let idx = self.vmas.partition_point(|v| v.end <= page_va);
+        self.vmas.get(idx).filter(|v| v.start <= page_va)
+    }
+
+    #[inline]
+    pub fn find_mut(&mut self, page_va: usize) -> Option<&mut SharedFileVma> {
+        let idx = self.vmas.partition_point(|v| v.end <= page_va);
+        self.vmas.get_mut(idx).filter(|v| v.start <= page_va)
+    }
+
+    #[inline]
+    pub fn range_free(&self, start: usize, end: usize) -> bool {
+        if start >= end || self.vmas.is_empty() {
+            return true;
+        }
+        let idx = self.vmas.partition_point(|v| v.end <= start);
+        self.vmas.get(idx).is_none_or(|v| v.start >= end)
+    }
+
+    #[inline]
+    pub fn next_overlap_end(&self, cursor: usize, end: usize) -> Option<usize> {
+        let idx = self.vmas.partition_point(|v| v.end <= cursor);
+        self.vmas.get(idx).filter(|v| v.start < end).map(|v| v.end)
+    }
+
+    pub fn covered_pages(&self, start: usize, end: usize) -> usize {
+        if start >= end || self.vmas.is_empty() {
+            return 0;
+        }
+        let mut idx = self.vmas.partition_point(|v| v.end <= start);
+        let mut total = 0usize;
+        while let Some(v) = self.vmas.get(idx) {
+            if v.start >= end {
+                break;
+            }
+            let lo = v.start.max(start);
+            let hi = v.end.min(end);
+            total += (hi - lo) / PAGE_SIZE;
+            idx += 1;
+        }
+        total
+    }
+
+    pub fn reserve_for_insert(&mut self, extra: usize) -> Result<(), UserError> {
+        self.vmas
+            .try_reserve(extra)
+            .map_err(|_| UserError::OutOfMemory)
+    }
+
+    pub fn insert_disjoint(&mut self, vma: SharedFileVma) -> Result<(), UserError> {
+        let pages = vma.page_count();
+        if pages == 0 {
+            return Ok(());
+        }
+        self.vmas
+            .try_reserve(1)
+            .map_err(|_| UserError::OutOfMemory)?;
+        let idx = self.vmas.partition_point(|v| v.end <= vma.start);
+        debug_assert!(self.vmas.get(idx).is_none_or(|v| v.start >= vma.end));
+        self.vmas.insert(idx, vma);
+        self.total_pages += pages;
+        Ok(())
+    }
+
+    /// Return true iff any VMA overlaps `[start, end)` without being wholly
+    /// contained inside `[start, end)`.
+    pub fn has_partial_overlap(&self, start: usize, end: usize) -> bool {
+        let mut idx = self.vmas.partition_point(|v| v.end <= start);
+        while let Some(v) = self.vmas.get(idx) {
+            if v.start >= end {
+                break;
+            }
+            if v.start < start || v.end > end {
+                return true;
+            }
+            idx += 1;
+        }
+        false
+    }
+
+    /// Remove and yield every VMA overlapping `[start, end)` in ascending order.
+    pub fn take_overlapping(
+        &mut self,
+        start: usize,
+        end: usize,
+    ) -> Result<Vec<SharedFileVma>, UserError> {
+        let lo = self.vmas.partition_point(|v| v.end <= start);
+        let mut hi = lo;
+        while let Some(v) = self.vmas.get(hi) {
+            if v.start >= end {
+                break;
+            }
+            hi += 1;
+        }
+        let count = hi - lo;
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::new();
+        out.try_reserve_exact(count)
+            .map_err(|_| UserError::OutOfMemory)?;
+        for v in self.vmas.drain(lo..hi) {
+            self.total_pages -= v.page_count();
+            out.push(v);
+        }
+        Ok(out)
+    }
+
+    /// Remove and return all stored shared file VMAs.
+    pub fn take_all(&mut self) -> Vec<SharedFileVma> {
+        self.total_pages = 0;
+        core::mem::take(&mut self.vmas)
+    }
+
+    /// Clone all shared file VMAs for `fork_cow` with empty hardware-mapped
+    /// envelopes (`mapped_lo = usize::MAX, mapped_hi = 0`), returning `(cloned, resident_pages)`.
+    pub fn clone_for_fork(&self) -> Result<(Self, usize), UserError> {
+        let mut out = Vec::new();
+        out.try_reserve_exact(self.vmas.len())
+            .map_err(|_| UserError::OutOfMemory)?;
+        let mut resident = 0usize;
+        for v in &self.vmas {
+            resident += v.in_eof_pages();
+            out.push(SharedFileVma {
+                start: v.start,
+                end: v.end,
+                permissions: v.permissions,
+                mapping: v.mapping.clone(),
+                mapped_lo: usize::MAX,
+                mapped_hi: 0,
+            });
+        }
+        Ok((
+            Self {
+                vmas: out,
+                total_pages: self.total_pages,
+            },
+            resident,
+        ))
+    }
+}
+
+/// Compact O(1) VMA backing an immutable read-only ELF loadable segment
+/// (`.text` / `.rodata`) outside `self.pages` and `self.anon_vmas`.
+///
+/// Cold metadata mutations (`mprotect`, `mlock`, `madvise`, partial `munmap`,
+/// `MAP_FIXED` overlap) materialize overlapping `RoVma`s into per-page
+/// `UserFrame::Cow` records in `self.pages` before running the standard path.
+pub(super) struct RoVma<'pool, 'storage> {
+    pub start: usize,
+    pub end: usize,
+    pub permissions: Permissions,
+    pub segment: Rc<RoSegment<'pool, 'storage>>,
+    /// Conservative `[mapped_lo, mapped_hi)` VA envelope of installed leaf PTEs
+    /// (`mapped_lo >= mapped_hi` means no hardware PTE is currently installed).
+    pub mapped_lo: usize,
+    pub mapped_hi: usize,
+}
+
+impl<'pool, 'storage> RoVma<'pool, 'storage> {
+    #[inline]
+    pub fn page_count(&self) -> usize {
+        (self.end - self.start) / PAGE_SIZE
+    }
+
+    #[inline]
+    pub fn visible(&self) -> bool {
+        self.permissions.read || self.permissions.write || self.permissions.execute
+    }
+
+    #[inline]
+    pub fn rel_page(&self, page_va: usize) -> usize {
+        (page_va - self.start) / PAGE_SIZE
+    }
+
+    #[inline]
+    pub fn phys_at(&self, page_va: usize) -> PhysAddr {
+        PhysAddr(self.segment.phys_addrs[self.rel_page(page_va)])
+    }
+}
+
+pub(super) struct RoVmas<'pool, 'storage> {
+    vmas: Vec<RoVma<'pool, 'storage>>,
+    total_pages: usize,
+}
+
+impl<'pool, 'storage> RoVmas<'pool, 'storage> {
+    pub const fn new() -> Self {
+        Self {
+            vmas: Vec::new(),
+            total_pages: 0,
+        }
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.vmas.is_empty()
+    }
+
+    #[inline]
+    pub fn total_pages(&self) -> usize {
+        self.total_pages
+    }
+
+    #[inline]
+    pub fn as_slice(&self) -> &[RoVma<'pool, 'storage>] {
+        &self.vmas
+    }
+
+    #[inline]
+    pub fn as_mut_slice(&mut self) -> &mut [RoVma<'pool, 'storage>] {
+        &mut self.vmas
+    }
+
+    #[inline]
+    pub fn find(&self, page_va: usize) -> Option<&RoVma<'pool, 'storage>> {
+        let idx = self.vmas.partition_point(|v| v.end <= page_va);
+        self.vmas.get(idx).filter(|v| v.start <= page_va)
+    }
+
+    #[inline]
+    pub fn find_mut(&mut self, page_va: usize) -> Option<&mut RoVma<'pool, 'storage>> {
+        let idx = self.vmas.partition_point(|v| v.end <= page_va);
+        self.vmas.get_mut(idx).filter(|v| v.start <= page_va)
+    }
+
+    #[inline]
+    pub fn range_free(&self, start: usize, end: usize) -> bool {
+        if start >= end || self.vmas.is_empty() {
+            return true;
+        }
+        let idx = self.vmas.partition_point(|v| v.end <= start);
+        self.vmas.get(idx).is_none_or(|v| v.start >= end)
+    }
+
+    #[inline]
+    pub fn next_overlap_end(&self, cursor: usize, end: usize) -> Option<usize> {
+        let idx = self.vmas.partition_point(|v| v.end <= cursor);
+        self.vmas.get(idx).filter(|v| v.start < end).map(|v| v.end)
+    }
+
+    pub fn covered_pages(&self, start: usize, end: usize) -> usize {
+        if start >= end || self.vmas.is_empty() {
+            return 0;
+        }
+        let mut idx = self.vmas.partition_point(|v| v.end <= start);
+        let mut total = 0usize;
+        while let Some(v) = self.vmas.get(idx) {
+            if v.start >= end {
+                break;
+            }
+            let lo = v.start.max(start);
+            let hi = v.end.min(end);
+            total += (hi - lo) / PAGE_SIZE;
+            idx += 1;
+        }
+        total
+    }
+
+    pub fn reserve_for_insert(&mut self, extra: usize) -> Result<(), UserError> {
+        self.vmas
+            .try_reserve(extra)
+            .map_err(|_| UserError::OutOfMemory)
+    }
+
+    pub fn insert_disjoint(&mut self, vma: RoVma<'pool, 'storage>) -> Result<(), UserError> {
+        let pages = vma.page_count();
+        if pages == 0 {
+            return Ok(());
+        }
+        self.vmas
+            .try_reserve(1)
+            .map_err(|_| UserError::OutOfMemory)?;
+        let idx = self.vmas.partition_point(|v| v.end <= vma.start);
+        debug_assert!(self.vmas.get(idx).is_none_or(|v| v.start >= vma.end));
+        self.vmas.insert(idx, vma);
+        self.total_pages += pages;
+        Ok(())
+    }
+
+    pub fn has_partial_overlap(&self, start: usize, end: usize) -> bool {
+        let mut idx = self.vmas.partition_point(|v| v.end <= start);
+        while let Some(v) = self.vmas.get(idx) {
+            if v.start >= end {
+                break;
+            }
+            if v.start < start || v.end > end {
+                return true;
+            }
+            idx += 1;
+        }
+        false
+    }
+
+    pub fn take_overlapping(
+        &mut self,
+        start: usize,
+        end: usize,
+    ) -> Result<Vec<RoVma<'pool, 'storage>>, UserError> {
+        let lo = self.vmas.partition_point(|v| v.end <= start);
+        let mut hi = lo;
+        while let Some(v) = self.vmas.get(hi) {
+            if v.start >= end {
+                break;
+            }
+            hi += 1;
+        }
+        let count = hi - lo;
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::new();
+        out.try_reserve_exact(count)
+            .map_err(|_| UserError::OutOfMemory)?;
+        for v in self.vmas.drain(lo..hi) {
+            self.total_pages -= v.page_count();
+            out.push(v);
+        }
+        Ok(out)
+    }
+
+    pub fn take_all(&mut self) -> Vec<RoVma<'pool, 'storage>> {
+        self.total_pages = 0;
+        core::mem::take(&mut self.vmas)
+    }
+
+    /// Clone all read-only ELF VMAs for `fork_cow` with empty hardware-mapped
+    /// envelopes (`mapped_lo = usize::MAX, mapped_hi = 0`), returning `(cloned, resident_pages)`.
+    pub fn clone_for_fork(&self) -> Result<(Self, usize), UserError> {
+        let mut out = Vec::new();
+        out.try_reserve_exact(self.vmas.len())
+            .map_err(|_| UserError::OutOfMemory)?;
+        let mut resident = 0usize;
+        for v in &self.vmas {
+            resident += v.page_count();
+            out.push(RoVma {
+                start: v.start,
+                end: v.end,
+                permissions: v.permissions,
+                segment: Rc::clone(&v.segment),
+                mapped_lo: usize::MAX,
+                mapped_hi: 0,
+            });
+        }
+        Ok((
+            Self {
+                vmas: out,
+                total_pages: self.total_pages,
+            },
+            resident,
+        ))
+    }
+}
+
+/// Lazily boxed auxiliary compact VMAs (`MAP_SHARED` RAM files + immutable
+/// read-only ELF segments), keeping `UserAddressSpace` inline size minimal.
+pub(super) struct AuxVmas<'pool, 'storage> {
+    pub shared: SharedFileVmas,
+    pub ro: RoVmas<'pool, 'storage>,
+}
+
+impl<'pool, 'storage> AuxVmas<'pool, 'storage> {
+    pub const fn new() -> Self {
+        Self {
+            shared: SharedFileVmas::new(),
+            ro: RoVmas::new(),
+        }
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.shared.is_empty() && self.ro.is_empty()
     }
 }
 

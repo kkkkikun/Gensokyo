@@ -965,6 +965,62 @@ impl PageTables {
         Ok((table, index))
     }
 
+    /// Walk upper levels (`L3..L1`) for `address` and return the existing leaf
+    /// L0 table physical address, or `Ok(None)` if an intermediate entry is
+    /// empty (even when the target L0 slot itself is zero).
+    pub fn lookup_l0_table(
+        &self,
+        store: &impl TableStore,
+        address: VirtAddr,
+    ) -> Result<Option<PhysAddr>, PageError> {
+        let mut table = self.root(address)?;
+        for level in (1..self.format.levels()).rev() {
+            let index = (address.0 >> (12 + 9 * level)) & 511;
+            let entry = store.read(table, index)?;
+            if entry & 1 == 0 {
+                return Ok(None);
+            }
+            if self.format.leaf(entry, level) {
+                return Err(PageError::HugeConflict);
+            }
+            table = self.format.physical(entry);
+        }
+        Ok(Some(table))
+    }
+
+    /// Walk upper levels (`L3..L1`) for `address`, allocating missing
+    /// intermediate tables, and return the leaf L0 table physical address.
+    pub fn ensure_l0_table(
+        &mut self,
+        store: &mut impl TableStore,
+        address: VirtAddr,
+    ) -> Result<PhysAddr, PageError> {
+        if address.0 % PAGE_SIZE != 0 || !self.format.canonical(address) {
+            return Err(PageError::InvalidAddress);
+        }
+        let mut table = self.root(address)?;
+        for level in (1..self.format.levels()).rev() {
+            let index = (address.0 >> (12 + 9 * level)) & 511;
+            let mut entry = store.read(table, index)?;
+            if entry & 1 == 0 {
+                entry = self.format.pointer(store.allocate_table()?)?;
+                store.write(table, index, entry)?;
+            } else if self.format.leaf(entry, level) {
+                return Err(PageError::HugeConflict);
+            }
+            table = self.format.physical(entry);
+        }
+        Ok(table)
+    }
+
+    /// Precompute the constant permission/attribute flag bits for a 4 KiB L0
+    /// leaf PTE so bulk L0 fills can combine `(pa >> 2) | flags` (Sv39) or
+    /// `pa | flags` (LoongArch48) directly without re-validating each slot.
+    #[inline]
+    pub fn l0_leaf_flags(&self, permissions: Permissions) -> Result<u64, PageError> {
+        self.format.encode(PhysAddr(0), 0, permissions)
+    }
+
     /// Translate one slot (`0..512`) inside an already-located L0 page table.
     #[inline]
     pub fn translate_l0_slot(
