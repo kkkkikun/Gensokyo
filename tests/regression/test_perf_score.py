@@ -23,8 +23,21 @@ class PerfScoreTest(unittest.TestCase):
         sample = """
 #### OS COMP TEST GROUP START lmbench-glibc ####
 Simple syscall: 1.8500 microseconds
-Pipe bandwidth: 450.00 MB/sec
 File /var/tmp/XXX write bandwidth:200000 KB/sec
+Pagefaults on /var/tmp/XXX: 0.0500 microseconds
+0.524288 120.5
+file system latency
+0k 100 50000 75000
+1k 100 40000 70000
+4k 100 30000 65000
+10k 100 20000 60000
+Bandwidth measurements
+Pipe bandwidth: 450.00 MB/sec
+0.524288 2400.00
+0.524288 2100.00
+0.524288 14000.00
+0.524288 1200.00
+context switch overhead
 "size=32k ovr=8.68
 2 33.63
 96 391.97
@@ -36,6 +49,15 @@ File /var/tmp/XXX write bandwidth:200000 KB/sec
         self.assertAlmostEqual(m["pipe_bw"][0], 450.0)
         self.assertTrue(m["pipe_bw"][1])
         self.assertAlmostEqual(m["file_write_bw"][0], 200000.0)
+        self.assertAlmostEqual(m["lat_mmap_512k"][0], 120.5)
+        self.assertFalse(m["lat_mmap_512k"][1])
+        self.assertAlmostEqual(m["lat_fs_0k_create"][0], 50000.0)
+        self.assertAlmostEqual(m["lat_fs_10k_delete"][0], 60000.0)
+        self.assertTrue(m["lat_fs_0k_create"][1])
+        self.assertAlmostEqual(m["bw_file_rd_io_only"][0], 2400.0)
+        self.assertAlmostEqual(m["bw_file_rd_open2close"][0], 2100.0)
+        self.assertAlmostEqual(m["bw_mmap_rd_mmap_only"][0], 14000.0)
+        self.assertAlmostEqual(m["bw_mmap_rd_open2close"][0], 1200.0)
         self.assertAlmostEqual(m["lat_ctx_32k_2p"][0], 33.63)
         self.assertAlmostEqual(m["lat_ctx_32k_96p"][0], 391.97)
 

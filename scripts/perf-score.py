@@ -110,6 +110,39 @@ def parse_lmbench(text: str, flavor: str) -> dict[str, tuple[float, bool, str]]:
             if val > 0:
                 metrics[key] = (val, HIGHER_BETTER, unit)
 
+    # lat_mmap 512k appears between Pagefaults and file system latency.
+    mmap_m = re.search(
+        r"Pagefaults on /var/tmp/\S+:[^\n]*\n\s*0\.524288\s+([\d.]+)\b",
+        section,
+    )
+    if mmap_m:
+        val = float(mmap_m.group(1))
+        if val > 0:
+            metrics["lat_mmap_512k"] = (val, LOWER_BETTER, "us")
+
+    # lat_fs 0k/1k/4k/10k create & delete ops/sec.
+    fs_sec = section.partition("file system latency")[2].partition("Bandwidth measurements")[0]
+    for fs_m in re.finditer(r"^[ \t]*(0k|1k|4k|10k)[ \t]+\d+[ \t]+([\d.]+)[ \t]+([\d.]+)[ \t]*$", fs_sec, re.M):
+        sz, cr, dl = fs_m.group(1), float(fs_m.group(2)), float(fs_m.group(3))
+        if cr > 0:
+            metrics[f"lat_fs_{sz}_create"] = (cr, HIGHER_BETTER, "ops/s")
+        if dl > 0:
+            metrics[f"lat_fs_{sz}_delete"] = (dl, HIGHER_BETTER, "ops/s")
+
+    # bw_file_rd (io_only, open2close) and bw_mmap_rd (mmap_only, open2close).
+    bw_sec = section.partition("Bandwidth measurements")[2].partition("context switch overhead")[0]
+    bw_rows = [float(v) for v in re.findall(r"^[ \t]*0\.524288[ \t]+([\d.]+)[ \t]*$", bw_sec, re.M)]
+    bw_names = (
+        "bw_file_rd_io_only",
+        "bw_file_rd_open2close",
+        "bw_mmap_rd_mmap_only",
+        "bw_mmap_rd_open2close",
+    )
+    if len(bw_rows) == 4:
+        for name, val in zip(bw_names, bw_rows):
+            if val > 0:
+                metrics[name] = (val, HIGHER_BETTER, "MB/s")
+
     # Context switch overhead table: "size=0k ovr=... or "size=32k ovr=...
     for ctx_m in re.finditer(r'"size=(\d+k)\s+ovr=[\d.]+\s*\n((?:\s*\d+\s+[\d.]+\s*\n)+)', section):
         size_tag = ctx_m.group(1)
