@@ -2,6 +2,7 @@
 
 use crate::boot::{BootError, Regions, MAX_USABLE_REGIONS};
 
+pub mod ext4_cache;
 pub mod heap;
 pub mod owned;
 pub mod paging;

@@ -611,6 +611,8 @@ struct FastFileCtx {
     files: *mut crate::file::Files<'static>,
     pool: *const gensokyo::fd::OpenFiles<crate::file::Target>,
     fs: *mut Option<&'static mut dyn crate::file::FileSystem>,
+    ext4_cache:
+        *mut Option<alloc::boxed::Box<gensokyo::mm::ext4_cache::Ext4PageCache<'static, 'static>>>,
     space: *mut UserAddressSpace<'static, 'static>,
     signals: *mut gensokyo::task::signal::SignalState,
     thread_signals: *mut gensokyo::task::signal::ThreadSignals,
@@ -672,6 +674,7 @@ static FAST_FILE_CTX: FastFileCell = FastFileCell(core::cell::UnsafeCell::new(Fa
     files: core::ptr::null_mut(),
     pool: core::ptr::null(),
     fs: core::ptr::null_mut(),
+    ext4_cache: core::ptr::null_mut(),
     space: core::ptr::null_mut(),
     signals: core::ptr::null_mut(),
     thread_signals: core::ptr::null_mut(),
@@ -768,10 +771,11 @@ impl FastFileGuard {
     /// All pointers must remain valid, aligned, and exclusively accessible for
     /// the lifetime of the returned guard on the sole hart with S-mode IRQs off.
     #[allow(clippy::too_many_arguments)]
-    unsafe fn arm<'a, 'b, 'c, 'd>(
+    unsafe fn arm<'a, 'c, 'd>(
         files: *mut crate::file::Files<'a>,
         pool: &'a gensokyo::fd::OpenFiles<crate::file::Target>,
-        fs: *mut Option<&'b mut dyn crate::file::FileSystem>,
+        fs: *mut Option<&mut dyn crate::file::FileSystem>,
+        ext4_cache: *mut Option<alloc::boxed::Box<gensokyo::mm::ext4_cache::Ext4PageCache<'c, 'd>>>,
         space: *mut UserAddressSpace<'c, 'd>,
         signals: *mut gensokyo::task::signal::SignalState,
         thread_signals: *mut gensokyo::task::signal::ThreadSignals,
@@ -819,6 +823,7 @@ impl FastFileGuard {
             ctx.files = files.cast();
             ctx.pool = pool as *const _;
             ctx.fs = fs.cast();
+            ctx.ext4_cache = ext4_cache.cast();
             ctx.space = space.cast();
             ctx.signals = signals;
             ctx.thread_signals = thread_signals;
@@ -898,6 +903,7 @@ impl Drop for FastFileGuard {
             ctx.files = core::ptr::null_mut();
             ctx.pool = core::ptr::null();
             ctx.fs = core::ptr::null_mut();
+            ctx.ext4_cache = core::ptr::null_mut();
             ctx.space = core::ptr::null_mut();
             ctx.signals = core::ptr::null_mut();
             ctx.thread_signals = core::ptr::null_mut();
@@ -3469,9 +3475,14 @@ pub fn try_fast_memory_syscall(request: crate::syscall::MemoryRequest) -> Option
         }
         let files = &mut *ctx.files;
         let fs = &mut *ctx.fs;
+        let ext4_cache = if !ctx.ext4_cache.is_null() {
+            Some(&mut *ctx.ext4_cache)
+        } else {
+            None
+        };
         invalidate_express_fd(ctx, asm);
         invalidate_express_user_pages(ctx, asm);
-        let value = files.memory(fs, space, request);
+        let value = files.memory(fs, ext4_cache, space, request);
         let cost = if ctx.single_waiter && !matches!(request.number, 206 | 207) {
             8
         } else {
@@ -3527,7 +3538,10 @@ pub fn try_fast_page_fault(fault: crate::user::UserFault) -> bool {
         if cow_resolved || demand_resolved {
             // A COW break replaces the backing physical frame for `fault_address`;
             // clear cached user-page translations so express I/O never uses the old frame.
-            invalidate_express_user_pages(ctx, asm);
+            // Unmapped demand-fault pages were never cached in `EXPRESS_ASM_CTX`.
+            if cow_resolved {
+                invalidate_express_user_pages(ctx, asm);
+            }
             flush_pending_tlb(space);
             asm.budget = asm.budget.saturating_sub(ctx.shared_heavy_cost);
             true
@@ -6448,6 +6462,13 @@ pub fn run<'pool, 'storage>(
             return Err("no initial file state memory");
         }
     };
+    // Family-scoped read-only ext4 page cache declared *before* `family` so
+    // Rust drops `family` first (restoring kernel roots and dropping every
+    // process address space) and then releases all cached `Rc<OwnedFrames>`
+    // back to `pool` before `process::run` returns to the frame-balance audit.
+    let mut ext4_cache: Option<
+        alloc::boxed::Box<gensokyo::mm::ext4_cache::Ext4PageCache<'pool, 'storage>>,
+    > = None;
     let mut family = Family {
         active_roots: user::ActiveRoots::new(kernel.kernel_half().0.roots()),
         table,
@@ -7591,6 +7612,7 @@ pub fn run<'pool, 'storage>(
                     files_pointer,
                     &open_files,
                     &mut fast_fs_view as *mut _,
+                    &mut ext4_cache as *mut _,
                     space_pointer,
                     signals_pointer,
                     thread_signals_pointer,
@@ -7901,6 +7923,11 @@ pub fn run<'pool, 'storage>(
                             input.path.as_slice()
                         };
                         let options = crate::user_elf::RunOptions::named(exec_name);
+                        let exec_cache = if matches!(node, crate::file::Node::Disk(_)) {
+                            ensure_ext4_cache(&mut ext4_cache)
+                        } else {
+                            None
+                        };
                         crate::user_elf::prepare_image(
                             pool,
                             ram,
@@ -7908,6 +7935,7 @@ pub fn run<'pool, 'storage>(
                             crate::user_elf::ImageSource::File { node, file_len },
                             &options,
                             &mut view,
+                            exec_cache,
                             Some(&input),
                         )
                         .map_err(exec_load_error)
@@ -10551,11 +10579,12 @@ pub fn run<'pool, 'storage>(
                 let mut view = filesystem_view(&mut filesystem);
                 let process = family.processes[proc_idx].as_mut().expect("memory caller");
                 let space = process.space.as_mut().expect("live space");
-                let value = process
-                    .files
-                    .as_mut()
-                    .expect("live file state")
-                    .memory(&mut view, space, request);
+                let value = process.files.as_mut().expect("live file state").memory(
+                    &mut view,
+                    Some(&mut ext4_cache),
+                    space,
+                    request,
+                );
                 if request.number == crate::syscall::SYS_MREMAP {
                     space.mark_tlb_dirty();
                 }
@@ -11173,6 +11202,23 @@ fn open_exec_image(
         return Err(-8);
     }
     Ok((node, metadata.size))
+}
+
+#[inline]
+fn ensure_ext4_cache<'a, 'pool, 'storage>(
+    slot: &'a mut Option<
+        alloc::boxed::Box<gensokyo::mm::ext4_cache::Ext4PageCache<'pool, 'storage>>,
+    >,
+) -> Option<&'a mut gensokyo::mm::ext4_cache::Ext4PageCache<'pool, 'storage>> {
+    if cfg!(feature = "user-probe") {
+        return None;
+    }
+    if slot.is_none() {
+        let cache = gensokyo::mm::ext4_cache::Ext4PageCache::try_new()?;
+        let boxed = alloc::boxed::Box::try_new(cache).ok()?;
+        *slot = Some(boxed);
+    }
+    slot.as_deref_mut()
 }
 
 fn exec_load_error(reason: &str) -> i64 {

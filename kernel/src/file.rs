@@ -1144,19 +1144,30 @@ impl<'a> Files<'a> {
 
     /// Memory requests arrive only after the family restored kernel roots,
     /// invalidated old user translations and ended active-space borrows.
-    pub fn memory(
+    pub fn memory<'pool, 'storage>(
         &mut self,
         fs: &mut Option<&mut dyn FileSystem>,
-        space: &mut UserAddressSpace<'_, '_>,
+        ext4_cache: Option<
+            &mut Option<
+                alloc::boxed::Box<gensokyo::mm::ext4_cache::Ext4PageCache<'pool, 'storage>>,
+            >,
+        >,
+        space: &mut UserAddressSpace<'pool, 'storage>,
         request: crate::syscall::MemoryRequest,
     ) -> i64 {
-        self.memory_inner(fs, space, request).unwrap_or_else(|e| e)
+        self.memory_inner(fs, ext4_cache, space, request)
+            .unwrap_or_else(|e| e)
     }
 
-    fn memory_inner(
+    fn memory_inner<'pool, 'storage>(
         &mut self,
         fs: &mut Option<&mut dyn FileSystem>,
-        space: &mut UserAddressSpace<'_, '_>,
+        ext4_cache: Option<
+            &mut Option<
+                alloc::boxed::Box<gensokyo::mm::ext4_cache::Ext4PageCache<'pool, 'storage>>,
+            >,
+        >,
+        space: &mut UserAddressSpace<'pool, 'storage>,
         request: crate::syscall::MemoryRequest,
     ) -> Result<i64, i64> {
         use gensokyo::mm::paging::Permissions;
@@ -1410,11 +1421,87 @@ impl<'a> Files<'a> {
                 // fall through to map their read-only bytes with identical semantics.
             }
             // Read at explicit file positions directly into newly allocated user
-            // frames: mmap never changes the shared open-description offset, and
-            // wholly beyond-EOF pages remain faulting.
-            // SAFETY: inactive root; callback touches only freshly allocated
-            // exclusive user frames and the immutable backing volume, never the
-            // borrowed address space.
+            // frames (or share cached immutable ext4 frames as `UserFrame::Cow`):
+            // mmap never changes the shared open-description offset, and wholly
+            // beyond-EOF pages remain faulting.
+            struct MmapFileSource<'b, 'pool, 'storage> {
+                filesystem: &'b mut dyn FileSystem,
+                node: &'b Node,
+                ext4_cache:
+                    Option<&'b mut gensokyo::mm::ext4_cache::Ext4PageCache<'pool, 'storage>>,
+                pool: &'pool gensokyo::mm::owned::FramePool<'storage>,
+                ram: &'pool gensokyo::mm::phys::IdentityRam,
+                batch_end_page: u32,
+            }
+            impl<'pool, 'storage> gensokyo::mm::user::PrivateFileSource<'pool, 'storage>
+                for MmapFileSource<'_, 'pool, 'storage>
+            {
+                fn try_cached(
+                    &mut self,
+                    position: u64,
+                ) -> Result<Option<Rc<gensokyo::mm::owned::OwnedFrames<'pool, 'storage>>>, UserError>
+                {
+                    if let (Node::Disk(disk_node), Some(cache)) =
+                        (self.node, self.ext4_cache.as_deref_mut())
+                    {
+                        if position & (PAGE_SIZE as u64 - 1) == 0 {
+                            if let Ok(page_idx) = u32::try_from(position >> 12) {
+                                return cache
+                                    .get_or_load_page(
+                                        self.filesystem,
+                                        self.pool,
+                                        self.ram,
+                                        *disk_node,
+                                        page_idx,
+                                        self.batch_end_page,
+                                    )
+                                    .map_err(|_| UserError::BackingIo);
+                            }
+                        }
+                    }
+                    Ok(None)
+                }
+
+                fn read_at(&mut self, position: u64, dst: &mut [u8]) -> Result<(), UserError> {
+                    let got = self
+                        .filesystem
+                        .read_at(self.node, position, dst)
+                        .map_err(|_| UserError::BackingIo)?;
+                    if got != dst.len() {
+                        return Err(UserError::BackingIo);
+                    }
+                    Ok(())
+                }
+            }
+            let active_cache = if matches!(node, Node::Disk(_)) && !cfg!(feature = "user-probe") {
+                ext4_cache.and_then(|slot| {
+                    if slot.is_none() {
+                        let cache = gensokyo::mm::ext4_cache::Ext4PageCache::try_new()?;
+                        let boxed = alloc::boxed::Box::try_new(cache).ok()?;
+                        *slot = Some(boxed);
+                    }
+                    slot.as_deref_mut()
+                })
+            } else {
+                None
+            };
+            let pool = space.pool();
+            let ram = space.ram();
+            let batch_end_page = (a[5] as u64)
+                .saturating_add(a[1] as u64)
+                .div_ceil(PAGE_SIZE as u64)
+                .min(u32::MAX as u64) as u32;
+            let mut file_source = MmapFileSource {
+                filesystem,
+                node: &node,
+                ext4_cache: active_cache,
+                pool,
+                ram,
+                batch_end_page,
+            };
+            // SAFETY: inactive root; `file_source` touches only freshly allocated
+            // exclusive user frames, the family-scoped ext4 page cache, and the
+            // immutable backing volume, never the borrowed address space.
             unsafe {
                 space.map_file_private_direct(
                     address,
@@ -1423,15 +1510,7 @@ impl<'a> Files<'a> {
                     replace,
                     a[5] as u64,
                     file_size,
-                    |position, dst| {
-                        let got = filesystem
-                            .read_at(&node, position, dst)
-                            .map_err(|_| UserError::BackingIo)?;
-                        if got != dst.len() {
-                            return Err(UserError::BackingIo);
-                        }
-                        Ok(())
-                    },
+                    &mut file_source,
                 )
             }
             .map_err(error)?;

@@ -18,17 +18,20 @@
 //! the permissions all come from the validated image. The name of the
 //! program is a boot parameter of the loader, not a property of the image.
 
-use alloc::vec::Vec;
+use alloc::{rc::Rc, vec::Vec};
 
 // The adapter of the initrd exists only in the build that reads a program
 // from the initrd. The loader itself is shared by every source of a program.
 #[cfg(feature = "user-elf")]
 use gensokyo::boot::{BootInfo, Region};
 use gensokyo::elf::{ImageRole, Limits, Program, USER_STACK_BYTES};
-use gensokyo::mm::owned::FramePool;
+use gensokyo::mm::ext4_cache::Ext4PageCache;
+use gensokyo::mm::owned::{FramePool, OwnedFrames};
 use gensokyo::mm::paging::Permissions;
 use gensokyo::mm::phys::{self, IdentityRam};
-use gensokyo::mm::user::{UserAddressSpace, UserPagePolicy, USER_VA_END, USER_VA_START};
+use gensokyo::mm::user::{
+    SegmentPageSource, UserAddressSpace, UserPagePolicy, USER_VA_END, USER_VA_START,
+};
 use gensokyo::mm::PhysAddr;
 use gensokyo::user_image::{segment_page_range, startup_layout_aux_data, StartupLayout};
 
@@ -291,6 +294,7 @@ pub(crate) struct PreparedImage<'pool, 'storage> {
     free_before: usize,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn prepare_image<'pool, 'storage>(
     pool: &'pool FramePool<'storage>,
     ram: &'pool IdentityRam,
@@ -298,6 +302,7 @@ pub(crate) fn prepare_image<'pool, 'storage>(
     source: ImageSource,
     options: &RunOptions<'_>,
     filesystem: &mut Option<&mut dyn crate::file::FileSystem>,
+    mut ext4_cache: Option<&mut Ext4PageCache<'pool, 'storage>>,
     exec: Option<&gensokyo::exec::Input>,
 ) -> Result<PreparedImage<'pool, 'storage>, &'static str> {
     // exec runs between user output markers. Bootstrap diagnostics must never
@@ -351,8 +356,11 @@ pub(crate) fn prepare_image<'pool, 'storage>(
                     pie_bias: MAIN_PIE_BIAS,
                 },
                 |offset, out| {
-                    read_file_at(
+                    read_file_cached_or_at(
                         fs,
+                        ext4_cache.as_deref_mut(),
+                        pool,
+                        ram,
                         node,
                         offset,
                         out,
@@ -456,99 +464,162 @@ pub(crate) fn prepare_image<'pool, 'storage>(
             let fs = filesystem
                 .as_deref_mut()
                 .ok_or("image needs a filesystem")?;
-            const ELF_CHUNK_BYTES: usize = 16 * PAGE_SIZE as usize;
-            let want_cap = (file_len as usize)
-                .next_multiple_of(PAGE_SIZE as usize)
-                .clamp(PAGE_SIZE as usize, ELF_CHUNK_BYTES);
-            let mut page_scratch = Vec::new();
-            let cap = if page_scratch.try_reserve_exact(want_cap).is_ok() {
-                want_cap
-            } else {
-                page_scratch
-                    .try_reserve_exact(PAGE_SIZE as usize)
-                    .map_err(|_| "no image memory")?;
-                PAGE_SIZE as usize
-            };
-            page_scratch.resize(cap, 0);
-            let mut seg_source = SegmentSource::File {
-                filesystem: fs,
-                node: &node,
-                file_len,
-                scratch: &mut page_scratch,
-                buf_offset: 0,
-                buf_len: 0,
-                nomem_error: "no image memory",
-                read_error: "image read failed",
-                short_error: "short image read",
-            };
-            for segment in program.loads() {
-                if let Err(error) = map_segment(&mut space, ram, &mut seg_source, segment) {
-                    image_log!(
-                        "Gensokyo: user elf: the segment at {:#x} was not mapped: {}",
-                        segment.vaddr,
-                        error
-                    );
-                    return Err("segment not mapped");
+            let use_disk_cache = matches!(node, crate::file::Node::Disk(_)) && ext4_cache.is_some();
+            if use_disk_cache {
+                let crate::file::Node::Disk(disk_node) = node else {
+                    unreachable!("checked Disk node");
+                };
+                let cache = ext4_cache.as_deref_mut().expect("checked ext4 cache");
+                for segment in program.loads() {
+                    if let Err(error) = map_segment_disk_cached(
+                        &mut space,
+                        pool,
+                        ram,
+                        fs,
+                        cache,
+                        disk_node,
+                        file_len,
+                        segment,
+                        "no image memory",
+                        "image read failed",
+                        "short image read",
+                    ) {
+                        image_log!(
+                            "Gensokyo: user elf: the segment at {:#x} was not mapped: {}",
+                            segment.vaddr,
+                            error
+                        );
+                        return Err("segment not mapped");
+                    }
                 }
+                None
+            } else {
+                const ELF_CHUNK_BYTES: usize = 16 * PAGE_SIZE as usize;
+                let want_cap = (file_len as usize)
+                    .next_multiple_of(PAGE_SIZE as usize)
+                    .clamp(PAGE_SIZE as usize, ELF_CHUNK_BYTES);
+                let mut page_scratch = Vec::new();
+                let cap = if page_scratch.try_reserve_exact(want_cap).is_ok() {
+                    want_cap
+                } else {
+                    page_scratch
+                        .try_reserve_exact(PAGE_SIZE as usize)
+                        .map_err(|_| "no image memory")?;
+                    PAGE_SIZE as usize
+                };
+                page_scratch.resize(cap, 0);
+                let mut seg_source = SegmentSource::File {
+                    filesystem: fs,
+                    node: &node,
+                    file_len,
+                    scratch: &mut page_scratch,
+                    buf_offset: 0,
+                    buf_len: 0,
+                    nomem_error: "no image memory",
+                    read_error: "image read failed",
+                    short_error: "short image read",
+                };
+                for segment in program.loads() {
+                    if let Err(error) = map_segment(&mut space, ram, &mut seg_source, segment) {
+                        image_log!(
+                            "Gensokyo: user elf: the segment at {:#x} was not mapped: {}",
+                            segment.vaddr,
+                            error
+                        );
+                        return Err("segment not mapped");
+                    }
+                }
+                drop(node);
+                Some(page_scratch)
             }
-            drop(node);
-            Some(page_scratch)
         }
     };
 
-    let (base, entry, interpreter_pages, total_pages) =
-        if let Some(path) = program.interpreter.as_deref() {
-            let fs = filesystem
-                .as_deref_mut()
-                .ok_or("interpreter needs a filesystem")?;
-            let (node, file_len) = open_interpreter(fs, path).inspect_err(|&reason| {
-                image_log!("Gensokyo: user elf: interpreter refused: {}", reason);
-            })?;
-            let mut read_failure = None;
-            let parsed = gensokyo::elf::parse_image_from(
-                file_len,
-                &limits,
-                ImageRole::Interpreter {
-                    pie_bias: INTERPRETER_BIAS,
-                },
-                |offset, out| {
-                    read_file_at(
-                        fs,
-                        &node,
-                        offset,
-                        out,
-                        "no interpreter memory",
-                        "interpreter read failed",
-                        "short interpreter read",
-                    )
-                    .inspect_err(|&reason| read_failure = Some(reason))
-                    .map_err(|_| gensokyo::elf::ElfError::ReadFailed)
-                },
-            )
-            .map_err(|error| {
-                image_log!("Gensokyo: user elf: interpreter ELF refused: {:?}", error);
-                if let Some(reason) = read_failure {
-                    reason
-                } else if error == gensokyo::elf::ElfError::NoMemory {
-                    "no ELF metadata memory"
-                } else {
-                    "invalid interpreter ELF"
-                }
-            })?;
-            if reject_shared_pages(&parsed).is_err() {
-                return Err("interpreter shares segment pages");
+    let (base, entry, interpreter_pages, total_pages) = if let Some(path) =
+        program.interpreter.as_deref()
+    {
+        let fs = filesystem
+            .as_deref_mut()
+            .ok_or("interpreter needs a filesystem")?;
+        let (node, file_len) = open_interpreter(fs, path).inspect_err(|&reason| {
+            image_log!("Gensokyo: user elf: interpreter refused: {}", reason);
+        })?;
+        let mut read_failure = None;
+        let parsed = gensokyo::elf::parse_image_from(
+            file_len,
+            &limits,
+            ImageRole::Interpreter {
+                pie_bias: INTERPRETER_BIAS,
+            },
+            |offset, out| {
+                read_file_cached_or_at(
+                    fs,
+                    ext4_cache.as_deref_mut(),
+                    pool,
+                    ram,
+                    &node,
+                    offset,
+                    out,
+                    "no interpreter memory",
+                    "interpreter read failed",
+                    "short interpreter read",
+                )
+                .inspect_err(|&reason| read_failure = Some(reason))
+                .map_err(|_| gensokyo::elf::ElfError::ReadFailed)
+            },
+        )
+        .map_err(|error| {
+            image_log!("Gensokyo: user elf: interpreter ELF refused: {:?}", error);
+            if let Some(reason) = read_failure {
+                reason
+            } else if error == gensokyo::elf::ElfError::NoMemory {
+                "no ELF metadata memory"
+            } else {
+                "invalid interpreter ELF"
             }
-            let interpreter_pages = count_pages(&parsed)?;
-            let total_pages = admit(interpreter_pages)?;
-            for a in program.loads() {
-                for b in parsed.loads() {
-                    let (al, ah) = segment_page_range(a).expect("validated image range");
-                    let (bl, bh) = segment_page_range(b).expect("validated interpreter range");
-                    if al < bh && bl < ah {
-                        return Err("image and interpreter overlap");
-                    }
+        })?;
+        if reject_shared_pages(&parsed).is_err() {
+            return Err("interpreter shares segment pages");
+        }
+        let interpreter_pages = count_pages(&parsed)?;
+        let total_pages = admit(interpreter_pages)?;
+        for a in program.loads() {
+            for b in parsed.loads() {
+                let (al, ah) = segment_page_range(a).expect("validated image range");
+                let (bl, bh) = segment_page_range(b).expect("validated interpreter range");
+                if al < bh && bl < ah {
+                    return Err("image and interpreter overlap");
                 }
             }
+        }
+        let use_interp_cache = matches!(node, crate::file::Node::Disk(_)) && ext4_cache.is_some();
+        if use_interp_cache {
+            let crate::file::Node::Disk(disk_node) = node else {
+                unreachable!("checked Disk node");
+            };
+            let cache = ext4_cache.as_deref_mut().expect("checked ext4 cache");
+            for segment in parsed.loads() {
+                map_segment_disk_cached(
+                    &mut space,
+                    pool,
+                    ram,
+                    fs,
+                    cache,
+                    disk_node,
+                    file_len,
+                    segment,
+                    "no interpreter memory",
+                    "interpreter read failed",
+                    "short interpreter read",
+                )
+                .inspect_err(|&reason| {
+                    image_log!(
+                        "Gensokyo: user elf: interpreter segment refused: {}",
+                        reason
+                    );
+                })?;
+            }
+        } else {
             let interp_scratch = match scratch.as_mut() {
                 Some(buf) => buf,
                 None => {
@@ -585,25 +656,29 @@ pub(crate) fn prepare_image<'pool, 'storage>(
                     );
                 })?;
             }
-            if let Some(low) = parsed
-                .loads()
-                .filter_map(|s| segment_page_range(s).map(|r| r.0 as usize))
-                .filter(|&low| low >= heap_start)
-                .min()
-            {
-                heap_limit = heap_limit.min(low);
-            }
-            (
-                parsed.load_bias,
-                parsed.entry,
-                interpreter_pages,
-                total_pages,
-            )
-        } else {
-            (0, program.entry, 0, main_and_stack)
-        };
+        }
+        if let Some(low) = parsed
+            .loads()
+            .filter_map(|s| segment_page_range(s).map(|r| r.0 as usize))
+            .filter(|&low| low >= heap_start)
+            .min()
+        {
+            heap_limit = heap_limit.min(low);
+        }
+        (
+            parsed.load_bias,
+            parsed.entry,
+            interpreter_pages,
+            total_pages,
+        )
+    } else {
+        (0, program.entry, 0, main_and_stack)
+    };
     drop(scratch);
-    crate::arch::paging::flush_instructions();
+    let need_icache_flush = ext4_cache.is_none_or(|c| c.take_populated_any());
+    if need_icache_flush {
+        crate::arch::paging::flush_instructions();
+    }
     image_log!(
         "Gensokyo: user elf: the image is valid, entry={:#x}, {} loadable segments",
         program.entry,
@@ -631,6 +706,12 @@ pub(crate) fn prepare_image<'pool, 'storage>(
     let stack = build_stack(&mut space, options, &program, base, exec).inspect_err(|&reason| {
         image_log!("Gensokyo: user elf: no user stack: {}", reason);
     })?;
+    // Pre-map the entry window (and AT_PHDR when present) so lazy-PTE segments
+    // start executing with minimal initial demand faults.
+    space.premap_lazy_window(entry as usize, 4, 28);
+    if let Some(phdr) = program.phdr {
+        space.premap_lazy_window(phdr as usize, 0, 2);
+    }
     image_log!(
         "Gensokyo: user elf: startup pages main={main_pages} interpreter={interpreter_pages} stack={stack_pages} total={total_pages} limit={MAX_STARTUP_PAGES}"
     );
@@ -657,7 +738,16 @@ fn run_image(
         entry,
         stack,
         free_before,
-    } = match prepare_image(pool, ram, kernel, source, &options, &mut filesystem, None) {
+    } = match prepare_image(
+        pool,
+        ram,
+        kernel,
+        source,
+        &options,
+        &mut filesystem,
+        None,
+        None,
+    ) {
         Ok(prepared) => prepared,
         Err(reason) => return LoadOutcome::Rejected(reason),
     };
@@ -946,6 +1036,223 @@ impl SegmentSource<'_> {
             }
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn read_file_cached_or_at<'pool, 'storage>(
+    filesystem: &mut dyn crate::file::FileSystem,
+    ext4_cache: Option<&mut Ext4PageCache<'pool, 'storage>>,
+    pool: &'pool FramePool<'storage>,
+    ram: &IdentityRam,
+    node: &crate::file::Node,
+    offset: u64,
+    out: &mut [u8],
+    nomem_error: &'static str,
+    read_error: &'static str,
+    short_error: &'static str,
+) -> Result<(), &'static str> {
+    if let (crate::file::Node::Disk(disk_node), Some(cache)) = (node, ext4_cache) {
+        let got = cache
+            .read_bytes(filesystem, pool, ram, *disk_node, offset, out)
+            .map_err(|error| match error {
+                gensokyo::fs::ext4_ro::FsError::NoMemory => nomem_error,
+                _ => read_error,
+            })?;
+        if got != out.len() {
+            return Err(short_error);
+        }
+        return Ok(());
+    }
+    read_file_at(
+        filesystem,
+        node,
+        offset,
+        out,
+        nomem_error,
+        read_error,
+        short_error,
+    )
+}
+
+struct DiskCachedSegmentSource<'a, 'pool, 'storage> {
+    filesystem: &'a mut dyn crate::file::FileSystem,
+    cache: &'a mut Ext4PageCache<'pool, 'storage>,
+    pool: &'pool FramePool<'storage>,
+    ram: &'pool IdentityRam,
+    disk_node: gensokyo::fs::ext4_file::Node,
+    file_len: u64,
+    seg_vaddr: u64,
+    seg_offset: u64,
+    file_low: u64,
+    file_high: u64,
+    batch_end_page: u32,
+    nomem_error: &'static str,
+    read_error: &'static str,
+    short_error: &'static str,
+}
+
+impl<'pool, 'storage> SegmentPageSource<'pool, 'storage, &'static str>
+    for DiskCachedSegmentSource<'_, 'pool, 'storage>
+{
+    fn try_cached(
+        &mut self,
+        va: usize,
+    ) -> Result<Option<Rc<OwnedFrames<'pool, 'storage>>>, &'static str> {
+        let address = va as u64;
+        if address < self.file_low || address >= self.file_high {
+            return Ok(None);
+        }
+        let high = core::cmp::min(address + PAGE_SIZE, self.file_high);
+        let count = (high - address) as usize;
+        let offset = self.seg_offset + (address - self.seg_vaddr);
+        if offset & (PAGE_SIZE - 1) != 0 {
+            return Ok(None);
+        }
+        // Only share a cached ext4 page directly when its trailing zero bytes
+        // match the ELF segment's `[count..PAGE_SIZE]` exactly (never exposing
+        // subsequent file bytes past `p_filesz` into `.bss`).
+        if count != PAGE_SIZE as usize && offset + count as u64 != self.file_len {
+            return Ok(None);
+        }
+        let Ok(page_idx) = u32::try_from(offset >> 12) else {
+            return Ok(None);
+        };
+        self.cache
+            .get_or_load_page(
+                self.filesystem,
+                self.pool,
+                self.ram,
+                self.disk_node,
+                page_idx,
+                self.batch_end_page,
+            )
+            .map_err(|error| match error {
+                gensokyo::fs::ext4_ro::FsError::NoMemory => self.nomem_error,
+                _ => self.read_error,
+            })
+    }
+
+    fn fill_private(&mut self, va: usize, frame: PhysAddr) -> Result<(), &'static str> {
+        let address = va as u64;
+        let low = core::cmp::max(address, self.file_low);
+        let high = core::cmp::min(address + PAGE_SIZE, self.file_high);
+        let page_size = PAGE_SIZE as usize;
+        if low < high {
+            let lead = (low - address) as usize;
+            let count = (high - low) as usize;
+            let trail_off = lead + count;
+            if lead > 0 {
+                // SAFETY: freshly allocated owned frame, identity-mapped RAM.
+                unsafe { phys::zero_identity(self.ram, frame, lead) };
+            }
+            let offset = self.seg_offset + (low - self.seg_vaddr);
+            // SAFETY: freshly allocated owned frame; `[lead..lead+count]` in bounds.
+            unsafe {
+                phys::with_identity_slice_mut(
+                    self.ram,
+                    PhysAddr(frame.0 + lead),
+                    count,
+                    |dst| -> Result<(), &'static str> {
+                        let got = self
+                            .cache
+                            .read_bytes(
+                                self.filesystem,
+                                self.pool,
+                                self.ram,
+                                self.disk_node,
+                                offset,
+                                dst,
+                            )
+                            .map_err(|error| match error {
+                                gensokyo::fs::ext4_ro::FsError::NoMemory => self.nomem_error,
+                                _ => self.read_error,
+                            })?;
+                        if got != count {
+                            return Err(self.short_error);
+                        }
+                        Ok(())
+                    },
+                )?;
+            }
+            if trail_off < page_size {
+                // SAFETY: freshly allocated owned frame; trailing BSS bytes in bounds.
+                unsafe {
+                    phys::zero_identity(
+                        self.ram,
+                        PhysAddr(frame.0 + trail_off),
+                        page_size - trail_off,
+                    )
+                };
+            }
+        } else {
+            // SAFETY: pure BSS page inside freshly allocated owned frame.
+            unsafe { phys::zero_identity(self.ram, frame, page_size) };
+        }
+        Ok(())
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn map_segment_disk_cached<'pool, 'storage>(
+    space: &mut UserAddressSpace<'pool, 'storage>,
+    pool: &'pool FramePool<'storage>,
+    ram: &'pool IdentityRam,
+    filesystem: &mut dyn crate::file::FileSystem,
+    cache: &mut Ext4PageCache<'pool, 'storage>,
+    disk_node: gensokyo::fs::ext4_file::Node,
+    file_len: u64,
+    segment: &gensokyo::elf::Segment,
+    nomem_error: &'static str,
+    read_error: &'static str,
+    short_error: &'static str,
+) -> Result<(), &'static str> {
+    let permissions = Permissions {
+        read: segment.readable(),
+        write: segment.writable(),
+        execute: segment.executable(),
+        user: true,
+        device: false,
+    };
+    let (first, last) = segment_page_range(segment).ok_or("the segment range overflowed")?;
+    let file_low = segment.vaddr;
+    let file_high = segment.vaddr + segment.filesz;
+    let file_end_page = if segment.filesz == 0 {
+        first as usize
+    } else {
+        (file_high.next_multiple_of(PAGE_SIZE) as usize).clamp(first as usize, last as usize)
+    };
+    let batch_end_page = (segment.offset + segment.filesz)
+        .div_ceil(PAGE_SIZE)
+        .min(u32::MAX as u64) as u32;
+    let mut source = DiskCachedSegmentSource {
+        filesystem,
+        cache,
+        pool,
+        ram,
+        disk_node,
+        file_len,
+        seg_vaddr: segment.vaddr,
+        seg_offset: segment.offset,
+        file_low,
+        file_high,
+        batch_end_page,
+        nomem_error,
+        read_error,
+        short_error,
+    };
+    space
+        .map_segment_pages_cached(
+            first as usize,
+            last as usize,
+            file_end_page,
+            permissions,
+            UserPagePolicy::AllowWritableExecutable,
+            &mut source,
+        )
+        .map_err(|err| match err {
+            Ok(_) => "the page could not be mapped",
+            Err(reason) => reason,
+        })
 }
 
 /// Map the pages of one loadable segment and copy its file content.

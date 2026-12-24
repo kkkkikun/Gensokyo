@@ -136,6 +136,11 @@ pub struct Node {
 }
 
 impl Node {
+    /// The identity of the immutable volume that owns this inode.
+    pub fn owner(&self) -> usize {
+        self.owner
+    }
+
     /// The number of the inode of the file.
     pub fn number(&self) -> u32 {
         self.number
