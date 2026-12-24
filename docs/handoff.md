@@ -1,4 +1,21 @@
-# 最新换手（2026-12-24，Phase 35，`SharedFileVma`、`RoSegment`/`RoVma`、零拷贝 COW `read()` 与 `futex`/目录/TLB 优化）
+# 最新换手（2026-12-24，Phase 36，纯汇编 Express 通道扩展、非唤醒时间片解绑与 `GNU_RELRO -> RoVma`）
+
+同一 WSL 工作树 `/home/kikun/Competition/core/Gensokyo`，`HEAD = origin/main = 11858f2`（Phase 35 已按授权拆分 5 笔提交并推送，官网 Run 18 在测），暂存区为空；**Phase 36 全部内核、单测与文档改动均留在未提交工作树**，预存未跟踪文件 `72`、`73` 保持原样，无在途后台任务。未经用户明确授权不得执行 `git add`/`git commit`/`git push`。
+
+- **最终候选快照**：`git diff -- kernel/src | sha256sum` = `157e4190e755ec0c46caf6715bc0e7dd1eb5ba5df6cea8817c33658e5beae2ec`（10 文件变更，`+2734 / -267` 行）；探针后洁净 `make all` 产物 `kernel-rv` = `d03be2f633cb4bb5a54a432eedf07082b8d457f10a8fe62f07af490a16b1684d`，`kernel-la` = `5801e64ab62bdbcc77f18f8853f161e5846d939e335a02d5ffc1754cedf8b1b8`。
+- **Phase 36 核心改动（Wave 1 + Wave 2 + Wave 2b）**：
+  1. **纯汇编 `fstat`/`newfstatat`/`statx`、`pselect6`、`rt_sigaction`、`rt_sigprocmask`、`futex` 与 8 KiB `write`（`.bss` 零堆开销）**（`user.rs`、`task/signal.rs`、`file.rs`、`process.rs`、`arch/{riscv64,loongarch64}/trap.{rs,S}`）：`.bss` `StatAsmCtx`（Slot 0 fd/空路径 + Slot 1 `<= 48 B` 绝对路径与短路径早退）、`SelectAsmCtx`（单集 `readfds`/`writefds` 全常规文件 + `w0_out`/`w1_out` 尾位清零写回，完整命中 `lat_select -n 100`）、单线程捕获型 `.Ltry_asm_sigaction`（`#[repr(C)] SigAction`，`handler >= 2`）、`.Ltry_asm_sigprocmask`、`.Ltry_futex_guard`（无等待 `FUTEX_WAKE` + 不匹配 `FUTEX_WAIT`）与 256 B 展开 `.Lasm_write_check_8k`，叠加调用者保存 `brk`/`munmap`/`mmap`/`mprotect`/`madvise`。
+  2. **非唤醒时间片解绑、`sp_hint` 预灌、轻载 `ready_snapshot <= 4` `fast_resume` 与精准管道公平性**（`mm/user.rs`、`file.rs`、`process.rs`）：`CALL_QUANTUM_SINGLE = 2048` 消除非唤醒调用 1/64 退栈税，`try_express_close` 对 `Socket` 同等要求 `allow_ipc_fast`；`express_pipe_io` 拆冷并仅在 `single_waiter && peek_io_wake_hint().is_some()` 时收敛剩余预算至 `min(budget, 63)`（同时满足 `pipe-probe` 64 次调用公平性与 `lat_ctx` 自管道零惩罚）；`SYS_FUTEX`/`ExitThread`/`CLONE_THREAD` 轻载 `fast_resume` 扩至 `ready_snapshot <= 4` 并自动武装抢占闹钟。
+  3. **`GNU_RELRO -> RoVma` 只读提升**（`mm/user_vm.rs`，+1 宿主单测）：`protect_region` 将 `8..=1024` 页非匿名私有/COW 区间转为只读时 OOM 安全提升为 `Rc<RoSegment>` `RoVma`，提速 `glibc-la` `fork_exit`/`fork_execve`/`fork_sh` `+3.5%～+3.9%`。
+- **验证结论（本地 WSL2 QEMU 9.2.1，离线结果不等同官网得分）**：
+  - 静态与探针门禁：`fmt --check`、**379/379** Rust 单测、**36/36** Python 回归、6 组 Clippy `-D warnings`、全部 14 项本地探针（`abi-probe` 根堆峰 **`1,398,016 B < 1,400,000 B`** 零增长、`pipe-probe`、`pthread-probe` 及多项 RV64 子系统探针）全通过；探针后洁净 `make all` 完成。
+  - 双架构确定性 `-icount shift=1` A/B（vs `11858f2`）：`final6` 全 6 套件护栏 Weighted Perf Index **`111.81 (+11.81%)`**（0 项回归 `<= -5%`，80 项提升 `>= +5%`，38 项 `>= +30%`）——**`lmbench 1.276x (+27.6%)`**（最终修复后 `final7` **`1.275x (+27.5%)`**：`simple_stat +225%～+464%`、`select_100_fd 0.48 µs +262%～+334%`、`simple_fstat +98%～+209%`、`sig_install +27%～+99%`、`simple_read/write +58%～+68%`、`simple_open_close +34%～+36%`、`file_write_bw +12%～+15%`、`bw_file_rd +6%～+8%`、`lat_fs +10%～+36%`、`lat_ctx` LA64 `+1%～+4.8%`）、**`libcbench 1.006x (+0.6%)`** 四列全正、`iozone 0.999x`、`iperf`（`parallel_tcp 74.0–77.2 Gbps`）/`netperf`（`tcp_rr 90.8–94.9k`）/`cyclictest`（16/16 阶段 `'success'`）全绿无退化。
+  - 双架构完整 24 组官方只读原盘 `-icount shift=3` 回归（并行 **`799 s`**，0 PANIC/TRAP，`heap`/`frames balanced=true`［RV64 `248947->248947`、LA64 `248862->248862`］，只读双盘哈希不变）：**RV64 `DEFAULT ENTRY PASS`（24/24）与 LA64 `DEFAULT ENTRY PASS`（24/24）双架构全部严格通过**，`libctest-musl = 217/217 × 2`、`libctest-glibc = 177/179`、四列 `cyclictest` 全 4 阶段 `'success'`、四列 LTP 全满 **`20,487 passed / 0 failed / 0 broken / 0 warnings`**。详录见 [Phase 36 阶段记录](stages/2026-12-24-phase36-pure-asm-express-and-budget-opt.md)。
+- **待确认**：请用户审阅 Phase 36 未提交改动，决定是否按模块拆分提交推送官网送测。
+
+---
+
+# 历史换手（2026-12-24，Phase 35，`SharedFileVma`、`RoSegment`/`RoVma`、零拷贝 COW `read()` 与 `futex`/目录/TLB 优化）
 
 同一 WSL 工作树 `/home/kikun/Competition/core/Gensokyo`，`HEAD = origin/main = f1f10d1`（Phase 34 已推送并获官网 Run 17 实测 **`2777.62`**［`+19.25`，功能 `2094/2094` 全满分、`libcbench 146.33 (+10.11)`、`cyclictest 31.67 (+8.12)`、`iozone 158.04 (+0.98)`、`lmbench 260.51` 距榜首 `14.88`］，已录回 `docs/performance-scores.{json,md}`），暂存区为空；**Phase 35 全部内核、脚本、单测与文档改动均留在未提交工作树**，预存未跟踪文件 `72`、`73` 保持原样，无在途后台任务。未经用户明确授权不得执行 `git add`/`git commit`/`git push`。
 
