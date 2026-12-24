@@ -128,6 +128,174 @@ const fn decode_device(device: u64) -> (u32, u32) {
     (major, minor)
 }
 
+/// Encode `Metadata` directly into a validated 128-byte Linux `struct stat`
+/// destination pointer with zero stack buffer or intermediate `memcpy`.
+///
+/// # Safety
+/// `dst` must be valid for writes of `STAT_SIZE` (128) bytes.
+#[inline(always)]
+pub unsafe fn write_stat_to_ptr(metadata: &Metadata, device: u64, dst: *mut u8) -> bool {
+    if metadata.size > i64::MAX as u64
+        || metadata.blocks_512 > i64::MAX as u64
+        || metadata.block_size > i32::MAX as u32
+        || metadata.atime.nanoseconds >= 1_000_000_000
+        || metadata.mtime.nanoseconds >= 1_000_000_000
+        || metadata.ctime.nanoseconds >= 1_000_000_000
+    {
+        return false;
+    }
+    let mode_links = u64::from(metadata.mode) | (u64::from(metadata.links) << 32);
+    let uid_gid = u64::from(metadata.uid) | (u64::from(metadata.gid) << 32);
+    let blksize_pad = u64::from(metadata.block_size);
+    if (dst as usize).is_multiple_of(8) {
+        // SAFETY: `dst` is 8-byte aligned and valid for 128 bytes (16 u64 words).
+        // Direct field-by-field `ptr::write` avoids materializing a stack array
+        // and prevents LLVM from lowering a loop into a `memcpy` stub call.
+        unsafe {
+            let p = dst as *mut u64;
+            core::ptr::write(p.add(0), device.to_le());
+            core::ptr::write(p.add(1), metadata.inode.to_le());
+            core::ptr::write(p.add(2), mode_links.to_le());
+            core::ptr::write(p.add(3), uid_gid.to_le());
+            core::ptr::write(p.add(4), metadata.rdev.to_le());
+            core::ptr::write(p.add(5), 0u64);
+            core::ptr::write(p.add(6), metadata.size.to_le());
+            core::ptr::write(p.add(7), blksize_pad.to_le());
+            core::ptr::write(p.add(8), metadata.blocks_512.to_le());
+            core::ptr::write(p.add(9), (metadata.atime.seconds as u64).to_le());
+            core::ptr::write(p.add(10), u64::from(metadata.atime.nanoseconds).to_le());
+            core::ptr::write(p.add(11), (metadata.mtime.seconds as u64).to_le());
+            core::ptr::write(p.add(12), u64::from(metadata.mtime.nanoseconds).to_le());
+            core::ptr::write(p.add(13), (metadata.ctime.seconds as u64).to_le());
+            core::ptr::write(p.add(14), u64::from(metadata.ctime.nanoseconds).to_le());
+            core::ptr::write(p.add(15), 0u64);
+        }
+    } else {
+        let words: [u64; 16] = [
+            device.to_le(),
+            metadata.inode.to_le(),
+            mode_links.to_le(),
+            uid_gid.to_le(),
+            metadata.rdev.to_le(),
+            0u64,
+            metadata.size.to_le(),
+            blksize_pad.to_le(),
+            metadata.blocks_512.to_le(),
+            (metadata.atime.seconds as u64).to_le(),
+            u64::from(metadata.atime.nanoseconds).to_le(),
+            (metadata.mtime.seconds as u64).to_le(),
+            u64::from(metadata.mtime.nanoseconds).to_le(),
+            (metadata.ctime.seconds as u64).to_le(),
+            u64::from(metadata.ctime.nanoseconds).to_le(),
+            0u64,
+        ];
+        // SAFETY: `dst` is valid for writes of 128 bytes.
+        unsafe { write_words_unaligned(dst, &words) };
+    }
+    true
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn write_words_unaligned(dst: *mut u8, words: &[u64]) {
+    for (i, &w) in words.iter().enumerate() {
+        // SAFETY: caller guarantees `dst` is valid for `words.len() * 8` bytes.
+        unsafe { core::ptr::write_unaligned(dst.add(i * 8) as *mut u64, w) };
+    }
+}
+
+/// Encode `Metadata` directly into a validated 256-byte Linux `struct statx`
+/// destination pointer with zero stack buffer or intermediate `memcpy`.
+///
+/// # Safety
+/// `dst` must be valid for writes of `STATX_SIZE` (256) bytes.
+#[inline(always)]
+pub unsafe fn write_statx_to_ptr(metadata: &Metadata, device: u64, dst: *mut u8) -> bool {
+    if metadata.mode > u16::MAX as u32
+        || metadata.size > i64::MAX as u64
+        || metadata.blocks_512 > i64::MAX as u64
+        || metadata.block_size > i32::MAX as u32
+        || metadata.atime.nanoseconds >= 1_000_000_000
+        || metadata.mtime.nanoseconds >= 1_000_000_000
+        || metadata.ctime.nanoseconds >= 1_000_000_000
+    {
+        return false;
+    }
+    let (dev_major, dev_minor) = decode_device(device);
+    let (rdev_major, rdev_minor) = decode_device(metadata.rdev);
+    let mask_blk = u64::from(STATX_BASIC_STATS) | (u64::from(metadata.block_size) << 32);
+    let nlink_uid = u64::from(metadata.links) | (u64::from(metadata.uid) << 32);
+    let gid_mode = u64::from(metadata.gid) | (u64::from(metadata.mode as u16) << 32);
+    let rdev_pair = u64::from(rdev_major) | (u64::from(rdev_minor) << 32);
+    let dev_pair = u64::from(dev_major) | (u64::from(dev_minor) << 32);
+    if (dst as usize).is_multiple_of(8) {
+        // SAFETY: `dst` is 8-byte aligned and valid for 256 bytes (32 u64 words).
+        // Direct field stores avoid stack materialization and `memcpy`/`memset` calls.
+        unsafe {
+            let p = dst as *mut u64;
+            core::ptr::write(p.add(0), mask_blk.to_le());
+            core::ptr::write(p.add(1), 0u64);
+            core::ptr::write(p.add(2), nlink_uid.to_le());
+            core::ptr::write(p.add(3), gid_mode.to_le());
+            core::ptr::write(p.add(4), metadata.inode.to_le());
+            core::ptr::write(p.add(5), metadata.size.to_le());
+            core::ptr::write(p.add(6), metadata.blocks_512.to_le());
+            core::ptr::write(p.add(7), 0u64);
+            core::ptr::write(p.add(8), (metadata.atime.seconds as u64).to_le());
+            core::ptr::write(p.add(9), u64::from(metadata.atime.nanoseconds).to_le());
+            core::ptr::write(p.add(10), 0u64);
+            core::ptr::write(p.add(11), 0u64);
+            core::ptr::write(p.add(12), (metadata.ctime.seconds as u64).to_le());
+            core::ptr::write(p.add(13), u64::from(metadata.ctime.nanoseconds).to_le());
+            core::ptr::write(p.add(14), (metadata.mtime.seconds as u64).to_le());
+            core::ptr::write(p.add(15), u64::from(metadata.mtime.nanoseconds).to_le());
+            core::ptr::write(p.add(16), rdev_pair.to_le());
+            core::ptr::write(p.add(17), dev_pair.to_le());
+            core::ptr::write(p.add(18), 0u64);
+            core::ptr::write(p.add(19), 0u64);
+            core::ptr::write(p.add(20), 0u64);
+            core::ptr::write(p.add(21), 0u64);
+            core::ptr::write(p.add(22), 0u64);
+            core::ptr::write(p.add(23), 0u64);
+            core::ptr::write(p.add(24), 0u64);
+            core::ptr::write(p.add(25), 0u64);
+            core::ptr::write(p.add(26), 0u64);
+            core::ptr::write(p.add(27), 0u64);
+            core::ptr::write(p.add(28), 0u64);
+            core::ptr::write(p.add(29), 0u64);
+            core::ptr::write(p.add(30), 0u64);
+            core::ptr::write(p.add(31), 0u64);
+        }
+    } else {
+        let head: [u64; 18] = [
+            mask_blk.to_le(),
+            0u64,
+            nlink_uid.to_le(),
+            gid_mode.to_le(),
+            metadata.inode.to_le(),
+            metadata.size.to_le(),
+            metadata.blocks_512.to_le(),
+            0u64,
+            (metadata.atime.seconds as u64).to_le(),
+            u64::from(metadata.atime.nanoseconds).to_le(),
+            0u64,
+            0u64,
+            (metadata.ctime.seconds as u64).to_le(),
+            u64::from(metadata.ctime.nanoseconds).to_le(),
+            (metadata.mtime.seconds as u64).to_le(),
+            u64::from(metadata.mtime.nanoseconds).to_le(),
+            rdev_pair.to_le(),
+            dev_pair.to_le(),
+        ];
+        // SAFETY: `dst` is valid for writes of 256 bytes.
+        unsafe {
+            write_words_unaligned(dst, &head);
+            core::ptr::write_bytes(dst.add(0x90), 0, STATX_SIZE - 0x90);
+        }
+    }
+    true
+}
+
 /// Encode `Metadata` as a 256-byte Linux `struct statx` (`__NR_statx = 291`).
 /// Follows `include/uapi/linux/stat.h`; reserved/padding bytes stay zeroed.
 pub fn statx_bytes(metadata: &Metadata, device: u64) -> Option<[u8; STATX_SIZE]> {
@@ -331,6 +499,39 @@ mod tests {
             0
         )
         .is_none());
+        let dev = anonymous_device(0xabcde).unwrap();
+        let expected_stat = stat_bytes(&data, dev).unwrap();
+        let expected_statx = statx_bytes(&data, dev).unwrap();
+        #[repr(align(8))]
+        struct AlignedBuf([u8; STATX_SIZE + 16]);
+        let mut buf = AlignedBuf([0xA5u8; STATX_SIZE + 16]);
+        for offset in [0usize, 1, 2, 4, 7, 8] {
+            buf.0.fill(0xA5);
+            // SAFETY: `offset + STAT_SIZE <= STATX_SIZE + 16` inside `buf.0`.
+            assert!(unsafe { write_stat_to_ptr(&data, dev, buf.0.as_mut_ptr().add(offset)) });
+            assert_eq!(&buf.0[offset..offset + STAT_SIZE], &expected_stat);
+            assert!(buf.0[..offset].iter().all(|&b| b == 0xA5));
+            assert!(buf.0[offset + STAT_SIZE..].iter().all(|&b| b == 0xA5));
+
+            buf.0.fill(0xA5);
+            // SAFETY: `offset + STATX_SIZE <= STATX_SIZE + 16` inside `buf.0`.
+            assert!(unsafe { write_statx_to_ptr(&data, dev, buf.0.as_mut_ptr().add(offset)) });
+            assert_eq!(&buf.0[offset..offset + STATX_SIZE], &expected_statx);
+            assert!(buf.0[..offset].iter().all(|&b| b == 0xA5));
+            assert!(buf.0[offset + STATX_SIZE..].iter().all(|&b| b == 0xA5));
+        }
+        buf.0.fill(0x5A);
+        let bad_ns = Metadata {
+            mtime: Timestamp {
+                seconds: 0,
+                nanoseconds: 1_000_000_000,
+            },
+            ..data
+        };
+        // SAFETY: `buf.0` is at least `STATX_SIZE` bytes; failure must leave it untouched.
+        assert!(!unsafe { write_stat_to_ptr(&bad_ns, dev, buf.0.as_mut_ptr()) });
+        assert!(!unsafe { write_statx_to_ptr(&bad_ns, dev, buf.0.as_mut_ptr()) });
+        assert!(buf.0.iter().all(|&b| b == 0x5A));
     }
 
     #[test]

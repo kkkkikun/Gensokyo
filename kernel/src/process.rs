@@ -553,6 +553,9 @@ struct Family<'pool, 'storage, 'table, 'files> {
     wait_event_dirty: bool,
     file_blocks: usize,
     futex_seq: u64,
+    /// Sticky flag set once any thread parks on a `FutexKey::Shared` key so
+    /// private-only workloads skip the redundant shared-futex page walk on exit.
+    ever_shared_futex: bool,
     fork_failures: ForkFailures,
     fork_frames: ForkFrames,
 }
@@ -1851,8 +1854,10 @@ unsafe fn express_fs_meta(
         ) else {
             return ExpressResult::FALLBACK;
         };
-        invalidate_express_fd(ctx, asm);
-        ctx.cache.invalidate_fds();
+        if v == 0 {
+            invalidate_express_fd(ctx, asm);
+            ctx.cache.invalidate_fds();
+        }
         v
     } else {
         let pool = unsafe { &*ctx.pool };
@@ -2350,7 +2355,7 @@ unsafe fn express_stat_rust(
             if fd_i32 < 0 {
                 return ExpressResult::FALLBACK;
             }
-            unsafe { files.dispatch_express_fstat(fs, fd_i32 as usize, dst) }
+            unsafe { files.dispatch_express_fstat(fs, fd_i32 as usize, dst, ctx.no_specials) }
         }
         79 => unsafe {
             files.dispatch_express_fstatat(
@@ -2360,6 +2365,7 @@ unsafe fn express_stat_rust(
                 a1,
                 a3 as u32,
                 dst,
+                ctx.no_specials,
                 &mut ctx.cache,
             )
         },
@@ -2372,6 +2378,7 @@ unsafe fn express_stat_rust(
                 a2 as u32,
                 a3 as u32,
                 dst,
+                ctx.no_specials,
                 &mut ctx.cache,
             )
         },
@@ -3281,7 +3288,7 @@ pub unsafe fn try_in_trap_pipe_switch(
         family.active_roots.switch_in_trap(b_roots, b_asid);
         crate::user::set_active_user_space(b_space_ptr);
         crate::user::set_active_context_dst(b_ctx_ptr);
-        *fp_source_slot = b_ctx_ptr as usize;
+        fp_source_slot.write_volatile(b_ctx_ptr as usize);
         let ctx = &mut *FAST_FILE_CTX.0.get();
         ctx.files = b_files_ptr.cast();
         ctx.space = b_space_ptr.cast();
@@ -3426,12 +3433,16 @@ pub fn try_fast_file_syscall(request: crate::syscall::FileRequest) -> Option<i64
             invalidate_express_user_pages(ctx, asm);
             invalidate_express_cached_fd(ctx, asm);
         }
-        let cost = if ctx.single_waiter && !matches!(request.number, 72 | 206 | 207) {
-            8
+        if crate::file::take_udp_yield_hint() {
+            asm.budget = 0;
         } else {
-            ctx.shared_heavy_cost
-        };
-        asm.budget = asm.budget.saturating_sub(cost);
+            let cost = if ctx.single_waiter && !matches!(request.number, 72 | 206 | 207) {
+                8
+            } else {
+                ctx.shared_heavy_cost
+            };
+            asm.budget = asm.budget.saturating_sub(cost);
+        }
         flush_pending_tlb(space);
         Some(value)
     }
@@ -4103,22 +4114,35 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
             return None;
         }
         let process = self.processes[proc_idx].as_ref()?;
-        let private = FutexKey::Private {
+        let private_true = FutexKey::Private {
             pid: process.tgid,
             incarnation: process.incarnation,
             image: process.futex_image,
             address,
             private_flag: true,
         };
-        if let Some(index) = self.first_futex_waiter(private, None, u32::MAX) {
+        let private_false = FutexKey::Private {
+            pid: process.tgid,
+            incarnation: process.incarnation,
+            image: process.futex_image,
+            address,
+            private_flag: false,
+        };
+        // Match both `FUTEX_WAIT_PRIVATE` and non-private `FUTEX_WAIT` on
+        // anonymous private memory (e.g. musl/glibc `pthread_join` on `ctid`)
+        // in one pass without a page-table walk.
+        if let Some(index) = self.first_futex_waiter(private_true, Some(private_false), u32::MAX) {
             self.resume_futex_waiter(index);
             return Some(index);
+        }
+        if !self.ever_shared_futex {
+            return None;
         }
         let shared = self
             .futex_target(proc_idx, address, false)
             .ok()
             .map(|target| target.key);
-        if let Some(index) = self.first_futex_waiter(private, shared, u32::MAX) {
+        if let Some(index) = self.first_futex_waiter(private_true, shared, u32::MAX) {
             self.resume_futex_waiter(index);
             return Some(index);
         }
@@ -5362,6 +5386,37 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
     }
 
     fn wake_futex(&mut self, key: FutexKey, count: usize, mask: u32) -> (usize, Option<usize>) {
+        if count == 0 {
+            return (0, None);
+        }
+        // Broadcast fast path (`count >= thread_high`, e.g. `INT_MAX`): wake all
+        // matching waiters in a single O(N) pass while still recording the lowest-
+        // sequence waiter as `first_woken`.
+        if count >= self.thread_high {
+            let mut woken = 0usize;
+            let mut first: Option<(u64, usize)> = None;
+            for index in 0..self.thread_high {
+                let matched = self.threads[index]
+                    .as_ref()
+                    .and_then(|thread| match thread.state {
+                        State::FutexWaiting {
+                            key: waiting,
+                            bitset,
+                            sequence,
+                            ..
+                        } if waiting == key && (bitset & mask) != 0 => Some(sequence),
+                        _ => None,
+                    });
+                if let Some(seq) = matched {
+                    if first.is_none_or(|(best, _)| seq < best) {
+                        first = Some((seq, index));
+                    }
+                    self.resume_futex_waiter(index);
+                    woken += 1;
+                }
+            }
+            return (woken, first.map(|(_, idx)| idx));
+        }
         let mut woken = 0;
         let mut first_woken = None;
         while woken < count {
@@ -5511,6 +5566,9 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
                     if deadline.is_some_and(|d| crate::arch::time::ticks() >= d) {
                         return Ok(Some(-110));
                     }
+                    if matches!(target.key, FutexKey::Shared { .. }) {
+                        self.ever_shared_futex = true;
+                    }
                     let sequence = self.futex_seq;
                     self.futex_seq = self.futex_seq.wrapping_add(1);
                     let thread = self.threads[thread_idx]
@@ -5545,6 +5603,9 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
                     let target = self.futex_target(proc_idx, a[4], private)?;
                     let (n, woken, first) =
                         self.requeue_futex(source.key, &target, wake_count, move_count);
+                    if matches!(target.key, FutexKey::Shared { .. }) && n > woken {
+                        self.ever_shared_futex = true;
+                    }
                     first_woken = first;
                     woken_count = woken;
                     Ok(Some(n as i64))
@@ -6411,6 +6472,7 @@ pub fn run<'pool, 'storage>(
         wait_event_dirty: false,
         file_blocks: 0,
         futex_seq: 0,
+        ever_shared_futex: false,
         fork_failures: ForkFailures::default(),
         fork_frames: ForkFrames::default(),
     };
@@ -6532,13 +6594,13 @@ pub fn run<'pool, 'storage>(
     let mut rt_proc_ready = false;
     let mut rt_dl_saved: Option<u64> = None;
     let mut other_fast_turns: u8 = 0;
-    // Non-preemptible kernel-window reservation (~100 us) before an active
+    // Non-preemptible kernel-window reservation (~150 us) before an active
     // SCHED_FIFO/SCHED_RR wakeup so SCHED_OTHER background load (e.g. hackbench)
-    // cannot start an unpreemptible scan/syscall across an imminent RT deadline.
+    // cannot start an unpreemptible scan/syscall/fault across an imminent RT deadline.
     #[cfg(target_arch = "riscv64")]
-    const RT_GUARD_TICKS: u64 = 1_000;
+    const RT_GUARD_TICKS: u64 = 1_500;
     #[cfg(target_arch = "loongarch64")]
-    const RT_GUARD_TICKS: u64 = 10_000;
+    const RT_GUARD_TICKS: u64 = 15_000;
     #[cfg(not(any(target_arch = "riscv64", target_arch = "loongarch64")))]
     const RT_GUARD_TICKS: u64 = 0;
     loop {
@@ -7499,8 +7561,8 @@ pub fn run<'pool, 'storage>(
         };
         // Regular RAM-file express I/O (~0.8 us/call) charges 1 unit under
         // `CALL_QUANTUM_SHARED`, while heavier socket/pipe/memory/slow syscalls
-        // charge 14 units (`896 / 14 = 64` calls) so `iperf -P 4` and `cyclictest`
-        // keep 64-call fairness without throttling `iozone -t 4`.
+        // charge 14 units (`896 / 14 = 64` calls) so `iperf -P 4`, `pipe-probe`,
+        // and `cyclictest` keep 64-call fairness without starving `iozone -t 4` peers.
         let shared_heavy_cost = if ready_snapshot > 2 && ready_snapshot <= 8 {
             14
         } else {
@@ -7955,26 +8017,49 @@ pub fn run<'pool, 'storage>(
                     && !family.wait_event_dirty
                     && family.zombie_count == 0
                 {
-                    if let Some(target_idx) = last_futex_woke.take() {
-                        if target_idx != index
-                            && target_idx < family.thread_high
-                            && family.threads[target_idx].as_ref().is_some_and(|t| {
-                                matches!(t.state, State::Ready)
-                                    && t.signals.pending_mask() == 0
-                                    && family.processes[t.proc_idx].as_ref().is_some_and(|p| {
-                                        p.stopped_signal.is_none() && p.signals.pending_mask() == 0
+                    let handoff = last_futex_woke
+                        .take()
+                        .filter(|&target_idx| {
+                            target_idx != index
+                                && target_idx < family.thread_high
+                                && family.threads[target_idx].as_ref().is_some_and(|t| {
+                                    matches!(t.state, State::Ready)
+                                        && t.signals.pending_mask() == 0
+                                        && family.processes[t.proc_idx].as_ref().is_some_and(|p| {
+                                            p.stopped_signal.is_none()
+                                                && p.signals.pending_mask() == 0
+                                        })
+                                })
+                        })
+                        .or_else(|| {
+                            if ready_snapshot != 1 {
+                                return None;
+                            }
+                            (0..family.thread_high).find(|&cand| {
+                                cand != index
+                                    && family.threads[cand].as_ref().is_some_and(|t| {
+                                        matches!(t.state, State::Ready)
+                                            && t.signals.pending_mask() == 0
+                                            && family.processes[t.proc_idx].as_ref().is_some_and(
+                                                |p| {
+                                                    p.stopped_signal.is_none()
+                                                        && p.signals.pending_mask() == 0
+                                                },
+                                            )
                                     })
                             })
-                        {
-                            fast_resume = Some(target_idx);
-                            cursor = target_idx + 1;
-                        }
+                        });
+                    if let Some(target_idx) = handoff {
+                        fast_resume = Some(target_idx);
+                        cursor = target_idx + 1;
                     }
                 } else if !blocked_any
                     && woke_count == 0
                     && rt_len == 0
                     && !any_waiters
                     && !any_timers
+                    && !family.wait_event_dirty
+                    && family.zombie_count == 0
                     && completed_calls + shared_heavy_cost + fast_consumed < quantum_limit
                     && family.threads[index].as_ref().is_some_and(|t| {
                         matches!(t.state, State::Ready)
@@ -10562,6 +10647,28 @@ pub fn run<'pool, 'storage>(
                         })
                     {
                         fast_resume = Some(woken_idx);
+                    }
+                } else {
+                    ready_snapshot = ready_snapshot.saturating_sub(1);
+                    if rt_len == 0
+                        && !any_waiters
+                        && !any_timers
+                        && !family.wait_event_dirty
+                        && family.zombie_count == 0
+                        && ready_snapshot == 1
+                    {
+                        if let Some(target_idx) = (0..family.thread_high).find(|&cand| {
+                            family.threads[cand].as_ref().is_some_and(|t| {
+                                matches!(t.state, State::Ready)
+                                    && t.signals.pending_mask() == 0
+                                    && family.processes[t.proc_idx].as_ref().is_some_and(|p| {
+                                        p.stopped_signal.is_none() && p.signals.pending_mask() == 0
+                                    })
+                            })
+                        }) {
+                            fast_resume = Some(target_idx);
+                            cursor = target_idx + 1;
+                        }
                     }
                 }
             }

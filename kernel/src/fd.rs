@@ -7,7 +7,7 @@
 //! operation. This is single-hart/non-preemptible S-mode state, not an SMP lock.
 
 use alloc::vec::Vec;
-use core::cell::{RefCell, RefMut};
+use core::cell::{Cell, RefCell, RefMut};
 use core::marker::PhantomData;
 
 pub const MAX_FDS: usize = 256;
@@ -32,6 +32,8 @@ pub struct Description<T> {
 
 pub struct OpenFiles<T> {
     slots: RefCell<Vec<Option<Description<T>>>>,
+    live: Cell<usize>,
+    free_hint: Cell<usize>,
     _hart: PhantomData<*mut ()>,
 }
 
@@ -44,15 +46,23 @@ impl<T> OpenFiles<T> {
         slots.resize_with(MAX_OPEN_FILES, || None);
         Ok(Self {
             slots: RefCell::new(slots),
+            live: Cell::new(0),
+            free_hint: Cell::new(0),
             _hart: PhantomData,
         })
     }
 
     fn open(&self, object: T, status_flags: u32) -> Result<Handle<'_, T>, Error> {
+        if self.live.get() >= MAX_OPEN_FILES {
+            return Err(Error::OpenFilesFull);
+        }
         let mut slots = self.slots.borrow_mut();
-        let index = slots
+        let hint = self.free_hint.get().min(MAX_OPEN_FILES);
+        let index = slots[hint..]
             .iter()
             .position(Option::is_none)
+            .map(|off| hint + off)
+            .or_else(|| slots[..hint].iter().position(Option::is_none))
             .ok_or(Error::OpenFilesFull)?;
         slots[index] = Some(Description {
             object,
@@ -60,11 +70,13 @@ impl<T> OpenFiles<T> {
             status_flags,
             references: 1,
         });
+        self.live.set(self.live.get() + 1);
+        self.free_hint.set(index + 1);
         Ok(Handle { pool: self, index })
     }
 
     pub fn live_descriptions(&self) -> usize {
-        self.slots.borrow().iter().flatten().count()
+        self.live.get()
     }
 }
 
@@ -104,6 +116,10 @@ impl<T> Drop for Handle<'_, T> {
         description.references -= 1;
         if description.references == 0 {
             slots[self.index] = None;
+            self.pool.live.set(self.pool.live.get() - 1);
+            if self.index < self.pool.free_hint.get() {
+                self.pool.free_hint.set(self.index);
+            }
         }
     }
 }
@@ -159,15 +175,7 @@ impl<'a, T> Table<'a, T> {
         {
             return Err(Error::TableFull);
         }
-        if pool
-            .slots
-            .borrow()
-            .iter()
-            .filter(|s| s.is_none())
-            .take(count)
-            .count()
-            < count
-        {
+        if MAX_OPEN_FILES - pool.live.get() < count {
             return Err(Error::OpenFilesFull);
         }
         Ok(())
@@ -629,5 +637,34 @@ mod tests {
         drop(tables);
         drop(overflow);
         assert_eq!(pool.live_descriptions(), 0);
+    }
+
+    #[test]
+    fn open_files_free_hint_tracks_reuse_and_wraparound() {
+        let pool = OpenFiles::new().unwrap();
+        let mut table = Table::new();
+        for i in 0..64 {
+            assert_eq!(table.open(&pool, i, 0, false), Ok(i));
+        }
+        assert_eq!(pool.live_descriptions(), 64);
+        assert_eq!(pool.free_hint.get(), 64);
+        // Closing a lower slot pulls free_hint back and reuses it on the next open.
+        table.close(10).unwrap();
+        assert_eq!(pool.live_descriptions(), 63);
+        assert_eq!(pool.free_hint.get(), 10);
+        assert_eq!(table.open(&pool, 999, 0, false), Ok(10));
+        assert_eq!(pool.live_descriptions(), 64);
+        // Closing multiple scattered slots and reopening never leaks or miscounts.
+        for fd in [0, 7, 31, 63] {
+            table.close(fd).unwrap();
+        }
+        assert_eq!(pool.live_descriptions(), 60);
+        for v in 100..104 {
+            table.open(&pool, v, 0, false).unwrap();
+        }
+        assert_eq!(pool.live_descriptions(), 64);
+        drop(table);
+        assert_eq!(pool.live_descriptions(), 0);
+        assert_eq!(pool.free_hint.get(), 0);
     }
 }

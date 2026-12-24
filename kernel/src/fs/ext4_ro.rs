@@ -838,6 +838,7 @@ pub fn read_group_descriptor<D: BlockRead>(
 /// The group of the inode is derived from its number, and the descriptor of
 /// that group is read, so that a caller cannot read an inode of another
 /// group. The number of the inode has to be one that the file system has.
+#[inline(never)]
 pub fn read_inode<D: BlockRead>(
     device: &mut D,
     superblock: &Superblock,
@@ -1091,6 +1092,45 @@ fn decode_extent(
 /// hole and Some names an initialized physical block. All extent metadata
 /// is checked before any map is returned; unsupported trees/unwritten
 /// extents, corrupt ranges and I/O errors are never converted to holes.
+/// Zero-allocation single-block variant of [`locate_file_blocks`] for 4 KiB
+/// page-aligned reads (such as `mmap(MAP_PRIVATE)` and `execve`).
+pub(crate) fn locate_single_file_block(
+    inode: &Inode,
+    blocks_count: u64,
+    device_blocks: u64,
+    logical: u64,
+) -> Result<Option<u64>, FsError> {
+    if inode.mode & 0o170000 != 0o100000 {
+        return Err(FsError::Unsupported("non-regular file block mapping"));
+    }
+    let extents = read_extents(inode, blocks_count, device_blocks)?;
+    let end = logical.checked_add(1).ok_or(FsError::Overflow)?;
+    let file_blocks =
+        inode.size / BLOCK_SIZE as u64 + u64::from(inode.size % BLOCK_SIZE as u64 != 0);
+    if file_blocks > u64::from(u32::MAX) {
+        return Err(FsError::TooLarge);
+    }
+    if end > file_blocks {
+        return Err(FsError::OutOfBounds("file block request"));
+    }
+    for extent in &extents.items[..extents.count] {
+        let extent_first = extent.logical as u64;
+        let extent_end = extent_first + extent.length as u64;
+        if extent_end <= logical {
+            continue;
+        }
+        if extent_first > logical {
+            break;
+        }
+        let physical = extent
+            .physical
+            .checked_add(logical - extent_first)
+            .ok_or(FsError::Overflow)?;
+        return Ok(Some(physical));
+    }
+    Ok(None)
+}
+
 pub(crate) fn locate_file_blocks(
     inode: &Inode,
     blocks_count: u64,
@@ -1484,6 +1524,7 @@ fn lookup_linear_directory<D: BlockRead>(
     found.ok_or(FsError::NotFound)
 }
 
+#[inline(never)]
 pub(super) fn lookup_directory_entry<D: BlockRead>(
     device: &mut D,
     superblock: &Superblock,

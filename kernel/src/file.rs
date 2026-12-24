@@ -8,6 +8,7 @@
 
 #[path = "socket_io.rs"]
 mod socket_io;
+pub(crate) use socket_io::take_udp_yield_hint;
 
 use alloc::{rc::Rc, vec::Vec};
 use core::cell::RefCell;
@@ -247,6 +248,31 @@ struct ResolvedSlice {
 }
 
 impl SliceLookup {
+    /// Zero-clone lookup returning a borrowed `Node` on cache hit (used by
+    /// express `newfstatat`/`statx` so `Simple stat` avoids cloning and
+    /// dropping `Rc<ramfs::Node>` and `Rc<Vec<u8>>` every call).
+    fn resolve_node_ref<'s>(
+        slot: &'s mut Option<Self>,
+        fs: &mut dyn FileSystem,
+        path: &[u8],
+        follow: bool,
+    ) -> Option<&'s Node> {
+        let hit = slot.as_ref().is_some_and(|h| {
+            h.follow == follow && h.len == path.len() && &h.bytes[..h.len] == path
+        });
+        if !hit {
+            let resolved = Self::resolve(slot, fs, path, follow)?;
+            if slot.as_ref().is_some_and(|h| {
+                h.follow == follow && h.len == path.len() && &h.bytes[..h.len] == path
+            }) {
+                return slot.as_ref().map(|h| &h.node);
+            }
+            drop(resolved);
+            return None;
+        }
+        slot.as_ref().map(|h| &h.node)
+    }
+
     fn resolve(
         slot: &mut Option<Self>,
         fs: &mut dyn FileSystem,
@@ -1368,16 +1394,11 @@ impl<'a> Files<'a> {
                             gensokyo::fs::ramfs::Error::Busy => -16,
                             _ => -22,
                         })?;
-                    let mut pages = pages.into_iter();
-                    // SAFETY: canonical pages own full page-aligned heap allocations;
-                    // boot heap is reserved identity RAM. Family stopped users,
-                    // invalidated TLBs and holds no byte borrow. Leases outlive leaves.
+                    // SAFETY: canonical pages own full page-aligned allocations;
+                    // family stopped users, invalidated TLBs and holds no byte
+                    // borrow. Leases outlive leaves.
                     unsafe {
-                        space.map_region(address, a[1], permissions, replace, |_, _| {
-                            Ok(MemoryBacking::FileShared(
-                                pages.next().expect("shared range"),
-                            ))
-                        })
+                        space.map_shared_file_pages(address, a[1], permissions, replace, pages)
                     }
                     .map_err(error)?;
                     if permissions.execute {
@@ -1388,28 +1409,30 @@ impl<'a> Files<'a> {
                 // Immutable read-only lower files (ext4/FAT32) have no writers;
                 // fall through to map their read-only bytes with identical semantics.
             }
-            // Read at explicit file positions: mmap never changes the shared
-            // open-description offset. A closed fd cannot invalidate the
-            // eager private copy; wholly beyond-EOF pages remain faulting.
-            // SAFETY: inactive root; callback touches only kernel buffers and
-            // the immutable backing volume, never the borrowed address space.
+            // Read at explicit file positions directly into newly allocated user
+            // frames: mmap never changes the shared open-description offset, and
+            // wholly beyond-EOF pages remain faulting.
+            // SAFETY: inactive root; callback touches only freshly allocated
+            // exclusive user frames and the immutable backing volume, never the
+            // borrowed address space.
             unsafe {
-                space.map_region(address, a[1], permissions, replace, |offset, buffer| {
-                    let position = (a[5] as u64)
-                        .checked_add(offset as u64)
-                        .ok_or(UserError::Overflow)?;
-                    if position >= file_size {
-                        return Ok(MemoryBacking::FilePrivate { beyond_eof: true });
-                    }
-                    let count = (file_size - position).min(buffer.len() as u64) as usize;
-                    let got = filesystem
-                        .read_at(&node, position, &mut buffer[..count])
-                        .map_err(|_| UserError::BackingIo)?;
-                    if got != count {
-                        return Err(UserError::BackingIo);
-                    }
-                    Ok(MemoryBacking::FilePrivate { beyond_eof: false })
-                })
+                space.map_file_private_direct(
+                    address,
+                    a[1],
+                    permissions,
+                    replace,
+                    a[5] as u64,
+                    file_size,
+                    |position, dst| {
+                        let got = filesystem
+                            .read_at(&node, position, dst)
+                            .map_err(|_| UserError::BackingIo)?;
+                        if got != dst.len() {
+                            return Err(UserError::BackingIo);
+                        }
+                        Ok(())
+                    },
+                )
             }
             .map_err(error)?;
         }
@@ -1850,13 +1873,15 @@ impl<'a> Files<'a> {
     }
 
     /// Caller-saved express `fstat(80)` writing directly into a pre-validated
-    /// 128-byte user RAM destination pointer (zero extra page-table walk).
+    /// 128-byte user RAM destination pointer (zero extra page-table walk, zero
+    /// stack copy, and zero `dyn FileSystem` vtable hops for regular RAM files).
     #[inline(never)]
     pub(crate) unsafe fn dispatch_express_fstat(
         &self,
         fs: &mut Option<&mut dyn FileSystem>,
         fd: usize,
         dst: *mut u8,
+        no_specials: bool,
     ) -> Option<i64> {
         // SAFETY: sole hart, SIE=0, no active `RefCell` borrow on `OpenFiles`.
         let desc_ptr = unsafe { self.table.raw_description_ptr(fd)? };
@@ -1865,12 +1890,18 @@ impl<'a> Files<'a> {
             if matches!(node, Node::Proc(_)) {
                 return None;
             }
+            if no_specials {
+                if let Node::Memory(handle) = node {
+                    // SAFETY: caller validated `dst` points to 128 writable user bytes.
+                    if let Some(ok) = unsafe { handle.write_stat_direct(dst) } {
+                        return ok.then_some(0);
+                    }
+                }
+            }
         }
         let (device, data) = self.stat_target(fs, obj).ok()?;
-        let out = metadata::stat_bytes(&data, device)?;
         // SAFETY: caller validated `dst` points to 128 writable user bytes.
-        unsafe { gensokyo::mm::phys::fast_copy_nonoverlapping(out.as_ptr(), dst, out.len()) };
-        Some(0)
+        unsafe { metadata::write_stat_to_ptr(&data, device, dst) }.then_some(0)
     }
 
     /// Caller-saved express `newfstatat(79)` for cached absolute paths (e.g.
@@ -1885,6 +1916,7 @@ impl<'a> Files<'a> {
         path_va: usize,
         flags: u32,
         dst: *mut u8,
+        no_specials: bool,
         cache: &mut SliceCache,
     ) -> Option<i64> {
         if flags & !(AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT | AT_EMPTY_PATH) != 0 || path_va == 0 {
@@ -1907,27 +1939,63 @@ impl<'a> Files<'a> {
                 if matches!(node, Node::Proc(_)) {
                     return None;
                 }
+                if no_specials {
+                    if let Node::Memory(handle) = node {
+                        // SAFETY: caller validated `dst` points to 128 writable user bytes.
+                        if let Some(ok) = unsafe { handle.write_stat_direct(dst) } {
+                            return ok.then_some(0);
+                        }
+                    }
+                }
             }
             self.stat_target(fs, obj).ok()?
         } else {
-            let mut path_buf = [core::mem::MaybeUninit::<u8>::uninit(); 256];
-            let path = self.fast_abs_path(space, path_va, &mut path_buf, &mut cache.path_page)?;
+            if self.cred.fsuid != 0 {
+                return None;
+            }
+            let path = Self::fast_abs_slice_from(first_slice)?;
             let filesystem = fs.as_deref_mut()?;
-            let ResolvedSlice { node, .. } = SliceLookup::resolve(
+            if let Some(node) = SliceLookup::resolve_node_ref(
                 &mut cache.path,
                 filesystem,
                 path,
                 flags & AT_SYMLINK_NOFOLLOW == 0,
-            )?;
-            if matches!(node, Node::Proc(_)) {
-                return None;
+            ) {
+                if matches!(node, Node::Proc(_)) {
+                    return None;
+                }
+                if no_specials {
+                    if let Node::Memory(handle) = node {
+                        // SAFETY: caller validated `dst` points to 128 writable user bytes.
+                        if let Some(ok) = unsafe { handle.write_stat_direct(dst) } {
+                            return ok.then_some(0);
+                        }
+                    }
+                }
+                filesystem.metadata(node).ok()?
+            } else {
+                let ResolvedSlice { node, .. } = SliceLookup::resolve(
+                    &mut cache.path,
+                    filesystem,
+                    path,
+                    flags & AT_SYMLINK_NOFOLLOW == 0,
+                )?;
+                if matches!(node, Node::Proc(_)) {
+                    return None;
+                }
+                if no_specials {
+                    if let Node::Memory(handle) = &node {
+                        // SAFETY: caller validated `dst` points to 128 writable user bytes.
+                        if let Some(ok) = unsafe { handle.write_stat_direct(dst) } {
+                            return ok.then_some(0);
+                        }
+                    }
+                }
+                filesystem.metadata(&node).ok()?
             }
-            filesystem.metadata(&node).ok()?
         };
-        let out = metadata::stat_bytes(&data, device)?;
         // SAFETY: caller validated `dst` points to 128 writable user bytes.
-        unsafe { gensokyo::mm::phys::fast_copy_nonoverlapping(out.as_ptr(), dst, out.len()) };
-        Some(0)
+        unsafe { metadata::write_stat_to_ptr(&data, device, dst) }.then_some(0)
     }
 
     /// Caller-saved express `statx(291)` for cached absolute paths or
@@ -1944,6 +2012,7 @@ impl<'a> Files<'a> {
         flags: u32,
         mask: u32,
         dst: *mut u8,
+        no_specials: bool,
         cache: &mut SliceCache,
     ) -> Option<i64> {
         if flags & !(AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT | AT_EMPTY_PATH | AT_STATX_SYNC_TYPE)
@@ -1971,27 +2040,63 @@ impl<'a> Files<'a> {
                 if matches!(node, Node::Proc(_)) {
                     return None;
                 }
+                if no_specials {
+                    if let Node::Memory(handle) = node {
+                        // SAFETY: caller validated `dst` points to 256 writable user bytes.
+                        if let Some(ok) = unsafe { handle.write_statx_direct(dst) } {
+                            return ok.then_some(0);
+                        }
+                    }
+                }
             }
             self.stat_target(fs, obj).ok()?
         } else {
-            let mut path_buf = [core::mem::MaybeUninit::<u8>::uninit(); 256];
-            let path = self.fast_abs_path(space, path_va, &mut path_buf, &mut cache.path_page)?;
+            if self.cred.fsuid != 0 {
+                return None;
+            }
+            let path = Self::fast_abs_slice_from(first_slice)?;
             let filesystem = fs.as_deref_mut()?;
-            let ResolvedSlice { node, .. } = SliceLookup::resolve(
+            if let Some(node) = SliceLookup::resolve_node_ref(
                 &mut cache.path,
                 filesystem,
                 path,
                 flags & AT_SYMLINK_NOFOLLOW == 0,
-            )?;
-            if matches!(node, Node::Proc(_)) {
-                return None;
+            ) {
+                if matches!(node, Node::Proc(_)) {
+                    return None;
+                }
+                if no_specials {
+                    if let Node::Memory(handle) = node {
+                        // SAFETY: caller validated `dst` points to 256 writable user bytes.
+                        if let Some(ok) = unsafe { handle.write_statx_direct(dst) } {
+                            return ok.then_some(0);
+                        }
+                    }
+                }
+                filesystem.metadata(node).ok()?
+            } else {
+                let ResolvedSlice { node, .. } = SliceLookup::resolve(
+                    &mut cache.path,
+                    filesystem,
+                    path,
+                    flags & AT_SYMLINK_NOFOLLOW == 0,
+                )?;
+                if matches!(node, Node::Proc(_)) {
+                    return None;
+                }
+                if no_specials {
+                    if let Node::Memory(handle) = &node {
+                        // SAFETY: caller validated `dst` points to 256 writable user bytes.
+                        if let Some(ok) = unsafe { handle.write_statx_direct(dst) } {
+                            return ok.then_some(0);
+                        }
+                    }
+                }
+                filesystem.metadata(&node).ok()?
             }
-            filesystem.metadata(&node).ok()?
         };
-        let out = metadata::statx_bytes(&data, device)?;
         // SAFETY: caller validated `dst` points to 256 writable user bytes.
-        unsafe { gensokyo::mm::phys::fast_copy_nonoverlapping(out.as_ptr(), dst, out.len()) };
-        Some(0)
+        unsafe { metadata::write_statx_to_ptr(&data, device, dst) }.then_some(0)
     }
 
     fn write_stat_bytes(
@@ -2150,6 +2255,35 @@ impl<'a> Files<'a> {
     /// trap fast path. Rejects relative paths, `chroot` prefixes, non-root
     /// callers, `/proc` paths, `/..` or `/.` components, `//`, and paths
     /// crossing a page boundary so the normal slow path handles all edge cases.
+    /// Validate a single-page normalized non-`/proc` absolute path directly
+    /// from an already-resolved user RAM slice without copying onto the stack.
+    #[inline]
+    fn fast_abs_slice_from(src: &[u8]) -> Option<&[u8]> {
+        if src.len() < 2 || src[0] != b'/' {
+            return None;
+        }
+        let mut i = 1usize;
+        let mut prev = b'/';
+        while i < src.len() {
+            let b = src[i];
+            if b == 0 {
+                if i < 2 || prev == b'/' {
+                    return None;
+                }
+                if i >= 5 && &src[..5] == b"/proc" {
+                    return None;
+                }
+                return Some(&src[..i]);
+            }
+            if prev == b'/' && (b == b'/' || b == b'.') {
+                return None;
+            }
+            prev = b;
+            i += 1;
+        }
+        None
+    }
+
     fn fast_abs_path<'p>(
         &self,
         space: &UserAddressSpace<'_, '_>,
@@ -2877,7 +3011,8 @@ impl<'a> Files<'a> {
         }
     }
 
-    /// Caller-saved express `close(fd)` fast path for non-`/proc` descriptors.
+    /// Caller-saved express `close(fd)` fast path for non-`/proc` descriptors
+    /// and unopened fds (`-EBADF`, avoiding full traps on `close(3..1024)` loops).
     #[inline]
     pub(crate) fn try_express_close(
         &mut self,
@@ -2886,12 +3021,17 @@ impl<'a> Files<'a> {
         allow_ipc_fast: bool,
         no_hooks: bool,
     ) -> Option<i64> {
-        if fd < 0 || !locks_empty || !no_hooks {
+        if fd < 0 {
+            return Some(-9);
+        }
+        if !locks_empty || !no_hooks {
             return None;
         }
         let descriptor = fd as usize;
         // SAFETY: sole hart, SIE=0, no active `RefCell` borrow on `OpenFiles`.
-        let desc_ptr = unsafe { self.table.raw_description_ptr(descriptor)? };
+        let Some(desc_ptr) = (unsafe { self.table.raw_description_ptr(descriptor) }) else {
+            return Some(-9);
+        };
         let can_fast_close = match unsafe { &(*desc_ptr).object } {
             Target::Node { node, .. } => !matches!(node, Node::Proc(_)),
             Target::Socket(_) => true,
@@ -2984,9 +3124,18 @@ impl<'a> Files<'a> {
                 if flags & !(3 | O_NONBLOCK | O_LARGEFILE | O_NOATIME | O_CLOEXEC) == 0
                     && self.cred.fsuid == 0
                 {
-                    let mut path_buf = [core::mem::MaybeUninit::<u8>::uninit(); 256];
-                    let path =
-                        self.fast_abs_path(space, a[1], &mut path_buf, &mut cache.path_page)?;
+                    let path_va = a[1];
+                    if path_va == 0 {
+                        return None;
+                    }
+                    let max_in_page = (PAGE_SIZE - (path_va & (PAGE_SIZE - 1))).min(256);
+                    let first_slice = Self::cached_user_path_slice(
+                        space,
+                        path_va,
+                        max_in_page,
+                        &mut cache.path_page,
+                    )?;
+                    let path = Self::fast_abs_slice_from(first_slice)?;
                     let filesystem = fs.as_deref_mut()?;
                     let ResolvedSlice {
                         node,
@@ -3811,6 +3960,7 @@ impl<'a> Files<'a> {
         Some(done as i64)
     }
 
+    #[inline(never)]
     pub fn dispatch(
         &mut self,
         pool: &'a fd::OpenFiles<Target>,
@@ -6703,6 +6853,7 @@ impl<'a> Files<'a> {
         Ok(written as i64)
     }
 
+    #[inline(never)]
     fn dispatch_inner(
         &mut self,
         pool: &'a fd::OpenFiles<Target>,

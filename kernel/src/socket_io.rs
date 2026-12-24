@@ -6,7 +6,7 @@ use alloc::{
     vec::Vec,
 };
 use core::cell::RefCell;
-use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use gensokyo::{
     fd,
     mm::{
@@ -30,11 +30,22 @@ static STREAM_PEER_GEN: AtomicU64 = AtomicU64::new(1);
 /// byte buffers. Updated on growth and in `Drop for StreamRing`.
 static STREAM_HEAP_BYTES: AtomicUsize = AtomicUsize::new(0);
 
+/// Hint set when a loopback UDP `socket_send` fills a receiver's queue past
+/// the near-full watermark so `try_fast_file_syscall` yields before packets drop.
+static UDP_YIELD_HINT: AtomicBool = AtomicBool::new(false);
+
+#[inline(always)]
+pub(crate) fn take_udp_yield_hint() -> bool {
+    UDP_YIELD_HINT.swap(false, Ordering::Relaxed)
+}
+
 const NONBLOCK: u32 = 0x800;
 const CLOEXEC: u32 = 0x80000;
 const PEEK: usize = 0x2;
 const DONTWAIT: usize = 0x40;
 const LOOPBACK: u32 = 0x7f000001;
+/// Real Linux loopback (`lo`, MTU 65536) IPv4 TCP MSS (`65535 - 20 IP - 20 TCP - 12 TS`).
+const LOOPBACK_TCP_MSS: u32 = 65483;
 const STREAM_CAP: usize = 1024 * 1024;
 const MIN_STREAM_ALLOC: usize = 1024;
 /// Soft ceiling on combined kernel-heap bytes across all live `StreamRing`
@@ -45,6 +56,7 @@ const MIN_STREAM_ALLOC: usize = 1024;
 const STREAM_HEAP_BUDGET: usize = 4 * 1024 * 1024;
 const COW_MIN_BYTES: usize = 4 * PAGE_SIZE;
 const QUEUE_CAP: usize = 1024;
+const COW_UDP_YIELD_MARK: usize = 256;
 const DATAGRAM_POOL_CAP: usize = 1024;
 type Endpoint = Rc<RefCell<Socket>>;
 type CachedDatagramRoute = (Address, u64, Weak<RefCell<Socket>>, *const RefCell<Socket>);
@@ -417,15 +429,164 @@ impl AddressOut {
     }
 }
 
+type CowPageVec = VecDeque<Rc<OwnedFrames<'static, 'static>>>;
+
+struct CowDatagram {
+    head: Vec<u8>,
+    pages: CowPageVec,
+    tail: Vec<u8>,
+    total_len: usize,
+    ram: IdentityRam,
+}
+
+enum DatagramPayload {
+    Bytes(Vec<u8>),
+    /// Boxed zero-copy COW datagram for bulk loopback UDP (`>= 16 KiB`, e.g.
+    /// `iperf3 -u`). Boxing keeps `size_of::<Datagram>()` small (~32 B) so
+    /// small-packet `netperf` `UDP_STREAM`/`UDP_RR` queue moves stay compact,
+    /// while `free_cow_boxes` pools boxes for zero steady-state allocation.
+    Cow(alloc::boxed::Box<CowDatagram>),
+}
+
 struct Datagram {
     from: Address,
-    bytes: Vec<u8>,
+    payload: DatagramPayload,
 }
+
+impl Datagram {
+    #[inline]
+    fn from_bytes(from: Address, bytes: Vec<u8>) -> Self {
+        Self {
+            from,
+            payload: DatagramPayload::Bytes(bytes),
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        match &self.payload {
+            DatagramPayload::Bytes(b) => b.len(),
+            DatagramPayload::Cow(cow) => cow.total_len,
+        }
+    }
+
+    #[inline(never)]
+    fn copy_range_to_user(
+        &self,
+        space: &mut UserAddressSpace<'_, '_>,
+        mut start: usize,
+        mut remaining: usize,
+        mut dst_va: usize,
+    ) -> Result<(), i64> {
+        match &self.payload {
+            DatagramPayload::Bytes(b) => {
+                if remaining != 0 {
+                    space
+                        .copy_to_user(dst_va, &b[start..start + remaining])
+                        .map_err(|_| -14)?;
+                }
+                Ok(())
+            }
+            DatagramPayload::Cow(cow) => {
+                let CowDatagram {
+                    head,
+                    pages,
+                    tail,
+                    ram,
+                    ..
+                } = &**cow;
+                if remaining == 0 {
+                    return Ok(());
+                }
+                let head_len = head.len();
+                if start < head_len {
+                    let n = remaining.min(head_len - start);
+                    space
+                        .copy_to_user(dst_va, &head[start..start + n])
+                        .map_err(|_| -14)?;
+                    dst_va += n;
+                    remaining -= n;
+                    start = 0;
+                } else {
+                    start -= head_len;
+                }
+                let cow_bytes = pages.len() * PAGE_SIZE;
+                if remaining != 0 && start < cow_bytes {
+                    let mut p_idx = start / PAGE_SIZE;
+                    let mut off = start % PAGE_SIZE;
+                    let mut cow_rem = remaining.min(cow_bytes - start);
+                    while cow_rem != 0 {
+                        let chunk = (PAGE_SIZE - off).min(cow_rem);
+                        let phys = gensokyo::mm::PhysAddr(pages[p_idx].address().0 + off);
+                        // SAFETY: owned live RAM frame vouchered by `ram`.
+                        let res = unsafe {
+                            phys::with_identity_slice(ram, phys, chunk, |src| {
+                                space.copy_to_user(dst_va, src)
+                            })
+                        };
+                        res.map_err(|_| -14)?;
+                        dst_va += chunk;
+                        cow_rem -= chunk;
+                        remaining -= chunk;
+                        off += chunk;
+                        if off == PAGE_SIZE {
+                            off = 0;
+                            p_idx += 1;
+                        }
+                    }
+                    start = 0;
+                } else {
+                    start = start.saturating_sub(cow_bytes);
+                }
+                if remaining != 0 && start < tail.len() {
+                    let n = remaining.min(tail.len() - start);
+                    space
+                        .copy_to_user(dst_va, &tail[start..start + n])
+                        .map_err(|_| -14)?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    #[inline]
+    #[allow(clippy::vec_box)] // Reuses boxed allocations across `DatagramPayload::Cow(Box<CowDatagram>)`.
+    fn recycle(
+        self,
+        free_bufs: &mut Vec<Vec<u8>>,
+        free_cow_boxes: &mut Vec<alloc::boxed::Box<CowDatagram>>,
+    ) {
+        match self.payload {
+            DatagramPayload::Bytes(bytes) => {
+                if free_bufs.len() < DATAGRAM_POOL_CAP && bytes.capacity() <= 65536 {
+                    free_bufs.push(bytes);
+                }
+            }
+            DatagramPayload::Cow(mut cow) => {
+                // Drop every Rc<OwnedFrames> immediately before pooling the box.
+                cow.pages.clear();
+                cow.head.clear();
+                cow.tail.clear();
+                if free_cow_boxes.len() < DATAGRAM_POOL_CAP
+                    && cow.pages.capacity() <= 32
+                    && cow.head.capacity() <= 8192
+                    && cow.tail.capacity() <= 8192
+                {
+                    free_cow_boxes.push(cow);
+                }
+            }
+        }
+    }
+}
+
 enum State {
     Datagram {
         peer: Option<Address>,
         rx: VecDeque<Datagram>,
         free_bufs: Vec<Vec<u8>>,
+        #[allow(clippy::vec_box)]
+        // Pools `Box<CowDatagram>` so `DatagramPayload::Cow` stays pointer-sized with zero steady-state allocs.
+        free_cow_boxes: Vec<alloc::boxed::Box<CowDatagram>>,
         cached_route: Option<CachedDatagramRoute>,
     },
     Fresh,
@@ -451,6 +612,7 @@ pub(crate) struct Socket {
     reuse_addr: bool,
     keepalive: bool,
     tcp_nodelay: bool,
+    tcp_maxseg: u32,
     sndbuf: u32,
     rcvbuf: u32,
     shut_rd: bool,
@@ -471,6 +633,7 @@ impl Socket {
             reuse_addr: false,
             keepalive: false,
             tcp_nodelay: false,
+            tcp_maxseg: LOOPBACK_TCP_MSS,
             sndbuf: STREAM_CAP as u32,
             rcvbuf: STREAM_CAP as u32,
             shut_rd: false,
@@ -482,6 +645,7 @@ impl Socket {
                     peer: None,
                     rx: VecDeque::new(),
                     free_bufs: Vec::new(),
+                    free_cow_boxes: Vec::new(),
                     cached_route: None,
                 }
             } else {
@@ -619,7 +783,7 @@ impl Socket {
             }
             return None;
         }
-        rx.push_back(Datagram { from, bytes });
+        rx.push_back(Datagram::from_bytes(from, bytes));
         let near_full = rx.len() >= QUEUE_CAP - 64;
         if receiver.read_waiter != u16::MAX {
             receiver.notify_read_waiter();
@@ -629,8 +793,9 @@ impl Socket {
 
     /// Zero-walk caller-saved express UDP receive (`iperf3` UDP `read(63)`).
     /// Supports both single-page (`tail.is_empty()`) and 2-page-straddling user
-    /// buffers. Returns `Some(copied_bytes)` when a datagram is immediately
-    /// queued, or `None` when empty so the caller falls back cleanly.
+    /// buffers. Returns `Some(copied_bytes)` when a byte-copied datagram is
+    /// immediately queued, or `None` when empty or COW-backed so the caller
+    /// falls back cleanly to `socket_recv`.
     #[inline]
     pub(crate) fn try_express_udp_read(
         &mut self,
@@ -643,19 +808,31 @@ impl Socket {
         let State::Datagram { rx, free_bufs, .. } = &mut self.state else {
             return None;
         };
+        if !matches!(
+            rx.front(),
+            Some(Datagram {
+                payload: DatagramPayload::Bytes(_),
+                ..
+            })
+        ) {
+            return None;
+        }
         let pkt = rx.pop_front()?;
+        let DatagramPayload::Bytes(bytes) = pkt.payload else {
+            unreachable!("pre-checked Bytes payload");
+        };
         let total_dst = head.len().saturating_add(tail.len());
-        let count = total_dst.min(pkt.bytes.len());
+        let count = total_dst.min(bytes.len());
         let n1 = count.min(head.len());
         if n1 != 0 {
-            phys::fast_copy_slice(&mut head[..n1], &pkt.bytes[..n1]);
+            phys::fast_copy_slice(&mut head[..n1], &bytes[..n1]);
         }
         let n2 = count - n1;
         if n2 != 0 {
-            phys::fast_copy_slice(&mut tail[..n2], &pkt.bytes[n1..count]);
+            phys::fast_copy_slice(&mut tail[..n2], &bytes[n1..count]);
         }
-        if free_bufs.len() < DATAGRAM_POOL_CAP && pkt.bytes.capacity() <= 65536 {
-            free_bufs.push(pkt.bytes);
+        if free_bufs.len() < DATAGRAM_POOL_CAP && bytes.capacity() <= 65536 {
+            free_bufs.push(bytes);
         }
         Some(count)
     }
@@ -674,20 +851,32 @@ impl Socket {
         let State::Datagram { rx, free_bufs, .. } = &mut self.state else {
             return None;
         };
+        if !matches!(
+            rx.front(),
+            Some(Datagram {
+                payload: DatagramPayload::Bytes(_),
+                ..
+            })
+        ) {
+            return None;
+        }
         let pkt = rx.pop_front()?;
         let from_bytes = pkt.from.bytes();
+        let DatagramPayload::Bytes(bytes) = pkt.payload else {
+            unreachable!("pre-checked Bytes payload");
+        };
         let total_dst = head.len().saturating_add(tail.len());
-        let count = total_dst.min(pkt.bytes.len());
+        let count = total_dst.min(bytes.len());
         let n1 = count.min(head.len());
         if n1 != 0 {
-            phys::fast_copy_slice(&mut head[..n1], &pkt.bytes[..n1]);
+            phys::fast_copy_slice(&mut head[..n1], &bytes[..n1]);
         }
         let n2 = count - n1;
         if n2 != 0 {
-            phys::fast_copy_slice(&mut tail[..n2], &pkt.bytes[n1..count]);
+            phys::fast_copy_slice(&mut tail[..n2], &bytes[n1..count]);
         }
-        if free_bufs.len() < DATAGRAM_POOL_CAP && pkt.bytes.capacity() <= 65536 {
-            free_bufs.push(pkt.bytes);
+        if free_bufs.len() < DATAGRAM_POOL_CAP && bytes.capacity() <= 65536 {
+            free_bufs.push(bytes);
         }
         Some((count, from_bytes))
     }
@@ -1582,6 +1771,11 @@ impl<'a> Files<'a> {
                         space.copy_from_user(val_ptr, &mut bytes).map_err(|_| -14)?;
                         if opt == 1 {
                             socket.borrow_mut().tcp_nodelay = i32::from_le_bytes(bytes) != 0;
+                        } else if opt == 2 {
+                            let val = i32::from_le_bytes(bytes);
+                            if (536..=65495).contains(&val) {
+                                socket.borrow_mut().tcp_maxseg = val as u32;
+                            }
                         }
                         Ok(0)
                     }
@@ -1649,7 +1843,7 @@ impl<'a> Files<'a> {
                         Ok(0)
                     }
                     (6, 1) => write_i32(i32::from(s.tcp_nodelay)),
-                    (6, 2) => write_i32(1460),
+                    (6, 2) => write_i32(s.tcp_maxseg as i32),
                     (6, 11) => {
                         // TCP_INFO: bounded zeroed snapshot.
                         let n = user_len.min(256);
@@ -1831,10 +2025,7 @@ impl<'a> Files<'a> {
                 if let State::Datagram { rx, .. } = &mut receiver.state {
                     if rx.len() < QUEUE_CAP {
                         rx.try_reserve(1).map_err(|_| -12)?;
-                        rx.push_back(Datagram {
-                            from,
-                            bytes: payload,
-                        });
+                        rx.push_back(Datagram::from_bytes(from, payload));
                         receiver.notify_read_waiter();
                     }
                 }
@@ -1927,27 +2118,29 @@ impl<'a> Files<'a> {
         let mut s = socket.borrow_mut();
         let shut_rd = s.shut_rd;
         let (copied, from_addr) = match &mut s.state {
-            State::Datagram { rx, free_bufs, .. } => {
+            State::Datagram {
+                rx,
+                free_bufs,
+                free_cow_boxes,
+                ..
+            } => {
                 let packet = rx.front().ok_or(-11i64)?;
+                let pkt_len = packet.len();
                 let mut pos = 0usize;
                 for &(base, len) in &iovecs {
-                    if pos >= packet.bytes.len() {
+                    if pos >= pkt_len {
                         break;
                     }
-                    let chunk = len.min(packet.bytes.len() - pos);
+                    let chunk = len.min(pkt_len - pos);
                     if chunk != 0 {
-                        space
-                            .copy_to_user(base, &packet.bytes[pos..pos + chunk])
-                            .map_err(|_| -14)?;
+                        packet.copy_range_to_user(space, pos, chunk, base)?;
                         pos += chunk;
                     }
                 }
                 let from = packet.from;
                 if !peek {
                     if let Some(pkt) = rx.pop_front() {
-                        if free_bufs.len() < DATAGRAM_POOL_CAP && pkt.bytes.capacity() <= 65536 {
-                            free_bufs.push(pkt.bytes);
-                        }
+                        pkt.recycle(free_bufs, free_cow_boxes);
                     }
                 }
                 (pos, Some(from))
@@ -2095,11 +2288,128 @@ impl<'a> Files<'a> {
             };
             if let Some(receiver) = receiver_opt {
                 let mut receiver = receiver.borrow_mut();
-                let State::Datagram { rx, free_bufs, .. } = &mut receiver.state else {
+                let State::Datagram {
+                    rx,
+                    free_bufs,
+                    free_cow_boxes,
+                    ..
+                } = &mut receiver.state
+                else {
                     unreachable!("datagram state");
                 };
                 // UDP drops packets when the receive queue is full.
                 if rx.len() < QUEUE_CAP {
+                    // Zero-copy COW datagram path for bulk loopback UDP (>= 16 KiB):
+                    // copy only the leading partial/first page (`head`) and trailing
+                    // partial page (`tail`), borrowing all interior full pages as
+                    // read-only COW frames so sender header writes at offset 0 never
+                    // trigger COW faults and steady-state receivers perform zero copies.
+                    if a[2] >= COW_MIN_BYTES {
+                        let off = a[1] & (PAGE_SIZE - 1);
+                        let head_len = if off == 0 { PAGE_SIZE } else { PAGE_SIZE - off };
+                        let rem = a[2] - head_len;
+                        let n_pages = rem / PAGE_SIZE;
+                        if n_pages >= 3 {
+                            let mid_va = a[1] + head_len;
+                            let tail_len = rem - n_pages * PAGE_SIZE;
+                            let tail_va = mid_va + n_pages * PAGE_SIZE;
+                            let mut cow = match free_cow_boxes.pop() {
+                                Some(mut b) => {
+                                    b.pages.clear();
+                                    b.head.clear();
+                                    b.tail.clear();
+                                    b
+                                }
+                                None => alloc::boxed::Box::try_new(CowDatagram {
+                                    head: Vec::new(),
+                                    pages: VecDeque::new(),
+                                    tail: Vec::new(),
+                                    total_len: 0,
+                                    ram: space.identity_ram(),
+                                })
+                                .map_err(|_| -12i64)?,
+                            };
+                            // SAFETY: sockets live in `open_files` inside `process::run`,
+                            // which drops strictly before the backing `FramePool` drops.
+                            if let Ok(true) = unsafe {
+                                space.try_borrow_cow_pages(mid_va, n_pages, &mut cow.pages)
+                            } {
+                                let copy_into_vec =
+                                    |va: usize, len: usize, buf: &mut Vec<u8>| -> Result<(), i64> {
+                                        if buf.capacity() < len {
+                                            buf.clear();
+                                            buf.try_reserve_exact(len).map_err(|_| -12i64)?;
+                                        }
+                                        // SAFETY: `buf.capacity() >= len`; copy initializes `0..len`.
+                                        let ok = unsafe {
+                                            buf.set_len(len);
+                                            match space.try_with_private_read_slice(
+                                                va,
+                                                len,
+                                                |src| {
+                                                    phys::fast_copy_slice(buf, src);
+                                                },
+                                            ) {
+                                                Ok(Some(())) => true,
+                                                Ok(None) => space.copy_from_user(va, buf).is_ok(),
+                                                Err(_) => false,
+                                            }
+                                        };
+                                        if !ok {
+                                            buf.clear();
+                                            return Err(-14);
+                                        }
+                                        Ok(())
+                                    };
+                                if let Err(e) = copy_into_vec(a[1], head_len, &mut cow.head) {
+                                    cow.pages.clear();
+                                    if free_cow_boxes.len() < DATAGRAM_POOL_CAP
+                                        && cow.pages.capacity() <= 32
+                                    {
+                                        free_cow_boxes.push(cow);
+                                    }
+                                    return Err(e);
+                                }
+                                if tail_len != 0 {
+                                    if let Err(e) = copy_into_vec(tail_va, tail_len, &mut cow.tail)
+                                    {
+                                        cow.pages.clear();
+                                        cow.head.clear();
+                                        if free_cow_boxes.len() < DATAGRAM_POOL_CAP
+                                            && cow.pages.capacity() <= 32
+                                        {
+                                            free_cow_boxes.push(cow);
+                                        }
+                                        return Err(e);
+                                    }
+                                }
+                                cow.total_len = a[2];
+                                cow.ram = space.identity_ram();
+                                if rx.len() == rx.capacity() && rx.try_reserve(1).is_err() {
+                                    Datagram {
+                                        from,
+                                        payload: DatagramPayload::Cow(cow),
+                                    }
+                                    .recycle(free_bufs, free_cow_boxes);
+                                    return Err(-12);
+                                }
+                                rx.push_back(Datagram {
+                                    from,
+                                    payload: DatagramPayload::Cow(cow),
+                                });
+                                if rx.len() >= COW_UDP_YIELD_MARK {
+                                    UDP_YIELD_HINT.store(true, Ordering::Relaxed);
+                                }
+                                receiver.notify_read_waiter();
+                                return Ok(a[2] as i64);
+                            }
+                            if free_cow_boxes.len() < DATAGRAM_POOL_CAP
+                                && cow.pages.capacity() <= 32
+                            {
+                                free_cow_boxes.push(cow);
+                            }
+                        }
+                    }
                     let mut bytes = free_bufs.pop().unwrap_or_default();
                     if bytes.len() < a[2] {
                         if bytes.capacity() < a[2] {
@@ -2133,7 +2443,10 @@ impl<'a> Files<'a> {
                     if rx.len() == rx.capacity() {
                         rx.try_reserve(1).map_err(|_| -12)?;
                     }
-                    rx.push_back(Datagram { from, bytes });
+                    rx.push_back(Datagram::from_bytes(from, bytes));
+                    if rx.len() >= QUEUE_CAP - 64 {
+                        UDP_YIELD_HINT.store(true, Ordering::Relaxed);
+                    }
                     receiver.notify_read_waiter();
                 } else if a[2] != 0 {
                     space.check_readable(a[1], a[2]).map_err(|_| -14)?;
@@ -2238,36 +2551,121 @@ impl<'a> Files<'a> {
         let peek = request.number == 207 && a[3] & PEEK != 0;
         let mut s = socket.borrow_mut();
         match &mut s.state {
-            State::Datagram { rx, free_bufs, .. } => {
+            State::Datagram {
+                rx,
+                free_bufs,
+                free_cow_boxes,
+                ..
+            } => {
                 let packet = rx.front().ok_or(-11i64)?;
-                let count = a[2].min(packet.bytes.len());
-                if count != 0 {
-                    if (a[1] & (gensokyo::mm::paging::PAGE_SIZE - 1)) + count
-                        <= gensokyo::mm::paging::PAGE_SIZE
-                    {
-                        match space
-                            .try_with_private_write_slice(a[1], count, |dst| {
-                                gensokyo::mm::phys::fast_copy_slice(dst, &packet.bytes[..count]);
-                            })
-                            .map_err(|_| -14i64)?
-                        {
-                            Some(()) => {}
-                            None => space
-                                .copy_to_user(a[1], &packet.bytes[..count])
-                                .map_err(|_| -14i64)?,
+                let count = a[2].min(packet.len());
+                let from = packet.from;
+                match &packet.payload {
+                    DatagramPayload::Bytes(bytes) => {
+                        if count != 0 {
+                            if (a[1] & (PAGE_SIZE - 1)) + count <= PAGE_SIZE {
+                                match space
+                                    .try_with_private_write_slice(a[1], count, |dst| {
+                                        phys::fast_copy_slice(dst, &bytes[..count]);
+                                    })
+                                    .map_err(|_| -14i64)?
+                                {
+                                    Some(()) => {}
+                                    None => space
+                                        .copy_to_user(a[1], &bytes[..count])
+                                        .map_err(|_| -14i64)?,
+                                }
+                            } else {
+                                space
+                                    .copy_to_user(a[1], &bytes[..count])
+                                    .map_err(|_| -14i64)?;
+                            }
                         }
-                    } else {
-                        space
-                            .copy_to_user(a[1], &packet.bytes[..count])
-                            .map_err(|_| -14i64)?;
+                    }
+                    DatagramPayload::Cow(cow) => {
+                        let CowDatagram {
+                            head,
+                            pages,
+                            tail,
+                            total_len,
+                            ..
+                        } = &**cow;
+                        let mut installed_zero_copy = false;
+                        if !peek
+                            && count == *total_len
+                            && ((a[1].wrapping_add(head.len())) & (PAGE_SIZE - 1)) == 0
+                        {
+                            let head_va = a[1];
+                            let mid_va = head_va + head.len();
+                            let tail_va = mid_va + pages.len() * PAGE_SIZE;
+                            // Pre-validate `head` and `tail` writable before installing
+                            // COW pages so EFAULT never leaves partial receiver state.
+                            let head_ok = match space.try_with_private_write_slice(
+                                head_va,
+                                head.len(),
+                                |_| {},
+                            ) {
+                                Ok(Some(())) => true,
+                                Ok(None) => space.check_writable(head_va, head.len()).is_ok(),
+                                Err(_) => false,
+                            };
+                            let tail_ok = if tail.is_empty() {
+                                true
+                            } else {
+                                match space.try_with_private_write_slice(
+                                    tail_va,
+                                    tail.len(),
+                                    |_| {},
+                                ) {
+                                    Ok(Some(())) => true,
+                                    Ok(None) => space.check_writable(tail_va, tail.len()).is_ok(),
+                                    Err(_) => false,
+                                }
+                            };
+                            if !head_ok || !tail_ok {
+                                return Err(-14);
+                            }
+                            // SAFETY: queued COW pages belong to the same family
+                            // `FramePool` as `space` and outlive `space`.
+                            if let Ok(true) =
+                                unsafe { space.try_install_cow_pages(mid_va, pages, pages.len()) }
+                            {
+                                match space
+                                    .try_with_private_write_slice(head_va, head.len(), |dst| {
+                                        phys::fast_copy_slice(dst, head);
+                                    })
+                                    .map_err(|_| -14i64)?
+                                {
+                                    Some(()) => {}
+                                    None => {
+                                        space.copy_to_user(head_va, head).map_err(|_| -14i64)?
+                                    }
+                                }
+                                if !tail.is_empty() {
+                                    match space
+                                        .try_with_private_write_slice(tail_va, tail.len(), |dst| {
+                                            phys::fast_copy_slice(dst, tail);
+                                        })
+                                        .map_err(|_| -14i64)?
+                                    {
+                                        Some(()) => {}
+                                        None => {
+                                            space.copy_to_user(tail_va, tail).map_err(|_| -14i64)?
+                                        }
+                                    }
+                                }
+                                installed_zero_copy = true;
+                            }
+                        }
+                        if !installed_zero_copy && count != 0 {
+                            packet.copy_range_to_user(space, 0, count, a[1])?;
+                        }
                     }
                 }
-                AddressOut::write(space, address, packet.from)?;
+                AddressOut::write(space, address, from)?;
                 if !peek {
                     if let Some(pkt) = rx.pop_front() {
-                        if free_bufs.len() < DATAGRAM_POOL_CAP && pkt.bytes.capacity() <= 65536 {
-                            free_bufs.push(pkt.bytes);
-                        }
+                        pkt.recycle(free_bufs, free_cow_boxes);
                     }
                 }
                 Ok(count as i64)

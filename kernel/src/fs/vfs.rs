@@ -476,10 +476,9 @@ impl MemoryVolume {
                 (n < DEVICE_FS_MINOR as usize).then_some(n + 1)
             })
             .map_err(|_| FsError::Exhausted)?;
-        Ok(Self {
-            fs,
-            device: super::metadata::anonymous_device(minor as u64).ok_or(FsError::Overflow)?,
-        })
+        let device = super::metadata::anonymous_device(minor as u64).ok_or(FsError::Overflow)?;
+        fs.set_device(device);
+        Ok(Self { fs, device })
     }
     fn own(&self, node: &Node) -> bool {
         matches!(node,Node::Memory(n) if self.fs.owns(n))

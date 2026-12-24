@@ -29,8 +29,9 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::fs::ext4_ro::{
-    extent_layout, locate_file_blocks, lookup_directory_entry, read_directory, read_inode,
-    read_superblock, BlockRead, DirEntry, ExtentLayout, FsError, Inode, Superblock, BLOCK_SIZE,
+    extent_layout, locate_file_blocks, locate_single_file_block, lookup_directory_entry,
+    read_directory, read_inode, read_superblock, BlockRead, DirEntry, ExtentLayout, FsError, Inode,
+    Superblock, BLOCK_SIZE,
 };
 
 /// The longest path that this reader accepts.
@@ -169,6 +170,8 @@ impl Node {
 const DENTRY_CACHE_SLOTS: usize = 128;
 const DENTRY_MAX_NAME: usize = 48;
 const META_CACHE_SLOTS: usize = 32;
+#[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+const INODE_CACHE_SLOTS: usize = 8;
 
 #[derive(Clone, Copy)]
 struct DentrySlot {
@@ -205,9 +208,18 @@ struct MetaSlot {
 }
 
 #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+#[derive(Clone, Copy)]
+struct InodeSlot {
+    owner: usize,
+    ino: u32,
+    inode: Inode,
+}
+
+#[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
 struct KernelExt4Cache {
     dentries: core::cell::UnsafeCell<[DentrySlot; DENTRY_CACHE_SLOTS]>,
     metas: core::cell::UnsafeCell<[Option<MetaSlot>; META_CACHE_SLOTS]>,
+    inodes: core::cell::UnsafeCell<[Option<InodeSlot>; INODE_CACHE_SLOTS]>,
 }
 
 // SAFETY: accessed solely on the single hart in S/PLV0 with interrupts masked;
@@ -220,6 +232,7 @@ unsafe impl Sync for KernelExt4Cache {}
 static KERNEL_EXT4_CACHE: KernelExt4Cache = KernelExt4Cache {
     dentries: core::cell::UnsafeCell::new([DentrySlot::EMPTY; DENTRY_CACHE_SLOTS]),
     metas: core::cell::UnsafeCell::new([None; META_CACHE_SLOTS]),
+    inodes: core::cell::UnsafeCell::new([None; INODE_CACHE_SLOTS]),
 };
 
 #[inline]
@@ -525,6 +538,32 @@ impl<D: BlockRead> ReadOnlyVolume<D> {
     /// bytes that were read before the failure and the error is returned. The
     /// read is not a transaction: the caller has to discard the buffer when
     /// an error is returned.
+    #[inline]
+    fn read_inode_cached(&mut self, ino: u32) -> Result<Inode, FsError> {
+        #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+        {
+            let slot = (ino as usize) & (INODE_CACHE_SLOTS - 1);
+            // SAFETY: sole hart in non-interruptible kernel mode; copied by value.
+            if let Some(hit) = unsafe { (*KERNEL_EXT4_CACHE.inodes.get())[slot] }
+                .filter(|e| e.owner == self.identity && e.ino == ino)
+            {
+                return Ok(hit.inode);
+            }
+            let inode = read_inode(&mut self.device, &self.superblock, ino)?;
+            // SAFETY: sole hart in non-interruptible kernel mode; exclusive `&mut self`.
+            unsafe {
+                (*KERNEL_EXT4_CACHE.inodes.get())[slot] = Some(InodeSlot {
+                    owner: self.identity,
+                    ino,
+                    inode,
+                });
+            }
+            Ok(inode)
+        }
+        #[cfg(not(any(target_arch = "riscv64", target_arch = "loongarch64")))]
+        read_inode(&mut self.device, &self.superblock, ino)
+    }
+
     pub fn read_at(&mut self, node: &Node, offset: u64, out: &mut [u8]) -> Result<usize, FsError> {
         // A file of another volume is refused before the device is read and
         // before the buffer of the caller is touched.
@@ -532,8 +571,8 @@ impl<D: BlockRead> ReadOnlyVolume<D> {
         if out.len() > MAX_READ {
             return Err(FsError::RequestTooLarge);
         }
-        // The inode is read again: the caller never brings one of its own.
-        let inode = read_inode(&mut self.device, &self.superblock, node.number())?;
+        // Immutable ext4 inode lookup (cached per volume identity on bare-metal).
+        let inode = self.read_inode_cached(node.number())?;
         if inode.is_directory() {
             return Err(FsError::IsDirectory);
         }
@@ -559,6 +598,38 @@ impl<D: BlockRead> ReadOnlyVolume<D> {
         let first = offset / BLOCK_SIZE as u64;
         let last = (end - 1) / BLOCK_SIZE as u64;
         let count = last - first + 1;
+        if count == 1 {
+            let physical = locate_single_file_block(
+                &inode,
+                self.superblock.blocks_count(),
+                self.device.block_count(),
+                first,
+            )?;
+            let inside = (offset % BLOCK_SIZE as u64) as usize;
+            if inside == 0 && length == BLOCK_SIZE {
+                if let Some(physical) = physical {
+                    let block_out: &mut [u8; BLOCK_SIZE] = (&mut out[..BLOCK_SIZE])
+                        .try_into()
+                        .expect("exact block slice");
+                    self.device.read_block(physical, block_out)?;
+                } else {
+                    // SAFETY: `out[..BLOCK_SIZE]` is valid writable slice of length `BLOCK_SIZE`.
+                    unsafe {
+                        crate::mm::phys::fast_zero_bytes(out.as_mut_ptr(), BLOCK_SIZE);
+                    }
+                }
+            } else {
+                let mut buffer = [0u8; BLOCK_SIZE];
+                if let Some(physical) = physical {
+                    self.device.read_block(physical, &mut buffer)?;
+                }
+                crate::mm::phys::fast_copy_slice(
+                    &mut out[..length],
+                    &buffer[inside..inside + length],
+                );
+            }
+            return Ok(length);
+        }
         let blocks = locate_file_blocks(
             &inode,
             self.superblock.blocks_count(),
@@ -568,26 +639,33 @@ impl<D: BlockRead> ReadOnlyVolume<D> {
         )?;
         let mut done = 0usize;
         while done < length {
-            // The position is the position of the byte in the file, so that
-            // the block of a byte is the block that holds it and not the block
-            // of the beginning of the read.
             let position = offset.checked_add(done as u64).ok_or(FsError::Overflow)?;
             let logical = position / BLOCK_SIZE as u64;
             let inside = (position % BLOCK_SIZE as u64) as usize;
             let physical = blocks[(logical - first) as usize];
-            let mut buffer = [0u8; BLOCK_SIZE];
-            // A missing initialized extent is a real logical hole. The zeroed
-            // buffer covers only this requested file slice; device failures
-            // from Some(block) still propagate as errors with the old prefix
-            // contract, never as fabricated zeros.
-            if let Some(physical) = physical {
-                self.device.read_block(physical, &mut buffer)?;
-            }
             let take = core::cmp::min(BLOCK_SIZE - inside, length - done);
-            crate::mm::phys::fast_copy_slice(
-                &mut out[done..done + take],
-                &buffer[inside..inside + take],
-            );
+            if inside == 0 && take == BLOCK_SIZE {
+                if let Some(physical) = physical {
+                    let block_out: &mut [u8; BLOCK_SIZE] = (&mut out[done..done + BLOCK_SIZE])
+                        .try_into()
+                        .expect("exact block slice");
+                    self.device.read_block(physical, block_out)?;
+                } else {
+                    // SAFETY: `out[done..done + BLOCK_SIZE]` is valid writable memory.
+                    unsafe {
+                        crate::mm::phys::fast_zero_bytes(out[done..].as_mut_ptr(), BLOCK_SIZE);
+                    }
+                }
+            } else {
+                let mut buffer = [0u8; BLOCK_SIZE];
+                if let Some(physical) = physical {
+                    self.device.read_block(physical, &mut buffer)?;
+                }
+                crate::mm::phys::fast_copy_slice(
+                    &mut out[done..done + take],
+                    &buffer[inside..inside + take],
+                );
+            }
             done += take;
         }
         Ok(length)

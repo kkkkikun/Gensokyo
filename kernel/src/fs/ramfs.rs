@@ -86,6 +86,8 @@ struct Quota {
     bytes: Cell<usize>,
     next_inode: Cell<u64>,
     now: Cell<Timestamp>,
+    /// Anonymous device ID published by the owning `MemoryVolume` (`0` = unset).
+    device: Cell<u64>,
     source: PageSource,
 }
 
@@ -1041,6 +1043,90 @@ impl Handle {
     pub fn mode(&self) -> u32 {
         self.0.mode.get()
     }
+
+    /// Encode a regular RAM file's `struct stat` directly into `dst` (128 B),
+    /// bypassing multi-layer `dyn FileSystem` vtables and `Metadata` copies.
+    /// Returns `None` if the node is not a regular file, lacks a published
+    /// mount device, or its contents are currently mutably borrowed.
+    ///
+    /// # Safety
+    /// `dst` must be valid for writes of `STAT_SIZE` (128) bytes on the sole hart.
+    #[inline(always)]
+    pub unsafe fn write_stat_direct(&self, dst: *mut u8) -> Option<bool> {
+        if self.0.kind != Kind::File {
+            return None;
+        }
+        let device = self.0.quota.device.get();
+        if device == 0 {
+            return None;
+        }
+        let contents = self.0.contents.try_borrow().ok()?;
+        let Contents::File(data) = &*contents else {
+            return None;
+        };
+        let logical_cap = data
+            .len()
+            .max(self.0.reserved_end.get())
+            .div_ceil(FRAME_SIZE)
+            * FRAME_SIZE;
+        let meta = Metadata {
+            inode: self.0.inode,
+            mode: self.0.mode.get() | 0o100000,
+            rdev: 0,
+            links: self.0.link_count.get(),
+            uid: self.0.uid.get(),
+            gid: self.0.gid.get(),
+            size: data.len() as u64,
+            block_size: 4096,
+            blocks_512: (logical_cap / 512) as u64,
+            atime: self.0.atime.get(),
+            mtime: self.0.mtime.get(),
+            ctime: self.0.ctime.get(),
+        };
+        // SAFETY: caller guarantees `dst` is valid for writes of 128 bytes.
+        Some(unsafe { super::metadata::write_stat_to_ptr(&meta, device, dst) })
+    }
+
+    /// Encode a regular RAM file's `struct statx` directly into `dst` (256 B),
+    /// bypassing multi-layer `dyn FileSystem` vtables and `Metadata` copies.
+    ///
+    /// # Safety
+    /// `dst` must be valid for writes of `STATX_SIZE` (256) bytes on the sole hart.
+    #[inline(always)]
+    pub unsafe fn write_statx_direct(&self, dst: *mut u8) -> Option<bool> {
+        if self.0.kind != Kind::File {
+            return None;
+        }
+        let device = self.0.quota.device.get();
+        if device == 0 {
+            return None;
+        }
+        let contents = self.0.contents.try_borrow().ok()?;
+        let Contents::File(data) = &*contents else {
+            return None;
+        };
+        let logical_cap = data
+            .len()
+            .max(self.0.reserved_end.get())
+            .div_ceil(FRAME_SIZE)
+            * FRAME_SIZE;
+        let meta = Metadata {
+            inode: self.0.inode,
+            mode: self.0.mode.get() | 0o100000,
+            rdev: 0,
+            links: self.0.link_count.get(),
+            uid: self.0.uid.get(),
+            gid: self.0.gid.get(),
+            size: data.len() as u64,
+            block_size: 4096,
+            blocks_512: (logical_cap / 512) as u64,
+            atime: self.0.atime.get(),
+            mtime: self.0.mtime.get(),
+            ctime: self.0.ctime.get(),
+        };
+        // SAFETY: caller guarantees `dst` is valid for writes of 256 bytes.
+        Some(unsafe { super::metadata::write_statx_to_ptr(&meta, device, dst) })
+    }
 }
 
 pub struct DirectoryEntry {
@@ -1103,6 +1189,7 @@ impl RamFs {
             bytes: Cell::new(0),
             next_inode: Cell::new(1),
             now: Cell::new(now),
+            device: Cell::new(0),
             source,
         })
         .map_err(|_| Error::NoMemory)?;
@@ -1175,6 +1262,9 @@ impl RamFs {
             nodes: self.quota.nodes.get(),
             data_capacity: self.quota.bytes.get(),
         }
+    }
+    pub fn set_device(&self, device: u64) {
+        self.quota.device.set(device);
     }
     /// Caller supplies the actual filesystem clock; no host wall clock is read.
     pub fn set_time(&mut self, now: Timestamp) -> Result<()> {
