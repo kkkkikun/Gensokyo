@@ -8,6 +8,7 @@ pub const METADATA_MIN_ADDR: Option<usize> = None;
 /// # Safety
 /// The arguments must come from the supported firmware handoff, with a stable
 /// readable DTB and physical addressing still active. Never accept user pointers.
+#[inline(never)]
 pub unsafe fn discover(args: [usize; 3]) -> Result<BootInfo, BootError> {
     // SAFETY: the supported OpenSBI boot protocol supplies a stable physical DTB
     // in a1; the kernel is still using physical addressing. This is not a user ptr.

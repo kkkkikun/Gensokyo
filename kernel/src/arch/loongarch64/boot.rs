@@ -20,6 +20,7 @@ const INITRD_GUID: [u8; 16] = [
 /// QEMU must have populated the readable boot-info RAM window and complete DTB
 /// described by these original entry arguments. Physical addressing must remain
 /// active; numerical bounds checks cannot prove arbitrary pointers readable.
+#[inline(never)]
 pub unsafe fn discover(args: [usize; 3]) -> Result<BootInfo, BootError> {
     // This adapter supports QEMU 10.0.2 direct ELF boot, not general UEFI boot.
     // QEMU places the system/configuration tables in RAM [0, 1 MiB).

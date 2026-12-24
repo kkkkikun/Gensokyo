@@ -135,6 +135,7 @@ unsafe impl Sync for ExpressAsmCell {}
 #[allow(dead_code)]
 pub const EXPRESS_INVALID_FD: usize = 1usize << 32;
 
+#[used]
 #[no_mangle]
 #[allow(dead_code)]
 pub static EXPRESS_ASM_CTX: ExpressAsmCell =
@@ -190,6 +191,7 @@ pub struct ClockAsmCell(pub core::cell::UnsafeCell<ClockAsmCtx>);
 // SAFETY: updated only on the sole hart with S/PLV0 interrupts masked.
 unsafe impl Sync for ClockAsmCell {}
 
+#[used]
 #[no_mangle]
 #[allow(dead_code)]
 pub static CLOCK_ASM_CTX: ClockAsmCell = ClockAsmCell(core::cell::UnsafeCell::new(ClockAsmCtx {
@@ -238,6 +240,7 @@ pub fn publish_clock_asm_realtime(tick: u64, sec: i64, ns: i64) {
 /// - `1`: caller-saved Rust express lane (`.Ltry_fs_meta`)
 /// - `3`: `futex(98)` guarded in assembly by `no_futex_waiters` & `FUTEX_WAKE`
 /// - `4`: `clock_gettime(113)` / `gettimeofday(169)` pure-assembly fast lane
+#[used]
 #[no_mangle]
 #[allow(dead_code)]
 pub static EXPRESS_NON_IO_LUT: [u8; 296] = {

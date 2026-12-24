@@ -151,6 +151,7 @@ pub fn reset_peak() {
     ALLOCATOR.with(|heap| heap.as_mut().expect("heap not initialized").reset_peak());
 }
 
+#[inline(never)]
 pub fn check() {
     let initial = ALLOCATOR.stats();
     assert_eq!(initial.free, HEAP_BYTES);

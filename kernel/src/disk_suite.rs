@@ -95,6 +95,7 @@ pub fn run(
 /// groups do not get fabricated START/END records. Every emitted group uses
 /// the same generic loader and reports actual attempts, not oracle results.
 #[cfg(feature = "contest")]
+#[inline(never)]
 pub fn run_plan(
     pool: &'static FramePool<'static>,
     ram: &IdentityRam,
@@ -339,6 +340,7 @@ struct BatchPolicy<'a> {
     command: Option<(&'a [u8], gensokyo::boot_plan::Command<'a>)>,
 }
 
+#[inline(never)]
 fn run_batch<'a>(
     pool: &'static FramePool<'static>,
     ram: &IdentityRam,

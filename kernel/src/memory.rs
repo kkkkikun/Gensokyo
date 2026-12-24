@@ -26,6 +26,7 @@ pub unsafe fn pin_pool(
     }
 }
 
+#[inline(never)]
 pub fn check_owned(pool: &gensokyo::mm::owned::FramePool<'_>) {
     let before = pool.free_frames();
     let first = pool.allocate().expect("owned test frame");
@@ -51,6 +52,7 @@ pub fn check_owned(pool: &gensokyo::mm::owned::FramePool<'_>) {
 /// All usable regions must be real, exclusively owned writable RAM, mapped by
 /// their physical addresses. Every live kernel/firmware/stack/payload region must
 /// already be reserved. No concurrent CPU, DMA or references may alias this RAM.
+#[inline(never)]
 pub unsafe fn initialize(info: &mut BootInfo) -> Result<FrameAllocator<'static>, BootError> {
     info.finish()?;
     let before = info.usable(FRAME_SIZE)?;
@@ -114,6 +116,7 @@ pub unsafe fn initialize(info: &mut BootInfo) -> Result<FrameAllocator<'static>,
 /// The allocator must manage exclusively owned, identity-mapped physical RAM;
 /// allocated frames must have no other memory users. A descriptive host-test
 /// allocator with integer-only fake addresses must never be passed here.
+#[inline(never)]
 pub unsafe fn check_basic(allocator: &mut FrameAllocator<'_>, info: &BootInfo) {
     let before = allocator.free_frames();
     let first = allocator.allocate().expect("first physical frame");

@@ -15,6 +15,7 @@ pub const MMIO: &[(usize, usize)] = &[(0x1fe00000, 4096), (0x100e0000, 4096)];
 const COUNT_REFILLS: usize = if cfg!(feature = "contest") { 0 } else { 1 };
 global_asm!(include_str!("paging.S"), count_refills = const COUNT_REFILLS);
 
+#[used]
 #[no_mangle]
 static mut loongarch64_refill_count: usize = 0;
 
@@ -28,6 +29,7 @@ static mut loongarch64_refill_count: usize = 0;
 #[allow(dead_code)]
 struct RefillScratch([u64; 5]);
 
+#[used]
 #[no_mangle]
 static mut LOONGARCH64_REFILL_SCRATCH: RefillScratch = RefillScratch([0; 5]);
 

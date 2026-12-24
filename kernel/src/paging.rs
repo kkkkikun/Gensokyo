@@ -103,6 +103,7 @@ pub struct KernelPaging<'a, 'b> {
 /// Frames describe exclusive real RAM, including writable metadata, while the
 /// kernel is still using physical addressing. No competing mappings/CPU/DMA may
 /// change tables. The current stack must be the identity-mapped boot stack.
+#[inline(never)]
 pub unsafe fn initialize<'a, 'b>(
     info: &BootInfo,
     frames: &'a FramePool<'b>,

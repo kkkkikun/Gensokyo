@@ -191,6 +191,7 @@ pub struct Summary {
 /// The slots are mapped as device windows of the kernel half, so the reads
 /// reach the device itself and not the random access memory.
 #[cfg(target_arch = "riscv64")]
+#[inline(never)]
 pub fn run(
     pool: &FramePool<'_>,
     ram: &IdentityRam,
@@ -268,6 +269,7 @@ pub fn run(
 
 /// Observe the LoongArch64 PCIe Bus 0 without modifying PCI BARs or device state.
 #[cfg(target_arch = "loongarch64")]
+#[inline(never)]
 pub fn run(
     pool: &FramePool<'_>,
     ram: &IdentityRam,

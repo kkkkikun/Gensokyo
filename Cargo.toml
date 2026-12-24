@@ -8,4 +8,6 @@ panic = "abort"
 [profile.release]
 panic = "abort"
 debug = 2
-opt-level = 2
+opt-level = 3
+lto = "fat"
+codegen-units = 1

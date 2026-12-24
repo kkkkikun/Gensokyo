@@ -142,20 +142,26 @@ pub const TRAP_STACK_SIZE: usize = 32768;
 pub struct TrapStack(pub [u8; TRAP_STACK_SIZE]);
 
 /// Private kernel stack for traps taken in PLV3 user mode.
+#[used]
 #[no_mangle]
 pub static mut LOONGARCH64_TRAP_STACK: TrapStack = TrapStack([0; TRAP_STACK_SIZE]);
 
 /// Saved kernel continuation `$sp` captured by `save_kernel_context` for unwind.
+#[used]
 #[no_mangle]
 pub static mut LOONGARCH64_USER_ENTRY_CONTEXT: usize = 0;
 
 /// Non-zero while the active PLV3 slice has loaded live scalar FP state
 /// (`CSR_EUEN.FPE = 1`) that must be saved on `TERMINATE` and scrubbed on unwind.
+/// Written by `global_asm!` (`user.S`); all Rust accesses must be volatile under fat LTO.
+#[used]
 #[no_mangle]
 pub static mut LOONGARCH64_USER_FP_ENABLED: usize = 0;
 
 /// Live pointer to the immutable `UserContext` backing the current
 /// `loongarch64_resume_user` slice (`0` during `enter_user` or outside a slice).
+/// Written by `global_asm!` (`user.S`); all Rust accesses must be volatile under fat LTO.
+#[used]
 #[no_mangle]
 pub static mut LOONGARCH64_USER_FP_SOURCE: usize = 0;
 
@@ -193,8 +199,9 @@ unsafe extern "C" {
 /// Read whether the active PLV3 slice has loaded hardware scalar FP.
 #[inline]
 pub(super) fn user_fp_enabled() -> bool {
-    // SAFETY: sole hart in PLV0 with interrupts disabled.
-    unsafe { core::ptr::addr_of!(LOONGARCH64_USER_FP_ENABLED).read() != 0 }
+    // SAFETY: sole hart in PLV0 with interrupts disabled; volatile load sees
+    // stores performed by `global_asm!` (`user.S`) under fat LTO.
+    unsafe { core::ptr::addr_of!(LOONGARCH64_USER_FP_ENABLED).read_volatile() != 0 }
 }
 
 /// Lazily activate scalar FP on the slice's first `FPD` trap: restores saved
@@ -222,7 +229,8 @@ pub(super) fn user_fp_enabled() -> bool {
     not(feature = "user-probe")
 ))]
 pub(super) unsafe fn capture_trap_fp() -> crate::signal_frame::TrapFpRef {
-    let src = unsafe { core::ptr::addr_of!(LOONGARCH64_USER_FP_SOURCE).read() } as *mut UserContext;
+    let src = unsafe { core::ptr::addr_of!(LOONGARCH64_USER_FP_SOURCE).read_volatile() }
+        as *mut UserContext;
     if user_fp_enabled() && !src.is_null() {
         unsafe {
             loongarch64_save_user_fp(
@@ -231,7 +239,7 @@ pub(super) unsafe fn capture_trap_fp() -> crate::signal_frame::TrapFpRef {
                 core::ptr::addr_of_mut!((*src).fcc),
             );
             (*src).fp_enabled = 1;
-            core::ptr::addr_of_mut!(LOONGARCH64_USER_FP_ENABLED).write(0);
+            core::ptr::addr_of_mut!(LOONGARCH64_USER_FP_ENABLED).write_volatile(0);
         }
         let saved = unsafe { &*src };
         return crate::signal_frame::TrapFpRef {
@@ -271,7 +279,8 @@ pub(super) unsafe fn park_user_fp_for_switch() {
     if !user_fp_enabled() {
         return;
     }
-    let src = unsafe { core::ptr::addr_of!(LOONGARCH64_USER_FP_SOURCE).read() } as *mut UserContext;
+    let src = unsafe { core::ptr::addr_of!(LOONGARCH64_USER_FP_SOURCE).read_volatile() }
+        as *mut UserContext;
     if !src.is_null() {
         unsafe {
             loongarch64_save_user_fp(
@@ -280,14 +289,14 @@ pub(super) unsafe fn park_user_fp_for_switch() {
                 core::ptr::addr_of_mut!((*src).fcc),
             );
             (*src).fp_enabled = 1;
-            core::ptr::addr_of_mut!(LOONGARCH64_USER_FP_ENABLED).write(0);
+            core::ptr::addr_of_mut!(LOONGARCH64_USER_FP_ENABLED).write_volatile(0);
         }
     }
 }
 
 pub(super) unsafe fn activate_user_fp() {
-    let src =
-        unsafe { core::ptr::addr_of!(LOONGARCH64_USER_FP_SOURCE).read() } as *const UserContext;
+    let src = unsafe { core::ptr::addr_of!(LOONGARCH64_USER_FP_SOURCE).read_volatile() }
+        as *const UserContext;
     if !src.is_null() && unsafe { (*src).fp_enabled != 0 } {
         unsafe { loongarch64_restore_user_fp(src) };
     } else {
@@ -314,8 +323,8 @@ pub(super) unsafe fn snapshot_user_fp_in_place(dst: *mut UserContext) {
         }
         return;
     }
-    let src =
-        unsafe { core::ptr::addr_of!(LOONGARCH64_USER_FP_SOURCE).read() } as *const UserContext;
+    let src = unsafe { core::ptr::addr_of!(LOONGARCH64_USER_FP_SOURCE).read_volatile() }
+        as *const UserContext;
     if core::ptr::eq(src, dst) {
         // In-place fast path: `dst` already holds any saved FP state and `fp_enabled`.
         return;
