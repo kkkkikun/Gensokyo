@@ -55,15 +55,61 @@ pub struct Group<'a> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Command<'a> {
     pub executable: &'a [u8],
-    line: &'a str,
+    args: &'a str,
+}
+
+#[derive(Clone)]
+struct CommandArgs<'a> {
+    rest: &'a str,
+}
+
+impl<'a> CommandArgs<'a> {
+    fn next_checked(&mut self) -> Result<Option<&'a [u8]>, &'static str> {
+        self.rest = self
+            .rest
+            .trim_start_matches(|c: char| c.is_ascii_whitespace());
+        if self.rest.is_empty() {
+            return Ok(None);
+        }
+        if let Some(after_open) = self.rest.strip_prefix('\'') {
+            let Some(end) = after_open.find('\'') else {
+                return Err("unterminated quoted argument");
+            };
+            let token = &after_open[..end];
+            let tail = &after_open[end + 1..];
+            if !tail.is_empty() && !tail.as_bytes()[0].is_ascii_whitespace() {
+                return Err("quoted argument must end at whitespace");
+            }
+            if token.bytes().any(|b| b < 0x20 || b == 0x7f) {
+                return Err("invalid command arguments");
+            }
+            self.rest = tail;
+            return Ok(Some(token.as_bytes()));
+        }
+        let end = self
+            .rest
+            .find(|c: char| c.is_ascii_whitespace())
+            .unwrap_or(self.rest.len());
+        let token = &self.rest[..end];
+        if token.bytes().any(|b| b < 0x20 || b == 0x7f || b == b'\'') {
+            return Err("invalid command arguments");
+        }
+        self.rest = &self.rest[end..];
+        Ok(Some(token.as_bytes()))
+    }
+}
+
+impl<'a> Iterator for CommandArgs<'a> {
+    type Item = &'a [u8];
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.next_checked().expect("validated command arguments")
+    }
 }
 
 impl<'a> Command<'a> {
     pub fn arguments(self) -> impl Iterator<Item = &'a [u8]> + Clone {
-        self.line
-            .split_ascii_whitespace()
-            .skip(5)
-            .map(str::as_bytes)
+        CommandArgs { rest: self.args }
     }
 }
 
@@ -252,14 +298,20 @@ pub fn parse(input: &[u8]) -> Result<Plan<'_>, PlanError> {
             if executable == "/" || !directory_valid(executable) {
                 return Err(fail("invalid executable path"));
             }
-            if words.clone().count() >= crate::exec::MAX_ENTRIES
-                || words.any(|word| word.bytes().any(|byte| byte < 0x20 || byte == 0x7f))
-            {
-                return Err(fail("invalid command arguments"));
+            let exec_end =
+                (executable.as_ptr() as usize - line.as_ptr() as usize) + executable.len();
+            let args = &line[exec_end..];
+            let mut arg_iter = CommandArgs { rest: args };
+            let mut arg_count = 0usize;
+            while arg_iter.next_checked().map_err(fail)?.is_some() {
+                arg_count += 1;
+                if arg_count >= crate::exec::MAX_ENTRIES {
+                    return Err(fail("invalid command arguments"));
+                }
             }
             command = Some(Command {
                 executable: executable.as_bytes(),
-                line,
+                args,
             });
         } else if words.next().is_some() {
             return Err(fail("unexpected field"));
@@ -445,10 +497,19 @@ mod tests {
             "group-command x /apps 5 tool",
             "group-command x /apps 5 /",
             "group-command x /apps 5 /apps/tool bad\0arg",
+            "group-command x /apps 5 /apps/tool 'unterminated",
+            "group-command x /apps 5 /apps/tool 'quoted'trailing",
+            "group-command x /apps 5 /apps/tool bad'quote",
             "group-command x /apps 5 /apps/tool\ngroup-command x /apps 5 /apps/other",
         ] {
             assert!(parse(line.as_bytes()).is_err(), "{line}");
         }
+        let quoted =
+            parse(b"group-command q /apps 20 /apps/tool sh -c 'echo \"a b\"; true'").unwrap();
+        let qcmd = quoted.groups().next().unwrap().command.unwrap();
+        assert!(qcmd
+            .arguments()
+            .eq([b"sh".as_slice(), b"-c", b"echo \"a b\"; true",]));
     }
 
     #[test]
