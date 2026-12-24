@@ -5051,6 +5051,26 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
         self.tlb_tag.get()
     }
 
+    /// O(1) lookup in the bare-metal software micro-TLB for an already-validated
+    /// exclusively writable non-shared user page containing `va` (zero page-table
+    /// walk; returns `(va_page, direct_map_page_va | 1)`).
+    #[inline(always)]
+    pub fn lookup_cached_rw_page(&self, va: usize) -> Option<(usize, usize)> {
+        if self.has_shared_file_pages {
+            return None;
+        }
+        let page_va = va & !(PAGE_SIZE - 1);
+        if page_va == 0 {
+            return None;
+        }
+        let pa_word = self.lookup_tlb_cache(page_va)?;
+        if (pa_word & 1) == 0 {
+            return None;
+        }
+        let page_pa = PhysAddr(pa_word & !(PAGE_SIZE - 1));
+        Some((page_va, phys::phys_to_virt(page_pa) | 1))
+    }
+
     /// Resolve a single-page readable non-shared user buffer `[address, address + len)`
     /// to its kernel direct-map page virtual address (`| 1` when also exclusively
     /// writable). Returns `None` on page crossing, `MAP_SHARED` file pages,

@@ -3430,7 +3430,145 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
             self.resident_pages += added_resident;
             self.record_resident_peak();
         }
+        // Promote large contiguous read-only private/COW ranges (e.g. LA64 glibc
+        // `PT_GNU_RELRO` 100+ page `.data.rel.ro` tables) from per-page `PageChunks`
+        // into one compact `RoVma` (`Rc<RoSegment>`) so subsequent `fork_cow` clones
+        // the entire region in O(1) and eagerly maps its L0 leaf PTEs.
+        if !cfg!(feature = "user-probe")
+            && !used_shadow
+            && !self.mlock_future
+            && !permissions.write
+            && (permissions.read || permissions.execute)
+            && (8..=1024).contains(&count)
+            && hlo == hhi
+            && self.anon_vmas.range_free(address, end)
+            && self.aux_vmas_range_free(address, end)
+        {
+            self.try_promote_ro_vma(address, end, count, permissions);
+        }
         Ok(())
+    }
+
+    /// Best-effort promotion of `[address, end)` (`count` contiguous read-only
+    /// non-anonymous, unlocked `Private`/`Cow` pages in `self.pages`) into one
+    /// compact [`RoVma`]. All fallible allocations succeed before removing any
+    /// entry from `self.pages`, so OOM leaves `self` completely unchanged.
+    fn try_promote_ro_vma(
+        &mut self,
+        address: usize,
+        end: usize,
+        count: usize,
+        permissions: Permissions,
+    ) {
+        let mut seen = 0usize;
+        let mut private_count = 0usize;
+        let mut mapped_lo = usize::MAX;
+        let mut mapped_hi = 0usize;
+        let mut eligible = true;
+        self.pages.for_each_in_range(address, end, |p| {
+            if !eligible {
+                return;
+            }
+            if p.address != address + seen * PAGE_SIZE
+                || p.beyond_eof
+                || p.anonymous
+                || p.locked
+                || p.lock_onfault
+                || p.permissions != permissions
+            {
+                eligible = false;
+                return;
+            }
+            match &p.frame {
+                UserFrame::Private(_) => private_count += 1,
+                UserFrame::Cow(_) => {}
+                _ => {
+                    eligible = false;
+                    return;
+                }
+            }
+            if p.mapped {
+                mapped_lo = mapped_lo.min(p.address);
+                mapped_hi = mapped_hi.max(p.address + PAGE_SIZE);
+            }
+            seen += 1;
+        });
+        if !eligible || seen != count {
+            return;
+        }
+        let mut frames: Vec<Rc<OwnedFrames<'pool, 'storage>>> = Vec::new();
+        let mut phys_addrs: Vec<usize> = Vec::new();
+        let mut rc_slots: Vec<Rc<core::mem::MaybeUninit<OwnedFrames<'pool, 'storage>>>> =
+            Vec::new();
+        if frames.try_reserve_exact(count).is_err()
+            || phys_addrs.try_reserve_exact(count).is_err()
+            || rc_slots.try_reserve_exact(private_count).is_err()
+        {
+            return;
+        }
+        for _ in 0..private_count {
+            let Ok(slot) = Rc::<OwnedFrames<'pool, 'storage>>::try_new_uninit() else {
+                return;
+            };
+            rc_slots.push(slot);
+        }
+        let Ok(mut seg_slot) =
+            Rc::<crate::mm::ext4_cache::RoSegment<'pool, 'storage>>::try_new_uninit()
+        else {
+            return;
+        };
+        let Ok(aux) = self.ensure_aux_vmas() else {
+            return;
+        };
+        if aux.ro.reserve_for_insert(1).is_err() {
+            return;
+        }
+        // Infallible commit: move every page's frame into `RoSegment` and
+        // replace the `count` entries in `self.pages` with one `RoVma`.
+        // `self.resident_pages` is preserved identically (`count` removed from
+        // `self.pages` == `count` added in `aux.ro`).
+        self.pages.remove_range(address, end, |page| {
+            let rc = match page.frame {
+                UserFrame::Cow(rc) => rc,
+                UserFrame::Private(owned) => {
+                    let mut slot = rc_slots.pop().expect("pre-allocated private rc slot");
+                    Rc::get_mut(&mut slot)
+                        .expect("unique uninit rc")
+                        .write(owned);
+                    // SAFETY: `slot` was just initialized with `owned`.
+                    unsafe { slot.assume_init() }
+                }
+                _ => unreachable!("verified Private/Cow"),
+            };
+            phys_addrs.push(rc.address().0);
+            frames.push(rc);
+        });
+        debug_assert_eq!(frames.len(), count);
+        debug_assert_eq!(phys_addrs.len(), count);
+        debug_assert!(rc_slots.is_empty());
+        Rc::get_mut(&mut seg_slot)
+            .expect("unique uninit ro segment")
+            .write(crate::mm::ext4_cache::RoSegment {
+                frames: frames.into_boxed_slice(),
+                phys_addrs: phys_addrs.into_boxed_slice(),
+            });
+        // SAFETY: `seg_slot` was just initialized above.
+        let segment = unsafe { seg_slot.assume_init() };
+        self.aux_vmas
+            .as_deref_mut()
+            .expect("initialized aux_vmas")
+            .ro
+            .insert_disjoint(RoVma {
+                start: address,
+                end,
+                permissions,
+                segment,
+                mapped_lo,
+                mapped_hi,
+            })
+            .expect("pre-reserved ro_vmas");
+        #[cfg(test)]
+        debug_assert_eq!(self.resident_pages, self.recompute_resident_pages());
     }
 
     pub fn file_eof_fault(&self, address: usize) -> bool {
@@ -4494,6 +4632,90 @@ mod tests {
                     phys::copy_from_identity(ram, PhysAddr(ro_seg.phys_addrs[2]), &mut seg_check);
                 }
                 assert_eq!(seg_check[0], 0x42);
+            }
+            assert_eq!(pool.free_frames(), baseline);
+        });
+    }
+
+    #[test]
+    fn protect_region_promotes_relro_to_ro_vma_and_preserves_fork_cow_frames() {
+        let mut bitmap = [0u64; 2];
+        with_test_arena(128, &mut bitmap, |pool, ram, ktables, kstore| {
+            let baseline = pool.free_frames();
+            {
+                let mut parent = UserAddressSpace::new(Format::Sv39, pool, ram).unwrap();
+                parent.share_kernel_half(ktables, kstore).unwrap();
+                let relro_va = 0x0120_0000usize;
+                let pages = 10usize;
+                let relro_len = pages * PAGE_SIZE;
+                // Map 10 non-anonymous file-private RW pages (modeling ELF `.data.rel.ro`).
+                // SAFETY: inactive host test root.
+                unsafe {
+                    parent
+                        .map_region(relro_va, relro_len, Permissions::RW, false, |off, buf| {
+                            buf[0] = (0x20 + (off / PAGE_SIZE)) as u8;
+                            Ok(MemoryBacking::FilePrivate { beyond_eof: false })
+                        })
+                        .unwrap();
+                }
+                assert!(!parent.has_ro_vmas());
+                assert_eq!(parent.user_pages(), pages);
+
+                // `mprotect(PROT_READ)` promotes the 10-page range into one compact `RoVma`.
+                // SAFETY: inactive host test root.
+                unsafe {
+                    parent
+                        .protect_region(relro_va, relro_len, Permissions::READ)
+                        .unwrap();
+                }
+                assert!(parent.has_ro_vmas());
+                assert_eq!(parent.user_pages(), pages);
+                let (virt, rss, dirty) = parent.memory_stats_kib();
+                assert_eq!(
+                    (virt, rss, dirty),
+                    ((pages * 4) as u64, (pages * 4) as u64, 0)
+                );
+
+                // `fork_cow` clones the promoted `RoVma` in O(1) and preserves every byte.
+                let mut child = parent.fork_cow(ktables, kstore).unwrap();
+                assert!(child.has_ro_vmas());
+                for i in 0..pages {
+                    let mut b = [0u8; 1];
+                    child
+                        .copy_from_user(relro_va + i * PAGE_SIZE, &mut b)
+                        .unwrap();
+                    assert_eq!(b[0], (0x20 + i) as u8);
+                }
+
+                // Re-protecting one page RW in child materializes and breaks COW cleanly.
+                // SAFETY: inactive host test root.
+                unsafe {
+                    child
+                        .protect_region(relro_va + 3 * PAGE_SIZE, PAGE_SIZE, Permissions::RW)
+                        .unwrap();
+                }
+                child
+                    .copy_to_user(relro_va + 3 * PAGE_SIZE, &[0xee])
+                    .unwrap();
+                let mut cb = [0u8; 1];
+                let mut pb = [0u8; 1];
+                child
+                    .copy_from_user(relro_va + 3 * PAGE_SIZE, &mut cb)
+                    .unwrap();
+                parent
+                    .copy_from_user(relro_va + 3 * PAGE_SIZE, &mut pb)
+                    .unwrap();
+                assert_eq!(cb[0], 0xee);
+                assert_eq!(pb[0], 0x23);
+
+                // Whole-range unmap on parent and child releases all frames cleanly.
+                // SAFETY: inactive host test roots.
+                unsafe {
+                    parent.unmap_region(relro_va, relro_len).unwrap();
+                    child.unmap_region(relro_va, relro_len).unwrap();
+                }
+                assert_eq!(parent.user_pages(), 0);
+                assert_eq!(child.user_pages(), 0);
             }
             assert_eq!(pool.free_frames(), baseline);
         });
