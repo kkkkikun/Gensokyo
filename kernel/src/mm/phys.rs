@@ -459,13 +459,20 @@ unsafe fn fast_zero_large(dst: *mut u8, len: usize) {
         d = unsafe { d.add(lead) };
         rem -= lead;
     }
-    let bulk = rem & !127;
-    if bulk != 0 {
-        // SAFETY: `d` is 8-byte aligned and valid for `bulk` writable bytes.
-        unsafe { zero_aligned_128(d, bulk) };
-        // SAFETY: `bulk <= rem`.
-        d = unsafe { d.add(bulk) };
-        rem -= bulk;
+    let bulk256 = rem & !255;
+    if bulk256 != 0 {
+        // SAFETY: `d` is 8-byte aligned and valid for `bulk256` writable bytes.
+        unsafe { zero_aligned_256(d, bulk256) };
+        // SAFETY: `bulk256 <= rem`.
+        d = unsafe { d.add(bulk256) };
+        rem -= bulk256;
+    }
+    if rem >= 128 {
+        // SAFETY: `d` is 8-byte aligned and valid for 128 writable bytes.
+        unsafe { zero_aligned_128(d, 128) };
+        // SAFETY: `128 <= rem`.
+        d = unsafe { d.add(128) };
+        rem -= 128;
     }
     while rem >= 8 {
         // SAFETY: `d` is 8-byte aligned with `rem >= 8`.
@@ -691,7 +698,57 @@ unsafe fn copy_aligned4_64(src: *const u8, dst: *mut u8, bulk: usize) {
 }
 
 #[cfg(target_arch = "riscv64")]
-#[inline(never)]
+#[inline(always)]
+unsafe fn zero_aligned_256(dst: *mut u8, bulk: usize) {
+    debug_assert!(bulk != 0 && bulk % 256 == 0);
+    // SAFETY: caller guarantees 8-byte aligned writable range of `bulk` bytes.
+    let end = unsafe { dst.add(bulk) };
+    unsafe {
+        core::arch::asm!(
+            "1:",
+            "sd zero, 0({d})",
+            "sd zero, 8({d})",
+            "sd zero, 16({d})",
+            "sd zero, 24({d})",
+            "sd zero, 32({d})",
+            "sd zero, 40({d})",
+            "sd zero, 48({d})",
+            "sd zero, 56({d})",
+            "sd zero, 64({d})",
+            "sd zero, 72({d})",
+            "sd zero, 80({d})",
+            "sd zero, 88({d})",
+            "sd zero, 96({d})",
+            "sd zero, 104({d})",
+            "sd zero, 112({d})",
+            "sd zero, 120({d})",
+            "sd zero, 128({d})",
+            "sd zero, 136({d})",
+            "sd zero, 144({d})",
+            "sd zero, 152({d})",
+            "sd zero, 160({d})",
+            "sd zero, 168({d})",
+            "sd zero, 176({d})",
+            "sd zero, 184({d})",
+            "sd zero, 192({d})",
+            "sd zero, 200({d})",
+            "sd zero, 208({d})",
+            "sd zero, 216({d})",
+            "sd zero, 224({d})",
+            "sd zero, 232({d})",
+            "sd zero, 240({d})",
+            "sd zero, 248({d})",
+            "addi {d}, {d}, 256",
+            "bltu {d}, {end}, 1b",
+            d = inout(reg) dst => _,
+            end = in(reg) end,
+            options(nostack),
+        );
+    }
+}
+
+#[cfg(target_arch = "riscv64")]
+#[inline(always)]
 unsafe fn zero_aligned_128(dst: *mut u8, bulk: usize) {
     debug_assert!(bulk != 0 && bulk % 128 == 0);
     // SAFETY: caller guarantees 8-byte aligned writable range of `bulk` bytes.
@@ -871,7 +928,57 @@ unsafe fn copy_aligned_128(src: *const u8, dst: *mut u8, bulk: usize) {
 }
 
 #[cfg(target_arch = "loongarch64")]
-#[inline(never)]
+#[inline(always)]
+unsafe fn zero_aligned_256(dst: *mut u8, bulk: usize) {
+    debug_assert!(bulk != 0 && bulk % 256 == 0);
+    // SAFETY: caller guarantees 8-byte aligned writable range of `bulk` bytes.
+    let end = unsafe { dst.add(bulk) };
+    unsafe {
+        core::arch::asm!(
+            "1:",
+            "st.d $zero, {d}, 0",
+            "st.d $zero, {d}, 8",
+            "st.d $zero, {d}, 16",
+            "st.d $zero, {d}, 24",
+            "st.d $zero, {d}, 32",
+            "st.d $zero, {d}, 40",
+            "st.d $zero, {d}, 48",
+            "st.d $zero, {d}, 56",
+            "st.d $zero, {d}, 64",
+            "st.d $zero, {d}, 72",
+            "st.d $zero, {d}, 80",
+            "st.d $zero, {d}, 88",
+            "st.d $zero, {d}, 96",
+            "st.d $zero, {d}, 104",
+            "st.d $zero, {d}, 112",
+            "st.d $zero, {d}, 120",
+            "st.d $zero, {d}, 128",
+            "st.d $zero, {d}, 136",
+            "st.d $zero, {d}, 144",
+            "st.d $zero, {d}, 152",
+            "st.d $zero, {d}, 160",
+            "st.d $zero, {d}, 168",
+            "st.d $zero, {d}, 176",
+            "st.d $zero, {d}, 184",
+            "st.d $zero, {d}, 192",
+            "st.d $zero, {d}, 200",
+            "st.d $zero, {d}, 208",
+            "st.d $zero, {d}, 216",
+            "st.d $zero, {d}, 224",
+            "st.d $zero, {d}, 232",
+            "st.d $zero, {d}, 240",
+            "st.d $zero, {d}, 248",
+            "addi.d {d}, {d}, 256",
+            "bltu {d}, {end}, 1b",
+            d = inout(reg) dst => _,
+            end = in(reg) end,
+            options(nostack),
+        );
+    }
+}
+
+#[cfg(target_arch = "loongarch64")]
+#[inline(always)]
 unsafe fn zero_aligned_128(dst: *mut u8, bulk: usize) {
     debug_assert!(bulk != 0 && bulk % 128 == 0);
     // SAFETY: caller guarantees 8-byte aligned writable range of `bulk` bytes.

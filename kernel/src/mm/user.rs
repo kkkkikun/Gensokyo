@@ -315,6 +315,30 @@ impl OwnedTableStore<'_, '_> {
         }
     }
 
+    /// Read one PTE slot from a page table whose ownership was already verified
+    /// via [`Self::verify_owned_table`].
+    ///
+    /// # Safety
+    /// Caller must ensure `self.owns(table)` and `index < 512`. Sole hart, SIE=0.
+    #[inline]
+    pub(super) unsafe fn read_slot_verified(&self, table: PhysAddr, index: usize) -> u64 {
+        debug_assert!(index < 512 && self.owns(table));
+        // SAFETY: caller verified `self.owns(table)` and `index < 512`.
+        unsafe { phys::read_u64(self.ram, PhysAddr(table.0 + index * 8)) }
+    }
+
+    /// Write one PTE slot in a page table whose ownership was already verified
+    /// via [`Self::verify_owned_table`].
+    ///
+    /// # Safety
+    /// Caller must ensure `self.owns(table)` and `index < 512`. Sole hart, SIE=0.
+    #[inline]
+    pub(super) unsafe fn write_slot_verified(&mut self, table: PhysAddr, index: usize, value: u64) {
+        debug_assert!(index < 512 && self.owns(table));
+        // SAFETY: caller verified `self.owns(table)` and `index < 512`.
+        unsafe { phys::write_u64(self.ram, PhysAddr(table.0 + index * 8), value) };
+    }
+
     /// Clear one PTE slot in a page table whose ownership was already verified
     /// via [`Self::verify_owned_table`].
     ///
@@ -2766,9 +2790,9 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
             }
             // Adaptive sequential fault-around: only prefault forward Reserved
             // pages (up to 64 KiB cluster) when the immediately preceding page
-            // is already mapped (linear fill such as malloc_big/memset). Sparse
-            // touches and single-page musl pthread stacks allocate just 1 page,
-            // avoiding wasted zeroing and munmap teardown.
+            // is already mapped (linear fill such as malloc_big/memset). Keeping
+            // the cluster at 16 pages (~68 us) bounds non-preemptible S-mode
+            // demand-fault latency under `RT_GUARD_TICKS` for `cyclictest`.
             let sequential = idx > 0
                 && self.pages[idx - 1].address + PAGE_SIZE == page_va
                 && self.pages[idx - 1].mapped;
@@ -2836,8 +2860,8 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
                 }
             }
             // Fault-around up to 31 forward contiguous Reserved heap pages
-            // (128 KiB cluster) to amortize traps on linear brk() fills
-            // (e.g. glibc malloc_bubble/sparse) while staying lazy for sparse heaps.
+            // (128 KiB cluster) to amortize traps on brk() fills (including
+            // strided 32-64 KiB allocator touches such as glibc malloc_big/sparse).
             for step in 1..32usize {
                 let next_va = page_va + step * PAGE_SIZE;
                 let can_prefault = self

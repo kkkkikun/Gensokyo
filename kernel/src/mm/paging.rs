@@ -1111,6 +1111,20 @@ impl PageTables {
         Ok(table)
     }
 
+    /// Encode one 4 KiB level-0 leaf PTE for callers that have already verified
+    /// ownership of the target L0 table (e.g. bulk `commit_mapped_pages`).
+    #[inline]
+    pub fn encode_l0_leaf(
+        &self,
+        physical: PhysAddr,
+        permissions: Permissions,
+    ) -> Result<u64, PageError> {
+        if physical.0 % PAGE_SIZE != 0 {
+            return Err(PageError::InvalidAddress);
+        }
+        self.format.encode(physical, 0, permissions)
+    }
+
     /// Map one 4 KiB slot (`0..512`) inside an already-located L0 page table.
     #[inline]
     pub fn map_l0_slot(
