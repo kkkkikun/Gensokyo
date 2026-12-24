@@ -23,22 +23,19 @@ loongarch64_tlb_refill:
     csrrd $t0, 0x89
     csrrd $t1, 0x1b
     bstrpick.d $t2, $t0, 47, 39
-    slli.d $t2, $t2, 3
-    add.d $t1, $t1, $t2
+    alsl.d $t1, $t2, $t1, 3
     ld.d $t1, $t1, 0
     andi $t2, $t1, 1
     beqz $t2, .Lrefill_missing
     bstrins.d $t1, $zero, 11, 0
     bstrpick.d $t2, $t0, 38, 30
-    slli.d $t2, $t2, 3
-    add.d $t1, $t1, $t2
+    alsl.d $t1, $t2, $t1, 3
     ld.d $t1, $t1, 0
     andi $t2, $t1, 1
     beqz $t2, .Lrefill_missing
     bstrins.d $t1, $zero, 11, 0
     bstrpick.d $t2, $t0, 29, 21
-    slli.d $t2, $t2, 3
-    add.d $t3, $t1, $t2
+    alsl.d $t3, $t2, $t1, 3
     ld.d $t1, $t3, 0
     andi $t2, $t1, 1
     beqz $t2, .Lrefill_missing
@@ -46,8 +43,7 @@ loongarch64_tlb_refill:
     bnez $t2, .Lrefill_block
     bstrins.d $t1, $zero, 11, 0
     bstrpick.d $t2, $t0, 20, 13
-    slli.d $t2, $t2, 4
-    add.d $t1, $t1, $t2
+    alsl.d $t1, $t2, $t1, 4
     ld.d $t2, $t1, 0
     ld.d $t3, $t1, 8
     # Fast user-page exit: user leaves carry PLV=3 (bits 3:2 != 0), skipping the

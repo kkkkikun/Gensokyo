@@ -116,7 +116,7 @@ global_asm!(
     ctx_enabled = const offset_of!(crate::user::ExpressAsmCtx, enabled),
     ctx_mtime_synced = const offset_of!(crate::user::ExpressAsmCtx, mtime_synced),
     ctx_stride = const offset_of!(crate::user::ExpressAsmCtx, watchdog_stride),
-    ctx_no_futex_waiters = const offset_of!(crate::user::ExpressAsmCtx, no_futex_waiters),
+    ctx_futex_waiter_bloom = const offset_of!(crate::user::ExpressAsmCtx, futex_waiter_bloom),
     clk_origin = const offset_of!(crate::user::ClockAsmCtx, origin),
     clk_freq = const offset_of!(crate::user::ClockAsmCtx, freq),
     clk_tick_ns = const offset_of!(crate::user::ClockAsmCtx, tick_ns),

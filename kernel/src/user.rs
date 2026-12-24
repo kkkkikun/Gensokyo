@@ -106,6 +106,7 @@ pub struct ExpressAsmCtx {
     pub non_ram_fd_mask: u64,
     pub null_write_fd_mask: u64,
     pub zero_read_fd_mask: u64,
+    pub futex_waiter_bloom: u64,
     pub budget: usize,
     pub budget_step: usize,
     pub fsize_limit: u64,
@@ -116,7 +117,7 @@ pub struct ExpressAsmCtx {
     pub enabled: u8,
     pub mtime_synced: u8,
     pub watchdog_stride: u8,
-    pub no_futex_waiters: u8,
+    pub _pad_u8: u8,
 }
 
 #[allow(dead_code)]
@@ -156,6 +157,7 @@ pub static EXPRESS_ASM_CTX: ExpressAsmCell =
         non_ram_fd_mask: 0,
         null_write_fd_mask: 0,
         zero_read_fd_mask: 0,
+        futex_waiter_bloom: 0,
         budget: 0,
         budget_step: 1,
         fsize_limit: u64::MAX,
@@ -166,7 +168,7 @@ pub static EXPRESS_ASM_CTX: ExpressAsmCell =
         enabled: 0,
         mtime_synced: 0,
         watchdog_stride: 0,
-        no_futex_waiters: 0,
+        _pad_u8: 0,
     }));
 
 /// Single-hart clock parameters read directly by `trap.S` `.Ltry_asm_clock`
@@ -245,6 +247,7 @@ pub fn publish_clock_asm_realtime(tick: u64, sec: i64, ns: i64) {
 #[allow(dead_code)]
 pub static EXPRESS_NON_IO_LUT: [u8; 296] = {
     let mut lut = [0u8; 296];
+    lut[34] = 1; // mkdirat
     lut[35] = 1; // unlinkat
     lut[56] = 1; // openat
     lut[57] = 1; // close
@@ -252,6 +255,7 @@ pub static EXPRESS_NON_IO_LUT: [u8; 296] = {
     lut[79] = 1; // newfstatat
     lut[80] = 1; // fstat
     lut[98] = 3; // futex (uncontended FUTEX_WAKE guard)
+    lut[99] = 1; // set_robust_list
     lut[113] = 4; // clock_gettime (pure-asm fast lane)
     lut[134] = 1; // rt_sigaction
     lut[135] = 1; // rt_sigprocmask

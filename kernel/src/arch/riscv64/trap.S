@@ -618,17 +618,23 @@ riscv64_trap_entry:
     beqz t1, .Luser_full_from_scratch
     j .Lexpress_rust_from_scratch
 .Ltry_futex_guard:
-    # Route only uncontended FUTEX_WAKE ((op as u32) & !0x80 == 1) when zero
-    # futex waiters exist; blocking FUTEX_WAIT / contended FUTEX_WAKE bypass
-    # Rust express directly so contended workloads pay zero double-trap cost.
+    # Route uncontended FUTEX_WAKE ((op as u32) & !0x80 == 1) when the 64-bit
+    # waiter bloom filter guarantees zero waiters on `uaddr` (`a0`). Blocking
+    # FUTEX_WAIT or matching bloom bits bypass Rust express directly.
     slli t0, a1, 32
     srli t0, t0, 32
     andi t0, t0, -129
     addi t0, t0, -1
     bnez t0, .Luser_full_from_scratch
     la t6, EXPRESS_ASM_CTX
-    lbu t0, {ctx_no_futex_waiters}(t6)
-    beqz t0, .Luser_full_from_scratch
+    ld t1, {ctx_futex_waiter_bloom}(t6)
+    beqz t1, .Ltry_fs_meta
+    srli t0, a0, 2
+    srli t2, a0, 8
+    xor t0, t0, t2
+    srl t1, t1, t0
+    andi t1, t1, 1
+    bnez t1, .Luser_full_from_scratch
     j .Ltry_fs_meta
 .Ltry_asm_clock:
     .option push

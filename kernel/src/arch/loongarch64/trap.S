@@ -552,16 +552,22 @@ loongarch64_trap_entry:
     beqz $t1, .Luser_full_from_scratch
     b .Lexpress_rust_from_scratch
 .Ltry_futex_guard:
-    # Route only uncontended FUTEX_WAKE ((op as u32) & !0x80 == 1) when zero
-    # futex waiters exist; blocking FUTEX_WAIT / contended FUTEX_WAKE bypass
-    # Rust express directly so contended workloads pay zero double-trap cost.
+    # Route uncontended FUTEX_WAKE ((op as u32) & !0x80 == 1) when the 64-bit
+    # waiter bloom filter guarantees zero waiters on `uaddr` (`$r4`). Blocking
+    # FUTEX_WAIT or matching bloom bits bypass Rust express directly.
     bstrpick.d $t0, $r5, 31, 0
     bstrins.d $t0, $zero, 7, 7
     addi.d $t0, $t0, -1
     bnez $t0, .Luser_full_from_scratch
     la.local $t6, EXPRESS_ASM_CTX
-    ld.bu $t0, $t6, {ctx_no_futex_waiters}
-    beqz $t0, .Luser_full_from_scratch
+    ld.d $t1, $t6, {ctx_futex_waiter_bloom}
+    beqz $t1, .Ltry_fs_meta
+    srli.d $t0, $r4, 2
+    srli.d $t2, $r4, 8
+    xor $t0, $t0, $t2
+    srl.d $t1, $t1, $t0
+    andi $t1, $t1, 1
+    bnez $t1, .Luser_full_from_scratch
     b .Ltry_fs_meta
 .Ltry_asm_clock:
     # Pure-assembly express lane for clock_gettime(113) and gettimeofday(169)

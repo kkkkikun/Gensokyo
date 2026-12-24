@@ -553,6 +553,13 @@ struct Family<'pool, 'storage, 'table, 'files> {
     wait_event_dirty: bool,
     file_blocks: usize,
     futex_seq: u64,
+    /// Exact count of threads currently parked in `State::FutexWaiting`,
+    /// maintained across `fast_resume` handoffs and reconciled on slow scans.
+    futex_waiter_count: usize,
+    /// Conservative 64-bit bloom mask of `State::FutexWaiting` waiter keys
+    /// (`1 << (((addr >> 2) ^ (addr >> 8)) & 63)` for `Private`, `u64::MAX` for
+    /// `Shared`). Zero bit guarantees zero waiters at `uaddr`.
+    futex_waiter_bloom: u64,
     /// Sticky flag set once any thread parks on a `FutexKey::Shared` key so
     /// private-only workloads skip the redundant shared-futex page walk on exit.
     ever_shared_futex: bool,
@@ -616,6 +623,7 @@ struct FastFileCtx {
     space: *mut UserAddressSpace<'static, 'static>,
     signals: *mut gensokyo::task::signal::SignalState,
     thread_signals: *mut gensokyo::task::signal::ThreadSignals,
+    thread_state: *mut gensokyo::task::thread::ThreadState,
     signal_frames: *mut [usize; 4],
     current_tgid: u32,
     current_tid: u32,
@@ -637,9 +645,10 @@ struct FastFileCtx {
     /// fast/express syscalls of `SCHED_OTHER` threads so RT wakeups are never
     /// delayed past their deadline while avoiding 1-call scheduler thrashing.
     rt_deadline: u64,
-    /// True when zero threads across the family are in `State::FutexWaiting`,
-    /// allowing `FUTEX_WAKE` to return `0` inline in the express trap lane.
-    no_futex_waiters: bool,
+    /// Conservative 64-bit bloom mask of currently parked `FutexWaiting` keys;
+    /// a zero bit for `uaddr` proves no thread waits on `uaddr` so `FUTEX_WAKE`
+    /// returns `0` inline in the express trap lane.
+    futex_waiter_bloom: u64,
     pre_wait: Option<Option<u64>>,
     cache: crate::file::SliceCache,
     /// Rust-side companion pointers for `crate::user::EXPRESS_ASM_CTX`.
@@ -678,6 +687,7 @@ static FAST_FILE_CTX: FastFileCell = FastFileCell(core::cell::UnsafeCell::new(Fa
     space: core::ptr::null_mut(),
     signals: core::ptr::null_mut(),
     thread_signals: core::ptr::null_mut(),
+    thread_state: core::ptr::null_mut(),
     signal_frames: core::ptr::null_mut(),
     current_tgid: 0,
     current_tid: 0,
@@ -693,7 +703,7 @@ static FAST_FILE_CTX: FastFileCell = FastFileCell(core::cell::UnsafeCell::new(Fa
     no_specials: false,
     shared_heavy_cost: 1,
     rt_deadline: 0,
-    no_futex_waiters: true,
+    futex_waiter_bloom: 0,
     pre_wait: None,
     cache: crate::file::SliceCache::new(),
     cached_desc: core::ptr::null_mut(),
@@ -779,6 +789,7 @@ impl FastFileGuard {
         space: *mut UserAddressSpace<'c, 'd>,
         signals: *mut gensokyo::task::signal::SignalState,
         thread_signals: *mut gensokyo::task::signal::ThreadSignals,
+        thread_state: *mut gensokyo::task::thread::ThreadState,
         signal_frames: *mut [usize; 4],
         pid: u32,
         ppid: u32,
@@ -795,7 +806,7 @@ impl FastFileGuard {
         no_specials: bool,
         shared_heavy_cost: usize,
         rt_deadline: u64,
-        no_futex_waiters: bool,
+        futex_waiter_bloom: u64,
     ) -> Self {
         // SAFETY: sole hart, SIE=0, no nested trap touches FAST_FILE_CTX or EXPRESS_ASM_CTX.
         let fsize_limit = unsafe { (*files).fsize_limit() };
@@ -827,6 +838,7 @@ impl FastFileGuard {
             ctx.space = space.cast();
             ctx.signals = signals;
             ctx.thread_signals = thread_signals;
+            ctx.thread_state = thread_state;
             ctx.signal_frames = signal_frames;
             ctx.current_tgid = pid;
             ctx.current_tid = tid;
@@ -842,7 +854,7 @@ impl FastFileGuard {
             ctx.no_specials = no_specials;
             ctx.shared_heavy_cost = shared_heavy_cost;
             ctx.rt_deadline = rt_deadline;
-            ctx.no_futex_waiters = no_futex_waiters;
+            ctx.futex_waiter_bloom = futex_waiter_bloom;
             ctx.pre_wait = None;
             ctx.cached_desc = core::ptr::null_mut();
             ctx.cached_ram_node = core::ptr::null();
@@ -877,7 +889,7 @@ impl FastFileGuard {
             asm.cached_tid = tid;
             asm.enabled = asm_enabled;
             asm.mtime_synced = 0;
-            asm.no_futex_waiters = u8::from(no_futex_waiters);
+            asm.futex_waiter_bloom = futex_waiter_bloom;
         }
         Self
     }
@@ -907,6 +919,7 @@ impl Drop for FastFileGuard {
             ctx.space = core::ptr::null_mut();
             ctx.signals = core::ptr::null_mut();
             ctx.thread_signals = core::ptr::null_mut();
+            ctx.thread_state = core::ptr::null_mut();
             ctx.signal_frames = core::ptr::null_mut();
             ctx.current_tgid = 0;
             ctx.current_tid = 0;
@@ -1176,6 +1189,41 @@ unsafe fn express_read_cross_multi(
         return None;
     }
     let avail = (file_len - pos).min(count as u64) as usize;
+    // Zero-copy COW `read()` for page-aligned 16–64 KiB reads (`lmbench bw_file_rd`):
+    // borrows RAMFS physical frames read-only into `space` via tight L0 PTE updates
+    // + targeted <=64 KiB VA flush, avoiding the 64 KiB byte copy without affecting
+    // smaller (`iozone -r 1k`) reads.
+    if (16384..=65536).contains(&avail)
+        && ((pos as usize) & (PAGE - 1)) == 0
+        && (buf & (PAGE - 1)) == 0
+        && (avail & (PAGE - 1)) == 0
+    {
+        let page_count = avail >> 12;
+        let mut borrowed: [Option<
+            alloc::rc::Rc<gensokyo::mm::owned::OwnedFrames<'static, 'static>>,
+        >; 16] = [const { None }; 16];
+        // SAFETY: `cached_ram_node` is a live RAMFS regular file on the sole hart
+        // with SIE=0; returned `Rc`s belong to the family's `FramePool`.
+        if unsafe {
+            gensokyo::fs::ramfs::RawFileNode::try_borrow_cow_pages(
+                ctx.cached_ram_node,
+                (pos as usize) >> 12,
+                page_count,
+                &mut borrowed[..page_count],
+            )
+        } {
+            // SAFETY: `borrowed` frames come from `space`'s `FramePool` and
+            // `space` drops before `FramePool` drops.
+            if let Ok(true) =
+                unsafe { space.try_install_cow_slice(buf, &mut borrowed[..page_count]) }
+            {
+                asm.mtime_synced = 0;
+                invalidate_express_user_pages(ctx, asm);
+                flush_pending_tlb(space);
+                return Some(avail);
+            }
+        }
+    }
     let mut segs = [(core::ptr::null_mut::<u8>(), 0usize); 17];
     let mut nsegs = 0usize;
     let mut off = 0usize;
@@ -2100,7 +2148,8 @@ unsafe fn express_futex_rust(
     let is_wake = (cmd == 1 || (cmd == 10 && (a5 as u32) != 0)) && (op_raw & !0x80) == cmd;
     let is_wait = (cmd == 0 || (cmd == 9 && (a5 as u32) != 0)) && (op_raw & !0x80) == cmd;
     if is_wake {
-        if !ctx.no_futex_waiters || (a2 as u32 as i32) < 0 {
+        let bit = 1u64 << (((a0 >> 2) ^ (a0 >> 8)) & 63);
+        if (ctx.futex_waiter_bloom & bit) != 0 || (a2 as u32 as i32) < 0 {
             return ExpressResult::FALLBACK;
         }
         let space = unsafe { &*ctx.space };
@@ -2710,7 +2759,21 @@ unsafe fn express_non_io_rust(
         134 => unsafe { express_sigaction_rust(ctx, asm, a0, a1, a2, a3, prof_t0) },
         135 => unsafe { express_sigprocmask_rust(ctx, asm, a0, a1, a2, a3, prof_t0) },
         98 => unsafe { express_futex_rust(ctx, asm, a0, a1, a2, a3, a5, prof_t0) },
-        35 | 56 | 57 => unsafe { express_fs_meta(ctx, asm, a0, a1, a2, a3, nr, prof_t0) },
+        99 => {
+            if ctx.thread_state.is_null() {
+                return ExpressResult::FALLBACK;
+            }
+            // SAFETY: sole hart, SIE=0; `ctx.thread_state` points to the live
+            // running thread's `ThreadState` for this slice.
+            let ok = unsafe { (*ctx.thread_state).set_robust_list(a0, a1) };
+            asm.budget = asm.budget.saturating_sub(ctx.shared_heavy_cost);
+            crate::perf_prof::record_fast_syscall(
+                99,
+                crate::perf_prof::now().wrapping_sub(prof_t0),
+            );
+            ExpressResult::handled(if ok { 0 } else { -22 })
+        }
+        34 | 35 | 56 | 57 => unsafe { express_fs_meta(ctx, asm, a0, a1, a2, a3, nr, prof_t0) },
         _ => ExpressResult::FALLBACK,
     }
 }
@@ -3222,7 +3285,14 @@ pub unsafe fn try_in_trap_pipe_switch(
     family.file_blocks = family.file_blocks.saturating_add(1);
 
     // Wake Thread B and copy its integer registers + return value into the live TrapFrame.
-    let (b_ctx_ptr, b_tid, b_altstack_flags, b_thread_signals_ptr, b_signal_frames_ptr) = {
+    let (
+        b_ctx_ptr,
+        b_tid,
+        b_altstack_flags,
+        b_thread_signals_ptr,
+        b_thread_state_ptr,
+        b_signal_frames_ptr,
+    ) = {
         let bt = family.threads[b_idx].as_mut().expect("b thread");
         bt.state = State::Ready;
         let b_ctx = bt.context.as_mut().expect("b ctx");
@@ -3234,6 +3304,7 @@ pub unsafe fn try_in_trap_pipe_switch(
             bt.tid,
             bt.altstack_flags,
             &mut bt.signals as *mut gensokyo::task::signal::ThreadSignals,
+            &mut bt.thread as *mut gensokyo::task::thread::ThreadState,
             &mut bt.signal_frames as *mut [usize; 4],
         )
     };
@@ -3300,6 +3371,7 @@ pub unsafe fn try_in_trap_pipe_switch(
         ctx.space = b_space_ptr.cast();
         ctx.signals = b_signals_ptr;
         ctx.thread_signals = b_thread_signals_ptr;
+        ctx.thread_state = b_thread_state_ptr;
         ctx.signal_frames = b_signal_frames_ptr;
         ctx.current_tgid = b_tgid.get();
         ctx.current_tid = b_tid.get();
@@ -3480,16 +3552,18 @@ pub fn try_fast_memory_syscall(request: crate::syscall::MemoryRequest) -> Option
         } else {
             None
         };
-        invalidate_express_fd(ctx, asm);
-        invalidate_express_user_pages(ctx, asm);
+        let tag_before = space.tlb_tag();
         let value = files.memory(fs, ext4_cache, space, request);
+        if space.tlb_tag() != tag_before || space.needs_tlb_flush() {
+            invalidate_express_user_pages(ctx, asm);
+            flush_pending_tlb(space);
+        }
         let cost = if ctx.single_waiter && !matches!(request.number, 206 | 207) {
             8
         } else {
             ctx.shared_heavy_cost
         };
         asm.budget = asm.budget.saturating_sub(cost);
-        flush_pending_tlb(space);
         Some(value)
     }
 }
@@ -3723,10 +3797,10 @@ pub fn try_fast_self_signal(
     }
 }
 
-/// Zero-unwind in-trap single-page `mprotect(addr, PAGE_SIZE, prot)` for
-/// single-threaded slices (e.g. `lmbench lat_sig prot` toggling `PROT_NONE <-> RW`).
-/// Falls back to `run_family` on any multi-page range, invalid flag, error, or
-/// pending signal.
+/// Zero-unwind in-trap `mprotect(addr, len, prot)` for bounded page-aligned
+/// ranges (`lmbench lat_sig prot`, `musl` pthread guard/stack `mprotect`).
+/// Falls back to `run_family` on unaligned/huge ranges, invalid flags, errors,
+/// or pending signals.
 pub fn try_fast_mprotect(
     regs: &mut [usize; 32],
     pc: &mut usize,
@@ -3739,7 +3813,12 @@ pub fn try_fast_mprotect(
     const ARG0: usize = 10;
     #[cfg(target_arch = "loongarch64")]
     const ARG0: usize = 4;
-    if len != PAGE_SIZE || (addr & (PAGE_SIZE - 1)) != 0 || (prot & !7) != 0 {
+    if len == 0
+        || (addr & (PAGE_SIZE - 1)) != 0
+        || (len & (PAGE_SIZE - 1)) != 0
+        || len > 256 * 1024
+        || (prot & !7) != 0
+    {
         return false;
     }
     let permissions = Permissions {
@@ -3757,7 +3836,6 @@ pub fn try_fast_mprotect(
         if ctx.space.is_null()
             || ctx.signals.is_null()
             || ctx.thread_signals.is_null()
-            || !ctx.single_threaded
             || asm.budget == 0
         {
             return false;
@@ -3768,11 +3846,14 @@ pub fn try_fast_mprotect(
             return false;
         }
         let space = &mut *ctx.space;
-        if space.protect_region(addr, PAGE_SIZE, permissions).is_err() {
+        let tag_before = space.tlb_tag();
+        if space.protect_region(addr, len, permissions).is_err() {
             return false;
         }
-        invalidate_express_user_pages(ctx, asm);
-        flush_pending_tlb(space);
+        if space.tlb_tag() != tag_before || space.needs_tlb_flush() {
+            invalidate_express_user_pages(ctx, asm);
+            flush_pending_tlb(space);
+        }
         if permissions.execute {
             crate::arch::paging::flush_instructions();
         }
@@ -4113,14 +4194,42 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
             .map(|(_, index)| index)
     }
 
+    #[inline(always)]
+    fn futex_bloom_mask(key: &FutexKey) -> u64 {
+        match key {
+            FutexKey::Private { address, .. } => 1u64 << (((*address >> 2) ^ (*address >> 8)) & 63),
+            FutexKey::Shared { .. } => u64::MAX,
+        }
+    }
+
     fn resume_futex_waiter(&mut self, index: usize) {
-        let thread = self.threads[index].as_mut().expect("live futex waiter");
-        thread
-            .context
-            .as_mut()
-            .expect("futex continuation")
-            .set_return(0);
-        thread.state = State::Ready;
+        let was_waiting = {
+            let thread = self.threads[index].as_mut().expect("live futex waiter");
+            let w = matches!(thread.state, State::FutexWaiting { .. });
+            thread
+                .context
+                .as_mut()
+                .expect("futex continuation")
+                .set_return(0);
+            thread.state = State::Ready;
+            w
+        };
+        if was_waiting {
+            self.futex_waiter_count = self.futex_waiter_count.saturating_sub(1);
+            if self.futex_waiter_count == 0 {
+                self.futex_waiter_bloom = 0;
+            } else if self.thread_high <= 16 {
+                let mut bloom = 0u64;
+                for slot in &self.threads[..self.thread_high] {
+                    if let Some(t) = slot.as_ref() {
+                        if let State::FutexWaiting { key, .. } = &t.state {
+                            bloom |= Self::futex_bloom_mask(key);
+                        }
+                    }
+                }
+                self.futex_waiter_bloom = bloom;
+            }
+        }
     }
 
     fn wake_futex_address(&mut self, proc_idx: usize, address: usize) -> Option<usize> {
@@ -5485,6 +5594,7 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
             *lease = target.lease.clone();
             *sequence = self.futex_seq;
             self.futex_seq = self.futex_seq.wrapping_add(1);
+            self.futex_waiter_bloom |= Self::futex_bloom_mask(&target.key);
             moved += 1;
         }
         (woken + moved, woken, first_woken)
@@ -5595,6 +5705,8 @@ impl<'pool, 'storage, 'table, 'files> Family<'pool, 'storage, 'table, 'files> {
                         deadline,
                         sequence,
                     };
+                    self.futex_waiter_count += 1;
+                    self.futex_waiter_bloom |= Self::futex_bloom_mask(&target.key);
                     Ok(None)
                 }
                 Command::Wake {
@@ -6493,6 +6605,8 @@ pub fn run<'pool, 'storage>(
         wait_event_dirty: false,
         file_blocks: 0,
         futex_seq: 0,
+        futex_waiter_count: 0,
+        futex_waiter_bloom: 0,
         ever_shared_futex: false,
         fork_failures: ForkFailures::default(),
         fork_frames: ForkFrames::default(),
@@ -6604,7 +6718,6 @@ pub fn run<'pool, 'storage>(
     #[allow(unused_mut)]
     let mut min_timer_deadline: Option<u64> = None;
     let mut any_waiters = false;
-    let mut any_futex_waiters = false;
     let mut any_rt_waiters = false;
     let mut any_child_wait = false;
     let mut rt_slots = [0u16; 64];
@@ -6861,7 +6974,8 @@ pub fn run<'pool, 'storage>(
                 let mut rt_procs = [0u16; 8];
                 let mut rt_procs_len = 0usize;
                 any_waiters = false;
-                any_futex_waiters = false;
+                let mut futex_waiters_scan = 0usize;
+                let mut futex_bloom_scan = 0u64;
                 any_child_wait = false;
                 let mut rt_expired_mid_scan = false;
                 for index in 0..family.thread_high {
@@ -6910,12 +7024,9 @@ pub fn run<'pool, 'storage>(
                                         .expect("futex timeout continuation")
                                         .set_return((-110i64) as usize);
                                     thread.state = State::Ready;
-                                } else {
-                                    any_futex_waiters = true;
-                                    if deadline.is_some() {
-                                        any_waiters = true;
-                                        has_timed_waiters = true;
-                                    }
+                                } else if deadline.is_some() {
+                                    any_waiters = true;
+                                    has_timed_waiters = true;
                                 }
                             }
                             State::IpcWaiting(..) => {
@@ -6992,7 +7103,10 @@ pub fn run<'pool, 'storage>(
                     };
                     if signal.is_none() {
                         if let Some(t) = family.threads[index].as_ref() {
-                            if matches!(t.state, State::Ready) {
+                            if let State::FutexWaiting { key, .. } = &t.state {
+                                futex_waiters_scan += 1;
+                                futex_bloom_scan |= Family::futex_bloom_mask(key);
+                            } else if matches!(t.state, State::Ready) {
                                 any_ready_in_scan = true;
                                 if t.sched_priority > 0
                                     && family.processes[t.proc_idx]
@@ -7017,6 +7131,8 @@ pub fn run<'pool, 'storage>(
                 if rt_expired_mid_scan {
                     continue;
                 }
+                family.futex_waiter_count = futex_waiters_scan;
+                family.futex_waiter_bloom = futex_bloom_scan;
                 // Retry owned blocking SysV IPC requests on the kernel root.
                 if has_ipc_wait && !any_rt_ready {
                     for index in 0..family.thread_high {
@@ -7218,6 +7334,8 @@ pub fn run<'pool, 'storage>(
                 if rt_expired_mid_scan {
                     continue;
                 }
+                family.futex_waiter_count = futex_waiters_scan;
+                family.futex_waiter_bloom = futex_bloom_scan;
                 if has_random_wait && !any_rt_ready {
                     for index in 0..family.thread_high {
                         let request =
@@ -7442,6 +7560,7 @@ pub fn run<'pool, 'storage>(
             files_pointer,
             signals_pointer,
             thread_signals_pointer,
+            thread_state_pointer,
             signal_frames_pointer,
             altstack_flags,
             single_threaded,
@@ -7498,6 +7617,7 @@ pub fn run<'pool, 'storage>(
                 files as *mut crate::file::Files<'_>,
                 &mut process.signals as *mut gensokyo::task::signal::SignalState,
                 &mut thread.signals as *mut gensokyo::task::signal::ThreadSignals,
+                &mut thread.thread as *mut gensokyo::task::thread::ThreadState,
                 &mut thread.signal_frames as *mut [usize; 4],
                 altstack_flags,
                 single_threaded,
@@ -7616,6 +7736,7 @@ pub fn run<'pool, 'storage>(
                     space_pointer,
                     signals_pointer,
                     thread_signals_pointer,
+                    thread_state_pointer,
                     signal_frames_pointer,
                     tgid.get(),
                     current_ppid,
@@ -7632,7 +7753,7 @@ pub fn run<'pool, 'storage>(
                     no_specials,
                     shared_heavy_cost,
                     slice_rt_deadline,
-                    !any_futex_waiters,
+                    family.futex_waiter_bloom,
                 )
             };
             let _switch_guard = if can_direct_switch {
@@ -7713,11 +7834,20 @@ pub fn run<'pool, 'storage>(
             event,
             UserEvent::File { .. } | UserEvent::Memory { .. } | UserEvent::PageFault { .. }
         );
-        if !fast_continue_event {
+        let keep_identity_on_self_resume = fast_continue_event
+            || matches!(
+                &event,
+                UserEvent::Thread { request } if request.number == crate::syscall::SYS_FUTEX
+            )
+            || matches!(
+                &event,
+                UserEvent::Fork { flags, .. } if flags & crate::syscall::CLONE_THREAD != 0
+            );
+        if !keep_identity_on_self_resume {
             user_identity_clear();
-            if !matches!(event, UserEvent::Yielded) {
-                other_fast_turns = 16;
-            }
+        }
+        if !fast_continue_event && !matches!(event, UserEvent::Yielded) {
+            other_fast_turns = 16;
         }
         // Under heavy contention a thread creator keeps only the remainder of
         // its existing quantum so spawned RT setup threads and RT wakeups run
@@ -8032,7 +8162,6 @@ pub fn run<'pool, 'storage>(
                         .is_some_and(|t| matches!(t.state, State::FutexWaiting { .. }));
                 if blocked_any {
                     ready_snapshot = ready_snapshot.saturating_sub(1);
-                    any_futex_waiters = true;
                     if !blocked_untimed {
                         any_waiters = true;
                     }
@@ -10839,6 +10968,41 @@ pub fn run<'pool, 'storage>(
                                     }
                                 }
                             }
+                        } else if !any_timers
+                            && !any_waiters
+                            && !family.wait_event_dirty
+                            && family.zombie_count == 0
+                            && family.thread_high <= 16
+                        {
+                            ready_snapshot = ready_snapshot.saturating_add(1);
+                            if ready_snapshot <= 2
+                                && completed_calls + shared_heavy_cost + fast_consumed
+                                    < quantum_limit
+                                && family.threads[index].as_ref().is_some_and(|t| {
+                                    matches!(t.state, State::Ready)
+                                        && t.signals.pending_mask() == 0
+                                        && family.processes[t.proc_idx].as_ref().is_some_and(|p| {
+                                            p.stopped_signal.is_none()
+                                                && p.signals.pending_mask() == 0
+                                        })
+                                })
+                            {
+                                // Arm the preemption slice when transitioning from 1 to >1
+                                // runnable threads so pure-CPU spin loops cannot starve the
+                                // newly spawned thread by skipping the slow scheduler path.
+                                #[cfg(feature = "disk-suite")]
+                                if ready_snapshot > 1 && active_slice_deadline.is_none() {
+                                    let now = crate::arch::time::ticks();
+                                    active_slice_deadline =
+                                        slice_quantum.map(|q| now.saturating_add(q));
+                                    last_slice_thread = Some(index);
+                                    crate::arch::watchdog::publish_alarm(
+                                        active_slice_deadline,
+                                        None,
+                                    );
+                                }
+                                fast_resume = Some(index);
+                            }
                         }
                     }
                 } else {
@@ -11083,7 +11247,7 @@ pub fn run<'pool, 'storage>(
             }
         }
         if fast_resume != Some(index) {
-            if fast_continue_event {
+            if keep_identity_on_self_resume {
                 user_identity_clear();
             }
             if cpu_active {
