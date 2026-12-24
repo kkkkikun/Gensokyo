@@ -135,8 +135,11 @@ pub(crate) struct SliceCache {
     /// zero-walk path string reads in `fast_abs_path` and `fast_at_path`.
     path_page: (u64, usize, usize),
     /// Single-slot cached private user page `(tlb_tag, va_page, pa_rw)` (bit 0
-    /// set iff writable) for zero-walk `pselect6` fd_set/timeout/sigmask access.
+    /// set iff writable) for zero-walk `pselect6` fd_set access.
     select_page: (u64, usize, usize),
+    /// Separate cached private user page `(tlb_tag, va_page, pa_rw)` for
+    /// `pselect6` timeout/sigmask so stack `timespec` never evicts heap/BSS `fd_set`.
+    select_ts_page: (u64, usize, usize),
 }
 
 impl SliceCache {
@@ -149,6 +152,7 @@ impl SliceCache {
             cwd_validated: false,
             path_page: (u64::MAX, usize::MAX, 0),
             select_page: (u64::MAX, usize::MAX, 0),
+            select_ts_page: (u64::MAX, usize::MAX, 0),
         }
     }
 
@@ -189,7 +193,46 @@ impl SliceCache {
         if self.select_page.1 != usize::MAX {
             self.select_page.1 = usize::MAX;
         }
+        if self.select_ts_page.1 != usize::MAX {
+            self.select_ts_page.1 = usize::MAX;
+        }
     }
+}
+
+/// Caching metadata returned by `dispatch_express_fstat*` / `dispatch_express_statx`
+/// so `express_stat_rust` can prime `STAT_ASM_CTX` without re-walking page tables.
+pub(crate) enum ExpressStatHit {
+    /// Stat succeeded for a cacheable non-`/proc` filesystem node via fd (`empty_pa == 0`
+    /// for `fstat(80)`, or direct-map address of the user `""` byte for `AT_EMPTY_PATH`).
+    Fd { empty_pa: usize },
+    /// Stat succeeded for a cacheable non-`/proc` filesystem node via absolute path.
+    AbsPath {
+        path_pa_page: usize,
+        path_len: usize,
+    },
+    /// Stat succeeded (or returned an error code) for an uncacheable target (pipe/socket/etc.).
+    Uncacheable(i64),
+}
+
+/// Caching metadata returned by `dispatch_fast_pselect6_express` when a
+/// single-set `pselect6(72)` call polls only regular files (all bits ready and
+/// unmodified) with 8-byte-aligned single-page user buffers so `express_pselect6_rust`
+/// can prime `SELECT_ASM_CTX` without re-walking page tables.
+pub(crate) struct SelectPrimeInfo {
+    pub nfds: i64,
+    pub set_va: usize,
+    pub set_pa: usize,
+    pub ts_va: usize,
+    pub ts_pa: usize,
+    pub sig_va: usize,
+    pub sig_pa: usize,
+    pub w0: u64,
+    pub w1: u64,
+    pub w0_out: u64,
+    pub w1_out: u64,
+    pub ready_count: usize,
+    pub set_is_write: bool,
+    pub two_words: bool,
 }
 
 /// Path storage for open `Target::Node` descriptions. `Inline` avoids heap
@@ -2082,26 +2125,34 @@ impl<'a> Files<'a> {
         fd: usize,
         dst: *mut u8,
         no_specials: bool,
-    ) -> Option<i64> {
+    ) -> Option<ExpressStatHit> {
         // SAFETY: sole hart, SIE=0, no active `RefCell` borrow on `OpenFiles`.
         let desc_ptr = unsafe { self.table.raw_description_ptr(fd)? };
         let obj = unsafe { &(*desc_ptr).object };
-        if let Target::Node { node, .. } = obj {
-            if matches!(node, Node::Proc(_)) {
-                return None;
-            }
-            if no_specials {
-                if let Node::Memory(handle) = node {
-                    // SAFETY: caller validated `dst` points to 128 writable user bytes.
-                    if let Some(ok) = unsafe { handle.write_stat_direct(dst) } {
-                        return ok.then_some(0);
+        let cacheable = match obj {
+            Target::Node { node, .. } => {
+                if matches!(node, Node::Proc(_)) {
+                    return None;
+                }
+                if no_specials {
+                    if let Node::Memory(handle) = node {
+                        // SAFETY: caller validated `dst` points to 128 writable user bytes.
+                        if let Some(ok) = unsafe { handle.write_stat_direct(dst) } {
+                            return ok.then_some(ExpressStatHit::Fd { empty_pa: 0 });
+                        }
                     }
                 }
+                true
             }
-        }
+            _ => false,
+        };
         let (device, data) = self.stat_target(fs, obj).ok()?;
         // SAFETY: caller validated `dst` points to 128 writable user bytes.
-        unsafe { metadata::write_stat_to_ptr(&data, device, dst) }.then_some(0)
+        unsafe { metadata::write_stat_to_ptr(&data, device, dst) }.then_some(if cacheable {
+            ExpressStatHit::Fd { empty_pa: 0 }
+        } else {
+            ExpressStatHit::Uncacheable(0)
+        })
     }
 
     /// Caller-saved express `newfstatat(79)` for cached absolute paths (e.g.
@@ -2118,7 +2169,7 @@ impl<'a> Files<'a> {
         dst: *mut u8,
         no_specials: bool,
         cache: &mut SliceCache,
-    ) -> Option<i64> {
+    ) -> Option<ExpressStatHit> {
         if flags & !(AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT | AT_EMPTY_PATH) != 0 || path_va == 0 {
             return None;
         }
@@ -2128,34 +2179,47 @@ impl<'a> Files<'a> {
         }
         let first_slice =
             Self::cached_user_path_slice(space, path_va, max_in_page, &mut cache.path_page)?;
-        let (device, data) = if first_slice[0] == 0 {
+        let path_pa_page = cache.path_page.2;
+        let (device, data, hit) = if first_slice[0] == 0 {
             if flags & AT_EMPTY_PATH == 0 || dirfd < 0 {
                 return None;
             }
+            let empty_pa = path_pa_page + (path_va & (PAGE_SIZE - 1));
             // SAFETY: sole hart, SIE=0, no active `RefCell` borrow on `OpenFiles`.
             let desc_ptr = unsafe { self.table.raw_description_ptr(dirfd as usize)? };
             let obj = unsafe { &(*desc_ptr).object };
-            if let Target::Node { node, .. } = obj {
-                if matches!(node, Node::Proc(_)) {
-                    return None;
-                }
-                if no_specials {
-                    if let Node::Memory(handle) = node {
-                        // SAFETY: caller validated `dst` points to 128 writable user bytes.
-                        if let Some(ok) = unsafe { handle.write_stat_direct(dst) } {
-                            return ok.then_some(0);
+            let cacheable = match obj {
+                Target::Node { node, .. } => {
+                    if matches!(node, Node::Proc(_)) {
+                        return None;
+                    }
+                    if no_specials {
+                        if let Node::Memory(handle) = node {
+                            // SAFETY: caller validated `dst` points to 128 writable user bytes.
+                            if let Some(ok) = unsafe { handle.write_stat_direct(dst) } {
+                                return ok.then_some(ExpressStatHit::Fd { empty_pa });
+                            }
                         }
                     }
+                    true
                 }
-            }
-            self.stat_target(fs, obj).ok()?
+                _ => false,
+            };
+            let (device, data) = self.stat_target(fs, obj).ok()?;
+            let hit = if cacheable {
+                ExpressStatHit::Fd { empty_pa }
+            } else {
+                ExpressStatHit::Uncacheable(0)
+            };
+            (device, data, hit)
         } else {
             if self.cred.fsuid != 0 {
                 return None;
             }
             let path = Self::fast_abs_slice_from(first_slice)?;
+            let path_len = path.len();
             let filesystem = fs.as_deref_mut()?;
-            if let Some(node) = SliceLookup::resolve_node_ref(
+            let (device, data) = if let Some(node) = SliceLookup::resolve_node_ref(
                 &mut cache.path,
                 filesystem,
                 path,
@@ -2168,7 +2232,10 @@ impl<'a> Files<'a> {
                     if let Node::Memory(handle) = node {
                         // SAFETY: caller validated `dst` points to 128 writable user bytes.
                         if let Some(ok) = unsafe { handle.write_stat_direct(dst) } {
-                            return ok.then_some(0);
+                            return ok.then_some(ExpressStatHit::AbsPath {
+                                path_pa_page,
+                                path_len,
+                            });
                         }
                     }
                 }
@@ -2187,15 +2254,26 @@ impl<'a> Files<'a> {
                     if let Node::Memory(handle) = &node {
                         // SAFETY: caller validated `dst` points to 128 writable user bytes.
                         if let Some(ok) = unsafe { handle.write_stat_direct(dst) } {
-                            return ok.then_some(0);
+                            return ok.then_some(ExpressStatHit::AbsPath {
+                                path_pa_page,
+                                path_len,
+                            });
                         }
                     }
                 }
                 filesystem.metadata(&node).ok()?
-            }
+            };
+            (
+                device,
+                data,
+                ExpressStatHit::AbsPath {
+                    path_pa_page,
+                    path_len,
+                },
+            )
         };
         // SAFETY: caller validated `dst` points to 128 writable user bytes.
-        unsafe { metadata::write_stat_to_ptr(&data, device, dst) }.then_some(0)
+        unsafe { metadata::write_stat_to_ptr(&data, device, dst) }.then_some(hit)
     }
 
     /// Caller-saved express `statx(291)` for cached absolute paths or
@@ -2214,7 +2292,7 @@ impl<'a> Files<'a> {
         dst: *mut u8,
         no_specials: bool,
         cache: &mut SliceCache,
-    ) -> Option<i64> {
+    ) -> Option<ExpressStatHit> {
         if flags & !(AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT | AT_EMPTY_PATH | AT_STATX_SYNC_TYPE)
             != 0
             || (flags & AT_STATX_SYNC_TYPE) == AT_STATX_SYNC_TYPE
@@ -2229,34 +2307,47 @@ impl<'a> Files<'a> {
         }
         let first_slice =
             Self::cached_user_path_slice(space, path_va, max_in_page, &mut cache.path_page)?;
-        let (device, data) = if first_slice[0] == 0 {
+        let path_pa_page = cache.path_page.2;
+        let (device, data, hit) = if first_slice[0] == 0 {
             if flags & AT_EMPTY_PATH == 0 || dirfd < 0 {
                 return None;
             }
+            let empty_pa = path_pa_page + (path_va & (PAGE_SIZE - 1));
             // SAFETY: sole hart, SIE=0, no active `RefCell` borrow on `OpenFiles`.
             let desc_ptr = unsafe { self.table.raw_description_ptr(dirfd as usize)? };
             let obj = unsafe { &(*desc_ptr).object };
-            if let Target::Node { node, .. } = obj {
-                if matches!(node, Node::Proc(_)) {
-                    return None;
-                }
-                if no_specials {
-                    if let Node::Memory(handle) = node {
-                        // SAFETY: caller validated `dst` points to 256 writable user bytes.
-                        if let Some(ok) = unsafe { handle.write_statx_direct(dst) } {
-                            return ok.then_some(0);
+            let cacheable = match obj {
+                Target::Node { node, .. } => {
+                    if matches!(node, Node::Proc(_)) {
+                        return None;
+                    }
+                    if no_specials {
+                        if let Node::Memory(handle) = node {
+                            // SAFETY: caller validated `dst` points to 256 writable user bytes.
+                            if let Some(ok) = unsafe { handle.write_statx_direct(dst) } {
+                                return ok.then_some(ExpressStatHit::Fd { empty_pa });
+                            }
                         }
                     }
+                    true
                 }
-            }
-            self.stat_target(fs, obj).ok()?
+                _ => false,
+            };
+            let (device, data) = self.stat_target(fs, obj).ok()?;
+            let hit = if cacheable {
+                ExpressStatHit::Fd { empty_pa }
+            } else {
+                ExpressStatHit::Uncacheable(0)
+            };
+            (device, data, hit)
         } else {
             if self.cred.fsuid != 0 {
                 return None;
             }
             let path = Self::fast_abs_slice_from(first_slice)?;
+            let path_len = path.len();
             let filesystem = fs.as_deref_mut()?;
-            if let Some(node) = SliceLookup::resolve_node_ref(
+            let (device, data) = if let Some(node) = SliceLookup::resolve_node_ref(
                 &mut cache.path,
                 filesystem,
                 path,
@@ -2269,7 +2360,10 @@ impl<'a> Files<'a> {
                     if let Node::Memory(handle) = node {
                         // SAFETY: caller validated `dst` points to 256 writable user bytes.
                         if let Some(ok) = unsafe { handle.write_statx_direct(dst) } {
-                            return ok.then_some(0);
+                            return ok.then_some(ExpressStatHit::AbsPath {
+                                path_pa_page,
+                                path_len,
+                            });
                         }
                     }
                 }
@@ -2288,15 +2382,26 @@ impl<'a> Files<'a> {
                     if let Node::Memory(handle) = &node {
                         // SAFETY: caller validated `dst` points to 256 writable user bytes.
                         if let Some(ok) = unsafe { handle.write_statx_direct(dst) } {
-                            return ok.then_some(0);
+                            return ok.then_some(ExpressStatHit::AbsPath {
+                                path_pa_page,
+                                path_len,
+                            });
                         }
                     }
                 }
                 filesystem.metadata(&node).ok()?
-            }
+            };
+            (
+                device,
+                data,
+                ExpressStatHit::AbsPath {
+                    path_pa_page,
+                    path_len,
+                },
+            )
         };
         // SAFETY: caller validated `dst` points to 256 writable user bytes.
-        unsafe { metadata::write_statx_to_ptr(&data, device, dst) }.then_some(0)
+        unsafe { metadata::write_statx_to_ptr(&data, device, dst) }.then_some(hit)
     }
 
     fn write_stat_bytes(
@@ -3234,8 +3339,7 @@ impl<'a> Files<'a> {
         };
         let can_fast_close = match unsafe { &(*desc_ptr).object } {
             Target::Node { node, .. } => !matches!(node, Node::Proc(_)),
-            Target::Socket(_) => true,
-            Target::Pipe(_) => allow_ipc_fast,
+            Target::Socket(_) | Target::Pipe(_) => allow_ipc_fast,
             _ => false,
         };
         if !can_fast_close {
@@ -3698,6 +3802,17 @@ impl<'a> Files<'a> {
         a: [usize; 6],
         cache: &mut SliceCache,
     ) -> Option<i64> {
+        self.dispatch_fast_pselect6_express(space, a, cache)
+            .map(|(v, _)| v)
+    }
+
+    #[inline(never)]
+    pub(crate) fn dispatch_fast_pselect6_express(
+        &self,
+        space: &mut UserAddressSpace<'_, '_>,
+        a: [usize; 6],
+        cache: &mut SliceCache,
+    ) -> Option<(i64, Option<SelectPrimeInfo>)> {
         // Zero-allocation in-trap fast path for immediately-ready or
         // zero-timeout pselect6 (e.g. iperf3, lmbench Select on 100 fd's).
         const IN: u16 = 0x0001;
@@ -3715,17 +3830,21 @@ impl<'a> Files<'a> {
             return None;
         }
         let usable = (count as usize).min(gensokyo::fd::MAX_FDS);
+        let tag_before = space.tlb_tag();
         // Require no sigmask swap: either NULL or { sigset_ptr: NULL, size }.
-        if a[5] != 0 {
-            let p = Self::select_read_ptr(space, a[5], 8, &mut cache.select_page)?;
+        let sig_pa = if a[5] != 0 {
+            let p = Self::select_read_ptr(space, a[5], 8, &mut cache.select_ts_page)?;
             // SAFETY: `p` is validated readable private user RAM of length 8.
             let mask_ptr = unsafe { core::ptr::read_unaligned(p as *const u64) };
             if mask_ptr != 0 {
                 return None;
             }
-        }
-        let zero_timeout = if a[4] != 0 {
-            let p = Self::select_read_ptr(space, a[4], 16, &mut cache.select_page)?;
+            p as usize
+        } else {
+            0
+        };
+        let (zero_timeout, ts_pa) = if a[4] != 0 {
+            let p = Self::select_read_ptr(space, a[4], 16, &mut cache.select_ts_page)?;
             // SAFETY: `p` is validated readable private user RAM of length 16.
             let (sec, nsec) = unsafe {
                 (
@@ -3736,14 +3855,96 @@ impl<'a> Files<'a> {
             if sec < 0 || !(0..1_000_000_000).contains(&nsec) {
                 return None;
             }
-            sec == 0 && nsec == 0
+            (sec == 0 && nsec == 0, p as usize)
         } else {
-            false
+            (false, 0)
         };
-        // Register-only fast path when nfds <= 64 (covers 100% of iperf3 calls);
-        // outline the wider FD_WORDS path so neither path spills registers for the other.
+        // Register-only fast path when nfds <= 64 (covers 100% of iperf3 calls),
+        // and zero-array single-set regular fast lane when 64 < nfds <= 256 with
+        // readfds-only OR writefds-only (`lmbench Select on 100 fd's` uses writefds):
+        // zero stack array zeroing and zero write-back stores when all bits hit `cache.regular`.
         if usable > 64 {
-            return self.dispatch_fast_pselect6_wide(space, a, cache, usable, zero_timeout);
+            if usable <= 256 && ((a[1] != 0) ^ (a[2] != 0)) && a[3] == 0 {
+                let set_is_write = a[2] != 0;
+                let set_va = if set_is_write { a[2] } else { a[1] };
+                let words = usable.div_ceil(64);
+                let width = words * 8;
+                let tail_bits = usable % 64;
+                let tail_mask = if tail_bits == 0 {
+                    u64::MAX
+                } else {
+                    (1u64 << tail_bits) - 1
+                };
+                let p = Self::select_write_ptr(space, set_va, width, &mut cache.select_page)?;
+                let mut ready_count = 0usize;
+                let mut all_regular = true;
+                let mut last_raw = 0u64;
+                let mut last_masked = 0u64;
+                let mut w0 = 0u64;
+                let mut w1_raw = 0u64;
+                for wi in 0..words {
+                    // SAFETY: `p` is validated writable (and readable) private user RAM of `width` bytes.
+                    let raw = unsafe { core::ptr::read_unaligned(p.add(wi * 8) as *const u64) };
+                    let req = if wi + 1 == words {
+                        last_raw = raw;
+                        last_masked = raw & tail_mask;
+                        last_masked
+                    } else {
+                        raw
+                    };
+                    if wi == 0 {
+                        w0 = req;
+                    } else if wi == 1 {
+                        w1_raw = raw;
+                    }
+                    if (req & !cache.regular[wi]) != 0 {
+                        all_regular = false;
+                        break;
+                    }
+                    ready_count += req.count_ones() as usize;
+                }
+                if all_regular {
+                    if ready_count == 0 && !zero_timeout {
+                        return None;
+                    }
+                    if last_raw != last_masked {
+                        // Clear out-of-range tail bits above `usable` when non-zero.
+                        // SAFETY: `p` is validated writable private user RAM of `width` bytes.
+                        unsafe {
+                            core::ptr::write_unaligned(
+                                p.add((words - 1) * 8) as *mut u64,
+                                last_masked,
+                            );
+                        }
+                    }
+                    let prime = (usable <= 128
+                        && ready_count > 0
+                        && space.tlb_tag() == tag_before
+                        && (set_va & 7) == 0
+                        && (a[4] == 0 || (a[4] & 7) == 0)
+                        && (a[5] == 0 || (a[5] & 7) == 0))
+                        .then_some(SelectPrimeInfo {
+                            nfds: i64::from(count),
+                            set_va,
+                            set_pa: p as usize,
+                            ts_va: a[4],
+                            ts_pa,
+                            sig_va: a[5],
+                            sig_pa,
+                            w0,
+                            w1: w1_raw,
+                            w0_out: w0,
+                            w1_out: last_masked,
+                            ready_count,
+                            set_is_write,
+                            two_words: true,
+                        });
+                    return Some((ready_count as i64, prime));
+                }
+            }
+            return self
+                .dispatch_fast_pselect6_wide(space, a, cache, usable, zero_timeout)
+                .map(|v| (v, None));
         }
         let mask = if usable == 0 {
             0u64
@@ -3755,6 +3956,7 @@ impl<'a> Files<'a> {
         let mut req_r = 0u64;
         let mut req_w = 0u64;
         let mut req_e = 0u64;
+        let mut raw_single = 0u64;
         let mut out_r: *mut u8 = core::ptr::null_mut();
         let mut out_w: *mut u8 = core::ptr::null_mut();
         let mut out_e: *mut u8 = core::ptr::null_mut();
@@ -3763,13 +3965,19 @@ impl<'a> Files<'a> {
                 let p = Self::select_write_ptr(space, a[1], 8, &mut cache.select_page)?;
                 out_r = p;
                 // SAFETY: `p` is validated writable (and readable) private user RAM of length 8.
-                req_r = unsafe { core::ptr::read_unaligned(p as *const u64) } & mask;
+                let raw = unsafe { core::ptr::read_unaligned(p as *const u64) };
+                raw_single = raw;
+                req_r = raw & mask;
             }
             if a[2] != 0 {
                 let p = Self::select_write_ptr(space, a[2], 8, &mut cache.select_page)?;
                 out_w = p;
                 // SAFETY: `p` is validated writable (and readable) private user RAM of length 8.
-                req_w = unsafe { core::ptr::read_unaligned(p as *const u64) } & mask;
+                let raw = unsafe { core::ptr::read_unaligned(p as *const u64) };
+                if a[1] == 0 {
+                    raw_single = raw;
+                }
+                req_w = raw & mask;
             }
             if a[3] != 0 {
                 let p = Self::select_write_ptr(space, a[3], 8, &mut cache.select_page)?;
@@ -3782,6 +3990,7 @@ impl<'a> Files<'a> {
         let mut rdy_w = 0u64;
         let mut rdy_e = 0u64;
         let mut ready_count = 0usize;
+        let mut all_regular = usable != 0;
         let mut wanted = req_r | req_w | req_e;
         while wanted != 0 {
             let bit_index = wanted.trailing_zeros();
@@ -3790,8 +3999,12 @@ impl<'a> Files<'a> {
             // SAFETY: sole hart, SIE=0, no active `RefCell` borrow on `OpenFiles`.
             let desc_ptr = unsafe { self.table.raw_description_ptr(bit_index as usize)? };
             let events = match unsafe { &(*desc_ptr).object } {
-                Target::Socket(socket) => socket.borrow().events(),
+                Target::Socket(socket) => {
+                    all_regular = false;
+                    socket.borrow().events()
+                }
                 Target::Pipe(pipe) => {
+                    all_regular = false;
                     let ready = pipe.readiness();
                     let mut ev = 0u16;
                     if ready.readable {
@@ -3813,10 +4026,13 @@ impl<'a> Files<'a> {
                 {
                     IN | OUT | RDNORM | WRNORM
                 }
-                _ => match self.poll_events(bit_index as i32) {
-                    Ok(ev) if ev & NVAL == 0 => ev,
-                    _ => return None,
-                },
+                _ => {
+                    all_regular = false;
+                    match self.poll_events(bit_index as i32) {
+                        Ok(ev) if ev & NVAL == 0 => ev,
+                        _ => return None,
+                    }
+                }
             };
             if events & NVAL != 0 {
                 return None;
@@ -3852,7 +4068,40 @@ impl<'a> Files<'a> {
                 }
             }
         }
-        Some(ready_count as i64)
+        let prime = if all_regular
+            && ready_count > 0
+            && ((a[1] != 0) ^ (a[2] != 0))
+            && a[3] == 0
+            && space.tlb_tag() == tag_before
+            && (a[4] == 0 || (a[4] & 7) == 0)
+            && (a[5] == 0 || (a[5] & 7) == 0)
+        {
+            let set_is_write = a[2] != 0;
+            let (set_va, set_pa, w0) = if set_is_write {
+                (a[2], out_w as usize, req_w)
+            } else {
+                (a[1], out_r as usize, req_r)
+            };
+            ((set_va & 7) == 0).then_some(SelectPrimeInfo {
+                nfds: i64::from(count),
+                set_va,
+                set_pa,
+                ts_va: a[4],
+                ts_pa,
+                sig_va: a[5],
+                sig_pa,
+                w0: raw_single,
+                w1: 0,
+                w0_out: w0,
+                w1_out: 0,
+                ready_count,
+                set_is_write,
+                two_words: false,
+            })
+        } else {
+            None
+        };
+        Some((ready_count as i64, prime))
     }
 
     #[inline(never)]

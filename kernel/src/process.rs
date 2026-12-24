@@ -740,10 +740,19 @@ unsafe fn invalidate_express_cached_fd(
 #[inline(always)]
 unsafe fn invalidate_express_fd(ctx: &mut FastFileCtx, asm: &mut crate::user::ExpressAsmCtx) {
     ctx.cache.invalidate_fds();
-    asm.non_ram_fd_mask = 0;
-    asm.null_write_fd_mask = 0;
-    asm.zero_read_fd_mask = 0;
-    unsafe { invalidate_express_cached_fd(ctx, asm) };
+    asm.stat_valid = 0;
+    if asm.cached_fd != crate::user::EXPRESS_INVALID_FD
+        || asm.non_ram_fd_mask != 0
+        || asm.null_write_fd_mask != 0
+        || asm.zero_read_fd_mask != 0
+        || ctx.udp_cache_mask != 0
+        || ctx.cached_sock_fd != crate::user::EXPRESS_INVALID_FD
+    {
+        asm.non_ram_fd_mask = 0;
+        asm.null_write_fd_mask = 0;
+        asm.zero_read_fd_mask = 0;
+        unsafe { invalidate_express_cached_fd(ctx, asm) };
+    }
 }
 
 #[inline(always)]
@@ -759,6 +768,7 @@ unsafe fn invalidate_express_user_pages(
     asm.iov_pa = 0;
     asm.clock_va_page = usize::MAX;
     asm.clock_pa_rw = 0;
+    asm.stat_valid = 0;
     ctx.extra_valid_mask = 0;
 }
 
@@ -807,6 +817,7 @@ impl FastFileGuard {
         shared_heavy_cost: usize,
         rt_deadline: u64,
         futex_waiter_bloom: u64,
+        sp_hint: usize,
     ) -> Self {
         // SAFETY: sole hart, SIE=0, no nested trap touches FAST_FILE_CTX or EXPRESS_ASM_CTX.
         let fsize_limit = unsafe { (*files).fsize_limit() };
@@ -869,8 +880,16 @@ impl FastFileGuard {
             asm.file_ptrs = core::ptr::null();
             asm.file_len_ptr = core::ptr::null_mut();
             asm.file_cap = 0;
-            asm.user_va_page = usize::MAX;
-            asm.user_pa_rw = 0;
+            if let Some((va_page, pa_rw)) = (!space.is_null() && sp_hint != 0)
+                .then(|| (*space).lookup_cached_rw_page(sp_hint))
+                .flatten()
+            {
+                asm.user_va_page = va_page;
+                asm.user_pa_rw = pa_rw;
+            } else {
+                asm.user_va_page = usize::MAX;
+                asm.user_pa_rw = 0;
+            }
             asm.user2_va_page = usize::MAX;
             asm.user2_pa_rw = 0;
             asm.iov_va_page = usize::MAX;
@@ -880,8 +899,31 @@ impl FastFileGuard {
             asm.non_ram_fd_mask = 0;
             asm.null_write_fd_mask = 0;
             asm.zero_read_fd_mask = 0;
+            asm.proc_sig_pending_ptr = if signals.is_null() {
+                core::ptr::null()
+            } else {
+                (*signals).pending_ptr()
+            };
+            asm.sig_actions_ptr = if single_threaded && !signals.is_null() {
+                (*signals).actions_ptr()
+            } else {
+                core::ptr::null_mut()
+            };
+            if thread_signals.is_null() {
+                asm.thread_sig_pending_ptr = core::ptr::null();
+                asm.thread_sig_mask_ptr = core::ptr::null_mut();
+            } else {
+                asm.thread_sig_pending_ptr = (*thread_signals).pending_ptr();
+                asm.thread_sig_mask_ptr = (*thread_signals).mask_ptr();
+            }
             asm.budget = budget;
-            asm.budget_step = if single_waiter { 8 } else { 1 };
+            // Pure-asm regular RAM-file I/O, `/dev/null`, `/dev/zero`, `stat`,
+            // and `pselect6` cannot wake blocked waiters (`FileWaiting`/`Polling`);
+            // charge 1 / `shared_heavy_cost` while pipe/socket writes still charge
+            // higher fairness steps under `single_waiter`.
+            asm.budget_step = 1;
+            asm.heavy_step = shared_heavy_cost;
+            asm.stat_step = shared_heavy_cost;
             asm.fsize_limit = fsize_limit;
             asm.cached_flags = 0;
             asm.cached_pid = pid;
@@ -889,6 +931,7 @@ impl FastFileGuard {
             asm.cached_tid = tid;
             asm.enabled = asm_enabled;
             asm.mtime_synced = 0;
+            asm.stat_valid = 0;
             asm.futex_waiter_bloom = futex_waiter_bloom;
         }
         Self
@@ -934,6 +977,11 @@ impl Drop for FastFileGuard {
             ctx.pre_wait = None;
             asm.enabled = 0;
             asm.budget = 0;
+            asm.proc_sig_pending_ptr = core::ptr::null();
+            asm.thread_sig_pending_ptr = core::ptr::null();
+            asm.thread_sig_mask_ptr = core::ptr::null_mut();
+            asm.sig_actions_ptr = core::ptr::null_mut();
+            asm.stat_valid = 0;
             asm.null_write_fd_mask = 0;
             asm.zero_read_fd_mask = 0;
             invalidate_express_fd(ctx, asm);
@@ -1142,6 +1190,7 @@ unsafe fn resolve_express_write_slow(
         if asm.clock_va_page == page_va {
             asm.clock_va_page = usize::MAX;
         }
+        asm.stat_valid = 0;
     }
     if asm.user_va_page != usize::MAX && asm.user_va_page != page_va {
         asm.user2_va_page = asm.user_va_page;
@@ -1414,6 +1463,40 @@ unsafe fn express_write_cross(
             return Some(count);
         }
     }
+    // Fast multi-page page-aligned direct copy (`lmdd bs=8k` and aligned <= 16 KiB
+    // RAMFS writes) when `mtime` is synced and within `file_cap`; primes the 2-slot
+    // user page cache so subsequent 8 KiB writes hit pure-asm `.Lasm_write_check_8k`.
+    if count > PAGE
+        && file_off == 0
+        && (buf & (PAGE - 1)) == 0
+        && (count & (PAGE - 1)) == 0
+        && asm.mtime_synced != 0
+    {
+        let file_len = unsafe { *asm.file_len_ptr };
+        let direct_ok = end <= file_len || (pos as usize == file_len && end <= asm.file_cap);
+        if direct_ok {
+            let pages = count >> 12;
+            let mut srcs = [core::ptr::null::<u8>(); 4];
+            for (i, slot) in srcs[..pages].iter_mut().enumerate() {
+                let addr = buf + (i << 12);
+                *slot = match lookup_cached_read_page(ctx, asm, addr) {
+                    Some(p) => p,
+                    None => unsafe { resolve_express_read_slow(ctx, asm, space, addr, PAGE)? },
+                };
+            }
+            if end > file_len {
+                unsafe { *asm.file_len_ptr = end };
+            }
+            let base_page = (pos as usize) >> 12;
+            let file_ptrs = asm.file_ptrs;
+            for (i, &src) in srcs[..pages].iter().enumerate() {
+                // SAFETY: `end <= file_cap` and all `srcs` are validated readable user pages.
+                let dst = unsafe { *file_ptrs.add(base_page + i) };
+                unsafe { gensokyo::mm::phys::fast_copy_nonoverlapping(src, dst, PAGE) };
+            }
+            return Some(count);
+        }
+    }
     unsafe { express_write_cross_multi(ctx, asm, space, pos, buf, count) }
 }
 
@@ -1486,6 +1569,7 @@ unsafe fn express_vec_io(
             }
             let raw_node = ctx.cached_ram_node;
             let got = if is_write {
+                asm.stat_valid = 0;
                 let src = match lookup_cached_read_page(ctx, asm, base1) {
                     Some(p) => p,
                     None => unsafe { resolve_express_read_slow(ctx, asm, space, base1, len1)? },
@@ -1556,6 +1640,7 @@ unsafe fn express_vec_io(
     let mut done = 0usize;
     let raw_node = ctx.cached_ram_node;
     if is_write {
+        asm.stat_valid = 0;
         'w: for &(base, len) in &iovs[..nvec] {
             if len == 0 {
                 continue;
@@ -1881,11 +1966,12 @@ unsafe fn express_write_rust(
     if nr == 64 {
         unsafe { (*ctx.cached_desc).offset = pos + got as u64 };
     }
+    asm.stat_valid = 0;
     Some(got as i64)
 }
 
-/// Outlined caller-saved express lane for `unlinkat` (35), `openat` (56), and
-/// `close` (57) on regular RAMFS / non-`/proc` descriptors (`lat_fs`, `open/close`).
+/// Outlined caller-saved express lane for `mkdirat` (34), `unlinkat` (35),
+/// `openat` (56), and `close` (57) on regular RAMFS / non-`/proc` descriptors.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 unsafe fn express_fs_meta(
@@ -1910,7 +1996,6 @@ unsafe fn express_fs_meta(
         };
         if v == 0 {
             invalidate_express_fd(ctx, asm);
-            ctx.cache.invalidate_fds();
         }
         v
     } else {
@@ -1936,16 +2021,12 @@ unsafe fn express_fs_meta(
         };
         if nr == 56 {
             invalidate_express_fd(ctx, asm);
-            ctx.cache.invalidate_fds();
+        } else {
+            asm.stat_valid = 0;
         }
         v
     };
-    let cost = if ctx.single_waiter {
-        8
-    } else {
-        ctx.shared_heavy_cost
-    };
-    asm.budget = asm.budget.saturating_sub(cost);
+    asm.budget = asm.budget.saturating_sub(ctx.shared_heavy_cost);
     crate::perf_prof::record_fast_syscall(nr, crate::perf_prof::now().wrapping_sub(prof_t0));
     ExpressResult::handled(val)
 }
@@ -2012,6 +2093,7 @@ unsafe fn express_clock_rust(
             if asm.iov_va_page == page_va {
                 asm.iov_va_page = usize::MAX;
             }
+            asm.stat_valid = 0;
         }
         asm.clock_va_page = page_va;
         asm.clock_pa_rw = pa_rw;
@@ -2043,12 +2125,35 @@ unsafe fn express_pselect6_rust(
 ) -> ExpressResult {
     let files = unsafe { &*ctx.files };
     let space = unsafe { &mut *ctx.space };
-    let Some(val) = files.dispatch_fast_pselect6(space, [a0, a1, a2, a3, a4, a5], &mut ctx.cache)
+    let tag_before = space.tlb_tag();
+    let Some((val, prime)) =
+        files.dispatch_fast_pselect6_express(space, [a0, a1, a2, a3, a4, a5], &mut ctx.cache)
     else {
         return ExpressResult::FALLBACK;
     };
+    if space.tlb_tag() != tag_before {
+        unsafe { invalidate_express_user_pages(ctx, asm) };
+        flush_pending_tlb(space);
+    } else if let Some(info) = prime {
+        let sel = unsafe { &mut *crate::user::SELECT_ASM_CTX.0.get() };
+        sel.nfds = info.nfds;
+        sel.set_va = info.set_va;
+        sel.set_pa = info.set_pa;
+        sel.ts_va = info.ts_va;
+        sel.ts_pa = info.ts_pa;
+        sel.sig_va = info.sig_va;
+        sel.sig_pa = info.sig_pa;
+        sel.w0 = info.w0;
+        sel.w1 = info.w1;
+        sel.w0_out = info.w0_out;
+        sel.w1_out = info.w1_out;
+        sel.ready_count = info.ready_count;
+        sel.set_is_write = u8::from(info.set_is_write);
+        sel.two_words = u8::from(info.two_words);
+        asm.stat_valid |= 4;
+    }
     // Charge 1 unit when ready so `iperf` UDP batches cleanly without thrashing
-    // on `single_waiter = 8` (watchdog stride still bounds every 256 calls).
+    // on `single_waiter` (watchdog stride still bounds every 256 calls).
     let cost = if ctx.shared_heavy_cost > 1 { 2 } else { 1 };
     asm.budget = asm.budget.saturating_sub(cost);
     crate::perf_prof::record_fast_syscall(72, crate::perf_prof::now().wrapping_sub(prof_t0));
@@ -2239,7 +2344,13 @@ unsafe fn express_udp_io(
             if near_full {
                 asm.budget = 0;
             } else {
-                let cost = if ctx.shared_heavy_cost > 1 { 2 } else { 1 };
+                let cost = if ctx.shared_heavy_cost > 1 {
+                    2
+                } else if ctx.single_waiter {
+                    4
+                } else {
+                    1
+                };
                 asm.budget = asm.budget.saturating_sub(cost);
             }
             crate::perf_prof::record_fast_syscall(
@@ -2278,7 +2389,13 @@ unsafe fn express_udp_io(
             .borrow_mut()
             .try_express_udp_read(head_slice, tail_slice)
         {
-            let cost = if ctx.shared_heavy_cost > 1 { 2 } else { 1 };
+            let cost = if ctx.shared_heavy_cost > 1 {
+                2
+            } else if ctx.single_waiter {
+                4
+            } else {
+                1
+            };
             asm.budget = asm.budget.saturating_sub(cost);
             crate::perf_prof::record_fast_syscall(
                 nr,
@@ -2323,10 +2440,20 @@ unsafe fn express_sigaction_rust(
         }) else {
             return ExpressResult::FALLBACK;
         };
-        let mut raw = [0u8; BYTES];
-        // SAFETY: `src` is validated readable user RAM of length `BYTES`.
-        unsafe { core::ptr::copy_nonoverlapping(src, raw.as_mut_ptr(), BYTES) };
-        Some(gensokyo::task::signal::SigAction::from_bytes(&raw))
+        // SAFETY: `src` is validated readable user RAM of length `BYTES` (24 B).
+        let (handler, flags, mask) = unsafe {
+            (
+                core::ptr::read_unaligned(src as *const u64),
+                core::ptr::read_unaligned(src.add(8) as *const u64),
+                core::ptr::read_unaligned(src.add(16) as *const u64)
+                    & !gensokyo::task::signal::UNMASKABLE_SIG_MASK,
+            )
+        };
+        Some(gensokyo::task::signal::SigAction {
+            handler,
+            flags,
+            mask,
+        })
     } else {
         None
     };
@@ -2350,21 +2477,22 @@ unsafe fn express_sigaction_rust(
     let Ok(previous) = sig.apply_sigaction_raw(signum, incoming) else {
         return ExpressResult::FALLBACK;
     };
+    if ctx.single_threaded {
+        asm.sig_actions_ptr = sig.actions_ptr();
+    }
     if a1 != 0 && (1..=64).contains(&signum) && sig.is_ignored(signum as u8) {
         let thread_sig = unsafe { &mut *ctx.thread_signals };
         thread_sig.discard_pending(signum as u8);
     }
     if !old_dst.is_null() {
-        let prev_bytes = previous.to_bytes();
-        // SAFETY: `old_dst` is validated private-writable user RAM of length `BYTES`.
-        unsafe { core::ptr::copy_nonoverlapping(prev_bytes.as_ptr(), old_dst, BYTES) };
+        // SAFETY: `old_dst` is validated private-writable user RAM of length `BYTES` (24 B).
+        unsafe {
+            core::ptr::write_unaligned(old_dst as *mut u64, previous.handler);
+            core::ptr::write_unaligned(old_dst.add(8) as *mut u64, previous.flags);
+            core::ptr::write_unaligned(old_dst.add(16) as *mut u64, previous.mask);
+        }
     }
-    let cost = if ctx.single_waiter {
-        8
-    } else {
-        ctx.shared_heavy_cost
-    };
-    asm.budget = asm.budget.saturating_sub(cost);
+    asm.budget = asm.budget.saturating_sub(ctx.shared_heavy_cost);
     crate::perf_prof::record_fast_syscall(134, crate::perf_prof::now().wrapping_sub(prof_t0));
     ExpressResult::handled(0)
 }
@@ -2439,16 +2567,122 @@ unsafe fn express_stat_rust(
         },
         _ => None,
     };
-    let Some(val) = res else {
+    let Some(hit) = res else {
         return ExpressResult::FALLBACK;
     };
-    let cost = if ctx.single_waiter {
-        8
-    } else {
-        ctx.shared_heavy_cost
+    let val = match hit {
+        crate::file::ExpressStatHit::Uncacheable(v) => v,
+        crate::file::ExpressStatHit::Fd { empty_pa } => {
+            // Prime pure-assembly `STAT_ASM_CTX` slot 0 (fd / AT_EMPTY_PATH).
+            let st = unsafe { &mut *crate::user::STAT_ASM_CTX.0.get() };
+            st.fd_cached = i64::from(a0 as u32 as i32);
+            st.fd_nr = nr;
+            st.fd_empty_va = if nr == 80 { 0 } else { a1 };
+            st.fd_empty_pa = empty_pa;
+            st.fd_flags = match nr {
+                79 => a3 as u32,
+                291 => a2 as u32,
+                _ => 0,
+            };
+            st.fd_mask = if nr == 291 { a3 as u32 } else { 0 };
+            // SAFETY: `dst` is validated user RAM of length `stat_len` (128 or 256),
+            // disjoint from static `STAT_ASM_CTX.fd_buf`.
+            unsafe { core::ptr::copy_nonoverlapping(dst, st.fd_buf.as_mut_ptr(), stat_len) };
+            asm.stat_valid |= 1;
+            0
+        }
+        crate::file::ExpressStatHit::AbsPath {
+            path_pa_page,
+            path_len,
+        } => {
+            let off = a1 & (PAGE - 1);
+            let lead = off & 7;
+            let aligned_off = off & !7;
+            let total_len = path_len + 1; // include terminating NUL
+            if lead + total_len <= 48 && aligned_off + 48 <= PAGE {
+                let aligned_pa = path_pa_page + aligned_off;
+                // SAFETY: `aligned_off + 48 <= PAGE` inside the validated readable
+                // user page `path_pa_page`, so reading 48 aligned bytes cannot fault.
+                let raw_bytes = unsafe { core::slice::from_raw_parts(aligned_pa as *const u8, 48) };
+                let mut masks = [0u8; 48];
+                let mut exps = [0u8; 48];
+                for idx in lead..(lead + total_len) {
+                    masks[idx] = 0xff;
+                    exps[idx] = raw_bytes[idx];
+                }
+                let st = unsafe { &mut *crate::user::STAT_ASM_CTX.0.get() };
+                st.path_nr = nr;
+                st.path_dirfd = i64::from(a0 as u32 as i32);
+                st.path_va = a1;
+                st.path_pa_aligned = aligned_pa;
+                st.path_flags = if nr == 79 { a3 as u32 } else { a2 as u32 };
+                st.path_mask = if nr == 291 { a3 as u32 } else { 0 };
+                for w in 0..6 {
+                    let base = w * 8;
+                    st.path_mask_words[w] =
+                        u64::from_le_bytes(masks[base..base + 8].try_into().unwrap());
+                    st.path_exp_words[w] =
+                        u64::from_le_bytes(exps[base..base + 8].try_into().unwrap());
+                }
+                // SAFETY: `dst` is validated user RAM of length `stat_len`,
+                // disjoint from static `STAT_ASM_CTX.path_buf`.
+                unsafe { core::ptr::copy_nonoverlapping(dst, st.path_buf.as_mut_ptr(), stat_len) };
+                asm.stat_valid |= 2;
+            }
+            0
+        }
     };
-    asm.budget = asm.budget.saturating_sub(cost);
+    asm.budget = asm.budget.saturating_sub(ctx.shared_heavy_cost);
     crate::perf_prof::record_fast_syscall(nr, crate::perf_prof::now().wrapping_sub(prof_t0));
+    ExpressResult::handled(val)
+}
+
+/// Caller-saved express handler for `brk(214)` when shadow tables are not active
+/// (`libcbench-musl`/`glibc` allocator bursts).
+#[inline(never)]
+unsafe fn express_brk_rust(
+    ctx: &mut FastFileCtx,
+    asm: &mut crate::user::ExpressAsmCtx,
+    requested: usize,
+    prof_t0: u64,
+) -> ExpressResult {
+    use gensokyo::mm::user::HeapChange;
+    if ctx.space.is_null() {
+        return ExpressResult::FALLBACK;
+    }
+    let space = unsafe { &mut *ctx.space };
+    if space.uses_shadow_tables() {
+        return ExpressResult::FALLBACK;
+    }
+    let Some(current) = space.break_address() else {
+        return ExpressResult::handled(-14);
+    };
+    let val = if requested == 0 {
+        current as i64
+    } else {
+        let change = space.set_break(requested);
+        let need_flush = space.retired_frames() > 0
+            || space.take_tlb_dirty()
+            || matches!(change, Ok(HeapChange::RolledBack { .. }) | Err(_));
+        if need_flush {
+            unsafe { invalidate_express_user_pages(ctx, asm) };
+            crate::arch::paging::flush_asid(space.asid());
+            // SAFETY: ASID TLB was just flushed on the sole hart with SIE=0, so no
+            // stale entry can reach retired frames.
+            unsafe { space.release_retired() };
+        }
+        match change {
+            Ok(
+                HeapChange::Changed { break_address }
+                | HeapChange::Unchanged { break_address }
+                | HeapChange::Refused { break_address, .. }
+                | HeapChange::RolledBack { break_address, .. },
+            ) => break_address as i64,
+            Err(_) => return ExpressResult::FALLBACK,
+        }
+    };
+    asm.budget = asm.budget.saturating_sub(ctx.shared_heavy_cost);
+    crate::perf_prof::record_fast_syscall(214, crate::perf_prof::now().wrapping_sub(prof_t0));
     ExpressResult::handled(val)
 }
 
@@ -2548,7 +2782,13 @@ unsafe fn express_socket_io(
                 if near_full {
                     asm.budget = 0;
                 } else {
-                    let cost = if ctx.shared_heavy_cost > 1 { 2 } else { 1 };
+                    let cost = if ctx.shared_heavy_cost > 1 {
+                        2
+                    } else if ctx.single_waiter {
+                        4
+                    } else {
+                        1
+                    };
                     asm.budget = asm.budget.saturating_sub(cost);
                 }
                 crate::perf_prof::record_fast_syscall(
@@ -2611,7 +2851,13 @@ unsafe fn express_socket_io(
         let mut sock = socket.borrow_mut();
         if addr_dst.is_null() {
             if let Some(n) = sock.try_express_udp_read(head_slice, tail_slice) {
-                let cost = if ctx.shared_heavy_cost > 1 { 2 } else { 1 };
+                let cost = if ctx.shared_heavy_cost > 1 {
+                    2
+                } else if ctx.single_waiter {
+                    4
+                } else {
+                    1
+                };
                 asm.budget = asm.budget.saturating_sub(cost);
                 crate::perf_prof::record_fast_syscall(
                     207,
@@ -2629,7 +2875,13 @@ unsafe fn express_socket_io(
                 }
                 core::ptr::write_unaligned(len_dst as *mut u32, 16);
             }
-            let cost = if ctx.shared_heavy_cost > 1 { 2 } else { 1 };
+            let cost = if ctx.shared_heavy_cost > 1 {
+                2
+            } else if ctx.single_waiter {
+                4
+            } else {
+                1
+            };
             asm.budget = asm.budget.saturating_sub(cost);
             crate::perf_prof::record_fast_syscall(
                 207,
@@ -2646,7 +2898,13 @@ unsafe fn express_socket_io(
     if a4 != 0 {
         return ExpressResult::FALLBACK;
     }
-    let cost = if ctx.shared_heavy_cost > 1 { 2 } else { 1 };
+    let cost = if ctx.shared_heavy_cost > 1 {
+        2
+    } else if ctx.single_waiter {
+        4
+    } else {
+        1
+    };
     let page_off = a1 & (PAGE - 1);
     let head_len = a2.min(PAGE - page_off);
     let tail_len = a2 - head_len;
@@ -2773,9 +3031,145 @@ unsafe fn express_non_io_rust(
             );
             ExpressResult::handled(if ok { 0 } else { -22 })
         }
+        214 => unsafe { express_brk_rust(ctx, asm, a0, prof_t0) },
+        215 | 222 | 226 | 233 => {
+            let req = crate::syscall::MemoryRequest {
+                number: nr,
+                args: [a0, a1, a2, a3, a4, a5],
+            };
+            match try_fast_memory_syscall(req) {
+                Some(val) => {
+                    crate::perf_prof::record_fast_syscall(
+                        nr,
+                        crate::perf_prof::now().wrapping_sub(prof_t0),
+                    );
+                    ExpressResult::handled(val)
+                }
+                None => ExpressResult::FALLBACK,
+            }
+        }
         34 | 35 | 56 | 57 => unsafe { express_fs_meta(ctx, asm, a0, a1, a2, a3, nr, prof_t0) },
         _ => ExpressResult::FALLBACK,
     }
+}
+
+/// Outlined helper for single-page express pipe `read(63)` / `write(64)` so
+/// `try_express_io` keeps a minimal prologue and register save footprint.
+#[inline(never)]
+unsafe fn express_pipe_io(
+    ctx: &mut FastFileCtx,
+    asm: &mut crate::user::ExpressAsmCtx,
+    desc_ptr: *mut gensokyo::fd::Description<crate::file::Target>,
+    a1: usize,
+    a2: usize,
+    nr: usize,
+    prof_t0: u64,
+) -> ExpressResult {
+    const PAGE: usize = gensokyo::mm::paging::PAGE_SIZE;
+    if matches!(nr, 63 | 64)
+        && a2 > 0
+        && a2 <= PAGE
+        && (a1 & (PAGE - 1)) + a2 <= PAGE
+        && a1.checked_add(a2).is_some()
+    {
+        // Under `CALL_QUANTUM_SINGLE = 2048`, charge 32 for pipe I/O when a peer
+        // is blocked (`2048 / 32 = 64` calls) so pipe fairness stays unchanged.
+        let cost = if ctx.single_waiter {
+            32
+        } else {
+            ctx.shared_heavy_cost
+        };
+        let desc = unsafe { &*desc_ptr };
+        if let crate::file::Target::Pipe(pipe) = &desc.object {
+            if nr == 64 && (desc.status_flags & 3) != 0 && pipe.is_writer() {
+                let space = unsafe { &*ctx.space };
+                let src_ptr = if (a1 & !(PAGE - 1)) == asm.user_va_page {
+                    Some(((asm.user_pa_rw & !(PAGE - 1)) + (a1 & (PAGE - 1))) as *const u8)
+                } else {
+                    unsafe { resolve_express_read_slow(ctx, asm, space, a1, a2) }
+                };
+                if let Some(p) = src_ptr {
+                    // SAFETY: `p` is validated readable user RAM of length `a2`.
+                    let src = unsafe { core::slice::from_raw_parts(p, a2) };
+                    match pipe.write(src, true) {
+                        Ok(n) => {
+                            asm.budget = if ctx.single_waiter
+                                && gensokyo::pipe::peek_io_wake_hint().is_some()
+                            {
+                                // A pipe write that actually woke a blocked peer caps the
+                                // remaining slice budget so subsequent non-waking fast syscalls
+                                // still yield within 64 calls without penalizing self-pipes
+                                // (e.g. `lmbench lat_ctx` `benchmark_overhead`).
+                                asm.budget.saturating_sub(cost).min(63)
+                            } else {
+                                asm.budget.saturating_sub(cost)
+                            };
+                            crate::perf_prof::record_fast_syscall(
+                                nr,
+                                crate::perf_prof::now().wrapping_sub(prof_t0),
+                            );
+                            return ExpressResult::handled(n as i64);
+                        }
+                        Err(gensokyo::pipe::Error::WouldBlock)
+                            if (desc.status_flags & 0x800) == 0 =>
+                        {
+                            pipe.set_write_waiter(ctx.current_thread_idx);
+                            ctx.express_pre_wait = true;
+                            return ExpressResult::FALLBACK;
+                        }
+                        _ => return ExpressResult::FALLBACK,
+                    }
+                }
+                return ExpressResult::FALLBACK;
+            }
+            if nr == 63 && (desc.status_flags & 3) != 1 && pipe.is_reader() {
+                if pipe.readable_bytes() == 0 {
+                    if !pipe.has_writers() {
+                        asm.budget = asm.budget.saturating_sub(cost);
+                        crate::perf_prof::record_fast_syscall(
+                            nr,
+                            crate::perf_prof::now().wrapping_sub(prof_t0),
+                        );
+                        return ExpressResult::handled(0);
+                    }
+                    if (desc.status_flags & 0x800) == 0 {
+                        pipe.set_read_waiter(ctx.current_thread_idx);
+                        ctx.express_pre_wait = true;
+                    }
+                    return ExpressResult::FALLBACK;
+                }
+                let space = unsafe { &mut *ctx.space };
+                let dst_ptr = if (a1 & !(PAGE - 1)) == asm.user_va_page && (asm.user_pa_rw & 1) != 0
+                {
+                    Some(((asm.user_pa_rw & !(PAGE - 1)) + (a1 & (PAGE - 1))) as *mut u8)
+                } else {
+                    unsafe { resolve_express_write_slow(ctx, asm, space, a1, a2) }
+                };
+                if let Some(p) = dst_ptr {
+                    // SAFETY: `p` is validated private-writable user RAM of length `a2`.
+                    let dst = unsafe { core::slice::from_raw_parts_mut(p, a2) };
+                    if let Ok(n) = pipe.take_into(dst) {
+                        if n > 0 {
+                            asm.budget = if ctx.single_waiter
+                                && gensokyo::pipe::peek_io_wake_hint().is_some()
+                            {
+                                asm.budget.saturating_sub(cost).min(63)
+                            } else {
+                                asm.budget.saturating_sub(cost)
+                            };
+                            crate::perf_prof::record_fast_syscall(
+                                nr,
+                                crate::perf_prof::now().wrapping_sub(prof_t0),
+                            );
+                            return ExpressResult::handled(n as i64);
+                        }
+                    }
+                }
+                return ExpressResult::FALLBACK;
+            }
+        }
+    }
+    ExpressResult::FALLBACK
 }
 
 /// Rust express syscall entry invoked from `trap.S` on pure-asm cache misses,
@@ -2841,101 +3235,7 @@ pub fn try_express_io(
                     return express_udp_io(ctx, asm, desc_ptr, a1, a2, nr, prof_t0);
                 }
                 ExpressFdKind::Pipe(desc_ptr) => {
-                    // Lightweight caller-saved-only pipe read/write for single-page
-                    // transfers (e.g. `lmbench lat_ctx`, `Pipe latency`, `hackbench`).
-                    if matches!(nr, 63 | 64)
-                        && a2 > 0
-                        && a2 <= PAGE
-                        && (a1 & (PAGE - 1)) + a2 <= PAGE
-                        && a1.checked_add(a2).is_some()
-                    {
-                        let cost = if ctx.single_waiter {
-                            8
-                        } else {
-                            ctx.shared_heavy_cost
-                        };
-                        let desc = &*desc_ptr;
-                        if let crate::file::Target::Pipe(pipe) = &desc.object {
-                            if nr == 64 && (desc.status_flags & 3) != 0 && pipe.is_writer() {
-                                let space = &*ctx.space;
-                                let src_ptr = if (a1 & !(PAGE - 1)) == asm.user_va_page {
-                                    Some(
-                                        ((asm.user_pa_rw & !(PAGE - 1)) + (a1 & (PAGE - 1)))
-                                            as *const u8,
-                                    )
-                                } else {
-                                    resolve_express_read_slow(ctx, asm, space, a1, a2)
-                                };
-                                if let Some(p) = src_ptr {
-                                    // SAFETY: `p` is validated readable user RAM of length `a2`.
-                                    let src = core::slice::from_raw_parts(p, a2);
-                                    match pipe.write(src, true) {
-                                        Ok(n) => {
-                                            asm.budget = asm.budget.saturating_sub(cost);
-                                            crate::perf_prof::record_fast_syscall(
-                                                nr,
-                                                crate::perf_prof::now().wrapping_sub(prof_t0),
-                                            );
-                                            return ExpressResult::handled(n as i64);
-                                        }
-                                        Err(gensokyo::pipe::Error::WouldBlock)
-                                            if (desc.status_flags & 0x800) == 0 =>
-                                        {
-                                            pipe.set_write_waiter(ctx.current_thread_idx);
-                                            ctx.express_pre_wait = true;
-                                            return ExpressResult::FALLBACK;
-                                        }
-                                        _ => return ExpressResult::FALLBACK,
-                                    }
-                                }
-                                return ExpressResult::FALLBACK;
-                            }
-                            if nr == 63 && (desc.status_flags & 3) != 1 && pipe.is_reader() {
-                                if pipe.readable_bytes() == 0 {
-                                    if !pipe.has_writers() {
-                                        asm.budget = asm.budget.saturating_sub(cost);
-                                        crate::perf_prof::record_fast_syscall(
-                                            nr,
-                                            crate::perf_prof::now().wrapping_sub(prof_t0),
-                                        );
-                                        return ExpressResult::handled(0);
-                                    }
-                                    if (desc.status_flags & 0x800) == 0 {
-                                        pipe.set_read_waiter(ctx.current_thread_idx);
-                                        ctx.express_pre_wait = true;
-                                    }
-                                    return ExpressResult::FALLBACK;
-                                }
-                                let space = &mut *ctx.space;
-                                let dst_ptr = if (a1 & !(PAGE - 1)) == asm.user_va_page
-                                    && (asm.user_pa_rw & 1) != 0
-                                {
-                                    Some(
-                                        ((asm.user_pa_rw & !(PAGE - 1)) + (a1 & (PAGE - 1)))
-                                            as *mut u8,
-                                    )
-                                } else {
-                                    resolve_express_write_slow(ctx, asm, space, a1, a2)
-                                };
-                                if let Some(p) = dst_ptr {
-                                    // SAFETY: `p` is validated private-writable user RAM of length `a2`.
-                                    let dst = core::slice::from_raw_parts_mut(p, a2);
-                                    if let Ok(n) = pipe.take_into(dst) {
-                                        if n > 0 {
-                                            asm.budget = asm.budget.saturating_sub(cost);
-                                            crate::perf_prof::record_fast_syscall(
-                                                nr,
-                                                crate::perf_prof::now().wrapping_sub(prof_t0),
-                                            );
-                                            return ExpressResult::handled(n as i64);
-                                        }
-                                    }
-                                }
-                                return ExpressResult::FALLBACK;
-                            }
-                        }
-                    }
-                    return ExpressResult::FALLBACK;
+                    return express_pipe_io(ctx, asm, desc_ptr, a1, a2, nr, prof_t0);
                 }
                 ExpressFdKind::Other => {
                     // Prime user_va_page/user_pa_rw for pure-assembly `/dev/null` write
@@ -3423,6 +3723,10 @@ pub unsafe fn try_in_trap_pipe_switch(
         };
         asm.null_write_fd_mask = 0;
         asm.zero_read_fd_mask = 0;
+        asm.proc_sig_pending_ptr = core::ptr::null();
+        asm.thread_sig_pending_ptr = core::ptr::null();
+        asm.thread_sig_mask_ptr = core::ptr::null_mut();
+        asm.sig_actions_ptr = core::ptr::null_mut();
         asm.budget = dctx.quantum_limit;
         asm.fsize_limit = b_fsize_limit;
         asm.cached_flags = 0;
@@ -3430,6 +3734,7 @@ pub unsafe fn try_in_trap_pipe_switch(
         asm.cached_ppid = b_ppid;
         asm.cached_tid = b_tid.get();
         asm.mtime_synced = 0;
+        asm.stat_valid = 0;
     }
     family.resumptions = family.resumptions.saturating_add(1);
     dctx.current_idx = b_idx;
@@ -3514,12 +3819,22 @@ pub fn try_fast_file_syscall(request: crate::syscall::FileRequest) -> Option<i64
         if crate::file::take_udp_yield_hint() {
             asm.budget = 0;
         } else {
-            let cost = if ctx.single_waiter && !matches!(request.number, 72 | 206 | 207) {
-                8
+            let cost = if ctx.single_waiter {
+                if matches!(request.number, 57 | 63..=70) {
+                    32
+                } else if matches!(request.number, 206 | 207) {
+                    4
+                } else {
+                    ctx.shared_heavy_cost
+                }
             } else {
                 ctx.shared_heavy_cost
             };
-            asm.budget = asm.budget.saturating_sub(cost);
+            asm.budget = if ctx.single_waiter && gensokyo::pipe::peek_io_wake_hint().is_some() {
+                asm.budget.saturating_sub(cost).min(63)
+            } else {
+                asm.budget.saturating_sub(cost)
+            };
         }
         flush_pending_tlb(space);
         Some(value)
@@ -3558,12 +3873,7 @@ pub fn try_fast_memory_syscall(request: crate::syscall::MemoryRequest) -> Option
             invalidate_express_user_pages(ctx, asm);
             flush_pending_tlb(space);
         }
-        let cost = if ctx.single_waiter && !matches!(request.number, 206 | 207) {
-            8
-        } else {
-            ctx.shared_heavy_cost
-        };
-        asm.budget = asm.budget.saturating_sub(cost);
+        asm.budget = asm.budget.saturating_sub(ctx.shared_heavy_cost);
         Some(value)
     }
 }
@@ -6685,7 +6995,7 @@ pub fn run<'pool, 'storage>(
     // scheduling point. Bound consecutive completed calls to avoid both
     // excessive interleaving/context switches and syscall-loop starvation.
     const CALL_QUANTUM_SOLO: usize = 4096;
-    const CALL_QUANTUM_SINGLE: usize = 512;
+    const CALL_QUANTUM_SINGLE: usize = 2048;
     const CALL_QUANTUM_PAIR: usize = 896;
     const CALL_QUANTUM_SHARED: usize = 896;
     const CALL_QUANTUM_CONTENDED: usize = 16;
@@ -7726,6 +8036,12 @@ pub fn run<'pool, 'storage>(
             quantum_limit,
             min_timer_deadline: if any_timers { min_timer_deadline } else { None },
         };
+        let sp_hint = if !is_fresh_entry {
+            // SAFETY: `context_ptr` points to the live running thread's `UserContext`.
+            unsafe { (*context_ptr).stack_pointer() }
+        } else {
+            entry.stack
+        };
         let (event, fast_consumed, fast_pre_wait) = {
             let fast_guard = unsafe {
                 FastFileGuard::arm(
@@ -7754,6 +8070,7 @@ pub fn run<'pool, 'storage>(
                     shared_heavy_cost,
                     slice_rt_deadline,
                     family.futex_waiter_bloom,
+                    sp_hint,
                 )
             };
             let _switch_guard = if can_direct_switch {
@@ -8170,9 +8487,10 @@ pub fn run<'pool, 'storage>(
                     && rt_len == 0
                     && !any_waiters
                     && !any_timers
-                    && ready_snapshot <= 1
+                    && (1..=4).contains(&ready_snapshot)
                     && !family.wait_event_dirty
                     && family.zombie_count == 0
+                    && family.thread_high > 0
                 {
                     let handoff = last_futex_woke
                         .take()
@@ -8189,11 +8507,11 @@ pub fn run<'pool, 'storage>(
                                 })
                         })
                         .or_else(|| {
-                            if ready_snapshot != 1 {
-                                return None;
-                            }
-                            (0..family.thread_high).find(|&cand| {
-                                cand != index
+                            let bound = family.thread_high;
+                            let start = cursor % bound;
+                            (0..bound).find_map(|off| {
+                                let cand = (start + off) % bound;
+                                (cand != index
                                     && family.threads[cand].as_ref().is_some_and(|t| {
                                         matches!(t.state, State::Ready)
                                             && t.signals.pending_mask() == 0
@@ -8203,10 +8521,18 @@ pub fn run<'pool, 'storage>(
                                                         && p.signals.pending_mask() == 0
                                                 },
                                             )
-                                    })
+                                    }))
+                                .then_some(cand)
                             })
                         });
                     if let Some(target_idx) = handoff {
+                        #[cfg(feature = "disk-suite")]
+                        if ready_snapshot > 1 && active_slice_deadline.is_none() {
+                            let now = crate::arch::time::ticks();
+                            active_slice_deadline = slice_quantum.map(|q| now.saturating_add(q));
+                            last_slice_thread = Some(target_idx);
+                            crate::arch::watchdog::publish_alarm(active_slice_deadline, None);
+                        }
                         fast_resume = Some(target_idx);
                         cursor = target_idx + 1;
                     }
@@ -10804,7 +11130,15 @@ pub fn run<'pool, 'storage>(
                                 })
                         })
                     {
+                        #[cfg(feature = "disk-suite")]
+                        if ready_snapshot > 1 && active_slice_deadline.is_none() {
+                            let now = crate::arch::time::ticks();
+                            active_slice_deadline = slice_quantum.map(|q| now.saturating_add(q));
+                            last_slice_thread = Some(woken_idx);
+                            crate::arch::watchdog::publish_alarm(active_slice_deadline, None);
+                        }
                         fast_resume = Some(woken_idx);
+                        cursor = woken_idx + 1;
                     }
                 } else {
                     ready_snapshot = ready_snapshot.saturating_sub(1);
@@ -10813,17 +11147,33 @@ pub fn run<'pool, 'storage>(
                         && !any_timers
                         && !family.wait_event_dirty
                         && family.zombie_count == 0
-                        && ready_snapshot == 1
+                        && (1..=4).contains(&ready_snapshot)
+                        && family.thread_high > 0
                     {
-                        if let Some(target_idx) = (0..family.thread_high).find(|&cand| {
-                            family.threads[cand].as_ref().is_some_and(|t| {
-                                matches!(t.state, State::Ready)
-                                    && t.signals.pending_mask() == 0
-                                    && family.processes[t.proc_idx].as_ref().is_some_and(|p| {
-                                        p.stopped_signal.is_none() && p.signals.pending_mask() == 0
-                                    })
-                            })
+                        let bound = family.thread_high;
+                        let start = cursor % bound;
+                        if let Some(target_idx) = (0..bound).find_map(|off| {
+                            let cand = (start + off) % bound;
+                            family.threads[cand]
+                                .as_ref()
+                                .is_some_and(|t| {
+                                    matches!(t.state, State::Ready)
+                                        && t.signals.pending_mask() == 0
+                                        && family.processes[t.proc_idx].as_ref().is_some_and(|p| {
+                                            p.stopped_signal.is_none()
+                                                && p.signals.pending_mask() == 0
+                                        })
+                                })
+                                .then_some(cand)
                         }) {
+                            #[cfg(feature = "disk-suite")]
+                            if ready_snapshot > 1 && active_slice_deadline.is_none() {
+                                let now = crate::arch::time::ticks();
+                                active_slice_deadline =
+                                    slice_quantum.map(|q| now.saturating_add(q));
+                                last_slice_thread = Some(target_idx);
+                                crate::arch::watchdog::publish_alarm(active_slice_deadline, None);
+                            }
                             fast_resume = Some(target_idx);
                             cursor = target_idx + 1;
                         }
@@ -10975,7 +11325,7 @@ pub fn run<'pool, 'storage>(
                             && family.thread_high <= 16
                         {
                             ready_snapshot = ready_snapshot.saturating_add(1);
-                            if ready_snapshot <= 2
+                            if ready_snapshot <= 4
                                 && completed_calls + shared_heavy_cost + fast_consumed
                                     < quantum_limit
                                 && family.threads[index].as_ref().is_some_and(|t| {

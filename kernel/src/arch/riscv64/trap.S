@@ -194,7 +194,7 @@ riscv64_trap_entry:
     srli t5, t5, 52
     add a5, t5, a2
     li a6, 4096
-    bgtu a5, a6, .Lexpress_rust_from_scratch
+    bgtu a5, a6, .Lasm_write_check_8k
     slli a5, t3, 52
     srli a5, a5, 52
     add t0, a5, a2
@@ -217,9 +217,10 @@ riscv64_trap_entry:
     bne t0, a6, .Lexpress_rust_from_scratch
     ld a6, {ctx_user2_pa_rw}(t6)
 .Lasm_write_commit:
-    # Committed write hit: charge budget, grow file_len if appending, advance fd offset if `write`.
+    # Committed write hit: charge budget, invalidate stat cache, grow file_len if appending, advance fd offset if `write`.
     sub t1, t1, t2
     sd t1, {ctx_budget}(t6)
+    sb zero, {ctx_stat_valid}(t6)
     ld t0, {ctx_file_len_ptr}(t6)
     ld t1, 0(t0)
     bleu t4, t1, 1f
@@ -239,6 +240,142 @@ riscv64_trap_entry:
     andi a6, a6, -2
     add t3, a6, t5
     mv a5, a2
+    j .Lasm_copy_aligned_128
+
+.Lasm_write_check_8k:
+    # Pure-asm fast lane for page-aligned 8 KiB writes (`lmbench lmdd bs=8k`)
+    # when both user pages hit the 2-slot user page cache (in either order).
+    li t0, 8192
+    bne a2, t0, .Lexpress_rust_from_scratch
+    bnez t5, .Lexpress_rust_from_scratch
+    slli t0, t3, 52
+    bnez t0, .Lexpress_rust_from_scratch
+    ld t0, {ctx_file_len_ptr}(t6)
+    ld a5, 0(t0)
+    bleu t4, a5, 1f
+    bne t3, a5, .Lexpress_rust_from_scratch
+    ld a5, {ctx_file_cap}(t6)
+    bgtu t4, a5, .Lexpress_rust_from_scratch
+1:
+    add a5, a1, a6
+    ld t0, {ctx_user_va_page}(t6)
+    ld t5, {ctx_user2_va_page}(t6)
+    bne a1, t0, 2f
+    bne a5, t5, .Lexpress_rust_from_scratch
+    ld t5, {ctx_user_pa_rw}(t6)
+    ld a5, {ctx_user2_pa_rw}(t6)
+    j 3f
+2:
+    bne a1, t5, .Lexpress_rust_from_scratch
+    bne a5, t0, .Lexpress_rust_from_scratch
+    ld t5, {ctx_user2_pa_rw}(t6)
+    ld a5, {ctx_user_pa_rw}(t6)
+3:
+    sub t1, t1, t2
+    sd t1, {ctx_budget}(t6)
+    sb zero, {ctx_stat_valid}(t6)
+    ld t0, {ctx_file_len_ptr}(t6)
+    ld t1, 0(t0)
+    bleu t4, t1, 4f
+    sd t4, 0(t0)
+4:
+    li t0, 64
+    bne a7, t0, 5f
+    ld t1, {ctx_desc_offset_ptr}(t6)
+    sd t4, 0(t1)
+5:
+    andi t5, t5, -2
+    andi a5, a5, -2
+    srli t0, t3, 12
+    slli t0, t0, 3
+    ld t1, {ctx_file_ptrs}(t6)
+    add t1, t1, t0
+    ld t4, 0(t1)
+    ld t0, 8(t1)
+    # Post-commit: {stval}/{scause} TrapFrame slots are dead on pure-asm return.
+    sd a5, {stval}(sp)
+    sd t0, {scause}(sp)
+    mv t3, t5
+    li t6, 2
+6:
+    li a6, 4096
+    add a6, t4, a6
+7:
+    ld t0, 0(t3)
+    ld t1, 8(t3)
+    ld t2, 16(t3)
+    ld t5, 24(t3)
+    sd t0, 0(t4)
+    sd t1, 8(t4)
+    sd t2, 16(t4)
+    sd t5, 24(t4)
+    ld t0, 32(t3)
+    ld t1, 40(t3)
+    ld t2, 48(t3)
+    ld t5, 56(t3)
+    sd t0, 32(t4)
+    sd t1, 40(t4)
+    sd t2, 48(t4)
+    sd t5, 56(t4)
+    ld t0, 64(t3)
+    ld t1, 72(t3)
+    ld t2, 80(t3)
+    ld t5, 88(t3)
+    sd t0, 64(t4)
+    sd t1, 72(t4)
+    sd t2, 80(t4)
+    sd t5, 88(t4)
+    ld t0, 96(t3)
+    ld t1, 104(t3)
+    ld t2, 112(t3)
+    ld t5, 120(t3)
+    sd t0, 96(t4)
+    sd t1, 104(t4)
+    sd t2, 112(t4)
+    sd t5, 120(t4)
+    ld t0, 128(t3)
+    ld t1, 136(t3)
+    ld t2, 144(t3)
+    ld t5, 152(t3)
+    sd t0, 128(t4)
+    sd t1, 136(t4)
+    sd t2, 144(t4)
+    sd t5, 152(t4)
+    ld t0, 160(t3)
+    ld t1, 168(t3)
+    ld t2, 176(t3)
+    ld t5, 184(t3)
+    sd t0, 160(t4)
+    sd t1, 168(t4)
+    sd t2, 176(t4)
+    sd t5, 184(t4)
+    ld t0, 192(t3)
+    ld t1, 200(t3)
+    ld t2, 208(t3)
+    ld t5, 216(t3)
+    sd t0, 192(t4)
+    sd t1, 200(t4)
+    sd t2, 208(t4)
+    sd t5, 216(t4)
+    ld t0, 224(t3)
+    ld t1, 232(t3)
+    ld t2, 240(t3)
+    ld t5, 248(t3)
+    sd t0, 224(t4)
+    sd t1, 232(t4)
+    sd t2, 240(t4)
+    sd t5, 248(t4)
+    addi t3, t3, 256
+    addi t4, t4, 256
+    bltu t4, a6, 7b
+    addi t6, t6, -1
+    beqz t6, 8f
+    ld t3, {stval}(sp)
+    ld t4, {scause}(sp)
+    j 6b
+8:
+    li a0, 8192
+    j .Lasm_express_done
 
 .Lasm_copy_aligned_128:
     # Inline 256B + optional 128B aligned non-overlapping copy:
@@ -440,6 +577,7 @@ riscv64_trap_entry:
 1:
     sub t1, t1, t2
     sd t1, {ctx_budget}(t6)
+    sb zero, {ctx_stat_valid}(t6)
     ld t1, {ctx_desc_offset_ptr}(t6)
     sd a6, 0(t1)
     srli t0, t3, 12
@@ -588,7 +726,11 @@ riscv64_trap_entry:
 .Lcheck_id_sys:
     # Keep 3-insn identity check (172..=178) first so `Simple syscall` stays minimal,
     # then O(1) LUT dispatch for non-I/O syscalls (< 296): 0 = full trap,
-    # 1 = Rust express, 3 = guarded futex(98), 4 = pure-asm clock_gettime/gettimeofday.
+    # 1 = Rust express, 2 = pure-asm rt_sigprocmask(135),
+    # 3 = pure-asm guarded futex(98), 4 = pure-asm clock_gettime/gettimeofday,
+    # 5 = pure-asm cached fstat/newfstatat/statx,
+    # 6 = pure-asm cached single-set all-regular pselect6(72),
+    # 7 = pure-asm single-threaded caught-handler rt_sigaction(134).
     addi t1, a7, -172
     li t2, 6
     bleu t1, t2, .Ltry_id_sys
@@ -598,9 +740,19 @@ riscv64_trap_entry:
     add t0, t0, a7
     lbu t0, 0(t0)
     beqz t0, .Luser_full_from_scratch
-    li t1, 3
-    beq t0, t1, .Ltry_futex_guard
-    bgtu t0, t1, .Ltry_asm_clock
+    li t1, 1
+    beq t0, t1, .Ltry_fs_meta
+    li t1, 4
+    beq t0, t1, .Ltry_asm_clock
+    li t1, 5
+    beq t0, t1, .Ltry_asm_stat
+    li t1, 6
+    beq t0, t1, .Ltry_asm_pselect6
+    li t1, 7
+    beq t0, t1, .Ltry_asm_sigaction
+    li t1, 2
+    beq t0, t1, .Ltry_asm_sigprocmask
+    j .Ltry_futex_guard
 .Ltry_fs_meta:
     csrr t0, scause
     li t1, 8
@@ -617,25 +769,556 @@ riscv64_trap_entry:
     ld t1, {ctx_budget}(t6)
     beqz t1, .Luser_full_from_scratch
     j .Lexpress_rust_from_scratch
+.Ltry_asm_stat:
+    # Pure-assembly cached stat lane for fstat(80), newfstatat(79), statx(291).
+    csrr t0, scause
+    li t1, 8
+    bne t0, t1, .Luser_full_from_scratch
+    la t6, EXPRESS_ASM_CTX
+    lbu t1, {ctx_enabled}(t6)
+    beqz t1, .Luser_full_from_scratch
+    lbu t1, {ctx_stride}(t6)
+    addi t1, t1, 1
+    andi t1, t1, 255
+    sb t1, {ctx_stride}(t6)
+    beqz t1, .Luser_full_from_scratch
+    ld t1, {ctx_budget}(t6)
+    ld t2, {ctx_stat_step}(t6)
+    bleu t1, t2, .Luser_full_from_scratch
+    lbu t0, {ctx_stat_valid}(t6)
+    beqz t0, .Lexpress_rust_from_scratch
+    la t3, STAT_ASM_CTX
+    li t4, 80
+    beq a7, t4, .Lasm_stat_fstat
+    # Try Slot 1 (cached absolute path for newfstatat/statx).
+    andi t4, t0, 2
+    beqz t4, .Lasm_stat_try_empty_fd
+    ld t4, {st_path_nr}(t3)
+    bne t4, a7, .Lasm_stat_try_empty_fd
+    ld t4, {st_path_va}(t3)
+    bne t4, a1, .Lasm_stat_try_empty_fd
+    sext.w t4, a0
+    ld t5, {st_path_dirfd}(t3)
+    bne t4, t5, .Lasm_stat_try_empty_fd
+    li t4, 79
+    beq a7, t4, .Lasm_stat_path_79
+    slli t4, a2, 32
+    srli t4, t4, 32
+    lwu t5, {st_path_flags}(t3)
+    bne t4, t5, .Lasm_stat_try_empty_fd
+    slli t4, a3, 32
+    srli t4, t4, 32
+    lwu t5, {st_path_mask}(t3)
+    bne t4, t5, .Lasm_stat_try_empty_fd
+    mv a6, a4
+    li a5, 256
+    j .Lasm_stat_verify_path
+.Lasm_stat_path_79:
+    slli t4, a3, 32
+    srli t4, t4, 32
+    lwu t5, {st_path_flags}(t3)
+    bne t4, t5, .Lasm_stat_try_empty_fd
+    mv a6, a2
+    li a5, 128
+.Lasm_stat_verify_path:
+    # Verify every byte of the cached path (including NUL) in live user RAM.
+    ld t5, {st_path_pa_aligned}(t3)
+    ld t0, 0(t5)
+    ld t4, {st_path_mask0}(t3)
+    and t0, t0, t4
+    ld t4, {st_path_exp0}(t3)
+    bne t0, t4, .Lexpress_rust_from_scratch
+    ld t0, 8(t5)
+    ld t4, {st_path_mask1}(t3)
+    and t0, t0, t4
+    ld t4, {st_path_exp1}(t3)
+    bne t0, t4, .Lexpress_rust_from_scratch
+    ld t0, 16(t5)
+    ld t4, {st_path_mask2}(t3)
+    and t0, t0, t4
+    ld t4, {st_path_exp2}(t3)
+    bne t0, t4, .Lexpress_rust_from_scratch
+    ld t4, {st_path_mask3}(t3)
+    beqz t4, 6f
+    ld t0, 24(t5)
+    and t0, t0, t4
+    ld t4, {st_path_exp3}(t3)
+    bne t0, t4, .Lexpress_rust_from_scratch
+    ld t4, {st_path_mask4}(t3)
+    beqz t4, 6f
+    ld t0, 32(t5)
+    and t0, t0, t4
+    ld t4, {st_path_exp4}(t3)
+    bne t0, t4, .Lexpress_rust_from_scratch
+    ld t4, {st_path_mask5}(t3)
+    beqz t4, 6f
+    ld t0, 40(t5)
+    and t0, t0, t4
+    ld t4, {st_path_exp5}(t3)
+    bne t0, t4, .Lexpress_rust_from_scratch
+6:
+    addi t3, t3, {st_path_buf}
+    j .Lasm_stat_resolve_dst
+.Lasm_stat_fstat:
+    andi t4, t0, 1
+    beqz t4, .Lexpress_rust_from_scratch
+    ld t4, {st_fd_nr}(t3)
+    bne t4, a7, .Lexpress_rust_from_scratch
+    sext.w t4, a0
+    ld t5, {st_fd_cached}(t3)
+    bne t4, t5, .Lexpress_rust_from_scratch
+    mv a6, a1
+    li a5, 128
+    addi t3, t3, {st_fd_buf}
+    j .Lasm_stat_resolve_dst
+.Lasm_stat_try_empty_fd:
+    andi t4, t0, 1
+    beqz t4, .Lexpress_rust_from_scratch
+    ld t4, {st_fd_nr}(t3)
+    bne t4, a7, .Lexpress_rust_from_scratch
+    sext.w t4, a0
+    ld t5, {st_fd_cached}(t3)
+    bne t4, t5, .Lexpress_rust_from_scratch
+    ld t4, {st_fd_empty_va}(t3)
+    bne t4, a1, .Lexpress_rust_from_scratch
+    ld t5, {st_fd_empty_pa}(t3)
+    lbu t4, 0(t5)
+    bnez t4, .Lexpress_rust_from_scratch
+    li t4, 79
+    beq a7, t4, .Lasm_stat_empty_79
+    slli t4, a2, 32
+    srli t4, t4, 32
+    lwu t5, {st_fd_flags}(t3)
+    bne t4, t5, .Lexpress_rust_from_scratch
+    slli t4, a3, 32
+    srli t4, t4, 32
+    lwu t5, {st_fd_mask}(t3)
+    bne t4, t5, .Lexpress_rust_from_scratch
+    mv a6, a4
+    li a5, 256
+    addi t3, t3, {st_fd_buf}
+    j .Lasm_stat_resolve_dst
+.Lasm_stat_empty_79:
+    slli t4, a3, 32
+    srli t4, t4, 32
+    lwu t5, {st_fd_flags}(t3)
+    bne t4, t5, .Lexpress_rust_from_scratch
+    mv a6, a2
+    li a5, 128
+    addi t3, t3, {st_fd_buf}
+.Lasm_stat_resolve_dst:
+    beqz a6, .Lexpress_rust_from_scratch
+    andi t0, a6, 7
+    bnez t0, .Lexpress_rust_from_scratch
+    slli t5, a6, 52
+    srli t5, t5, 52
+    add t0, t5, a5
+    li t4, 4096
+    bgtu t0, t4, .Lexpress_rust_from_scratch
+    sub t0, a6, t5
+    ld t4, {ctx_user_va_page}(t6)
+    bne t0, t4, 3f
+    ld t4, {ctx_user_pa_rw}(t6)
+    j 4f
+3:
+    ld t4, {ctx_user2_va_page}(t6)
+    bne t0, t4, .Lexpress_rust_from_scratch
+    ld t4, {ctx_user2_pa_rw}(t6)
+4:
+    andi t0, t4, 1
+    beqz t0, .Lexpress_rust_from_scratch
+    sub t1, t1, t2
+    sd t1, {ctx_budget}(t6)
+    addi t4, t4, -1
+    add t4, t4, t5
+    add a6, t4, a5
+5:
+    ld t0, 0(t3)
+    ld t1, 8(t3)
+    ld t2, 16(t3)
+    ld t5, 24(t3)
+    sd t0, 0(t4)
+    sd t1, 8(t4)
+    sd t2, 16(t4)
+    sd t5, 24(t4)
+    ld t0, 32(t3)
+    ld t1, 40(t3)
+    ld t2, 48(t3)
+    ld t5, 56(t3)
+    sd t0, 32(t4)
+    sd t1, 40(t4)
+    sd t2, 48(t4)
+    sd t5, 56(t4)
+    addi t3, t3, 64
+    addi t4, t4, 64
+    bltu t4, a6, 5b
+    li a0, 0
+    j .Lasm_express_done
+.Ltry_asm_pselect6:
+    # Pure-assembly express lane for repeated single-set all-regular pselect6(72).
+    csrr t0, scause
+    li t1, 8
+    bne t0, t1, .Luser_full_from_scratch
+    la t6, EXPRESS_ASM_CTX
+    lbu t1, {ctx_enabled}(t6)
+    beqz t1, .Luser_full_from_scratch
+    lbu t1, {ctx_stride}(t6)
+    addi t1, t1, 1
+    andi t1, t1, 255
+    sb t1, {ctx_stride}(t6)
+    beqz t1, .Luser_full_from_scratch
+    ld t1, {ctx_budget}(t6)
+    ld t2, {ctx_stat_step}(t6)
+    bleu t1, t2, .Luser_full_from_scratch
+    lbu t0, {ctx_stat_valid}(t6)
+    andi t0, t0, 4
+    beqz t0, .Lexpress_rust_from_scratch
+    bnez a3, .Lexpress_rust_from_scratch
+    la t3, SELECT_ASM_CTX
+    sext.w t0, a0
+    ld t4, {sel_nfds}(t3)
+    bne t0, t4, .Lexpress_rust_from_scratch
+    ld t4, {sel_ts_va}(t3)
+    bne a4, t4, .Lexpress_rust_from_scratch
+    ld t4, {sel_sig_va}(t3)
+    bne a5, t4, .Lexpress_rust_from_scratch
+    beqz a5, 1f
+    ld t5, {sel_sig_pa}(t3)
+    ld t0, 0(t5)
+    bnez t0, .Lexpress_rust_from_scratch
+1:
+    beqz a4, 2f
+    ld t5, {sel_ts_pa}(t3)
+    ld t0, 0(t5)
+    bltz t0, .Lexpress_rust_from_scratch
+    ld t0, 8(t5)
+    li t4, 1000000000
+    bgeu t0, t4, .Lexpress_rust_from_scratch
+2:
+    lbu t0, {sel_set_is_write}(t3)
+    bnez t0, 3f
+    bnez a2, .Lexpress_rust_from_scratch
+    mv t4, a1
+    j 4f
+3:
+    bnez a1, .Lexpress_rust_from_scratch
+    mv t4, a2
+4:
+    ld t5, {sel_set_va}(t3)
+    bne t4, t5, .Lexpress_rust_from_scratch
+    ld t5, {sel_set_pa}(t3)
+    ld t0, 0(t5)
+    ld t4, {sel_w0}(t3)
+    bne t0, t4, .Lexpress_rust_from_scratch
+    lbu t0, {sel_two_words}(t3)
+    beqz t0, 5f
+    ld t0, 8(t5)
+    ld t4, {sel_w1}(t3)
+    bne t0, t4, .Lexpress_rust_from_scratch
+    ld t4, {sel_w1_out}(t3)
+    sd t4, 8(t5)
+    j 6f
+5:
+    ld t4, {sel_w0_out}(t3)
+    sd t4, 0(t5)
+6:
+    sub t1, t1, t2
+    sd t1, {ctx_budget}(t6)
+    ld a0, {sel_ready_count}(t3)
+    j .Lasm_express_done
+.Ltry_asm_sigaction:
+    # Pure-assembly express lane for single-threaded rt_sigaction(134)
+    # installing a caught handler (handler >= 2) or querying oldact only.
+    csrr t0, scause
+    li t1, 8
+    bne t0, t1, .Luser_full_from_scratch
+    la t6, EXPRESS_ASM_CTX
+    lbu t1, {ctx_enabled}(t6)
+    beqz t1, .Luser_full_from_scratch
+    lbu t1, {ctx_stride}(t6)
+    addi t1, t1, 1
+    andi t1, t1, 255
+    sb t1, {ctx_stride}(t6)
+    beqz t1, .Luser_full_from_scratch
+    ld t1, {ctx_budget}(t6)
+    ld t2, {ctx_stat_step}(t6)
+    bleu t1, t2, .Luser_full_from_scratch
+    li t0, 8
+    bne a3, t0, .Lexpress_rust_from_scratch
+    ld t5, {ctx_sig_actions_ptr}(t6)
+    beqz t5, .Lexpress_rust_from_scratch
+    sext.w t0, a0
+    addi t3, t0, -1
+    li t4, 64
+    bgeu t3, t4, .Lexpress_rust_from_scratch
+    # `t5 = sig_actions_ptr + (signum - 1) * 24` (size_of::<SigAction>() == 24).
+    slli t4, t3, 3
+    add t5, t5, t4
+    slli t4, t4, 1
+    add t5, t5, t4
+    li a5, 0
+    beqz a1, .Lasm_sa_check_old
+    li t4, 9
+    beq t0, t4, .Lexpress_rust_from_scratch
+    li t4, 19
+    beq t0, t4, .Lexpress_rust_from_scratch
+    andi t0, a1, 7
+    bnez t0, .Lexpress_rust_from_scratch
+    slli t4, a1, 52
+    srli t4, t4, 52
+    li t0, 4072
+    bgtu t4, t0, .Lexpress_rust_from_scratch
+    sub t0, a1, t4
+    ld a5, {ctx_user_va_page}(t6)
+    bne t0, a5, 1f
+    ld a5, {ctx_user_pa_rw}(t6)
+    j 2f
+1:
+    ld a5, {ctx_user2_va_page}(t6)
+    bne t0, a5, .Lexpress_rust_from_scratch
+    ld a5, {ctx_user2_pa_rw}(t6)
+2:
+    andi a5, a5, -2
+    add a5, a5, t4
+    ld t0, 0(a5)
+    li t4, 2
+    bltu t0, t4, .Lexpress_rust_from_scratch
+.Lasm_sa_check_old:
+    li a6, 0
+    beqz a2, .Lasm_sa_commit
+    andi t0, a2, 7
+    bnez t0, .Lexpress_rust_from_scratch
+    slli t4, a2, 52
+    srli t4, t4, 52
+    li t0, 4072
+    bgtu t4, t0, .Lexpress_rust_from_scratch
+    sub t0, a2, t4
+    ld a6, {ctx_user_va_page}(t6)
+    bne t0, a6, 3f
+    ld a6, {ctx_user_pa_rw}(t6)
+    j 4f
+3:
+    ld a6, {ctx_user2_va_page}(t6)
+    bne t0, a6, .Lexpress_rust_from_scratch
+    ld a6, {ctx_user2_pa_rw}(t6)
+4:
+    andi t0, a6, 1
+    beqz t0, .Lexpress_rust_from_scratch
+    addi a6, a6, -1
+    add a6, a6, t4
+.Lasm_sa_commit:
+    sub t1, t1, t2
+    sd t1, {ctx_budget}(t6)
+    # Load incoming action before writing oldact so a1 == a2 aliasing is safe.
+    beqz a5, 5f
+    ld t1, 0(a5)
+    ld t2, 8(a5)
+    ld t3, 16(a5)
+    li t4, {unmaskable_sig_mask}
+    not t4, t4
+    and t3, t3, t4
+5:
+    beqz a6, 6f
+    ld t0, 0(t5)
+    ld t4, 8(t5)
+    ld t6, 16(t5)
+    sd t0, 0(a6)
+    sd t4, 8(a6)
+    sd t6, 16(a6)
+6:
+    beqz a5, 7f
+    sd t1, 0(t5)
+    sd t2, 8(t5)
+    sd t3, 16(t5)
+7:
+    li a0, 0
+    j .Lasm_express_done
+.Ltry_asm_sigprocmask:
+    # Pure-assembly express lane for rt_sigprocmask(135) when no signals are
+    # pending and 8B-aligned set/oldset hit the 2-slot user page cache.
+    csrr t0, scause
+    li t1, 8
+    bne t0, t1, .Luser_full_from_scratch
+    la t6, EXPRESS_ASM_CTX
+    lbu t1, {ctx_enabled}(t6)
+    beqz t1, .Luser_full_from_scratch
+    lbu t1, {ctx_stride}(t6)
+    addi t1, t1, 1
+    andi t1, t1, 255
+    sb t1, {ctx_stride}(t6)
+    beqz t1, .Luser_full_from_scratch
+    ld t1, {ctx_budget}(t6)
+    ld t2, {ctx_heavy_step}(t6)
+    bleu t1, t2, .Luser_full_from_scratch
+    li t0, 8
+    bne a3, t0, .Lexpress_rust_from_scratch
+    ld t0, {ctx_proc_sig_pending_ptr}(t6)
+    beqz t0, .Lexpress_rust_from_scratch
+    ld t0, 0(t0)
+    bnez t0, .Lexpress_rust_from_scratch
+    ld t0, {ctx_thread_sig_pending_ptr}(t6)
+    beqz t0, .Lexpress_rust_from_scratch
+    ld t0, 0(t0)
+    bnez t0, .Lexpress_rust_from_scratch
+    ld t5, {ctx_thread_sig_mask_ptr}(t6)
+    beqz t5, .Lexpress_rust_from_scratch
+    # Read `set` (a1) before writing `oldset` (a2) so a1 == a2 aliasing works.
+    beqz a1, .Lasm_sig_check_old
+    sext.w t0, a0
+    li t4, 2
+    bgtu t0, t4, .Lexpress_rust_from_scratch
+    andi t0, a1, 7
+    bnez t0, .Lexpress_rust_from_scratch
+    slli t4, a1, 52
+    srli t4, t4, 52
+    sub t0, a1, t4
+    ld t3, {ctx_user_va_page}(t6)
+    bne t0, t3, 1f
+    ld t3, {ctx_user_pa_rw}(t6)
+    j 2f
+1:
+    ld t3, {ctx_user2_va_page}(t6)
+    bne t0, t3, .Lexpress_rust_from_scratch
+    ld t3, {ctx_user2_pa_rw}(t6)
+2:
+    andi t3, t3, -2
+    add t3, t3, t4
+    ld t3, 0(t3)
+    li t4, {unmaskable_sig_mask}
+    not t4, t4
+    and t3, t3, t4
+.Lasm_sig_check_old:
+    li t4, 0
+    beqz a2, .Lasm_sig_commit
+    andi t0, a2, 7
+    bnez t0, .Lexpress_rust_from_scratch
+    slli a5, a2, 52
+    srli a5, a5, 52
+    sub t0, a2, a5
+    ld t4, {ctx_user_va_page}(t6)
+    bne t0, t4, 3f
+    ld t4, {ctx_user_pa_rw}(t6)
+    j 4f
+3:
+    ld t4, {ctx_user2_va_page}(t6)
+    bne t0, t4, .Lexpress_rust_from_scratch
+    ld t4, {ctx_user2_pa_rw}(t6)
+4:
+    andi t0, t4, 1
+    beqz t0, .Lexpress_rust_from_scratch
+    addi t4, t4, -1
+    add t4, t4, a5
+.Lasm_sig_commit:
+    ld a5, 0(t5)
+    beqz t4, 5f
+    sd a5, 0(t4)
+5:
+    beqz a1, 7f
+    sext.w t0, a0
+    beqz t0, 6f
+    addi t0, t0, -1
+    beqz t0, 8f
+    mv a5, t3
+    j 9f
+6:
+    or a5, a5, t3
+    j 9f
+8:
+    not t3, t3
+    and a5, a5, t3
+9:
+    sd a5, 0(t5)
+7:
+    sub t1, t1, t2
+    sd t1, {ctx_budget}(t6)
+    li a0, 0
+    j .Lasm_express_done
 .Ltry_futex_guard:
-    # Route uncontended FUTEX_WAKE ((op as u32) & !0x80 == 1) when the 64-bit
-    # waiter bloom filter guarantees zero waiters on `uaddr` (`a0`). Blocking
-    # FUTEX_WAIT or matching bloom bits bypass Rust express directly.
+    # Pure-assembly express lane for uncontended FUTEX_WAKE (op & !0x80 == 1)
+    # and mismatched FUTEX_WAIT (op & !0x80 == 0, timeout == NULL, *uaddr != val).
+    andi t0, a0, 3
+    bnez t0, .Luser_full_from_scratch
     slli t0, a1, 32
     srli t0, t0, 32
     andi t0, t0, -129
+    beqz t0, .Ltry_asm_futex_wait
     addi t0, t0, -1
     bnez t0, .Luser_full_from_scratch
+    sext.w t0, a2
+    bltz t0, .Luser_full_from_scratch
     la t6, EXPRESS_ASM_CTX
     ld t1, {ctx_futex_waiter_bloom}(t6)
-    beqz t1, .Ltry_fs_meta
+    beqz t1, 1f
     srli t0, a0, 2
     srli t2, a0, 8
     xor t0, t0, t2
     srl t1, t1, t0
     andi t1, t1, 1
     bnez t1, .Luser_full_from_scratch
-    j .Ltry_fs_meta
+1:
+    csrr t0, scause
+    li t1, 8
+    bne t0, t1, .Luser_full_from_scratch
+    lbu t1, {ctx_enabled}(t6)
+    beqz t1, .Luser_full_from_scratch
+    lbu t1, {ctx_stride}(t6)
+    addi t1, t1, 1
+    andi t1, t1, 255
+    sb t1, {ctx_stride}(t6)
+    beqz t1, .Luser_full_from_scratch
+    ld t1, {ctx_budget}(t6)
+    ld t2, {ctx_heavy_step}(t6)
+    bleu t1, t2, .Luser_full_from_scratch
+    slli t5, a0, 52
+    srli t5, t5, 52
+    sub t0, a0, t5
+    ld t4, {ctx_user_va_page}(t6)
+    beq t0, t4, 2f
+    ld t4, {ctx_user2_va_page}(t6)
+    bne t0, t4, .Lexpress_rust_from_scratch
+2:
+    sub t1, t1, t2
+    sd t1, {ctx_budget}(t6)
+    li a0, 0
+    j .Lasm_express_done
+.Ltry_asm_futex_wait:
+    bnez a3, .Luser_full_from_scratch
+    csrr t0, scause
+    li t1, 8
+    bne t0, t1, .Luser_full_from_scratch
+    la t6, EXPRESS_ASM_CTX
+    lbu t1, {ctx_enabled}(t6)
+    beqz t1, .Luser_full_from_scratch
+    lbu t1, {ctx_stride}(t6)
+    addi t1, t1, 1
+    andi t1, t1, 255
+    sb t1, {ctx_stride}(t6)
+    beqz t1, .Luser_full_from_scratch
+    ld t1, {ctx_budget}(t6)
+    ld t2, {ctx_heavy_step}(t6)
+    bleu t1, t2, .Luser_full_from_scratch
+    slli t5, a0, 52
+    srli t5, t5, 52
+    sub t0, a0, t5
+    ld t4, {ctx_user_va_page}(t6)
+    bne t0, t4, 3f
+    ld t4, {ctx_user_pa_rw}(t6)
+    j 4f
+3:
+    ld t4, {ctx_user2_va_page}(t6)
+    bne t0, t4, .Luser_full_from_scratch
+    ld t4, {ctx_user2_pa_rw}(t6)
+4:
+    andi t4, t4, -2
+    add t4, t4, t5
+    lwu t0, 0(t4)
+    slli t3, a2, 32
+    srli t3, t3, 32
+    beq t0, t3, .Luser_full_from_scratch
+    sub t1, t1, t2
+    sd t1, {ctx_budget}(t6)
+    li a0, -11
+    j .Lasm_express_done
 .Ltry_asm_clock:
     .option push
     .option arch, +m

@@ -37,6 +37,8 @@ pub const SIG_UNBLOCK: i32 = 1;
 pub const SIG_SETMASK: i32 = 2;
 
 const UNMASKABLE_MASK: u64 = (1u64 << (SIGKILL - 1)) | (1u64 << (SIGSTOP - 1));
+pub const UNMASKABLE_SIG_MASK: u64 = UNMASKABLE_MASK;
+const _: () = assert!(UNMASKABLE_SIG_MASK == 0x40100);
 pub const SIGCHLD_MASK: u64 = 1u64 << (SIGCHLD - 1);
 const DEFAULT_FATAL: [u8; 8] = [
     SIGINT, SIGUSR1, SIGUSR2, SIGPIPE, SIGALRM, SIGTERM, SIGRT_32, SIGRT_33,
@@ -176,12 +178,17 @@ impl SignalMemory for crate::mm::user::UserAddressSpace<'_, '_> {
 
 /// Kernel `struct sigaction` on 64-bit asm-generic / RV64 Linux (`24` bytes,
 /// no `sa_restorer` field). Verified against RV64 glibc `__libc_sigaction`.
+#[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SigAction {
     pub handler: u64,
     pub flags: u64,
     pub mask: u64,
 }
+const _: () = assert!(core::mem::size_of::<SigAction>() == SIGACTION_BYTES);
+const _: () = assert!(core::mem::offset_of!(SigAction, handler) == 0);
+const _: () = assert!(core::mem::offset_of!(SigAction, flags) == 8);
+const _: () = assert!(core::mem::offset_of!(SigAction, mask) == 16);
 
 impl SigAction {
     pub fn from_bytes(bytes: &[u8; SIGACTION_BYTES]) -> Self {
@@ -261,6 +268,16 @@ impl ThreadSignals {
 
     pub fn pending_mask(&self) -> u64 {
         self.pending
+    }
+
+    #[inline(always)]
+    pub fn mask_ptr(&mut self) -> *mut u64 {
+        &mut self.mask as *mut u64
+    }
+
+    #[inline(always)]
+    pub fn pending_ptr(&self) -> *const u64 {
+        &self.pending as *const u64
     }
 
     pub fn restore_mask(&mut self, mask: u64) {
@@ -441,6 +458,18 @@ impl SignalState {
 
     pub fn pending_mask(&self) -> u64 {
         self.pending
+    }
+
+    #[inline(always)]
+    pub fn pending_ptr(&self) -> *const u64 {
+        &self.pending as *const u64
+    }
+
+    #[inline(always)]
+    pub fn actions_ptr(&mut self) -> *mut SigAction {
+        self.actions
+            .as_deref_mut()
+            .map_or(core::ptr::null_mut(), |table| table.as_mut_ptr())
     }
 
     /// Queue a synchronous pipe signal unless ignored. Returns true when an

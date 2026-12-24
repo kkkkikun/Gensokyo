@@ -107,8 +107,14 @@ pub struct ExpressAsmCtx {
     pub null_write_fd_mask: u64,
     pub zero_read_fd_mask: u64,
     pub futex_waiter_bloom: u64,
+    pub proc_sig_pending_ptr: *const u64,
+    pub thread_sig_pending_ptr: *const u64,
+    pub thread_sig_mask_ptr: *mut u64,
+    pub sig_actions_ptr: *mut gensokyo::task::signal::SigAction,
     pub budget: usize,
     pub budget_step: usize,
+    pub heavy_step: usize,
+    pub stat_step: usize,
     pub fsize_limit: u64,
     pub cached_flags: u32,
     pub cached_pid: u32,
@@ -117,7 +123,10 @@ pub struct ExpressAsmCtx {
     pub enabled: u8,
     pub mtime_synced: u8,
     pub watchdog_stride: u8,
-    pub _pad_u8: u8,
+    /// Bit 0: `STAT_ASM_CTX` fd slot valid (`fstat`/`AT_EMPTY_PATH`).
+    /// Bit 1: `STAT_ASM_CTX` path slot valid (`newfstatat`/`statx` absolute path).
+    /// Bit 2: `SELECT_ASM_CTX` slot valid (single-set all-regular `pselect6`).
+    pub stat_valid: u8,
 }
 
 #[allow(dead_code)]
@@ -158,8 +167,14 @@ pub static EXPRESS_ASM_CTX: ExpressAsmCell =
         null_write_fd_mask: 0,
         zero_read_fd_mask: 0,
         futex_waiter_bloom: 0,
+        proc_sig_pending_ptr: core::ptr::null(),
+        thread_sig_pending_ptr: core::ptr::null(),
+        thread_sig_mask_ptr: core::ptr::null_mut(),
+        sig_actions_ptr: core::ptr::null_mut(),
         budget: 0,
         budget_step: 1,
+        heavy_step: 1,
+        stat_step: 1,
         fsize_limit: u64::MAX,
         cached_flags: 0,
         cached_pid: 0,
@@ -168,7 +183,118 @@ pub static EXPRESS_ASM_CTX: ExpressAsmCell =
         enabled: 0,
         mtime_synced: 0,
         watchdog_stride: 0,
-        _pad_u8: 0,
+        stat_valid: 0,
+    }));
+
+/// Single-hart cached `struct stat` (128 B) / `struct statx` (256 B) payload
+/// read directly by `trap.S` `.Ltry_asm_stat` (`fstat(80)`, `newfstatat(79)`,
+/// `statx(291)`). Stored in `.bss` (zero kernel heap cost) and invalidated via
+/// `EXPRESS_ASM_CTX.stat_valid = 0` on slice switch, fd/fs mutation, writes,
+/// and VM/COW changes.
+#[repr(C, align(8))]
+#[allow(dead_code)]
+pub struct StatAsmCtx {
+    pub fd_cached: i64,
+    pub fd_nr: usize,
+    pub fd_empty_va: usize,
+    pub fd_empty_pa: usize,
+    pub fd_flags: u32,
+    pub fd_mask: u32,
+    pub fd_buf: [u8; 256],
+    pub path_nr: usize,
+    pub path_dirfd: i64,
+    pub path_va: usize,
+    pub path_pa_aligned: usize,
+    pub path_flags: u32,
+    pub path_mask: u32,
+    pub path_mask_words: [u64; 6],
+    pub path_exp_words: [u64; 6],
+    pub path_buf: [u8; 256],
+}
+
+#[allow(dead_code)]
+pub struct StatAsmCell(pub core::cell::UnsafeCell<StatAsmCtx>);
+
+// SAFETY: accessed exclusively on the sole hart with S/PLV0 interrupts masked
+// (`SIE=0` / `CRMD.IE=0`); never accessed concurrently.
+unsafe impl Sync for StatAsmCell {}
+
+#[used]
+#[no_mangle]
+#[allow(dead_code)]
+pub static STAT_ASM_CTX: StatAsmCell = StatAsmCell(core::cell::UnsafeCell::new(StatAsmCtx {
+    fd_cached: -1,
+    fd_nr: 0,
+    fd_empty_va: 0,
+    fd_empty_pa: 0,
+    fd_flags: 0,
+    fd_mask: 0,
+    fd_buf: [0; 256],
+    path_nr: 0,
+    path_dirfd: -1,
+    path_va: 0,
+    path_pa_aligned: 0,
+    path_flags: 0,
+    path_mask: 0,
+    path_mask_words: [0; 6],
+    path_exp_words: [0; 6],
+    path_buf: [0; 256],
+}));
+
+/// Single-hart cached `pselect6(72)` state read directly by `trap.S`
+/// `.Ltry_asm_pselect6` for repeated single-set all-regular-file readiness
+/// polls (`lmbench Select on 100 fd's`). Stored in `.bss` (zero heap cost) and
+/// invalidated via bit 2 of `EXPRESS_ASM_CTX.stat_valid` on slice switch, fd
+/// mutation, or VM/COW change.
+#[repr(C, align(8))]
+#[allow(dead_code)]
+pub struct SelectAsmCtx {
+    pub nfds: i64,
+    pub set_va: usize,
+    pub set_pa: usize,
+    pub ts_va: usize,
+    pub ts_pa: usize,
+    pub sig_va: usize,
+    pub sig_pa: usize,
+    pub w0: u64,
+    pub w1: u64,
+    pub w0_out: u64,
+    pub w1_out: u64,
+    pub ready_count: usize,
+    /// `0` = readfds (`a1`), `1` = writefds (`a2`).
+    pub set_is_write: u8,
+    /// `1` if `nfds > 64` (verify `w0` and `w1`), `0` if `1..=64` (verify `w0`).
+    pub two_words: u8,
+    pub _pad: [u8; 6],
+}
+
+#[allow(dead_code)]
+pub struct SelectAsmCell(pub core::cell::UnsafeCell<SelectAsmCtx>);
+
+// SAFETY: accessed exclusively on the sole hart with S/PLV0 interrupts masked
+// (`SIE=0` / `CRMD.IE=0`); never accessed concurrently.
+unsafe impl Sync for SelectAsmCell {}
+
+#[used]
+#[no_mangle]
+#[allow(dead_code)]
+pub static SELECT_ASM_CTX: SelectAsmCell =
+    SelectAsmCell(core::cell::UnsafeCell::new(SelectAsmCtx {
+        nfds: 0,
+        set_va: 0,
+        set_pa: 0,
+        ts_va: 0,
+        ts_pa: 0,
+        sig_va: 0,
+        sig_pa: 0,
+        w0: 0,
+        w1: 0,
+        w0_out: 0,
+        w1_out: 0,
+        ready_count: 0,
+        set_is_write: 0,
+        two_words: 0,
+        _pad: [0; 6],
     }));
 
 /// Single-hart clock parameters read directly by `trap.S` `.Ltry_asm_clock`
@@ -240,8 +366,12 @@ pub fn publish_clock_asm_realtime(tick: u64, sec: i64, ns: i64) {
 /// syscalls `< 296` (after the 3-instruction `172..=178` identity check):
 /// - `0`: slow syscall -> `.Luser_full_from_scratch`
 /// - `1`: caller-saved Rust express lane (`.Ltry_fs_meta`)
-/// - `3`: `futex(98)` guarded in assembly by `no_futex_waiters` & `FUTEX_WAKE`
+/// - `2`: `rt_sigprocmask(135)` pure-assembly fast lane
+/// - `3`: `futex(98)` pure-assembly uncontended `FUTEX_WAKE` / mismatched `FUTEX_WAIT`
 /// - `4`: `clock_gettime(113)` / `gettimeofday(169)` pure-assembly fast lane
+/// - `5`: `newfstatat(79)` / `fstat(80)` / `statx(291)` pure-assembly cached stat lane
+/// - `6`: `pselect6(72)` pure-assembly cached single-set all-regular lane
+/// - `7`: `rt_sigaction(134)` pure-assembly single-threaded caught-handler lane
 #[used]
 #[no_mangle]
 #[allow(dead_code)]
@@ -251,18 +381,23 @@ pub static EXPRESS_NON_IO_LUT: [u8; 296] = {
     lut[35] = 1; // unlinkat
     lut[56] = 1; // openat
     lut[57] = 1; // close
-    lut[72] = 1; // pselect6
-    lut[79] = 1; // newfstatat
-    lut[80] = 1; // fstat
-    lut[98] = 3; // futex (uncontended FUTEX_WAKE guard)
+    lut[72] = 6; // pselect6 (pure-asm cached single-set regular lane)
+    lut[79] = 5; // newfstatat (pure-asm cached stat lane)
+    lut[80] = 5; // fstat (pure-asm cached stat lane)
+    lut[98] = 3; // futex (pure-asm uncontended wake / mismatched wait)
     lut[99] = 1; // set_robust_list
     lut[113] = 4; // clock_gettime (pure-asm fast lane)
-    lut[134] = 1; // rt_sigaction
-    lut[135] = 1; // rt_sigprocmask
+    lut[134] = 7; // rt_sigaction (pure-asm single-threaded caught-handler lane)
+    lut[135] = 2; // rt_sigprocmask (pure-asm fast lane)
     lut[169] = 4; // gettimeofday (pure-asm fast lane)
     lut[206] = 1; // sendto
     lut[207] = 1; // recvfrom
-    lut[291] = 1; // statx
+    lut[214] = 1; // brk (caller-saved express)
+    lut[215] = 1; // munmap (caller-saved express)
+    lut[222] = 1; // mmap (caller-saved express)
+    lut[226] = 1; // mprotect (caller-saved express)
+    lut[233] = 1; // madvise (caller-saved express)
+    lut[291] = 5; // statx (pure-asm cached stat lane)
     lut
 };
 
