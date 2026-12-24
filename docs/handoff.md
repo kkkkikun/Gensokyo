@@ -1,4 +1,23 @@
-# 最新换手（2026-12-24，Phase 34，两级惰性虚存、`Ext4PageCache` 共享只读页缓存与 LA64 `cyclictest-musl` 兼容层）
+# 最新换手（2026-12-24，Phase 35，`SharedFileVma`、`RoSegment`/`RoVma`、零拷贝 COW `read()` 与 `futex`/目录/TLB 优化）
+
+同一 WSL 工作树 `/home/kikun/Competition/core/Gensokyo`，`HEAD = origin/main = f1f10d1`（Phase 34 已推送并获官网 Run 17 实测 **`2777.62`**［`+19.25`，功能 `2094/2094` 全满分、`libcbench 146.33 (+10.11)`、`cyclictest 31.67 (+8.12)`、`iozone 158.04 (+0.98)`、`lmbench 260.51` 距榜首 `14.88`］，已录回 `docs/performance-scores.{json,md}`），暂存区为空；**Phase 35 全部内核、脚本、单测与文档改动均留在未提交工作树**，预存未跟踪文件 `72`、`73` 保持原样，无在途后台任务。未经用户明确授权不得执行 `git add`/`git commit`/`git push`。
+
+- **最终候选快照**：`git diff -- kernel/src | sha256sum` = `2b3880211c683363292eaf56b594e144daec0efae35f436ee7b6f1b6702410f0`；探针后洁净 `make all` 产物 `kernel-rv` = `c7d7ff8aa98159056ff2281cbe61ddb87f44c49d01e092573aa9eac09771857f`，`kernel-la` = `1dcf64be4bc0acc748bc615b51d9e3a3c2de2e50e34aaaad83724d0bfb9a2419`。
+- **Phase 35 核心改动（Wave 1A–2C）**：
+  1. **`SharedFileVma` 紧凑共享映射与紧致 L0 急映射（Wave 1A + 1A-fix）**（`mm/{paging,user_store,user,user_vm}.rs`、`fs/ramfs.rs`、`file.rs`）：以惰性 `Box<AuxVmas>` 承载 `SharedFileVma` + `PageTables::map_phys_addrs_l0` 紧致原始 `*mut u64` 急映射与 `fast_zero_bytes` 成段解映射，并同步覆盖 `is_shared_file_page`；`lat_mmap_512k` 提速 **10–14×**（`133–158 -> 11–13 µs`）、`bw_mmap_rd_open2close` 提速 **`+40.7%～+51.4%`**、`pagefault` 维持 `0.012/0.057 µs`。
+  2. **`RoSegment` + `RoVma` 只读共享段（Wave 1B）**（`mm/{ext4_cache,user_store,user,user_vm}.rs`、`user_elf.rs`，+2 宿主单测）：`Ext4PageCache` 8 槽 LRU `RoSegment` + `AuxVmas.ro` `O(1)` 挂载，使 `execve`/`fork` 对只读 ELF 段仅做 1 次 `Rc::clone` + 紧致 L0 急映射，`mprotect`/写故障精确降级 `UserFrame::Cow`；`fork_exit` **`+23.5%～+73.3%`**、`fork_execve` **`+23.8%～+64.6%`**、`fork_sh` **`+52.7%～+67.1%`**。
+  3. **64 位 `futex_waiter_bloom`、Express `set_robust_list` 与轻载 `CLONE_THREAD` 快恢复（Wave 1C + 抢占/身份修复）**（`user.rs`、`process.rs`、`arch/{riscv64,loongarch64}/trap.{rs,S}`）：精确超集布隆过滤直通 `.Ltry_futex_guard`、`set_robust_list(99)` Express、`try_fast_mprotect <= 256 KiB`，以及 `CLONE_THREAD` `1 -> 2` 跃迁武装 `active_slice_deadline`/`publish_alarm` 与 `keep_identity_on_self_resume` 守卫（根治 `pthread-probe` 纯 CPU 自旋超时与 `SYS_FUTEX`/`CLONE_THREAD` 自恢复身份清空）。
+  4. **零拷贝 COW `read()`（Wave 2A）**（`fs/ramfs.rs`［+1 宿主单测］、`mm/user.rs`、`process.rs`）：`FilePageBacking::Cow` + 全写入/共享路径 `break_cow_*` 断链 + `express_read_cross_multi` 对 `16 KiB..=64 KiB` 页对齐读走仅移动 `try_install_cow_slice`（紧致 L0 + `MAX_TARGETED_VA_FLUSH = 64 KiB`）；`bw_file_rd_io_only`/`open2close` 全线 **`+52.0%～+58.3%`**（`1,386–1,462 MB/s`），对 `iozone -r 1k` 零触发。
+  5. **`NodePath::Joined`、Express `mkdirat`/`rmdir`、LA64 `alsl.d` 与 38/38 `lmbench` 解析器（Wave 2B/2C）**（`fs/{vfs,overlay,procfs}.rs`、`file.rs`、`user.rs`、`process.rs`、`arch/loongarch64/paging.S`、`scripts/perf-score.py`、`tests/regression/test_perf_score.py`）：`NodePath::Joined`（`<= 32 B`）+ 惰性 `SliceParentDir.shared_path` + Express `mkdirat(34)`/`unlinkat(AT_REMOVEDIR)` 提速 `musl lat_fs +7.5%～+26.2%`；LA64 `4× alsl.d` 提速 `lat_ctx_32k_16p..96p +5.7%～+6.6%`。
+- **验证结论（本地 WSL2 QEMU 9.2.1，离线结果不等同官网得分）**：
+  - 静态与探针门禁：`fmt --check`、**378/378** Rust 单测、**36/36** Python 回归、6 组 Clippy `-D warnings`、`abi-probe`（根堆峰 **`1,398,016 B < 1,400,000 B`**）、`pthread-probe riscv64`（修复后 PASS）、`pipe`/`vm`/`shared`/`exec`/`readv`/`nofile`/`thread` 及多项 RV64 子系统探针全通过；探针后洁净 `make all` 完成。
+  - 双架构确定性 `-icount shift=1` A/B（`final7` vs `f1f10d1`，`lmbench,libcbench`）：Weighted Perf Index **`111.50 (+11.50%)`**——**`lmbench 1.183x (+18.3%)`**（`glibc-la +15.5%`、`glibc-rv +19.1%`、`musl-la +18.5%`、`musl-rv +20.0%`）、**`libcbench 1.012x (+1.2%)`**（四列全正，`final6` 6 套件护栏 `iozone`/`iperf`/`netperf`/`cyclictest` 零回退）。
+  - 双架构完整 24 组官方只读原盘 `-icount shift=3` 回归（并行 `801.0 s`，0 PANIC/TRAP，`heap`/`frames balanced=true`［RV64 `248949->248949`、LA64 `248865->248865`］，只读双盘哈希不变）：**RV64 `DEFAULT ENTRY PASS`（24/24）与 LA64 `DEFAULT ENTRY PASS`（24/24）双架构全部严格通过**，`libctest-musl = 217/217 × 2`、`libctest-glibc = 177/179`、四列 `cyclictest` 全 4 阶段 `'success'`、四列 LTP 全满 **`20,487 passed / 0 failed / 0 broken`**。详录见 [Phase 35 阶段记录](stages/2026-12-24-phase35-shared-vma-ro-segment-cow-read.md)。
+- **待确认**：请用户审阅 Phase 35 未提交改动，决定是否按模块拆分提交推送官网送测，并同步启动 Phase 36 冲击 `2793+` 前十。
+
+---
+
+# 历史换手（2026-12-24，Phase 34，两级惰性虚存、`Ext4PageCache` 共享只读页缓存与 LA64 `cyclictest-musl` 兼容层）
 
 同一 WSL 工作树 `/home/kikun/Competition/core/Gensokyo`，`HEAD = origin/main = 2740625`（Phase 33 与官网 Run 15 `2752.03` 归档已按授权拆分 5 笔提交并推送），暂存区为空；**Phase 34 全部内核、配置、单测与文档改动均留在未提交工作树**，预存未跟踪文件 `72`、`73` 保持原样，无在途后台任务。未经用户明确授权不得执行 `git add`/`git commit`/`git push`。
 
