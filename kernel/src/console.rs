@@ -1,3 +1,15 @@
+//! Lockless polling UART console and in-memory kernel log ring (`syslog`/`dmesg`).
+//!
+//! Separates protocol markers (`protocol!`, emitted directly to the UART for
+//! test harnesses) from kernel diagnostic output (`printk!`, prefixed with
+//! `kernel: ` and mirrored into a bounded 16 KiB ring buffer readable via
+//! `SYS_SYSLOG`). User-space stdout/stderr writes bypass this ring and write
+//! straight to `arch::put_byte`.
+//!
+//! # Preconditions
+//! Single-hart execution with kernel interrupts disabled; never re-enter from
+//! an asynchronous interrupt handler while formatting.
+
 use core::{
     cell::UnsafeCell,
     fmt::{self, Write},

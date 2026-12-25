@@ -1,3 +1,9 @@
+//! RISC-V 64 OpenSBI boot handoff and DTB memory discovery.
+//!
+//! Parses the physical Flattened Device Tree passed by OpenSBI in `a1` before
+//! Sv39 paging is enabled, extracting usable RAM intervals, reserved regions,
+//! optional initrd, timer frequency, and QEMU `chosen/rng-seed` entropy.
+
 use gensokyo::boot::{from_dtb_address, BootError, BootInfo, Region};
 
 pub const MEMORY_SOURCE: &str = "opensbi-dtb";

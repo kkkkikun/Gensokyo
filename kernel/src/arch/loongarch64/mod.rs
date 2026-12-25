@@ -1,3 +1,11 @@
+//! LoongArch 64 (`loongarch64-unknown-none-softfloat`, QEMU `virt`) platform module.
+//!
+//! Embeds the physical assembly entry (`entry.S`), exposes ACPI GED shutdown,
+//! 16550 UART console output, EFI/DTB memory discovery, LA48 four-level paging
+//! with software STLB refill, PLV0 trap handling with pure-assembly express
+//! lanes, user context/Lazy FPU+FCC management, core timer watchdog, and
+//! PCIe ECAM VirtIO-PCI block device support.
+
 use core::arch::{asm, global_asm};
 
 global_asm!(include_str!("entry.S"));

@@ -1,3 +1,10 @@
+//! Architecture abstraction dispatch for `riscv64` and `loongarch64`.
+//!
+//! Re-exports the active target's boot, paging, timer, trap, user-context,
+//! watchdog, and VirtIO platform modules behind a uniform internal interface
+//! while keeping ISA-specific CSR layouts, page-table formats, and assembly
+//! routines isolated inside `arch/{riscv64,loongarch64}/`.
+
 #[cfg(target_arch = "riscv64")]
 mod riscv64;
 #[cfg(target_arch = "riscv64")]

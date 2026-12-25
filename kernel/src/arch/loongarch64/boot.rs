@@ -1,3 +1,9 @@
+//! LoongArch 64 QEMU direct-boot EFI system table and DTB memory discovery.
+//!
+//! Locates the UEFI `DEVICE_TREE_GUID` and optional `INITRD_GUID` configuration
+//! tables passed in `a2` while direct physical addressing (`DA=1, PG=0`) is
+//! active, and parses usable RAM, reserved windows, and PCIe ECAM host metadata.
+
 use gensokyo::boot::{from_dtb_address, BootError, BootInfo, Region};
 
 pub const MEMORY_SOURCE: &str = "efi-dtb";

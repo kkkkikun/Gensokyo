@@ -1,3 +1,10 @@
+//! RISC-V 64 (`riscv64imac-unknown-none-elf`, QEMU `virt`) platform module.
+//!
+//! Embeds the physical assembly entry (`entry.S`), exposes SBI SRST shutdown,
+//! 16550 UART console output, OpenSBI DTB boot discovery, Sv39 paging/ASID,
+//! S-mode trap handling with pure-assembly express lanes, user context/Lazy
+//! FPU management, timer/watchdog, and VirtIO-MMIO block device support.
+
 use core::arch::{asm, global_asm};
 
 global_asm!(include_str!("entry.S"));

@@ -1,3 +1,8 @@
+# RISC-V 64 paging protection self-test probe instructions.
+#
+# Exposes labeled load, store, and execute probe sites whose exact PCs are
+# cross-checked by the trap handler and smoke verifier during unmapped,
+# read-only, text-write, and non-executable (NX) fault regression tests.
 .section .text.paging_probes, "ax"
 .balign 4
 .globl riscv64_paging_load

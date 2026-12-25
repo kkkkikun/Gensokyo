@@ -1,3 +1,9 @@
+# RISC-V 64 physical entry point (`_start`) after OpenSBI jumps to 0x80200000.
+#
+# Entry convention: `a0` = boot hart ID, `a1` = physical DTB address.
+# Disables S-mode interrupts and FPU (`sstatus.FS = Off`), ensures Sv39 paging
+# is off, initializes `gp` and the 16-byte aligned 64 KiB `boot_stack_top`,
+# and transfers control to `rust_main(a0, a1, a2)`.
 .section .text.entry
 .globl _start
 .type _start, @function
