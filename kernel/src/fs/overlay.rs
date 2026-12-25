@@ -35,6 +35,20 @@ struct TmpfsMount {
     nosymfollow: bool,
 }
 
+#[derive(Clone, Copy)]
+struct LowerEmptyShadow {
+    path: [u8; 64],
+    len: u8,
+    shadow_idx: u16,
+    has_sgid: bool,
+}
+
+struct RamDirCacheEntry {
+    path: [u8; 64],
+    len: u8,
+    handle: Handle,
+}
+
 /// This owner holds only filesystem data, never user address spaces or FDs.
 /// Internal shadow directories are quota-charged caches, not visible inodes.
 pub struct RootState {
@@ -42,6 +56,16 @@ pub struct RootState {
     shadows: Vec<Shadow>,
     fat: Option<FatMount>,
     tmpfs_mounts: Vec<TmpfsMount>,
+    /// Verified read-only lower directories with zero non-dot lower entries and
+    /// no symlinks along the path (e.g. `/tmp`, `/var/tmp`). Never invalidated
+    /// because the lower filesystem is immutable read-only; active mounts are
+    /// always re-checked on every `resolve_pure_ram_dir` call.
+    lower_empty_shadows: [Option<LowerEmptyShadow>; 8],
+    /// Small LRU cache of pure-RAMFS directories (e.g. `/var/tmp/lat_fs_...`)
+    /// invalidated on any directory removal, rename, mount, or unmount so
+    /// switching subdirectories never re-walks lower ext4 directories.
+    ram_dir_cache: [Option<RamDirCacheEntry>; 4],
+    ram_dir_next: u8,
 }
 impl RootState {
     pub fn new(source: PageSource) -> Result<Self, FsError> {
@@ -69,7 +93,61 @@ impl RootState {
             shadows: Vec::new(),
             fat: None,
             tmpfs_mounts: Vec::new(),
+            lower_empty_shadows: [None; 8],
+            ram_dir_cache: [const { None }; 4],
+            ram_dir_next: 0,
         })
+    }
+    #[inline]
+    fn invalidate_ram_dir_cache(&mut self) {
+        for slot in &mut self.ram_dir_cache {
+            *slot = None;
+        }
+    }
+    #[inline]
+    fn cache_ram_dir(&mut self, path: &[u8], handle: &Handle) {
+        if path.len() <= 1 || path.len() > 64 {
+            return;
+        }
+        for entry in self.ram_dir_cache.iter_mut().flatten() {
+            if usize::from(entry.len) == path.len() && &entry.path[..path.len()] == path {
+                entry.handle = handle.clone();
+                return;
+            }
+        }
+        let idx = usize::from(self.ram_dir_next) & 3;
+        self.ram_dir_next = self.ram_dir_next.wrapping_add(1);
+        let mut buf = [0u8; 64];
+        buf[..path.len()].copy_from_slice(path);
+        self.ram_dir_cache[idx] = Some(RamDirCacheEntry {
+            path: buf,
+            len: path.len() as u8,
+            handle: handle.clone(),
+        });
+    }
+    #[inline]
+    fn cache_lower_empty_shadow(&mut self, path: &[u8], shadow_idx: usize, has_sgid: bool) {
+        if path.len() <= 1 || path.len() > 64 || shadow_idx > usize::from(u16::MAX) {
+            return;
+        }
+        for entry in self.lower_empty_shadows.iter().flatten() {
+            if usize::from(entry.len) == path.len() && &entry.path[..path.len()] == path {
+                return;
+            }
+        }
+        for slot in &mut self.lower_empty_shadows {
+            if slot.is_none() {
+                let mut buf = [0u8; 64];
+                buf[..path.len()].copy_from_slice(path);
+                *slot = Some(LowerEmptyShadow {
+                    path: buf,
+                    len: path.len() as u8,
+                    shadow_idx: shadow_idx as u16,
+                    has_sgid,
+                });
+                return;
+            }
+        }
     }
     pub fn retained_frames(&self) -> usize {
         self.memory.fs.retained_frames()
@@ -488,6 +566,7 @@ impl FileSystem for RootOverlay<'_> {
             volume,
             path,
         });
+        self.state.invalidate_ram_dir_cache();
         Ok(())
     }
 
@@ -677,6 +756,7 @@ impl FileSystem for RootOverlay<'_> {
             readonly,
             nosymfollow: false,
         });
+        self.state.invalidate_ram_dir_cache();
         Ok(())
     }
 
@@ -688,6 +768,7 @@ impl FileSystem for RootOverlay<'_> {
             .position(|m| m.path == target)
         {
             self.state.tmpfs_mounts.remove(pos);
+            self.state.invalidate_ram_dir_cache();
             return Ok(());
         }
         let Node::Fat(node) = self.lookup(target)? else {
@@ -702,6 +783,7 @@ impl FileSystem for RootOverlay<'_> {
             return Err(FsError::Busy);
         }
         self.state.fat = None;
+        self.state.invalidate_ram_dir_cache();
         Ok(())
     }
 
@@ -733,28 +815,206 @@ impl FileSystem for RootOverlay<'_> {
     }
     fn resolve_pure_ram_dir(&mut self, dir_path: &[u8]) -> Option<(Handle, bool)> {
         if dir_path.len() <= 1
+            || dir_path[0] != b'/'
+            || dir_path[dir_path.len() - 1] == b'/'
             || self.is_path_readonly(dir_path)
             || self.is_path_nosymfollow(dir_path)
         {
             return None;
         }
-        // Reject if any nested FAT or tmpfs mount lies under `dir_path`.
-        let under = |mount_path: &[u8]| {
-            mount_path.len() > dir_path.len()
-                && mount_path.starts_with(dir_path)
-                && mount_path[dir_path.len()] == b'/'
-        };
-        if self.state.fat.as_ref().is_some_and(|m| under(&m.path))
-            || self.state.tmpfs_mounts.iter().any(|m| under(&m.path))
+        // Reject non-canonical paths (`//`, `/.`, `/..`) so every component is a
+        // clean direct child lookup with zero symlinks (required by `ReadOnlyProc`).
+        if dir_path
+            .windows(2)
+            .any(|w| w[0] == b'/' && (w[1] == b'/' || w[1] == b'.'))
         {
             return None;
         }
-        let dir = self.lookup(dir_path).ok()?;
-        if !dir.is_directory() || matches!(dir, Node::Fat(_) | Node::Proc(_) | Node::Device(_)) {
+        // Reject if any nested FAT or tmpfs mount lies at or under `dir_path`,
+        // or if a FAT mount sits above `dir_path`.
+        let overlaps_mount = |mount_path: &[u8]| {
+            mount_path == dir_path
+                || (mount_path.len() > dir_path.len()
+                    && mount_path.starts_with(dir_path)
+                    && mount_path[dir_path.len()] == b'/')
+                || (dir_path.len() > mount_path.len()
+                    && dir_path.starts_with(mount_path)
+                    && dir_path[mount_path.len()] == b'/')
+        };
+        if self
+            .state
+            .fat
+            .as_ref()
+            .is_some_and(|m| overlaps_mount(&m.path))
+            || self.state.tmpfs_mounts.iter().any(|m| {
+                m.path.len() > dir_path.len()
+                    && m.path.starts_with(dir_path)
+                    && m.path[dir_path.len()] == b'/'
+            })
+        {
             return None;
         }
-        if self.own(&dir) {
-            let Node::Memory(handle) = dir else {
+        // Fast path 1: check pure-RAMFS directory cache (exact or longest prefix).
+        let mut best_ram: Option<(usize, Handle)> = None;
+        for entry in self.state.ram_dir_cache.iter().flatten() {
+            let plen = usize::from(entry.len);
+            if dir_path.len() == plen && &entry.path[..plen] == dir_path {
+                let sgid = (entry.handle.mode() & 0o2000) != 0;
+                return Some((entry.handle.clone(), sgid));
+            }
+            if dir_path.len() > plen
+                && dir_path[plen] == b'/'
+                && dir_path[..plen] == entry.path[..plen]
+                && best_ram.as_ref().is_none_or(|b| plen > b.0)
+            {
+                best_ram = Some((plen, entry.handle.clone()));
+            }
+        }
+        if let Some((plen, mut cur)) = best_ram {
+            let mut sgid = false;
+            let mut prefix_end = plen;
+            for part in dir_path[plen + 1..].split(|&b| b == b'/') {
+                let (next, child_sgid) = cur.lookup_clean_dir_child(part)?;
+                cur = next;
+                sgid = child_sgid;
+                prefix_end += 1 + part.len();
+                // Cache parent of leaf directory (e.g. `/var/tmp/lat_fs_...`) so
+                // sibling subdir switches (`0/ -> 1/ -> 2/`) take 1 RAMFS lookup.
+                if prefix_end < dir_path.len() && prefix_end <= 64 {
+                    self.state.cache_ram_dir(&dir_path[..prefix_end], &cur);
+                }
+            }
+            return Some((cur, sgid));
+        }
+        // Fast path 2: check verified read-only lower empty-shadow roots (e.g. `/var/tmp`).
+        let mut best_lower: Option<(usize, usize, bool)> = None;
+        for entry in self.state.lower_empty_shadows.iter().flatten() {
+            let plen = usize::from(entry.len);
+            let sidx = usize::from(entry.shadow_idx);
+            if dir_path.len() == plen && &entry.path[..plen] == dir_path {
+                return Some((self.state.shadows[sidx].directory.clone(), entry.has_sgid));
+            }
+            if dir_path.len() > plen
+                && dir_path[plen] == b'/'
+                && dir_path[..plen] == entry.path[..plen]
+                && best_lower.as_ref().is_none_or(|b| plen > b.0)
+            {
+                best_lower = Some((plen, sidx, entry.has_sgid));
+            }
+        }
+        if let Some((plen, sidx, _)) = best_lower {
+            let mut cur = self.state.shadows[sidx].directory.clone();
+            let mut sgid = false;
+            let mut prefix_end = plen;
+            for part in dir_path[plen + 1..].split(|&b| b == b'/') {
+                let (next, child_sgid) = cur.lookup_clean_dir_child(part)?;
+                cur = next;
+                sgid = child_sgid;
+                prefix_end += 1 + part.len();
+                if prefix_end <= 64 {
+                    self.state.cache_ram_dir(&dir_path[..prefix_end], &cur);
+                }
+            }
+            return Some((cur, sgid));
+        }
+        // Cold path: strict no-symlink walk from lower root, caching empty lower
+        // shadow roots and pure-RAMFS directories as encountered.
+        let (mut current, root_key) = self.lower_root().ok()?;
+        let mut at_root = true;
+        let mut prefix_end = 0usize;
+        for part in dir_path[1..].split(|&b| b == b'/') {
+            if part.is_empty() || part.len() > 255 || !current.is_directory() {
+                return None;
+            }
+            prefix_end += 1 + part.len();
+            let logical = &dir_path[..prefix_end];
+            let next = if matches!(current, Node::Fat(_) | Node::Proc(_) | Node::Device(_)) {
+                return None;
+            } else if self.own(&current) {
+                let Node::Memory(handle) = &current else {
+                    unreachable!()
+                };
+                let (child, _) = handle.lookup_clean_dir_child(part)?;
+                if prefix_end <= 64 {
+                    self.state.cache_ram_dir(logical, &child);
+                }
+                Node::Memory(child)
+            } else {
+                let shadow = if at_root {
+                    self.shadow_for_key(root_key)
+                } else {
+                    self.shadow(&current).ok()?
+                };
+                if let Some(shadow) = shadow {
+                    match self.state.memory.fs.lookup(&shadow, part) {
+                        Ok(child) => {
+                            if child.kind() != Kind::Directory {
+                                return None;
+                            }
+                            if prefix_end <= 64 {
+                                self.state.cache_ram_dir(logical, &child);
+                            }
+                            Node::Memory(child)
+                        }
+                        Err(super::ramfs::Error::NotFound) => {
+                            let lower_node = self.lower.lookup(logical).ok()?;
+                            if !lower_node.is_directory() || lower_node.is_symlink() {
+                                return None;
+                            }
+                            lower_node
+                        }
+                        Err(_) => return None,
+                    }
+                } else {
+                    let lower_node = self.lower.lookup(logical).ok()?;
+                    if !lower_node.is_directory() || lower_node.is_symlink() {
+                        return None;
+                    }
+                    lower_node
+                }
+            };
+            if let Some(mp) = self.state.fat.as_ref().map(|m| m.mountpoint) {
+                if self.identity(&next).is_ok_and(|id| id == mp) {
+                    return None;
+                }
+            }
+            // If this intermediate component is a lower read-only directory that
+            // already has a shadow and zero non-dot lower entries (e.g. `/var/tmp`),
+            // record it in `lower_empty_shadows` so future calls skip ext4 walks.
+            if prefix_end < dir_path.len()
+                && prefix_end <= 64
+                && !self.own(&next)
+                && !matches!(next, Node::Fat(_) | Node::Proc(_) | Node::Device(_))
+            {
+                if let Ok(key) = self.identity(&next) {
+                    if let Some(sidx) = self.state.shadows.iter().position(|s| s.key == key) {
+                        if let Ok(lower_entries) = self.lower.read_dir(&next, logical) {
+                            if !lower_entries
+                                .iter()
+                                .any(|e| e.name() != b"." && e.name() != b"..")
+                            {
+                                if let Ok((_, meta)) = self.lower.metadata(&next) {
+                                    self.state.cache_lower_empty_shadow(
+                                        logical,
+                                        sidx,
+                                        (meta.mode & 0o2000) != 0,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            current = next;
+            at_root = false;
+        }
+        if !current.is_directory()
+            || matches!(current, Node::Fat(_) | Node::Proc(_) | Node::Device(_))
+        {
+            return None;
+        }
+        if self.own(&current) {
+            let Node::Memory(handle) = current else {
                 unreachable!()
             };
             let has_sgid = (handle.mode() & 0o2000) != 0;
@@ -763,16 +1023,22 @@ impl FileSystem for RootOverlay<'_> {
         // Lower read-only directory (e.g. empty `/tmp` or `/var/tmp` on ext4):
         // safe to bypass lower lookups only if the read-only lower dir has zero
         // non-dot entries, so every child lives exclusively in its RAMFS shadow.
-        let lower_entries = self.lower.read_dir(&dir, dir_path).ok()?;
+        let lower_entries = self.lower.read_dir(&current, dir_path).ok()?;
         if lower_entries
             .iter()
             .any(|e| e.name() != b"." && e.name() != b"..")
         {
             return None;
         }
-        let (_, meta) = self.lower.metadata(&dir).ok()?;
+        let (_, meta) = self.lower.metadata(&current).ok()?;
         let has_sgid = (meta.mode & 0o2000) != 0;
-        let shadow = self.parent_handle(&dir).ok()?;
+        let shadow = self.parent_handle(&current).ok()?;
+        if let Ok(key) = self.identity(&current) {
+            if let Some(sidx) = self.state.shadows.iter().position(|s| s.key == key) {
+                self.state
+                    .cache_lower_empty_shadow(dir_path, sidx, has_sgid);
+            }
+        }
         Some((shadow, has_sgid))
     }
     fn ram_dir_open_create(
@@ -818,6 +1084,7 @@ impl FileSystem for RootOverlay<'_> {
         )
     }
     fn ram_dir_rmdir(&mut self, dir: &Handle, name: &[u8]) -> Option<Result<(), FsError>> {
+        self.state.invalidate_ram_dir_cache();
         Some(
             self.state
                 .memory
@@ -1095,6 +1362,7 @@ impl FileSystem for RootOverlay<'_> {
         }
         let old_parent = self.parent_handle(&old_parent)?;
         let new_parent = self.parent_handle(&new_parent)?;
+        self.state.invalidate_ram_dir_cache();
         self.state
             .memory
             .fs
@@ -1128,6 +1396,9 @@ impl FileSystem for RootOverlay<'_> {
             return Err(FsError::ReadOnly);
         }
         let handle = self.parent_handle(&directory)?;
+        if kind == Kind::Directory {
+            self.state.invalidate_ram_dir_cache();
+        }
         self.state
             .memory
             .fs

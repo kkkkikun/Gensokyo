@@ -54,12 +54,16 @@ static ZERO_PAGE: [u8; PAGE_SIZE] = [0; PAGE_SIZE];
 /// Cached pure-RAMFS writable parent directory for an uninterrupted fast-syscall
 /// slice (`lat_fs` `openat(O_CREAT)` / `unlinkat` hot path). Cleared on every
 /// `FastFileGuard::drop` before any slow syscall (`rmdir`/`rename`/`mount`) or
-/// thread switch.
+/// thread switch, and invalidated by fast `unlinkat(AT_REMOVEDIR)`.
+#[repr(C, align(8))]
 struct SliceParentDir {
     bytes: [u8; 128],
     len: usize,
-    handle: gensokyo::fs::ramfs::Handle,
+    /// Byte offset inside `bytes[..len]` where the relative prefix after `cwd`
+    /// begins (`u8::MAX` if `bytes` is not under `cwd`; `len as u8` if `bytes == cwd`).
+    rel_off: u8,
     sgid: bool,
+    handle: gensokyo::fs::ramfs::Handle,
     shared_path: Option<Rc<Vec<u8>>>,
 }
 
@@ -71,13 +75,30 @@ type ResolvedParentDir<'a> = (
 
 impl SliceParentDir {
     #[inline]
+    fn compute_rel_off(dir_path: &[u8], cwd: &[u8]) -> u8 {
+        if dir_path == cwd {
+            dir_path.len() as u8
+        } else if cwd == b"/" {
+            1
+        } else if dir_path.len() > cwd.len() + 1
+            && &dir_path[..cwd.len()] == cwd
+            && dir_path[cwd.len()] == b'/'
+        {
+            (cwd.len() + 1) as u8
+        } else {
+            u8::MAX
+        }
+    }
+
+    #[inline]
     fn resolve<'a>(
         slot: &'a mut Option<Self>,
         fs: &mut dyn FileSystem,
         dir_path: &[u8],
+        cwd: &[u8],
         need_shared_path: bool,
     ) -> Option<ResolvedParentDir<'a>> {
-        if dir_path.len() <= 1 || dir_path.len() > 128 {
+        if dir_path.len() <= 1 || dir_path.len() > 127 {
             return None;
         }
         let hit = slot
@@ -87,9 +108,14 @@ impl SliceParentDir {
             let (handle, sgid) = fs.resolve_pure_ram_dir(dir_path)?;
             let mut bytes = [0u8; 128];
             bytes[..dir_path.len()].copy_from_slice(dir_path);
+            // Store trailing `'/'` at `bytes[len]` so `match_user_leaf_abs`
+            // verifies the full prefix + separator in one word-wide compare.
+            bytes[dir_path.len()] = b'/';
+            let rel_off = Self::compute_rel_off(dir_path, cwd);
             *slot = Some(Self {
                 bytes,
                 len: dir_path.len(),
+                rel_off,
                 handle,
                 sgid,
                 shared_path: None,
@@ -106,6 +132,273 @@ impl SliceParentDir {
             }
         }
         Some((&entry.handle, entry.sgid, entry.shared_path.as_ref()))
+    }
+
+    /// Out-of-line relative-path matcher (`AT_FDCWD` without leading `'/'`) so
+    /// the hot absolute-path matcher (`lat_fs` `/var/tmp/...`) stays tiny with
+    /// zero relative-path branch/loop duplication.
+    #[inline(never)]
+    fn match_user_leaf_rel<'s>(
+        &self,
+        src: &'s [u8],
+        dirfd: i32,
+        cwd_validated: bool,
+    ) -> Option<&'s [u8]> {
+        if dirfd != AT_FDCWD || !cwd_validated || self.rel_off == u8::MAX {
+            return None;
+        }
+        let ro = usize::from(self.rel_off);
+        let tail = if ro == self.len {
+            src
+        } else {
+            let rel = &self.bytes[ro..self.len];
+            if src.len() < rel.len() + 3
+                || !gensokyo::mm::phys::fast_eq_bytes(&src[..rel.len()], rel)
+                || src[rel.len()] != b'/'
+            {
+                return None;
+            }
+            &src[rel.len() + 1..]
+        };
+        Self::scan_clean_leaf(tail)
+    }
+
+    #[inline(always)]
+    fn scan_clean_leaf(tail: &[u8]) -> Option<&[u8]> {
+        let limit = tail.len();
+        debug_assert!(limit <= 256);
+        let ptr = tail.as_ptr();
+        let mut i = 0usize;
+        while i < limit {
+            // SAFETY: `i < limit == tail.len()`.
+            let b = unsafe { *ptr.add(i) };
+            if b == 0 {
+                if i == 0 {
+                    return None;
+                }
+                // SAFETY: `0 < i <= limit == tail.len()`.
+                let first = unsafe { *ptr };
+                if first == b'.' && (i == 1 || (i == 2 && unsafe { *ptr.add(1) } == b'.')) {
+                    return None;
+                }
+                // SAFETY: `i <= tail.len()`.
+                return Some(unsafe { core::slice::from_raw_parts(ptr, i) });
+            }
+            if b == b'/' {
+                return None;
+            }
+            i += 1;
+        }
+        None
+    }
+
+    /// Zero-call absolute parent-prefix matcher (`bytes[..len + 1]` holds
+    /// `"<parent>/"`) returning `(tail_ptr, tail_rem)` inside the validated
+    /// user 4 KiB page without running `scan_clean_leaf`.
+    #[inline(always)]
+    unsafe fn match_user_prefix_abs(
+        &self,
+        sptr: *const u8,
+        rem: usize,
+    ) -> Option<(*const u8, usize)> {
+        let plen_slash = self.len + 1;
+        debug_assert!((2..=128).contains(&plen_slash));
+        if rem < plen_slash + 2 {
+            return None;
+        }
+        let bptr = self.bytes.as_ptr();
+        #[cfg(target_arch = "loongarch64")]
+        {
+            if plen_slash >= 8 {
+                let mut off = 0usize;
+                while off + 8 < plen_slash {
+                    // SAFETY: `off + 8 < plen_slash < rem` and `<= 128 == self.bytes.len()`.
+                    let a = unsafe { (sptr.add(off) as *const u64).read_unaligned() };
+                    let b = unsafe { *(bptr.add(off) as *const u64) };
+                    if a != b {
+                        return None;
+                    }
+                    off += 8;
+                }
+                let tail_off = plen_slash - 8;
+                // SAFETY: `tail_off + 8 == plen_slash < rem` and `<= 128`.
+                let a = unsafe { (sptr.add(tail_off) as *const u64).read_unaligned() };
+                let b = unsafe { (bptr.add(tail_off) as *const u64).read_unaligned() };
+                if a != b {
+                    return None;
+                }
+            } else {
+                let mut off = 0usize;
+                while off < plen_slash {
+                    if unsafe { *sptr.add(off) != *bptr.add(off) } {
+                        return None;
+                    }
+                    off += 1;
+                }
+            }
+        }
+        #[cfg(not(target_arch = "loongarch64"))]
+        {
+            let mut off = 0usize;
+            if ((sptr as usize) & 7) == 0 {
+                while off + 8 <= plen_slash {
+                    // SAFETY: `sptr`/`bptr` are 8-byte aligned; `off + 8 <= plen_slash <= 128 < rem`.
+                    let a = unsafe { *(sptr.add(off) as *const u64) };
+                    let b = unsafe { *(bptr.add(off) as *const u64) };
+                    if a != b {
+                        return None;
+                    }
+                    off += 8;
+                }
+                if off < plen_slash {
+                    let shift = (8 - (plen_slash - off)) * 8;
+                    // SAFETY: `sptr` is 8-byte aligned inside a 4 KiB page and
+                    // `off` is a multiple of 8 with `off < plen_slash <= 128 < rem`.
+                    let a = unsafe { *(sptr.add(off) as *const u64) };
+                    let b = unsafe { *(bptr.add(off) as *const u64) };
+                    if ((a ^ b) << shift) != 0 {
+                        return None;
+                    }
+                    off = plen_slash;
+                }
+            }
+            while off < plen_slash {
+                if unsafe { *sptr.add(off) != *bptr.add(off) } {
+                    return None;
+                }
+                off += 1;
+            }
+        }
+        // SAFETY: `plen_slash + 2 <= rem`.
+        Some((unsafe { sptr.add(plen_slash) }, rem - plen_slash))
+    }
+
+    /// Fused NUL-scan + slash/dot validation + inline `[u8; 15]` / `u64` pack
+    /// for leaf names of length `1..=8` inside a validated user 4 KiB page.
+    #[cfg(not(feature = "perf-profile"))]
+    #[inline(always)]
+    unsafe fn scan_pack_clean_leaf_le8(
+        ptr: *const u8,
+        rem: usize,
+    ) -> Option<([u8; 15], u64, usize)> {
+        if rem < 2 {
+            return None;
+        }
+        let lim = rem.min(9);
+        let mut w = 0u64;
+        let mut i = 0usize;
+        while i < lim {
+            // SAFETY: `i < lim <= rem` lies inside the validated user page.
+            let b = unsafe { *ptr.add(i) };
+            if b == 0 {
+                if i == 0 {
+                    return None;
+                }
+                if (w as u8) == b'.' && (i == 1 || (i == 2 && ((w >> 8) as u8) == b'.')) {
+                    return None;
+                }
+                let mut buf = [0u8; 15];
+                // SAFETY: `buf` is 15 bytes >= 8; writing `w` fills `0..8` and leaves `8..15` zeroed.
+                unsafe { (buf.as_mut_ptr() as *mut u64).write_unaligned(w) };
+                return Some((buf, w, i));
+            }
+            if b == b'/' || i == 8 {
+                return None;
+            }
+            w |= u64::from(b) << (i * 8);
+            i += 1;
+        }
+        None
+    }
+
+    /// Zero-call absolute-path matcher against this cached parent directory
+    /// (`bytes[..len + 1]` holds `"<parent>/"`).
+    #[inline(always)]
+    fn match_user_leaf_abs<'s>(&self, src: &'s [u8]) -> Option<&'s [u8]> {
+        // SAFETY: `src` is a live validated slice inside a single user page.
+        let (tail_ptr, tail_rem) = unsafe { self.match_user_prefix_abs(src.as_ptr(), src.len())? };
+        let tail = unsafe { core::slice::from_raw_parts(tail_ptr, tail_rem) };
+        Self::scan_clean_leaf(tail)
+    }
+
+    /// Match a raw NUL-terminated user path slice directly against this cached
+    /// parent directory (both canonical absolute paths and `AT_FDCWD` relative
+    /// paths when `cwd_validated`), returning the validated leaf filename slice
+    /// with zero stack copy and zero path-walk.
+    #[inline(always)]
+    fn match_user_leaf<'s>(
+        &self,
+        src: &'s [u8],
+        dirfd: i32,
+        cwd_validated: bool,
+    ) -> Option<&'s [u8]> {
+        if src.is_empty() {
+            return None;
+        }
+        // SAFETY: `src` is non-empty.
+        if unsafe { *src.as_ptr() } != b'/' {
+            return self.match_user_leaf_rel(src, dirfd, cwd_validated);
+        }
+        self.match_user_leaf_abs(src)
+    }
+
+    #[inline(never)]
+    fn ensure_shared_path_cold(&mut self) -> Option<&Rc<Vec<u8>>> {
+        if self.shared_path.is_none() {
+            let mut owned = Vec::new();
+            owned.try_reserve_exact(self.len).ok()?;
+            owned.extend_from_slice(&self.bytes[..self.len]);
+            self.shared_path = Some(Rc::try_new(owned).ok()?);
+        }
+        self.shared_path.as_ref()
+    }
+
+    #[inline(never)]
+    fn make_node_path_slow(&self, name: &[u8]) -> Option<NodePath> {
+        let total = self.len + 1 + name.len();
+        if total <= 30 {
+            let mut bytes = [0u8; 30];
+            bytes[..self.len].copy_from_slice(&self.bytes[..self.len]);
+            bytes[self.len] = b'/';
+            bytes[self.len + 1..total].copy_from_slice(name);
+            return Some(NodePath::Inline {
+                bytes,
+                len: total as u8,
+            });
+        }
+        let mut v = Vec::new();
+        v.try_reserve_exact(total).ok()?;
+        v.extend_from_slice(&self.bytes[..self.len]);
+        v.push(b'/');
+        v.extend_from_slice(name);
+        Some(NodePath::Owned(v))
+    }
+
+    /// Construct a `NodePath` for `self/name` without a 256-byte stack buffer,
+    /// parent-path `memcpy`, or per-file heap allocation whenever `name.len() <= 15`.
+    #[inline(always)]
+    fn make_node_path(&mut self, name: &[u8]) -> Option<NodePath> {
+        let n = name.len();
+        if n <= 15 {
+            let parent_rc = match self.shared_path.as_ref() {
+                Some(rc) => rc,
+                None => self.ensure_shared_path_cold()?,
+            };
+            let parent = Rc::clone(parent_rc);
+            let mut buf = [0u8; 15];
+            let mut i = 0usize;
+            while i < n {
+                // SAFETY: `i < n <= 15`, `name.len() == n`.
+                unsafe { *buf.get_unchecked_mut(i) = *name.get_unchecked(i) };
+                i += 1;
+            }
+            return Some(NodePath::Joined {
+                parent,
+                name: buf,
+                len: n as u8,
+            });
+        }
+        self.make_node_path_slow(name)
     }
 }
 
@@ -164,10 +457,15 @@ impl SliceCache {
         }
     }
 
-    #[inline]
+    #[inline(never)]
+    fn clear_path_cold(&mut self) {
+        self.path = None;
+    }
+
+    #[inline(always)]
     pub fn invalidate_path(&mut self) {
         if self.path.is_some() {
-            self.path = None;
+            self.clear_path_cold();
         }
     }
 
@@ -1520,6 +1818,9 @@ impl<'a> Files<'a> {
                     })
                 }
                 .map_err(error)?;
+            } else if !fixed {
+                unsafe { space.map_anonymous_private_free(address, a[1], permissions) }
+                    .map_err(error)?;
             } else {
                 unsafe { space.map_anonymous_private(address, a[1], permissions, replace) }
                     .map_err(error)?;
@@ -1633,7 +1934,8 @@ impl<'a> Files<'a> {
                     Ok(())
                 }
             }
-            let active_cache = if matches!(node, Node::Disk(_)) && !cfg!(feature = "user-probe") {
+            let mut active_cache = if matches!(node, Node::Disk(_)) && !cfg!(feature = "user-probe")
+            {
                 ext4_cache.and_then(|slot| {
                     if slot.is_none() {
                         let cache = gensokyo::mm::ext4_cache::Ext4PageCache::try_new()?;
@@ -1647,33 +1949,80 @@ impl<'a> Files<'a> {
             };
             let pool = space.pool();
             let ram = space.ram();
-            let batch_end_page = (a[5] as u64)
-                .saturating_add(a[1] as u64)
-                .div_ceil(PAGE_SIZE as u64)
-                .min(u32::MAX as u64) as u32;
-            let mut file_source = MmapFileSource {
-                filesystem,
-                node: &node,
-                ext4_cache: active_cache,
-                pool,
-                ram,
-                batch_end_page,
-            };
-            // SAFETY: inactive root; `file_source` touches only freshly allocated
-            // exclusive user frames, the family-scoped ext4 page cache, and the
-            // immutable backing volume, never the borrowed address space.
-            unsafe {
-                space.map_file_private_direct(
-                    address,
-                    a[1],
-                    permissions,
-                    replace,
-                    a[5] as u64,
-                    file_size,
-                    &mut file_source,
-                )
+            // O(1)-metadata `RoVma` fast path for read-only disk-file mappings
+            // (e.g. `ld.so` mapping `libc.so.6` `.text`/`.rodata`): shares the
+            // cached immutable `RoSegment` with lazy PTEs and zero per-page
+            // `UserPage` allocation across `mmap`, `fork`, and `exit`.
+            let mut mapped_ro_vma = false;
+            if !permissions.write && space.can_map_ro_segment() {
+                if let (Node::Disk(disk_node), Some(cache)) = (&node, active_cache.as_deref_mut()) {
+                    let file_offset = a[5] as u64;
+                    let total_pages = rounded / PAGE_SIZE;
+                    if file_offset < file_size {
+                        let filesz = (file_size - file_offset).min(rounded as u64);
+                        let in_eof_pages = (filesz as usize).div_ceil(PAGE_SIZE).min(total_pages);
+                        let tail_beyond_eof = total_pages - in_eof_pages;
+                        if in_eof_pages >= 8
+                            && (!replace || tail_beyond_eof == 0)
+                            && tail_beyond_eof <= 64
+                        {
+                            if let Ok(Some(seg)) = cache.get_or_build_ro_segment(
+                                filesystem,
+                                pool,
+                                ram,
+                                *disk_node,
+                                address as u64,
+                                file_offset,
+                                filesz,
+                                in_eof_pages,
+                            ) {
+                                // SAFETY: inactive-root / sole-hart / flushed-TLB boundary;
+                                // `seg` owns immutable refcounted disk-cache frames.
+                                unsafe {
+                                    space.map_ro_segment_mmap(
+                                        address,
+                                        a[1],
+                                        permissions,
+                                        replace,
+                                        seg,
+                                    )
+                                }
+                                .map_err(error)?;
+                                mapped_ro_vma = true;
+                            }
+                        }
+                    }
+                }
             }
-            .map_err(error)?;
+            if !mapped_ro_vma {
+                let batch_end_page = (a[5] as u64)
+                    .saturating_add(a[1] as u64)
+                    .div_ceil(PAGE_SIZE as u64)
+                    .min(u32::MAX as u64) as u32;
+                let mut file_source = MmapFileSource {
+                    filesystem,
+                    node: &node,
+                    ext4_cache: active_cache,
+                    pool,
+                    ram,
+                    batch_end_page,
+                };
+                // SAFETY: inactive root; `file_source` touches only freshly allocated
+                // exclusive user frames, the family-scoped ext4 page cache, and the
+                // immutable backing volume, never the borrowed address space.
+                unsafe {
+                    space.map_file_private_direct(
+                        address,
+                        a[1],
+                        permissions,
+                        replace,
+                        a[5] as u64,
+                        file_size,
+                        &mut file_source,
+                    )
+                }
+                .map_err(error)?;
+            }
         }
         if permissions.execute {
             crate::arch::paging::flush_instructions();
@@ -2530,6 +2879,23 @@ impl<'a> Files<'a> {
         Ok(out)
     }
 
+    /// Outlined translation-miss helper for [`Self::cached_user_path_slice`] so
+    /// hot express path syscalls avoid register-spill bloat from page-table walks.
+    #[inline(never)]
+    fn cached_user_path_slice_miss(
+        space: &UserAddressSpace<'_, '_>,
+        path_ptr: usize,
+        max_in_page: usize,
+        tag: u64,
+        va_page: usize,
+        path_page: &mut (u64, usize, usize),
+    ) -> Option<usize> {
+        let pa_rw = space.resolve_private_read_page(path_ptr, max_in_page)?;
+        let base = pa_rw & !(PAGE_SIZE - 1);
+        *path_page = (tag, va_page, base);
+        Some(base)
+    }
+
     /// Resolve a single readable user page slice `[ptr, ptr + max_in_page)`
     /// using the 1-slot `SliceCache::path_page` translation cache.
     #[inline(always)]
@@ -2545,15 +2911,51 @@ impl<'a> Files<'a> {
         let pa_base = if path_page.1 == va_page && path_page.0 == tag {
             path_page.2
         } else {
-            let pa_rw = space.resolve_private_read_page(path_ptr, max_in_page)?;
-            let base = pa_rw & !(PAGE_SIZE - 1);
-            *path_page = (tag, va_page, base);
-            base
+            Self::cached_user_path_slice_miss(
+                space,
+                path_ptr,
+                max_in_page,
+                tag,
+                va_page,
+                path_page,
+            )?
         };
         // SAFETY: `pa_base` is a validated readable private user page matching
         // current `space.tlb_tag()`, sole hart with SIE=0, and
         // `page_off + max_in_page <= PAGE_SIZE`.
         Some(unsafe { core::slice::from_raw_parts((pa_base + page_off) as *const u8, max_in_page) })
+    }
+
+    /// Cold 2-page-straddling user path copy (`musl` `strdup` 48-byte slots
+    /// crossing a 4 KiB page boundary every ~85 strings) so express `unlinkat`/
+    /// `openat` and `fast_at_path` never fall back to `TERMINATE` and wipe
+    /// `SliceCache::parent_dir`.
+    #[inline(never)]
+    fn copy_cross_page_user_path<'p>(
+        space: &UserAddressSpace<'_, '_>,
+        path_ptr: usize,
+        head_slice: &[u8],
+        buf: &'p mut [core::mem::MaybeUninit<u8>; 256],
+        path_page: &mut (u64, usize, usize),
+    ) -> Option<&'p [u8]> {
+        let head_len = head_slice.len();
+        if head_len == 0 || head_len >= 256 {
+            return None;
+        }
+        let next_va = path_ptr.checked_add(head_len)?;
+        debug_assert_eq!(next_va & (PAGE_SIZE - 1), 0);
+        let tail_cap = 256 - head_len;
+        let tail_slice = Self::cached_user_path_slice(space, next_va, tail_cap, path_page)?;
+        let nul_in_tail = tail_slice.iter().position(|&b| b == 0)?;
+        let total = head_len + nul_in_tail + 1;
+        let dst = buf.as_mut_ptr().cast::<u8>();
+        // SAFETY: `head_len + nul_in_tail + 1 <= 256`, disjoint stack `buf`,
+        // `head_slice` and `tail_slice` are validated readable user RAM slices.
+        unsafe {
+            core::ptr::copy_nonoverlapping(head_slice.as_ptr(), dst, head_len);
+            core::ptr::copy_nonoverlapping(tail_slice.as_ptr(), dst.add(head_len), nul_in_tail + 1);
+            Some(core::slice::from_raw_parts(dst, total))
+        }
     }
 
     /// Stack-allocated zero-heap helper for absolute non-`/proc` paths in the
@@ -2652,10 +3054,19 @@ impl<'a> Files<'a> {
             return None;
         }
         let max_in_page = (PAGE_SIZE - (path_ptr & (PAGE_SIZE - 1))).min(buf.len());
-        if max_in_page < 2 {
+        if max_in_page == 0 {
             return None;
         }
-        let src = Self::cached_user_path_slice(space, path_ptr, max_in_page, path_page)?;
+        let page1 = Self::cached_user_path_slice(space, path_ptr, max_in_page, path_page)?;
+        let mut cross_buf = [core::mem::MaybeUninit::<u8>::uninit(); 256];
+        let src: &[u8] = if max_in_page < 256 && !page1.contains(&0) {
+            Self::copy_cross_page_user_path(space, path_ptr, page1, &mut cross_buf, path_page)?
+        } else {
+            page1
+        };
+        if src.len() < 2 {
+            return None;
+        }
         let dst_base = buf.as_mut_ptr().cast::<u8>();
         let first = *src.first()?;
         if first == 0 {
@@ -2760,6 +3171,11 @@ impl<'a> Files<'a> {
         self.shared.fsize_limit.get()
     }
 
+    #[inline(always)]
+    pub(crate) fn is_root_fs_cred(&self) -> bool {
+        self.cred.fsuid == 0 && self.cred.fsgid == 0
+    }
+
     /// Direct pointer to the open description for `fd` without a `RefMut` guard.
     ///
     /// # Safety
@@ -2795,7 +3211,7 @@ impl<'a> Files<'a> {
     ) -> Option<i64> {
         let a = request.args;
         match request.number {
-            35 | 56 | 79 | 291 => {
+            34 | 35 | 56 | 79 | 291 => {
                 return self.dispatch_fast_path_io(
                     pool,
                     fs,
@@ -3316,9 +3732,86 @@ impl<'a> Files<'a> {
         }
     }
 
+    /// Ultra-lean in-place express close for a descriptor matching
+    /// `EXPRESS_ASM_CTX.cached_fd` (`lat_fs` `benchmark_mk` hot path): drops
+    /// only the 8-byte `Handle` (and `parent` `Rc` if `Joined`) in place
+    /// without an uninlined closure, `Rc::drop_slow` call edges, stack copy of
+    /// `Target`, or `drop_in_place::<Option<Description<Target>>>`.
+    #[cfg(not(feature = "perf-profile"))]
+    #[inline(always)]
+    pub(crate) fn try_express_close_cached_leaf(&mut self, descriptor: usize) -> Option<i64> {
+        struct CachedRamFastDrop;
+        impl fd::FastDropInPlace<Target> for CachedRamFastDrop {
+            #[inline(always)]
+            unsafe fn try_drop_in_place(obj: &mut Target) -> bool {
+                match obj {
+                    Target::Node {
+                        node: Node::Memory(h),
+                        path: NodePath::Joined { parent, .. },
+                    } => {
+                        if h.strong_count() <= 1 || Rc::strong_count(parent) <= 1 {
+                            return false;
+                        }
+                        // SAFETY: sole hart with SIE=0; `h` (`Rc<ramfs::Node>`) and
+                        // `parent` (`Rc<Vec<u8>>`) are two disjoint live heap
+                        // allocations verified `strong_count > 1` above, so
+                        // decrementing `h` cannot alter `parent`'s count. Asserting
+                        // `> 1` immediately before each `drop(ptr::read(..))` lets
+                        // LLVM prove `Rc::drop_slow` unreachable and keep
+                        // `express_close` a zero-spill leaf. Caller immediately
+                        // overwrites `*entry = None` via `ptr::write`.
+                        unsafe {
+                            let h_val = core::ptr::read(h);
+                            let p_val = core::ptr::read(parent);
+                            core::hint::assert_unchecked(h_val.strong_count() > 1);
+                            drop(h_val);
+                            core::hint::assert_unchecked(Rc::strong_count(&p_val) > 1);
+                            drop(p_val);
+                        }
+                        true
+                    }
+                    Target::Node {
+                        node: Node::Memory(h),
+                        path: NodePath::Inline { .. },
+                    } => {
+                        if h.strong_count() <= 1 {
+                            return false;
+                        }
+                        // SAFETY: `NodePath::Inline` is POD; `h` verified
+                        // `strong_count > 1` on the sole hart with SIE=0, and
+                        // caller immediately overwrites `*entry = None`.
+                        unsafe {
+                            let h_val = core::ptr::read(h);
+                            core::hint::assert_unchecked(h_val.strong_count() > 1);
+                            drop(h_val);
+                        }
+                        true
+                    }
+                    _ => false,
+                }
+            }
+        }
+        // SAFETY: sole hart, SIE=0, no active `RefCell` borrow on `OpenFiles`.
+        let ok = unsafe {
+            self.table
+                .close_cached_hit_with::<CachedRamFastDrop>(descriptor)
+        };
+        ok.then_some(0)
+    }
+
+    /// Ultra-lean express close for a descriptor that already matched
+    /// `EXPRESS_ASM_CTX.cached_fd` (proven regular RAMFS file, non-`/proc`,
+    /// non-socket/pipe), skipping `raw_description_ptr` and `Target` matching.
+    #[inline(always)]
+    pub(crate) fn try_express_close_cached(&mut self, descriptor: usize) -> Option<i64> {
+        // SAFETY: sole hart, SIE=0, no active `RefCell` borrow on `OpenFiles`.
+        unsafe { self.table.close_raw(descriptor).ok()? };
+        Some(0)
+    }
+
     /// Caller-saved express `close(fd)` fast path for non-`/proc` descriptors
     /// and unopened fds (`-EBADF`, avoiding full traps on `close(3..1024)` loops).
-    #[inline]
+    #[inline(always)]
     pub(crate) fn try_express_close(
         &mut self,
         fd: i32,
@@ -3345,8 +3838,397 @@ impl<'a> Files<'a> {
         if !can_fast_close {
             return None;
         }
-        self.table.close(descriptor).ok()?;
+        // SAFETY: sole hart, SIE=0, no active `RefCell` borrow on `OpenFiles`.
+        unsafe { self.table.close_raw(descriptor).ok()? };
         Some(0)
+    }
+
+    /// Cold 2-page-crossing unlink path invoked only when `path_va` lies within
+    /// 255 bytes of a 4 KiB page end and its NUL terminator spills onto page 2.
+    #[inline(never)]
+    fn try_express_unlinkat_cross_page(
+        space: &UserAddressSpace<'_, '_>,
+        dirfd: i32,
+        path_va: usize,
+        head_slice: &[u8],
+        cache: &mut SliceCache,
+    ) -> Option<i64> {
+        let mut cross_buf = [core::mem::MaybeUninit::<u8>::uninit(); 256];
+        let full = Self::copy_cross_page_user_path(
+            space,
+            path_va,
+            head_slice,
+            &mut cross_buf,
+            &mut cache.path_page,
+        )?;
+        let pd = cache.parent_dir.as_ref()?;
+        let name = pd.match_user_leaf(full, dirfd, cache.cwd_validated)?;
+        // SAFETY: sole hart, SIE=0; `pd.handle` is a validated pure-RAMFS
+        // directory and `name` is validated non-empty without `/` or `.`/`..`.
+        let res = unsafe { pd.handle.express_unlink_file(name) };
+        cache.invalidate_path();
+        match res {
+            Ok(()) => Some(0),
+            Err(gensokyo::fs::ramfs::Error::NotFound) => Some(-2),
+            _ => None,
+        }
+    }
+
+    /// Zero-call leaf `unlinkat(dirfd, path, 0)` for the 99% hot `lat_fs`
+    /// `benchmark_rm` path: hits cached `parent_dir`, cached `path_page`,
+    /// absolute prefix, empty `cache.path`, and `express_unlink_file_hit` with
+    /// zero function calls or callee-saved spills; returns `None` on any miss.
+    #[cfg(not(feature = "perf-profile"))]
+    #[inline(always)]
+    pub(crate) fn try_express_unlinkat_leaf(
+        &self,
+        space: &UserAddressSpace<'_, '_>,
+        path_va: usize,
+        cache: &SliceCache,
+    ) -> Option<i64> {
+        if path_va == 0 || cache.path.is_some() {
+            return None;
+        }
+        let pd = cache.parent_dir.as_ref()?;
+        let va_page = path_va & !(PAGE_SIZE - 1);
+        let page_off = path_va & (PAGE_SIZE - 1);
+        if cache.path_page.1 != va_page || cache.path_page.0 != space.tlb_tag() {
+            return None;
+        }
+        let sptr = (cache.path_page.2 + page_off) as *const u8;
+        let rem = PAGE_SIZE - page_off;
+        // SAFETY: `cache.path_page` matches `va_page` and live `space.tlb_tag()`;
+        // `sptr..sptr + rem` is validated readable user RAM inside one 4 KiB page.
+        let (tail_ptr, tail_rem) = unsafe { pd.match_user_prefix_abs(sptr, rem)? };
+        unsafe { pd.handle.express_unlink_file_hit_tail(tail_ptr, tail_rem)? };
+        Some(0)
+    }
+
+    /// Direct zero-copy express `unlinkat(dirfd, path, 0)` when `path` hits
+    /// `cache.parent_dir` (99% of `lat_fs` `benchmark_rm` calls). Avoids
+    /// 256-byte stack path copies, `split_fast_parent`, and `dyn FileSystem`
+    /// vtables; returns `None` on prefix miss so the caller falls through to
+    /// `dispatch_fast_path_io` to populate `cache.parent_dir`.
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn try_express_unlinkat_fast(
+        &self,
+        space: &UserAddressSpace<'_, '_>,
+        dirfd: i32,
+        path_va: usize,
+        locks_empty: bool,
+        no_hooks: bool,
+        no_specials: bool,
+        cache: &mut SliceCache,
+    ) -> Option<i64> {
+        if !locks_empty || !no_hooks || !no_specials || self.cred.fsuid != 0 || path_va == 0 {
+            return None;
+        }
+        let pd = cache.parent_dir.as_ref()?;
+        let max_in_page = (PAGE_SIZE - (path_va & (PAGE_SIZE - 1))).min(256);
+        let src = Self::cached_user_path_slice(space, path_va, max_in_page, &mut cache.path_page)?;
+        let Some(name) = pd.match_user_leaf(src, dirfd, cache.cwd_validated) else {
+            if max_in_page < 256 {
+                return Self::try_express_unlinkat_cross_page(space, dirfd, path_va, src, cache);
+            }
+            return None;
+        };
+        // SAFETY: sole hart, SIE=0; `pd.handle` is a validated pure-RAMFS
+        // directory and `name` is validated non-empty without `/` or `.`/`..`.
+        let res = unsafe { pd.handle.express_unlink_file(name) };
+        cache.invalidate_path();
+        match res {
+            Ok(()) => Some(0),
+            Err(gensokyo::fs::ramfs::Error::NotFound) => Some(-2),
+            _ => None,
+        }
+    }
+
+    /// Cold 2-page-crossing `openat(O_CREAT)` path invoked only when `path_va`
+    /// straddles a 4 KiB page boundary.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn try_express_openat_cross_page(
+        &mut self,
+        pool: &'a fd::OpenFiles<Target>,
+        space: &UserAddressSpace<'_, '_>,
+        dirfd: i32,
+        path_va: usize,
+        head_slice: &[u8],
+        flags: u32,
+        mode_arg: u32,
+        nofile: usize,
+        cache: &mut SliceCache,
+    ) -> Option<(
+        i64,
+        Option<(
+            *mut fd::Description<Target>,
+            *const gensokyo::fs::ramfs::RawFileNode,
+            u32,
+            bool,
+        )>,
+    )> {
+        const O_CREAT: u32 = 0x40;
+        const O_EXCL: u32 = 0x80;
+        const O_TRUNC: u32 = 0x200;
+        const O_CLOEXEC: u32 = 0x80000;
+        let mut cross_buf = [core::mem::MaybeUninit::<u8>::uninit(); 256];
+        let full = Self::copy_cross_page_user_path(
+            space,
+            path_va,
+            head_slice,
+            &mut cross_buf,
+            &mut cache.path_page,
+        )?;
+        let pd = cache.parent_dir.as_mut()?;
+        let name = pd.match_user_leaf(full, dirfd, cache.cwd_validated)?;
+        let vacant_fd = self.table.peek_vacant_limited(pool, nofile).ok()?;
+        let stored_path = pd.make_node_path(name)?;
+        let mode = mode_arg & 0o7777 & !self.umask;
+        let want_creat = flags & O_CREAT != 0;
+        let want_excl = flags & O_EXCL != 0;
+        let want_trunc = flags & O_TRUNC != 0 && flags & 3 != 0;
+        // SAFETY: sole hart, SIE=0; validated pure-RAMFS directory and leaf name.
+        match unsafe {
+            pd.handle
+                .express_open_create_file(name, want_creat, want_excl, want_trunc, mode)
+        } {
+            Ok((handle, created)) => {
+                if created {
+                    cache.invalidate_path();
+                }
+                let raw_node = handle.raw_file_node();
+                let status_flags = flags & !(O_CREAT | O_EXCL | O_TRUNC | O_CLOEXEC);
+                // SAFETY: sole hart, SIE=0, no active `RefCell` borrow on `pool.slots`.
+                let (fd, desc_ptr) = unsafe {
+                    self.table
+                        .open_at_vacant_raw(
+                            pool,
+                            vacant_fd,
+                            Target::Node {
+                                node: Node::Memory(handle),
+                                path: stored_path,
+                            },
+                            status_flags,
+                            flags & O_CLOEXEC != 0,
+                        )
+                        .ok()?
+                };
+                let prearm = raw_node.map(|raw| (desc_ptr, raw, status_flags, created));
+                Some((fd as i64, prearm))
+            }
+            Err(gensokyo::fs::ramfs::Error::NoSpace) => Some((-28, None)),
+            Err(gensokyo::fs::ramfs::Error::Exists) => Some((-17, None)),
+            Err(gensokyo::fs::ramfs::Error::NotFound) => Some((-2, None)),
+            Err(_) => None,
+        }
+    }
+
+    /// Zero-call leaf `openat(dirfd, path, O_CREAT|..., mode)` for the 99% hot
+    /// `lat_fs` `benchmark_mk` path: hits cached `parent_dir` (with `shared_path`
+    /// already populated), cached `path_page`, empty `cache.path`, `peek_vacant_hit`,
+    /// and `express_open_create_file_hit` with zero non-tail calls or spills.
+    #[cfg(not(feature = "perf-profile"))]
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    pub(crate) fn try_express_openat_leaf(
+        &mut self,
+        pool: &'a fd::OpenFiles<Target>,
+        space: &UserAddressSpace<'_, '_>,
+        path_va: usize,
+        flags: u32,
+        mode_arg: u32,
+        nofile: usize,
+        cache: &SliceCache,
+    ) -> Option<(
+        usize,
+        *mut fd::Description<Target>,
+        *const gensokyo::fs::ramfs::RawFileNode,
+        u32,
+    )> {
+        const O_CREAT: u32 = 0x40;
+        const O_EXCL: u32 = 0x80;
+        const O_TRUNC: u32 = 0x200;
+        const O_NONBLOCK: u32 = 0x800;
+        const O_LARGEFILE: u32 = 0x8000;
+        const O_NOATIME: u32 = 0x40000;
+        const O_CLOEXEC: u32 = 0x80000;
+        if (flags & O_CREAT) == 0
+            || flags & 3 == 3
+            || (flags
+                & !(3
+                    | O_CREAT
+                    | O_EXCL
+                    | O_TRUNC
+                    | O_NONBLOCK
+                    | O_LARGEFILE
+                    | O_NOATIME
+                    | O_CLOEXEC))
+                != 0
+            || (flags & O_TRUNC != 0 && flags & 3 == 0)
+            || path_va == 0
+            || cache.path.is_some()
+        {
+            return None;
+        }
+        let pd = cache.parent_dir.as_ref()?;
+        if pd.sgid {
+            return None;
+        }
+        let parent_rc = pd.shared_path.as_ref()?;
+        let va_page = path_va & !(PAGE_SIZE - 1);
+        let page_off = path_va & (PAGE_SIZE - 1);
+        if cache.path_page.1 != va_page || cache.path_page.0 != space.tlb_tag() {
+            return None;
+        }
+        let sptr = (cache.path_page.2 + page_off) as *const u8;
+        let rem = PAGE_SIZE - page_off;
+        // SAFETY: `cache.path_page` matches `va_page` and live `space.tlb_tag()`;
+        // `sptr..sptr + rem` is validated readable user RAM inside one 4 KiB page.
+        let (tail_ptr, tail_rem) = unsafe { pd.match_user_prefix_abs(sptr, rem)? };
+        let (name_buf, name_word, n) =
+            unsafe { SliceParentDir::scan_pack_clean_leaf_le8(tail_ptr, tail_rem)? };
+        // SAFETY: sole hart, SIE=0, no active `RefCell` borrow on `pool.slots`.
+        let (fd, pool_idx) = unsafe { self.table.peek_vacant_hit(pool, nofile)? };
+        let mode = mode_arg & 0o7777 & !self.umask;
+        // SAFETY: sole hart, SIE=0; validated pure-RAMFS directory and packed leaf name.
+        let handle = unsafe {
+            pd.handle
+                .express_open_create_file_hit_packed(name_buf, name_word, n, mode)?
+        };
+        // SAFETY: `express_open_create_file_hit` always returns a `Kind::File` handle.
+        let raw_node = unsafe { handle.raw_file_node().unwrap_unchecked() };
+        let status_flags = flags & !(O_CREAT | O_EXCL | O_TRUNC | O_CLOEXEC);
+        // SAFETY: sole hart, SIE=0, `(fd, pool_idx)` just validated vacant above.
+        let desc_ptr = unsafe {
+            self.table.install_vacant_hit(
+                pool,
+                fd,
+                pool_idx,
+                Target::Node {
+                    node: Node::Memory(handle),
+                    path: NodePath::Joined {
+                        parent: Rc::clone(parent_rc),
+                        name: name_buf,
+                        len: n as u8,
+                    },
+                },
+                status_flags,
+                flags & O_CLOEXEC != 0,
+            )
+        };
+        Some((fd, desc_ptr, raw_node, status_flags))
+    }
+
+    /// Direct zero-copy express `openat(dirfd, path, flags, mode)` when `path`
+    /// hits `cache.parent_dir` (99% of `lat_fs` `benchmark_mk` calls). Bypasses
+    /// 256-byte stack copies, `split_fast_parent`, `dyn FileSystem` vtables,
+    /// `RefCell` borrows on `OpenFiles`, and duplicate FD table scans.
+    ///
+    /// On success, returns `Some((fd, Some((desc_ptr, raw_node, status_flags, created))))`
+    /// so the caller can pre-arm `EXPRESS_ASM_CTX` directly without a follow-up
+    /// `populate_express_fd_cache` lookup on the immediately following `write`.
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    pub(crate) fn try_express_openat_fast(
+        &mut self,
+        pool: &'a fd::OpenFiles<Target>,
+        space: &UserAddressSpace<'_, '_>,
+        dirfd: i32,
+        path_va: usize,
+        flags: u32,
+        mode_arg: u32,
+        nofile: usize,
+        cache: &mut SliceCache,
+    ) -> Option<(
+        i64,
+        Option<(
+            *mut fd::Description<Target>,
+            *const gensokyo::fs::ramfs::RawFileNode,
+            u32,
+            bool,
+        )>,
+    )> {
+        const O_CREAT: u32 = 0x40;
+        const O_EXCL: u32 = 0x80;
+        const O_TRUNC: u32 = 0x200;
+        const O_NONBLOCK: u32 = 0x800;
+        const O_LARGEFILE: u32 = 0x8000;
+        const O_NOATIME: u32 = 0x40000;
+        const O_CLOEXEC: u32 = 0x80000;
+        if flags & 3 == 3
+            || (flags
+                & !(3
+                    | O_CREAT
+                    | O_EXCL
+                    | O_TRUNC
+                    | O_NONBLOCK
+                    | O_LARGEFILE
+                    | O_NOATIME
+                    | O_CLOEXEC))
+                != 0
+            || (flags & O_TRUNC != 0 && flags & 3 == 0)
+            || self.cred.fsuid != 0
+            || self.cred.fsgid != 0
+            || path_va == 0
+        {
+            return None;
+        }
+        let pd = cache.parent_dir.as_mut()?;
+        if pd.sgid {
+            return None;
+        }
+        let max_in_page = (PAGE_SIZE - (path_va & (PAGE_SIZE - 1))).min(256);
+        let src = Self::cached_user_path_slice(space, path_va, max_in_page, &mut cache.path_page)?;
+        let Some(name) = pd.match_user_leaf(src, dirfd, cache.cwd_validated) else {
+            if max_in_page < 256 {
+                return self.try_express_openat_cross_page(
+                    pool, space, dirfd, path_va, src, flags, mode_arg, nofile, cache,
+                );
+            }
+            return None;
+        };
+        let vacant_fd = self.table.peek_vacant_limited(pool, nofile).ok()?;
+        let stored_path = pd.make_node_path(name)?;
+        let mode = mode_arg & 0o7777 & !self.umask;
+        let want_creat = flags & O_CREAT != 0;
+        let want_excl = flags & O_EXCL != 0;
+        let want_trunc = flags & O_TRUNC != 0 && flags & 3 != 0;
+        // SAFETY: sole hart, SIE=0; `pd.handle` is a validated pure-RAMFS
+        // directory and `name` is validated non-empty without `/` or `.`/`..`.
+        match unsafe {
+            pd.handle
+                .express_open_create_file(name, want_creat, want_excl, want_trunc, mode)
+        } {
+            Ok((handle, created)) => {
+                if created {
+                    cache.invalidate_path();
+                }
+                let raw_node = handle.raw_file_node();
+                let status_flags = flags & !(O_CREAT | O_EXCL | O_TRUNC | O_CLOEXEC);
+                // SAFETY: sole hart, SIE=0, no active `RefCell` borrow on `pool.slots`.
+                let (fd, desc_ptr) = unsafe {
+                    self.table
+                        .open_at_vacant_raw(
+                            pool,
+                            vacant_fd,
+                            Target::Node {
+                                node: Node::Memory(handle),
+                                path: stored_path,
+                            },
+                            status_flags,
+                            flags & O_CLOEXEC != 0,
+                        )
+                        .ok()?
+                };
+                let prearm = raw_node.map(|raw| (desc_ptr, raw, status_flags, created));
+                Some((fd as i64, prearm))
+            }
+            Err(gensokyo::fs::ramfs::Error::NoSpace) => Some((-28, None)),
+            Err(gensokyo::fs::ramfs::Error::Exists) => Some((-17, None)),
+            Err(gensokyo::fs::ramfs::Error::NotFound) => Some((-2, None)),
+            Err(_) => None,
+        }
     }
 
     #[inline(never)]
@@ -3382,8 +4264,13 @@ impl<'a> Files<'a> {
                 )?;
                 let filesystem = fs.as_deref_mut()?;
                 let (base, name) = split_fast_parent(path)?;
-                let (dir_handle, has_sgid, _) =
-                    SliceParentDir::resolve(&mut cache.parent_dir, filesystem, base, false)?;
+                let (dir_handle, has_sgid, _) = SliceParentDir::resolve(
+                    &mut cache.parent_dir,
+                    filesystem,
+                    base,
+                    &self.cwd,
+                    false,
+                )?;
                 if has_sgid {
                     return None;
                 }
@@ -3425,10 +4312,16 @@ impl<'a> Files<'a> {
                         return None;
                     }
                     let (base, name) = split_fast_parent(path)?;
-                    let (dir_handle, _, _) =
-                        SliceParentDir::resolve(&mut cache.parent_dir, filesystem, base, false)?;
+                    let (dir_handle, _, _) = SliceParentDir::resolve(
+                        &mut cache.parent_dir,
+                        filesystem,
+                        base,
+                        &self.cwd,
+                        false,
+                    )?;
                     let res = filesystem.ram_dir_rmdir(dir_handle, name);
                     cache.invalidate_path();
+                    cache.parent_dir = None;
                     return match res {
                         Some(Ok(())) => Some(0),
                         Some(Err(FsError::NotFound)) => Some(-2),
@@ -3437,14 +4330,20 @@ impl<'a> Files<'a> {
                     };
                 }
                 if let Some((base, name)) = split_fast_parent(path) {
-                    if let Some((dir_handle, _, _)) =
-                        SliceParentDir::resolve(&mut cache.parent_dir, filesystem, base, false)
-                    {
-                        let res = filesystem.ram_dir_unlink_file(dir_handle, name);
+                    if let Some((dir_handle, _, _)) = SliceParentDir::resolve(
+                        &mut cache.parent_dir,
+                        filesystem,
+                        base,
+                        &self.cwd,
+                        false,
+                    ) {
+                        // SAFETY: sole hart, SIE=0; `dir_handle` is a validated
+                        // pure-RAMFS directory from `resolve_pure_ram_dir`.
+                        let res = unsafe { dir_handle.express_unlink_file(name) };
                         cache.invalidate_path();
                         return match res {
-                            Some(Ok(())) => Some(0),
-                            Some(Err(FsError::NotFound)) => Some(-2),
+                            Ok(()) => Some(0),
+                            Err(gensokyo::fs::ramfs::Error::NotFound) => Some(-2),
                             _ => None,
                         };
                     }
@@ -3567,44 +4466,47 @@ impl<'a> Files<'a> {
                         &mut cache.parent_dir,
                         filesystem,
                         base,
+                        &self.cwd,
                         path.len() > 30 && name.len() <= 15,
                     ) {
                         if !has_sgid {
-                            self.table
-                                .check_open_capacity_n_limited(pool, 1, nofile)
-                                .ok()?;
+                            let vacant_fd = self.table.peek_vacant_limited(pool, nofile).ok()?;
                             let stored_path =
                                 NodePath::from_parent_and_name(shared_dir_path, name, path)?;
                             let mode = (a[3] as u32) & 0o7777 & !self.umask;
                             let want_creat = flags & O_CREAT != 0;
                             let want_excl = flags & O_EXCL != 0;
                             let want_trunc = flags & O_TRUNC != 0 && flags & 3 != 0;
-                            match filesystem.ram_dir_open_create(
-                                dir_handle, name, want_creat, want_excl, want_trunc, mode,
-                            ) {
-                                Some(Ok((node, created))) => {
+                            // SAFETY: sole hart, SIE=0; `dir_handle` is a validated
+                            // pure-RAMFS directory from `resolve_pure_ram_dir`.
+                            match unsafe {
+                                dir_handle.express_open_create_file(
+                                    name, want_creat, want_excl, want_trunc, mode,
+                                )
+                            } {
+                                Ok((handle, created)) => {
                                     if created {
                                         cache.invalidate_path();
                                     }
                                     let fd = self
                                         .table
-                                        .open_limited(
+                                        .open_at_vacant(
                                             pool,
+                                            vacant_fd,
                                             Target::Node {
-                                                node,
+                                                node: Node::Memory(handle),
                                                 path: stored_path,
                                             },
                                             flags & !(O_CREAT | O_EXCL | O_TRUNC | O_CLOEXEC),
                                             flags & O_CLOEXEC != 0,
-                                            nofile,
                                         )
                                         .ok()?;
                                     return Some(fd as i64);
                                 }
-                                Some(Err(FsError::NoSpace)) => return Some(-28),
-                                Some(Err(FsError::AlreadyExists)) => return Some(-17),
-                                Some(Err(FsError::NotFound)) => return Some(-2),
-                                _ => return None,
+                                Err(gensokyo::fs::ramfs::Error::NoSpace) => return Some(-28),
+                                Err(gensokyo::fs::ramfs::Error::Exists) => return Some(-17),
+                                Err(gensokyo::fs::ramfs::Error::NotFound) => return Some(-2),
+                                Err(_) => return None,
                             }
                         }
                     }
@@ -4869,7 +5771,7 @@ impl<'a> Files<'a> {
     /// Avoids `service_file`, `set_current_sp`, and `copy_to_user`'s redundant
     /// range validation when the destination fits in one already-mapped page.
     /// Falls back to `None` on multi-page, COW, EOF, or unmapped/fault cases.
-    #[inline]
+    #[inline(always)]
     pub(crate) fn fast_pipe_handoff_read(
         &self,
         space: &mut UserAddressSpace<'_, '_>,
@@ -4911,10 +5813,17 @@ impl<'a> Files<'a> {
             *cache = (space.tlb_tag(), va_page, base);
             base
         };
+        let dst_ptr = (pa_base + page_off) as *mut u8;
+        if count <= 8 {
+            // SAFETY: `dst_ptr` points to `count` validated private-writable
+            // user bytes matching `space.tlb_tag()`, disjoint from pipe ring.
+            if let Some(n) = unsafe { pipe.try_take_small(dst_ptr, count) } {
+                return Some(n as i64);
+            }
+        }
         // SAFETY: `pa_base` is a validated private-writable user page matching
         // current `space.tlb_tag()`, sole hart with SIE=0, disjoint from pipe ring.
-        let dst =
-            unsafe { core::slice::from_raw_parts_mut((pa_base + page_off) as *mut u8, count) };
+        let dst = unsafe { core::slice::from_raw_parts_mut(dst_ptr, count) };
         let got = match pipe.take_into(dst) {
             Ok(n) if n > 0 => n,
             _ => return None,

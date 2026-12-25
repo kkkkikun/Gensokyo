@@ -1105,24 +1105,23 @@ impl FileSystem for ReadOnlyProc<'_> {
     }
     fn resolve_pure_ram_dir(&mut self, dir_path: &[u8]) -> Option<(super::ramfs::Handle, bool)> {
         if dir_path.len() <= 1
+            || dir_path.len() > 256
+            || dir_path[0] != b'/'
+            || dir_path[dir_path.len() - 1] == b'/'
             || dir_path == b"/proc"
             || dir_path.starts_with(b"/proc/")
             || dir_path == b"/dev"
             || dir_path.starts_with(b"/dev/")
+            || dir_path
+                .windows(2)
+                .any(|w| w[0] == b'/' && (w[1] == b'/' || w[1] == b'.'))
         {
             return None;
         }
-        let (node, canonical) = self.resolve_target(dir_path).ok()?;
-        if matches!(node, Node::Proc(_) | Node::Device(_))
-            || canonical == b"/"
-            || canonical == b"/proc"
-            || canonical.starts_with(b"/proc/")
-            || canonical == b"/dev"
-            || canonical.starts_with(b"/dev/")
-        {
-            return None;
-        }
-        self.lower.resolve_pure_ram_dir(&canonical)
+        // Clean canonical non-`/proc`, non-`/dev` path: `lower.resolve_pure_ram_dir`
+        // performs a strict no-symlink walk, so resolution can never redirect into
+        // `/proc` or `/dev`, avoiding quadratic `resolve_target` re-walks.
+        self.lower.resolve_pure_ram_dir(dir_path)
     }
     fn ram_dir_open_create(
         &mut self,

@@ -80,15 +80,134 @@ pub struct Usage {
     pub data_capacity: usize,
 }
 
+/// Bounded per-volume frame cache ceiling (`32768` frames = `128 MiB`, 12.5% of
+/// 1 GiB RAM) engaged only for production-sized `PageSource::Frames` volumes
+/// (`limits.nodes > 256`) so `lat_fs` `1k/4k/10k` bursts (including >5,461 × 3
+/// `glibc 10k` frames) recycle frames in O(1) without overflowing into the
+/// global `FrameAllocator` bitmap while small probes keep exact immediate
+/// `pool.free_frames()` reclamation; lazily populated, drained on `RamFs::drop`,
+/// and reclaimed on OOM via `reclaim_stashed_frame`.
+const FRAME_CACHE_CAP: usize = 32768;
+/// Bounded per-volume recycled regular-file `Rc<Node>` cache ceiling (`16384`
+/// nodes, populated lazily only as files are unlinked) engaged under the same
+/// `limits.nodes > 256` gate and drained on `RamFs::drop`.
+const NODE_CACHE_CAP: usize = 16384;
+
 struct Quota {
     limits: Limits,
     nodes: Cell<usize>,
     bytes: Cell<usize>,
+    /// Count of uncharged exclusive frames stashed inside `FilePages::Inline`
+    /// slots of live or pooled nodes (`<= FRAME_CACHE_CAP - frame_cache.len()`).
+    stashed_frames: Cell<usize>,
     next_inode: Cell<u64>,
     now: Cell<Timestamp>,
     /// Anonymous device ID published by the owning `MemoryVolume` (`0` = unset).
     device: Cell<u64>,
     source: PageSource,
+    cache_enabled: Cell<bool>,
+    frame_cache: RefCell<Vec<(NonNull<u8>, OwnedFrames<'static, 'static>)>>,
+    node_cache: RefCell<Vec<Rc<Node>>>,
+}
+
+impl Quota {
+    /// Total frames currently held in `frame_cache` + stashed inline slots.
+    #[inline(always)]
+    fn total_cached_frames(&self) -> usize {
+        // SAFETY: `!Send`/`!Sync` sole-hart mount; never re-entered while borrowed.
+        unsafe { (*self.frame_cache.as_ptr()).len() + self.stashed_frames.get() }
+    }
+
+    #[inline(always)]
+    fn pop_cached_frame(&self) -> Option<(NonNull<u8>, OwnedFrames<'static, 'static>)> {
+        // SAFETY: `!Send`/`!Sync` sole-hart mount; non-reentrant `Vec::pop`.
+        unsafe { (*self.frame_cache.as_ptr()).pop() }
+    }
+
+    #[inline(always)]
+    fn pop_cached_node(&self) -> Option<Rc<Node>> {
+        // SAFETY: `!Send`/`!Sync` sole-hart mount; non-reentrant `Vec::pop`.
+        unsafe { (*self.node_cache.as_ptr()).pop() }
+    }
+
+    /// Cold OOM fallback: reclaim one stashed exclusive frame from a pooled
+    /// node in `node_cache` so stashed frames never cause a spurious `ENOMEM`.
+    #[inline(never)]
+    fn reclaim_stashed_frame(&self) -> Option<(NonNull<u8>, OwnedFrames<'static, 'static>)> {
+        if self.stashed_frames.get() == 0 {
+            return None;
+        }
+        // SAFETY: `!Send`/`!Sync` sole-hart mount; non-reentrant scan of pooled nodes.
+        let nodes = unsafe { &mut *self.node_cache.as_ptr() };
+        for rc in nodes.iter_mut().rev() {
+            let Some(node) = Rc::get_mut(rc) else {
+                continue;
+            };
+            let Contents::File(data) = node.contents.get_mut() else {
+                continue;
+            };
+            if let FilePages::Inline {
+                len,
+                stashed,
+                ptrs,
+                backing,
+            } = &mut data.pages
+            {
+                if *stashed != 0 {
+                    let idx = usize::from(*len) + usize::from(*stashed) - 1;
+                    let old = core::mem::replace(&mut backing[idx], FilePageBacking::Empty);
+                    *stashed -= 1;
+                    data.zero_mask &= !(1u8 << idx);
+                    self.stashed_frames.set(self.stashed_frames.get() - 1);
+                    if let FilePageBacking::Exclusive(frame) = old {
+                        return Some((ptrs[idx], frame));
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    #[inline]
+    fn allocate_page_unzeroed(&self) -> Option<(NonNull<u8>, FilePageBacking)> {
+        if self.cache_enabled.get() {
+            if let Some((ptr, frame)) = self.pop_cached_frame() {
+                return Some((ptr, FilePageBacking::Exclusive(frame)));
+            }
+        }
+        if let Some(pair) = allocate_page_unzeroed(self.source) {
+            return Some(pair);
+        }
+        if self.cache_enabled.get() {
+            if let Some((ptr, frame)) = self.reclaim_stashed_frame() {
+                return Some((ptr, FilePageBacking::Exclusive(frame)));
+            }
+        }
+        None
+    }
+
+    #[inline]
+    fn recycle_page(&self, ptr: NonNull<u8>, backing: FilePageBacking) {
+        if self.cache_enabled.get() {
+            if let FilePageBacking::Exclusive(frame) = backing {
+                // SAFETY: `!Send`/`!Sync` sole-hart mount; non-reentrant `Vec::push`.
+                let cache = unsafe { &mut *self.frame_cache.as_ptr() };
+                if cache.len() + self.stashed_frames.get() < FRAME_CACHE_CAP
+                    && (cache.len() < cache.capacity() || cache.try_reserve(1).is_ok())
+                {
+                    cache.push((ptr, frame));
+                }
+            }
+        }
+    }
+
+    fn drain_caches(&self) {
+        self.cache_enabled.set(false);
+        let nodes = core::mem::take(&mut *self.node_cache.borrow_mut());
+        drop(nodes);
+        let frames = core::mem::take(&mut *self.frame_cache.borrow_mut());
+        drop(frames);
+    }
 }
 
 enum FilePageBacking {
@@ -176,18 +295,28 @@ enum Contents {
 }
 /// Backing page storage for a regular RAM file.
 ///
-/// Small files (`<= 4 KiB`: `Empty` or `Inline1`) store their page pointer and
-/// ownership backing inline with zero `Vec` heap allocation/deallocation
-/// (eliminating 2 allocs + 2 deallocs per `lat_fs 1k/4k` file), while larger
-/// files promote to split `ptrs`/`backing` `Vec`s (`idx << 3` dense L1 layout
-/// directly readable from the express trap-entry assembly fast path).
+/// Small files (`<= 12 KiB`: `Empty` or up to 3 pages in `Inline`) store their
+/// page pointers and ownership backings inline with zero `Vec` heap
+/// allocation/deallocation (eliminating 2 allocs + 2 deallocs per `lat_fs`
+/// `1k/4k/10k` file), while larger files promote to split `ptrs`/`backing`
+/// `Vec`s (`idx << 3` dense L1 layout directly readable from the express
+/// trap-entry assembly fast path).
+const INLINE_PAGES: usize = 3;
+
 #[derive(Default)]
 enum FilePages {
     #[default]
     Empty,
-    Inline1 {
-        ptr: NonNull<u8>,
-        backing: FilePageBacking,
+    Inline {
+        len: u8,
+        /// Contiguous pre-stashed `Exclusive` frames parked in
+        /// `backing[len..len + stashed]` (uncharged from `quota.bytes`,
+        /// accounted in `quota.stashed_frames`, owned by `FilePages` so
+        /// `Drop` always releases them cleanly). Invariant:
+        /// `usize::from(len) + usize::from(stashed) <= INLINE_PAGES`.
+        stashed: u8,
+        ptrs: [NonNull<u8>; INLINE_PAGES],
+        backing: [FilePageBacking; INLINE_PAGES],
     },
     Multi {
         ptrs: Vec<NonNull<u8>>,
@@ -195,7 +324,7 @@ enum FilePages {
     },
 }
 
-const _: () = assert!(core::mem::size_of::<FilePages>() <= 56);
+const _: () = assert!(core::mem::size_of::<FilePages>() <= 144);
 
 /// Invariant: every byte in `[0, length)` is initialized (written or zeroed),
 /// and `length <= capacity()`.
@@ -207,7 +336,27 @@ struct FileData {
     /// Gates COW-break checks on mutating paths and forces pure-asm writes to fall
     /// back to Rust `express_write_at`.
     has_cow_pages: bool,
+    /// Conservative flag set whenever any page in `pages` has been promoted to
+    /// `FilePageBacking::Shared` (via `MAP_SHARED` lease/mmap). When
+    /// `!has_cow_pages && !has_shared_pages` on a `PageSource::Frames` mount,
+    /// every inline backing slot is proven `FilePageBacking::Exclusive`,
+    /// letting `express_unlink_file_hit_tail` skip per-slot backing checks.
+    has_shared_pages: bool,
+    /// Bitmask over `0..INLINE_PAGES` (`bit i == 1`) indicating that the ENTIRE
+    /// `FRAME_SIZE` (4 KiB) contents of inline frame `ptrs[i]` are proven `0x00`.
+    ///
+    /// Invariant: whenever `zero_mask != 0`, `pages` is `FilePages::Inline { len, stashed, .. }`,
+    /// `!has_cow_pages`, every set bit `i` satisfies `i < usize::from(len) + usize::from(stashed)`,
+    /// and all 4096 bytes of `ptrs[i]` are zero. Cleared on any non-zero write,
+    /// `Multi` promotion, `MAP_SHARED` lease/promotion, `write_at`/`write_at_pages`/
+    /// `fast_write_at`, or `recycle_all`; clamped on `truncate_pages` and
+    /// `reclaim_stashed_frame`. Also forces `RawFileNode::express_meta` to report
+    /// `synced = false` so pure-asm `.Lasm_write` never mutates a tracked frame
+    /// behind `zero_mask`'s back.
+    zero_mask: u8,
 }
+
+const _: () = assert!(core::mem::size_of::<FileData>() <= 160);
 impl FileData {
     #[inline(always)]
     fn len(&self) -> usize {
@@ -217,7 +366,7 @@ impl FileData {
     fn page_count(&self) -> usize {
         match &self.pages {
             FilePages::Empty => 0,
-            FilePages::Inline1 { .. } => 1,
+            FilePages::Inline { len, .. } => usize::from(*len),
             FilePages::Multi { ptrs, .. } => ptrs.len(),
         }
     }
@@ -229,7 +378,7 @@ impl FileData {
     fn ptrs_slice(&self) -> &[NonNull<u8>] {
         match &self.pages {
             FilePages::Empty => &[],
-            FilePages::Inline1 { ptr, .. } => core::slice::from_ref(ptr),
+            FilePages::Inline { len, ptrs, .. } => &ptrs[..usize::from(*len)],
             FilePages::Multi { ptrs, .. } => ptrs.as_slice(),
         }
     }
@@ -237,16 +386,16 @@ impl FileData {
     fn backing_slice(&self) -> &[FilePageBacking] {
         match &self.pages {
             FilePages::Empty => &[],
-            FilePages::Inline1 { backing, .. } => core::slice::from_ref(backing),
+            FilePages::Inline { len, backing, .. } => &backing[..usize::from(*len)],
             FilePages::Multi { backing, .. } => backing.as_slice(),
         }
     }
     #[inline(always)]
     fn ptr_at(&self, index: usize) -> NonNull<u8> {
         match &self.pages {
-            FilePages::Inline1 { ptr, .. } => {
-                assert_eq!(index, 0);
-                *ptr
+            FilePages::Inline { len, ptrs, .. } => {
+                assert!(index < usize::from(*len));
+                ptrs[index]
             }
             FilePages::Multi { ptrs, .. } => ptrs[index],
             FilePages::Empty => panic!("page index out of bounds on empty file"),
@@ -257,15 +406,96 @@ impl FileData {
     #[inline(always)]
     unsafe fn ptr_at_unchecked(&self, index: usize) -> NonNull<u8> {
         match &self.pages {
-            FilePages::Inline1 { ptr, .. } => *ptr,
+            FilePages::Inline { ptrs, .. } => unsafe { *ptrs.get_unchecked(index) },
             FilePages::Multi { ptrs, .. } => unsafe { *ptrs.get_unchecked(index) },
             FilePages::Empty => unsafe { core::hint::unreachable_unchecked() },
         }
     }
+    #[inline(always)]
+    fn stashed_count(&self) -> usize {
+        match &self.pages {
+            FilePages::Inline { stashed, .. } => usize::from(*stashed),
+            FilePages::Empty | FilePages::Multi { .. } => 0,
+        }
+    }
+    /// O(1) inline promotion of already-stashed `Exclusive` frames inside
+    /// `FilePages::Inline` (`lat_fs 1k/4k/10k` first write): flips `len`/`stashed`
+    /// in place with zero frame moves, zero `frame_cache` pop, and zero struct init.
+    #[inline(always)]
+    fn try_promote_stashed_inline(&mut self, quota: &Quota, needed_pages: usize) -> bool {
+        if let FilePages::Inline { len, stashed, .. } = &mut self.pages {
+            let cur = usize::from(*len);
+            let avail = usize::from(*stashed);
+            if needed_pages > cur && needed_pages <= cur + avail {
+                let take = needed_pages - cur;
+                *len = needed_pages as u8;
+                *stashed = (avail - take) as u8;
+                quota.stashed_frames.set(quota.stashed_frames.get() - take);
+                return true;
+            }
+        }
+        false
+    }
+    /// Grow `Empty`/`Inline` file storage up to `needed_pages <= INLINE_PAGES`
+    /// without allocating any `Vec`s, consuming stashed frames first and rolling
+    /// back cleanly on frame exhaustion.
+    fn grow_inline_pages(&mut self, quota: &Quota, needed_pages: usize) -> Option<()> {
+        debug_assert!(needed_pages > self.page_count() && needed_pages <= INLINE_PAGES);
+        let old_len = self.page_count();
+        if matches!(self.pages, FilePages::Empty) {
+            self.pages = FilePages::Inline {
+                len: 0,
+                stashed: 0,
+                ptrs: [NonNull::dangling(); INLINE_PAGES],
+                backing: [const { FilePageBacking::Empty }; INLINE_PAGES],
+            };
+        }
+        let FilePages::Inline {
+            len,
+            stashed,
+            ptrs,
+            backing,
+        } = &mut self.pages
+        else {
+            unreachable!("inline growth called on Multi");
+        };
+        let avail = usize::from(*stashed);
+        let take = (needed_pages - old_len).min(avail);
+        if take != 0 {
+            *stashed = (avail - take) as u8;
+            quota.stashed_frames.set(quota.stashed_frames.get() - take);
+        }
+        let start_alloc = old_len + take;
+        for idx in start_alloc..needed_pages {
+            let Some((ptr, b)) = quota.allocate_page_unzeroed() else {
+                for j in start_alloc..idx {
+                    let b_old = core::mem::replace(&mut backing[j], FilePageBacking::Empty);
+                    quota.recycle_page(ptrs[j], b_old);
+                }
+                if take != 0 {
+                    *stashed += take as u8;
+                    quota.stashed_frames.set(quota.stashed_frames.get() + take);
+                }
+                if old_len == 0 && *stashed == 0 {
+                    self.pages = FilePages::Empty;
+                    self.zero_mask = 0;
+                } else {
+                    *len = old_len as u8;
+                }
+                return None;
+            };
+            ptrs[idx] = ptr;
+            backing[idx] = b;
+        }
+        *len = needed_pages as u8;
+        Some(())
+    }
     /// Ensure `self.pages` is `Multi` with room for at least `additional` new
-    /// pages, leaving existing contents untouched on allocation failure.
+    /// pages, leaving existing contents untouched on allocation failure. Any
+    /// stashed inline frames are returned to `quota.frame_cache` on promotion.
     fn ensure_multi_for(
         &mut self,
+        quota: &Quota,
         additional: usize,
     ) -> Result<(&mut Vec<NonNull<u8>>, &mut Vec<FilePageBacking>)> {
         if !matches!(self.pages, FilePages::Multi { .. }) {
@@ -276,11 +506,32 @@ impl FileData {
             ptrs.try_reserve(want).map_err(|_| Error::NoMemory)?;
             backing.try_reserve(want).map_err(|_| Error::NoMemory)?;
             let old = core::mem::replace(&mut self.pages, FilePages::Empty);
-            if let FilePages::Inline1 { ptr, backing: b } = old {
-                ptrs.push(ptr);
-                backing.push(b);
+            if let FilePages::Inline {
+                len,
+                stashed,
+                ptrs: old_ptrs,
+                backing: mut old_backing,
+            } = old
+            {
+                let live = usize::from(len);
+                let st = usize::from(stashed);
+                for i in 0..live {
+                    ptrs.push(old_ptrs[i]);
+                    backing.push(core::mem::replace(
+                        &mut old_backing[i],
+                        FilePageBacking::Empty,
+                    ));
+                }
+                if st != 0 {
+                    quota.stashed_frames.set(quota.stashed_frames.get() - st);
+                    for i in live..(live + st) {
+                        let b = core::mem::replace(&mut old_backing[i], FilePageBacking::Empty);
+                        quota.recycle_page(old_ptrs[i], b);
+                    }
+                }
             }
             self.pages = FilePages::Multi { ptrs, backing };
+            self.zero_mask = 0;
         }
         let FilePages::Multi { ptrs, backing } = &mut self.pages else {
             unreachable!("just promoted to Multi");
@@ -298,9 +549,15 @@ impl FileData {
         }
         match &mut self.pages {
             FilePages::Empty => {}
-            FilePages::Inline1 { ptr, backing } => {
-                break_cow_page(source, ptr, backing)?;
-                self.has_cow_pages = false;
+            FilePages::Inline { ptrs, backing, .. } => {
+                for idx in start..hi {
+                    if matches!(backing[idx], FilePageBacking::Cow(_)) {
+                        break_cow_page(source, &mut ptrs[idx], &mut backing[idx])?;
+                    }
+                }
+                if start == 0 && hi == n_pages {
+                    self.has_cow_pages = false;
+                }
             }
             FilePages::Multi { ptrs, backing } => {
                 for idx in start..hi {
@@ -319,12 +576,19 @@ impl FileData {
         if start >= end {
             return Ok(());
         }
+        self.zero_mask = 0;
+        self.has_shared_pages = true;
         match &mut self.pages {
             FilePages::Empty => Ok(()),
-            FilePages::Inline1 { ptr, backing } => {
-                debug_assert!(start == 0 && end == 1);
-                promote_backing_shared(source, ptr, backing)?;
-                self.has_cow_pages = false;
+            FilePages::Inline {
+                len, ptrs, backing, ..
+            } => {
+                for idx in start..end {
+                    promote_backing_shared(source, &mut ptrs[idx], &mut backing[idx])?;
+                }
+                if start == 0 && end == usize::from(*len) {
+                    self.has_cow_pages = false;
+                }
                 Ok(())
             }
             FilePages::Multi { ptrs, backing } => {
@@ -335,24 +599,84 @@ impl FileData {
             }
         }
     }
-    fn truncate_pages(&mut self, pages: usize) {
+    fn truncate_pages(&mut self, quota: &Quota, pages: usize) {
         match &mut self.pages {
             FilePages::Empty => {}
-            FilePages::Inline1 { .. } => {
-                if pages == 0 {
-                    self.pages = FilePages::Empty;
-                    self.has_cow_pages = false;
+            FilePages::Inline {
+                len,
+                stashed,
+                ptrs,
+                backing,
+            } => {
+                let cur = usize::from(*len);
+                if pages < cur {
+                    for idx in pages..cur {
+                        let old = core::mem::replace(&mut backing[idx], FilePageBacking::Empty);
+                        quota.recycle_page(ptrs[idx], old);
+                    }
+                    let st = usize::from(*stashed);
+                    if st != 0 {
+                        quota.stashed_frames.set(quota.stashed_frames.get() - st);
+                        for idx in cur..(cur + st) {
+                            let old = core::mem::replace(&mut backing[idx], FilePageBacking::Empty);
+                            quota.recycle_page(ptrs[idx], old);
+                        }
+                        *stashed = 0;
+                    }
+                    *len = pages as u8;
+                    self.zero_mask &= (1u8 << pages) - 1;
+                    if pages == 0 {
+                        self.pages = FilePages::Empty;
+                        self.has_cow_pages = false;
+                        self.has_shared_pages = false;
+                        self.zero_mask = 0;
+                    }
                 }
             }
             FilePages::Multi { ptrs, backing } => {
-                ptrs.truncate(pages);
-                backing.truncate(pages);
+                while ptrs.len() > pages {
+                    if let (Some(ptr), Some(old)) = (ptrs.pop(), backing.pop()) {
+                        quota.recycle_page(ptr, old);
+                    }
+                }
                 if pages == 0 {
                     self.pages = FilePages::Empty;
                     self.has_cow_pages = false;
+                    self.has_shared_pages = false;
+                    self.zero_mask = 0;
                 }
             }
         }
+    }
+    #[inline]
+    fn recycle_all(&mut self, quota: &Quota) {
+        if let FilePages::Inline {
+            len,
+            stashed,
+            ptrs,
+            backing,
+        } = &mut self.pages
+        {
+            let cur = usize::from(*len);
+            let st = usize::from(*stashed);
+            if st != 0 {
+                quota.stashed_frames.set(quota.stashed_frames.get() - st);
+                *stashed = 0;
+            }
+            if quota.cache_enabled.get() {
+                for idx in 0..(cur + st) {
+                    let old = core::mem::replace(&mut backing[idx], FilePageBacking::Empty);
+                    quota.recycle_page(ptrs[idx], old);
+                }
+            }
+            *len = 0;
+            self.pages = FilePages::Empty;
+            self.has_cow_pages = false;
+            self.has_shared_pages = false;
+            self.zero_mask = 0;
+            return;
+        }
+        self.truncate_pages(quota, 0);
     }
     #[inline(always)]
     fn page_view(&self, index: usize) -> PageView {
@@ -632,16 +956,25 @@ enum EntryName {
 const _: () = assert!(core::mem::size_of::<EntryName>() == core::mem::size_of::<Vec<u8>>());
 
 impl EntryName {
+    #[inline(never)]
+    fn from_slice_heap(name: &[u8]) -> Result<Self> {
+        Ok(Self::Heap(copy_name(name)?))
+    }
+
+    #[inline(always)]
     fn from_slice(name: &[u8]) -> Result<Self> {
-        if name.len() <= 15 {
+        let n = name.len();
+        if n <= 15 {
             let mut buf = [0u8; 15];
-            buf[..name.len()].copy_from_slice(name);
-            Ok(Self::Inline {
-                buf,
-                len: name.len() as u8,
-            })
+            let mut i = 0usize;
+            while i < n {
+                // SAFETY: `i < n <= 15`, `name.len() == n`.
+                unsafe { *buf.get_unchecked_mut(i) = *name.get_unchecked(i) };
+                i += 1;
+            }
+            Ok(Self::Inline { buf, len: n as u8 })
         } else {
-            Ok(Self::Heap(copy_name(name)?))
+            Self::from_slice_heap(name)
         }
     }
 
@@ -652,43 +985,157 @@ impl EntryName {
             Self::Heap(v) => v.as_slice(),
         }
     }
+
+    #[inline(never)]
+    fn drop_heap_cold(v: Vec<u8>) {
+        drop(v);
+    }
+
+    #[inline(always)]
+    fn eq_slice(&self, other: &[u8]) -> bool {
+        match self {
+            Self::Inline { buf, len } => {
+                let n = usize::from(*len);
+                if n != other.len() {
+                    return false;
+                }
+                let mut i = 0usize;
+                while i < n {
+                    // SAFETY: `i < n == other.len() <= 15`.
+                    if unsafe { *buf.get_unchecked(i) != *other.get_unchecked(i) } {
+                        return false;
+                    }
+                    i += 1;
+                }
+                true
+            }
+            Self::Heap(v) => phys::fast_eq_bytes(v.as_slice(), other),
+        }
+    }
 }
 
 struct Entry {
     name: EntryName,
     node: Handle,
+    /// Open-addressed hash slot inside `DirContents::buckets` (valid whenever
+    /// `!buckets.is_empty()`), enabling O(1) zero-hash sequential `unlink`.
+    bucket_slot: u32,
 }
 
 const DIR_HASH_THRESHOLD: usize = 16;
+const BUCKET_TOMBSTONE: u32 = u32::MAX;
 
-#[inline]
-fn hash_dir_name(name: &[u8]) -> usize {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+#[inline(never)]
+fn hash_dir_name_long(name: &[u8]) -> usize {
+    let mut v: u64 = 0xcbf2_9ce4_8422_2325;
     for &b in name {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        v ^= u64::from(b);
+        v = v.wrapping_mul(0x0000_0100_0000_01b3);
     }
-    h as usize
+    let h = v.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    (h ^ (h >> 32)) as usize
 }
 
-/// Directory entries with O(1) swap-remove and a lazily constructed open-addressed
-/// hash index (`buckets[slot] = entry_idx + 1`, `0` = empty) engaged once a
-/// directory grows beyond `DIR_HASH_THRESHOLD` entries.
-#[derive(Default)]
+/// Pack a validated `1..=8`-byte filename into a little-endian `u64` key AND
+/// a zero-padded `[u8; 15]` inline buffer without a byte-copy loop (preventing
+/// LLVM loop-idiom `memset`/`memcpy` libcall recognition in `express_openat`).
+#[inline(always)]
+fn pack_inline_name_le8(name: &[u8]) -> ([u8; 15], u64) {
+    let n = name.len();
+    debug_assert!((1..=8).contains(&n));
+    let ptr = name.as_ptr();
+    // SAFETY: `1 <= n <= 8 == name.len()`.
+    let mut w = u64::from(unsafe { *ptr });
+    if n > 1 {
+        w |= u64::from(unsafe { *ptr.add(1) }) << 8;
+    }
+    if n > 2 {
+        w |= u64::from(unsafe { *ptr.add(2) }) << 16;
+    }
+    if n > 3 {
+        w |= u64::from(unsafe { *ptr.add(3) }) << 24;
+    }
+    if n > 4 {
+        w |= u64::from(unsafe { *ptr.add(4) }) << 32;
+    }
+    if n > 5 {
+        w |= u64::from(unsafe { *ptr.add(5) }) << 40;
+    }
+    if n > 6 {
+        w |= u64::from(unsafe { *ptr.add(6) }) << 48;
+    }
+    if n > 7 {
+        w |= u64::from(unsafe { *ptr.add(7) }) << 56;
+    }
+    let lo = w.to_le_bytes();
+    let buf = [
+        lo[0], lo[1], lo[2], lo[3], lo[4], lo[5], lo[6], lo[7], 0, 0, 0, 0, 0, 0, 0,
+    ];
+    (buf, w)
+}
+
+#[inline(always)]
+fn hash_dir_name_word(w: u64, n: usize) -> usize {
+    let h = (w ^ ((n as u64) << 56)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    (h ^ (h >> 32)) as usize
+}
+
+#[inline(always)]
+fn hash_dir_name(name: &[u8]) -> usize {
+    let n = name.len();
+    if n > 0 && n <= 8 {
+        let (_, w) = pack_inline_name_le8(name);
+        hash_dir_name_word(w, n)
+    } else {
+        hash_dir_name_long(name)
+    }
+}
+
+/// Directory entries with stable slot indices, a zero-allocation `first_free`
+/// reuse cursor, and a lazily constructed open-addressed hash index (`0` =
+/// empty, `u32::MAX` = tombstone, `idx + 1` = live `entries[idx]`). FIFO
+/// deletions (such as `lat_fs` `benchmark_rm`) clear the bucket in O(1) without
+/// moving tail entries, re-hashing probe chains, or allocating auxiliary vecs.
 struct DirContents {
-    entries: Vec<Entry>,
+    entries: Vec<Option<Entry>>,
+    first_free: usize,
+    live_count: usize,
     buckets: Vec<u32>,
+    tombstones: usize,
+    /// Predicted next entry index for FIFO sequential deletions (`lat_fs`
+    /// `benchmark_rm`): verified directly against `name` before hashing.
+    unlink_hint: u32,
+}
+
+impl Default for DirContents {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            entries: Vec::new(),
+            first_free: usize::MAX,
+            live_count: 0,
+            buckets: Vec::new(),
+            tombstones: 0,
+            unlink_hint: 0,
+        }
+    }
 }
 
 impl DirContents {
     #[inline]
     fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.live_count == 0
     }
 
     #[inline]
     fn len(&self) -> usize {
-        self.entries.len()
+        self.live_count
+    }
+
+    #[inline(always)]
+    fn entry_ref(&self, idx: usize) -> &Entry {
+        // SAFETY: callers only index live slots returned by `find*`.
+        unsafe { self.entries.get_unchecked(idx).as_ref().unwrap_unchecked() }
     }
 
     #[inline]
@@ -702,24 +1149,105 @@ impl DirContents {
             return self
                 .entries
                 .iter()
-                .position(|e| e.name.as_slice() == name)
+                .position(|slot| slot.as_ref().is_some_and(|e| e.name.eq_slice(name)))
+                .map(|idx| (idx, 0));
+        }
+        self.find_with_slot_hashed(name, hash_dir_name(name))
+    }
+
+    #[inline(always)]
+    fn find_with_slot_hashed(&self, name: &[u8], hash: usize) -> Option<(usize, usize)> {
+        if self.buckets.is_empty() {
+            return self
+                .entries
+                .iter()
+                .position(|slot| slot.as_ref().is_some_and(|e| e.name.eq_slice(name)))
                 .map(|idx| (idx, 0));
         }
         let mask = self.buckets.len() - 1;
-        let mut slot = hash_dir_name(name) & mask;
+        let mut slot = hash & mask;
         loop {
-            let raw = self.buckets[slot];
+            // SAFETY: `buckets.len()` is a non-zero power of two and `slot <= mask`.
+            let raw = unsafe { *self.buckets.get_unchecked(slot) };
             if raw == 0 {
                 return None;
             }
-            let idx = (raw - 1) as usize;
-            if self.entries[idx].name.as_slice() == name {
-                return Some((idx, slot));
+            if raw != BUCKET_TOMBSTONE {
+                let idx = (raw - 1) as usize;
+                // SAFETY: every live bucket entry holds `idx + 1` with `idx < entries.len()`.
+                if let Some(entry) = unsafe { self.entries.get_unchecked(idx) } {
+                    if entry.name.eq_slice(name) {
+                        return Some((idx, slot));
+                    }
+                }
             }
             slot = (slot + 1) & mask;
         }
     }
 
+    #[inline(never)]
+    fn find_or_insert_linear_cold(
+        &self,
+        name: &[u8],
+    ) -> core::result::Result<(usize, usize), usize> {
+        match self
+            .entries
+            .iter()
+            .position(|slot| slot.as_ref().is_some_and(|e| e.name.eq_slice(name)))
+        {
+            Some(idx) => Ok((idx, 0)),
+            None => Err(0),
+        }
+    }
+
+    /// Single-pass lookup + insert-slot probe: returns `Ok((entry_idx, bucket_slot))`
+    /// if `name` already exists, or `Err(insert_slot)` pointing to the first
+    /// reusable tombstone / empty bucket slot so `openat(O_CREAT)` never probes twice.
+    #[inline(always)]
+    fn find_or_insert_slot_hashed(
+        &self,
+        name: &[u8],
+        hash: usize,
+    ) -> core::result::Result<(usize, usize), usize> {
+        if self.buckets.is_empty() {
+            return self.find_or_insert_linear_cold(name);
+        }
+        let mask = self.buckets.len() - 1;
+        let mut slot = hash & mask;
+        let mut first_tomb = usize::MAX;
+        loop {
+            // SAFETY: `buckets.len()` is a non-zero power of two and `slot <= mask`.
+            let raw = unsafe { *self.buckets.get_unchecked(slot) };
+            if raw == 0 {
+                return Err(if first_tomb != usize::MAX {
+                    first_tomb
+                } else {
+                    slot
+                });
+            }
+            if raw == BUCKET_TOMBSTONE {
+                if first_tomb == usize::MAX {
+                    first_tomb = slot;
+                }
+            } else {
+                let idx = (raw - 1) as usize;
+                // SAFETY: every live bucket entry holds `idx + 1` with `idx < entries.len()`.
+                if let Some(entry) = unsafe { self.entries.get_unchecked(idx) } {
+                    if entry.name.eq_slice(name) {
+                        return Ok((idx, slot));
+                    }
+                }
+            }
+            slot = (slot + 1) & mask;
+        }
+    }
+
+    #[inline(never)]
+    fn find_with_slot_cold(&self, name: &[u8]) -> Option<(usize, usize)> {
+        self.find_with_slot(name)
+    }
+
+    #[inline(never)]
     fn rebuild_index(&mut self, min_cap: usize) {
         let cap = min_cap.next_power_of_two().max(64);
         let mut buckets = Vec::new();
@@ -727,95 +1255,212 @@ impl DirContents {
             // Fall back to linear scan cleanly if hash-index allocation fails.
             self.buckets.clear();
             self.buckets.shrink_to_fit();
+            self.tombstones = 0;
             return;
         }
         buckets.resize(cap, 0u32);
         let mask = cap - 1;
-        for (idx, entry) in self.entries.iter().enumerate() {
+        for (idx, slot_entry) in self.entries.iter_mut().enumerate() {
+            let Some(entry) = slot_entry else {
+                continue;
+            };
             let mut slot = hash_dir_name(entry.name.as_slice()) & mask;
             while buckets[slot] != 0 {
                 slot = (slot + 1) & mask;
             }
             buckets[slot] = (idx + 1) as u32;
+            entry.bucket_slot = slot as u32;
         }
         self.buckets = buckets;
+        self.tombstones = 0;
     }
 
-    fn reserve_entry(&mut self) -> Result<()> {
+    #[inline(never)]
+    fn reserve_entry_grow(&mut self) -> Result<()> {
         self.entries.try_reserve(1).map_err(|_| Error::NoMemory)
     }
 
+    #[inline(always)]
+    fn reserve_entry(&mut self) -> Result<()> {
+        if self.live_count >= self.entries.len() && self.entries.len() == self.entries.capacity() {
+            return self.reserve_entry_grow();
+        }
+        Ok(())
+    }
+
+    #[inline]
     fn push_reserved(&mut self, entry: Entry) {
-        let idx = self.entries.len();
-        self.entries.push(entry);
+        let hash = if !self.buckets.is_empty() {
+            hash_dir_name(entry.name.as_slice())
+        } else {
+            0
+        };
+        self.push_reserved_hashed(entry, hash);
+    }
+
+    #[inline(never)]
+    fn insert_entry_reuse_cold(&mut self, entry: Entry) -> usize {
+        let start = self.first_free.min(self.entries.len());
+        if let Some(off) = self.entries[start..].iter().position(Option::is_none) {
+            let i = start + off;
+            self.entries[i] = Some(entry);
+            self.first_free = i + 1;
+            return i;
+        }
+        self.first_free = usize::MAX;
+        let i = self.entries.len();
+        self.entries.push(Some(entry));
+        i
+    }
+
+    #[inline(always)]
+    fn insert_entry_slot(&mut self, entry: Entry) -> usize {
+        let len = self.entries.len();
+        if self.live_count < len {
+            return self.insert_entry_reuse_cold(entry);
+        }
+        debug_assert!(len < self.entries.capacity());
+        // SAFETY: caller invoked `reserve_entry()`, guaranteeing `len < capacity`.
+        unsafe {
+            self.entries.as_mut_ptr().add(len).write(Some(entry));
+            self.entries.set_len(len + 1);
+        }
+        len
+    }
+
+    /// Insert a new entry directly at a bucket slot already found by
+    /// [`Self::find_or_insert_slot_hashed`] with zero second hash probe.
+    #[inline(always)]
+    fn push_reserved_at_slot(&mut self, mut entry: Entry, insert_slot: usize) {
+        entry.bucket_slot = insert_slot as u32;
+        let was_empty = self.live_count == 0;
+        let idx = self.insert_entry_slot(entry);
+        if was_empty {
+            self.unlink_hint = idx as u32;
+        }
+        self.live_count += 1;
         if !self.buckets.is_empty() {
-            if self.entries.len() * 2 >= self.buckets.len() {
-                self.rebuild_index(self.entries.len() * 4);
+            if (self.live_count + self.tombstones) * 2 >= self.buckets.len() {
+                self.rebuild_index(self.live_count * 4);
+            } else {
+                // SAFETY: `insert_slot < buckets.len()` was returned by `find_or_insert_slot_hashed`.
+                let slot_ref = unsafe { self.buckets.get_unchecked_mut(insert_slot) };
+                if *slot_ref == BUCKET_TOMBSTONE {
+                    self.tombstones -= 1;
+                }
+                *slot_ref = (idx + 1) as u32;
+            }
+        } else if self.live_count > DIR_HASH_THRESHOLD {
+            self.rebuild_index(256);
+        }
+    }
+
+    #[inline]
+    fn push_reserved_hashed(&mut self, entry: Entry, hash: usize) {
+        let was_empty = self.live_count == 0;
+        let idx = self.insert_entry_slot(entry);
+        if was_empty {
+            self.unlink_hint = idx as u32;
+        }
+        self.live_count += 1;
+        if !self.buckets.is_empty() {
+            if (self.live_count + self.tombstones) * 2 >= self.buckets.len() {
+                self.rebuild_index(self.live_count * 4);
             } else {
                 let mask = self.buckets.len() - 1;
-                let mut slot = hash_dir_name(self.entries[idx].name.as_slice()) & mask;
-                while self.buckets[slot] != 0 {
+                let mut slot = hash & mask;
+                loop {
+                    // SAFETY: `buckets.len()` is a non-zero power of two and `slot <= mask`.
+                    let cur = unsafe { *self.buckets.get_unchecked(slot) };
+                    if cur == 0 {
+                        unsafe { *self.buckets.get_unchecked_mut(slot) = (idx + 1) as u32 };
+                        break;
+                    }
+                    if cur == BUCKET_TOMBSTONE {
+                        unsafe { *self.buckets.get_unchecked_mut(slot) = (idx + 1) as u32 };
+                        self.tombstones -= 1;
+                        break;
+                    }
                     slot = (slot + 1) & mask;
                 }
-                self.buckets[slot] = (idx + 1) as u32;
+                if let Some(e) = self.entries[idx].as_mut() {
+                    e.bucket_slot = slot as u32;
+                }
             }
-        } else if self.entries.len() > DIR_HASH_THRESHOLD {
-            self.rebuild_index(self.entries.len() * 4);
+        } else if self.live_count > DIR_HASH_THRESHOLD {
+            self.rebuild_index(256);
         }
     }
 
     fn remove_at(&mut self, index: usize) -> Entry {
-        if self.buckets.is_empty() {
-            return self.entries.swap_remove(index);
-        }
-        let mask = self.buckets.len() - 1;
-        let removed_hash = hash_dir_name(self.entries[index].name.as_slice());
-        let mut pos = removed_hash & mask;
-        let target = (index + 1) as u32;
-        while self.buckets[pos] != target {
-            pos = (pos + 1) & mask;
-        }
+        let pos = if self.buckets.is_empty() {
+            0
+        } else {
+            self.entry_ref(index).bucket_slot as usize
+        };
         self.remove_at_slot(index, pos)
     }
 
-    /// Remove `entries[index]` whose hash bucket slot `pos` was already located
-    /// by `find_with_slot`, avoiding a second hash+probe on every `unlink`.
+    #[inline(never)]
+    fn clear_empty(&mut self) {
+        self.entries.clear();
+        self.first_free = usize::MAX;
+        self.tombstones = 0;
+        self.unlink_hint = 0;
+        if !self.buckets.is_empty() {
+            self.buckets.fill(0);
+        }
+    }
+
+    /// O(1) zero-allocation deletion of `entries[index]` whose hash bucket slot
+    /// `pos` was already located by `find_with_slot` or `unlink_hint`. Leaves
+    /// other entry indices intact so no tail entry ever moves, re-hashes, or
+    /// touches the global heap allocator during `unlink`.
+    #[inline(always)]
     fn remove_at_slot(&mut self, index: usize, pos: usize) -> Entry {
-        if self.buckets.is_empty() {
-            return self.entries.swap_remove(index);
+        // SAFETY: `index < self.entries.len()` and `entries[index]` is `Some`.
+        let removed = unsafe {
+            self.entries
+                .get_unchecked_mut(index)
+                .take()
+                .unwrap_unchecked()
+        };
+        self.live_count -= 1;
+        if self.live_count == 0 {
+            self.clear_empty();
+            return removed;
         }
-        let mask = self.buckets.len() - 1;
-        let target = (index + 1) as u32;
-        debug_assert_eq!(self.buckets[pos], target);
-        let removed = self.entries.swap_remove(index);
-        let old_last = self.entries.len();
-        if index < old_last {
-            let moved_hash = hash_dir_name(self.entries[index].name.as_slice());
-            let mut mpos = moved_hash & mask;
-            let moved_old = (old_last + 1) as u32;
-            while self.buckets[mpos] != moved_old {
-                mpos = (mpos + 1) & mask;
+        if index + 1 == self.entries.len() {
+            // SAFETY: `entries[index]` was just replaced with `None` (no drop glue).
+            unsafe { self.entries.set_len(index) };
+        } else if index < self.first_free {
+            self.first_free = index;
+        }
+        if !self.buckets.is_empty() {
+            let mask = self.buckets.len() - 1;
+            debug_assert_eq!(self.buckets[pos], (index + 1) as u32);
+            // SAFETY: `buckets.len()` is a non-zero power of two and `pos <= mask`.
+            if unsafe { *self.buckets.get_unchecked((pos + 1) & mask) } == 0 {
+                unsafe { *self.buckets.get_unchecked_mut(pos) = 0 };
+            } else {
+                unsafe { *self.buckets.get_unchecked_mut(pos) = BUCKET_TOMBSTONE };
+                self.tombstones += 1;
             }
-            self.buckets[mpos] = target;
-        }
-        // Backward-shift deletion (Knuth Algorithm R) preserves zero-tombstone O(1) lookup.
-        let mut empty = pos;
-        let mut scan = (empty + 1) & mask;
-        while self.buckets[scan] != 0 {
-            let eidx = (self.buckets[scan] - 1) as usize;
-            let home = hash_dir_name(self.entries[eidx].name.as_slice()) & mask;
-            if (empty.wrapping_sub(home) & mask) < (scan.wrapping_sub(home) & mask) {
-                self.buckets[empty] = self.buckets[scan];
-                empty = scan;
-            }
-            scan = (scan + 1) & mask;
-        }
-        self.buckets[empty] = 0;
-        if self.entries.is_empty() {
-            self.buckets.clear();
-            self.buckets.shrink_to_fit();
         }
         removed
+    }
+
+    /// Lean O(1) unlink returning only the unlinked [`Handle`], avoiding
+    /// `drop_in_place::<EntryName>` on the common `EntryName::Inline` case and
+    /// `drop_in_place::<Option<Entry>>` on tail pop.
+    #[inline(always)]
+    fn unlink_node_at_slot(&mut self, index: usize, pos: usize) -> Handle {
+        let removed = self.remove_at_slot(index, pos);
+        let Entry { name, node, .. } = removed;
+        if let EntryName::Heap(v) = name {
+            EntryName::drop_heap_cold(v);
+        }
+        node
     }
 }
 
@@ -836,12 +1481,34 @@ struct Node {
     // Explicit KEEP_SIZE reservation. File size and mapping visibility are
     // determined by FileData::len, while quota follows allocated capacity.
     reserved_end: Cell<usize>,
+    /// True once an unlinked file node has been uncharged and moved into
+    /// `quota.node_cache`, preventing double-subtraction in `Node::drop`.
+    pooled: Cell<bool>,
     contents: RefCell<Contents>,
 }
 impl Drop for Node {
     fn drop(&mut self) {
+        if self.pooled.get() {
+            if let Contents::File(v) = self.contents.get_mut() {
+                let st = v.stashed_count();
+                if st != 0 {
+                    self.quota.stashed_frames.set(
+                        self.quota
+                            .stashed_frames
+                            .get()
+                            .checked_sub(st)
+                            .expect("stashed RAM frames"),
+                    );
+                }
+            }
+            return;
+        }
         let capacity = match self.contents.get_mut() {
-            Contents::File(v) => v.capacity(),
+            Contents::File(v) => {
+                let cap = v.capacity();
+                v.recycle_all(&self.quota);
+                cap
+            }
             Contents::Directory(_) | Contents::Symlink(_) | Contents::Fifo => 0,
         };
         self.quota.bytes.set(
@@ -861,6 +1528,141 @@ impl Drop for Node {
     }
 }
 
+/// Cold fallback for [`recycle_unlinked_file`] handling `node_cache` vector
+/// growth, `Multi`/COW/overflow frame recycling, and normal `Rc` drop so the
+/// hot 99% `Empty`/`Inline` stashed-frame recycle path stays tiny with minimal
+/// register pressure.
+#[inline(never)]
+fn recycle_unlinked_file_slow(quota: &Quota, handle: Handle) {
+    if !quota.cache_enabled.get() || handle.0.kind != Kind::File || handle.0.mappings.get() != 0 {
+        return;
+    }
+    let mut rc = handle.0;
+    if Rc::strong_count(&rc) != 1 || Rc::weak_count(&rc) != 0 {
+        return;
+    }
+    // SAFETY: `!Send`/`!Sync` sole-hart mount; non-reentrant capacity check.
+    let cache_has_room = unsafe {
+        let cache = &mut *quota.node_cache.as_ptr();
+        cache.len() < NODE_CACHE_CAP
+            && (cache.len() < cache.capacity() || cache.try_reserve(1).is_ok())
+    };
+    if !cache_has_room {
+        return;
+    }
+    if let Some(node) = Rc::get_mut(&mut rc) {
+        if let Contents::File(data) = node.contents.get_mut() {
+            let cap = data.capacity();
+            if cap != 0 {
+                data.recycle_all(quota);
+                quota
+                    .bytes
+                    .set(quota.bytes.get().checked_sub(cap).expect("owned RAM bytes"));
+            }
+            data.has_cow_pages = false;
+            data.length = 0;
+        } else {
+            return;
+        }
+        quota
+            .nodes
+            .set(quota.nodes.get().checked_sub(1).expect("owned RAM node"));
+        node.pooled.set(true);
+        // SAFETY: `!Send`/`!Sync` sole-hart mount; capacity verified above.
+        unsafe { (*quota.node_cache.as_ptr()).push(rc) };
+    }
+}
+
+/// Recycle an unlinked regular-file handle into `quota.node_cache` when it has
+/// no surviving open descriptors or mappings (`strong_count == 1 && weak_count == 0`).
+///
+/// For `Empty` and `FilePages::Inline` files (`<= 12 KiB`, `lat_fs 0k/1k/4k/10k`)
+/// with exclusive unshared frames within `FRAME_CACHE_CAP`, keeps frames stashed
+/// in place (`len = 0, stashed += cur`) with zero frame moves, zero `frame_cache`
+/// churn, and zero `FilePages::Empty` drop-glue / 144 B struct rewrites.
+#[inline(always)]
+fn recycle_unlinked_file(quota: &Quota, handle: Handle) {
+    if quota.cache_enabled.get()
+        && handle.0.kind == Kind::File
+        && handle.0.mappings.get() == 0
+        && Rc::strong_count(&handle.0) == 1
+        && Rc::weak_count(&handle.0) == 0
+    {
+        // SAFETY: `!Send`/`!Sync` sole-hart mount; non-reentrant capacity check.
+        let cache = unsafe { &mut *quota.node_cache.as_ptr() };
+        let cache_len = cache.len();
+        if cache_len < NODE_CACHE_CAP && cache_len < cache.capacity() {
+            let mut rc = handle.0;
+            if let Some(node) = Rc::get_mut(&mut rc) {
+                if let Contents::File(data) = node.contents.get_mut() {
+                    if !data.has_cow_pages {
+                        let ok = match &mut data.pages {
+                            FilePages::Empty => true,
+                            FilePages::Inline {
+                                len,
+                                stashed,
+                                backing,
+                                ..
+                            } => {
+                                let cur = usize::from(*len);
+                                if cur == 0 {
+                                    true
+                                } else if quota.total_cached_frames() + cur <= FRAME_CACHE_CAP {
+                                    debug_assert!(cur <= INLINE_PAGES);
+                                    let mut all_excl = true;
+                                    let mut j = 0usize;
+                                    while j < cur {
+                                        // SAFETY: `j < cur <= INLINE_PAGES == backing.len()`.
+                                        if !matches!(
+                                            unsafe { backing.get_unchecked(j) },
+                                            FilePageBacking::Exclusive(_)
+                                        ) {
+                                            all_excl = false;
+                                            break;
+                                        }
+                                        j += 1;
+                                    }
+                                    if all_excl {
+                                        *stashed += *len;
+                                        *len = 0;
+                                        let old_bytes = quota.bytes.get();
+                                        debug_assert!(old_bytes >= (cur << 12));
+                                        quota.bytes.set(old_bytes.wrapping_sub(cur << 12));
+                                        quota.stashed_frames.set(quota.stashed_frames.get() + cur);
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                } else {
+                                    false
+                                }
+                            }
+                            FilePages::Multi { .. } => false,
+                        };
+                        if ok {
+                            data.length = 0;
+                            let old_nodes = quota.nodes.get();
+                            debug_assert!(old_nodes >= 1);
+                            quota.nodes.set(old_nodes.wrapping_sub(1));
+                            node.pooled.set(true);
+                            // SAFETY: `cache_len < cache.capacity()` verified above;
+                            // avoids emitting cold `RawVec::grow_one` in the leaf.
+                            unsafe {
+                                cache.as_mut_ptr().add(cache_len).write(rc);
+                                cache.set_len(cache_len + 1);
+                            }
+                            return;
+                        }
+                    }
+                }
+            }
+            recycle_unlinked_file_slow(quota, Handle(rc));
+            return;
+        }
+    }
+    recycle_unlinked_file_slow(quota, handle);
+}
+
 /// Opaque direct handle to an open regular `ramfs::Node` for single-hart
 /// express I/O syscalls (`read`/`write`/`pread64`/`pwrite64`/`lseek`/`readv`/
 /// `writev`) bypassing `RefCell` borrow guards and `dyn FileSystem` vtables.
@@ -868,6 +1670,24 @@ impl Drop for Node {
 pub struct RawFileNode(Node);
 
 impl RawFileNode {
+    /// Return a direct pointer to `data.length` for a freshly created 0-capacity
+    /// regular RAM file so express `openat(O_CREAT)` can pre-arm `EXPRESS_ASM_CTX`
+    /// with `file_cap == 0` in 3 instructions (avoiding full `express_meta` work
+    /// on 0-byte `lat_fs 0k` files that never call `write`).
+    ///
+    /// # Safety
+    /// Same sole-hart SIE=0, live regular-file `RawFileNode`, and non-aliased
+    /// `contents` contract as [`Self::express_meta`].
+    #[inline(always)]
+    pub unsafe fn express_len_ptr(node: *const Self) -> *mut usize {
+        // SAFETY: sole hart, SIE=0, no active borrow on `contents`.
+        let contents = unsafe { &mut *(*node).0.contents.as_ptr() };
+        let Contents::File(data) = contents else {
+            return core::ptr::null_mut();
+        };
+        &mut data.length as *mut usize
+    }
+
     /// Snapshot the direct page-pointer table, mutable length pointer,
     /// unmapped capacity, and whether `mtime` already equals `quota.now`.
     ///
@@ -891,8 +1711,10 @@ impl RawFileNode {
         };
         let len_ptr = &mut data.length as *mut usize;
         let now = raw_node.quota.now.get();
-        let synced =
-            !data.has_cow_pages && raw_node.mtime.get() == now && raw_node.ctime.get() == now;
+        let synced = !data.has_cow_pages
+            && data.zero_mask == 0
+            && raw_node.mtime.get() == now
+            && raw_node.ctime.get() == now;
         (ptrs, len_ptr, cap, synced)
     }
 
@@ -1081,7 +1903,19 @@ impl RawFileNode {
                 return None;
             }
             if end > data.capacity() {
-                Self::express_grow_pages(raw_node, data, end)?;
+                let needed_pages = (end + (FRAME_SIZE - 1)) >> 12;
+                let charge = needed_pages << 12;
+                let q_bytes = raw_node.quota.bytes.get();
+                if old_len == 0
+                    && needed_pages <= INLINE_PAGES
+                    && end <= raw_node.quota.limits.file_bytes
+                    && q_bytes.saturating_add(charge) <= raw_node.quota.limits.data_capacity
+                    && data.try_promote_stashed_inline(&raw_node.quota, needed_pages)
+                {
+                    raw_node.quota.bytes.set(q_bytes + charge);
+                } else {
+                    Self::express_grow_pages(raw_node, data, end)?;
+                }
             }
             data.length = end;
         }
@@ -1090,14 +1924,50 @@ impl RawFileNode {
                 .ok()?;
         }
         let page_off = start & (FRAME_SIZE - 1);
-        if page_off + count <= FRAME_SIZE {
-            // SAFETY: `end <= data.capacity()`, so `start >> 12 < data.page_count()`.
-            let dst = unsafe { data.ptr_at_unchecked(start >> 12).as_ptr().add(page_off) };
-            // SAFETY: disjoint validated buffers of length `count`.
-            unsafe { phys::fast_copy_nonoverlapping(src, dst, count) };
+        if crate::mm::user::is_demand_zero_ptr(src) {
+            if let FilePages::Inline { ptrs, .. } = &data.pages {
+                let end_page = (end + (FRAME_SIZE - 1)) >> 12;
+                debug_assert!(end_page <= INLINE_PAGES);
+                let need_mask = (1u8 << end_page) - 1;
+                if (data.zero_mask & need_mask) == need_mask {
+                    // Every touched inline frame is already proven 100% zeroed.
+                } else if old_len == 0 && start == 0 && !data.has_cow_pages {
+                    let mut p = 0usize;
+                    while p < end_page {
+                        if (data.zero_mask & (1u8 << p)) == 0 {
+                            // SAFETY: `p < end_page <= data.page_count()`; sole-hart exclusive RAM page.
+                            unsafe {
+                                phys::fast_zero_bytes(ptrs.get_unchecked(p).as_ptr(), FRAME_SIZE)
+                            };
+                        }
+                        p += 1;
+                    }
+                    data.zero_mask |= need_mask;
+                } else if page_off + count <= FRAME_SIZE {
+                    // SAFETY: `end <= data.capacity()`, so `start >> 12 < data.page_count()`.
+                    let dst = unsafe { ptrs.get_unchecked(start >> 12).as_ptr().add(page_off) };
+                    unsafe { phys::fast_zero_bytes(dst, count) };
+                } else {
+                    unsafe { Self::express_zero_multi(data, start, count) };
+                }
+            } else if page_off + count <= FRAME_SIZE {
+                // SAFETY: `end <= data.capacity()`, so `start >> 12 < data.page_count()`.
+                let dst = unsafe { data.ptr_at_unchecked(start >> 12).as_ptr().add(page_off) };
+                unsafe { phys::fast_zero_bytes(dst, count) };
+            } else {
+                unsafe { Self::express_zero_multi(data, start, count) };
+            }
         } else {
-            // SAFETY: `end <= data.capacity()`, disjoint validated buffers.
-            unsafe { Self::express_write_multi(data, start, src, count) };
+            data.zero_mask = 0;
+            if page_off + count <= FRAME_SIZE {
+                // SAFETY: `end <= data.capacity()`, so `start >> 12 < data.page_count()`.
+                let dst = unsafe { data.ptr_at_unchecked(start >> 12).as_ptr().add(page_off) };
+                // SAFETY: disjoint validated buffers of length `count`.
+                unsafe { phys::fast_copy_nonoverlapping(src, dst, count) };
+            } else {
+                // SAFETY: `end <= data.capacity()`, disjoint validated buffers.
+                unsafe { Self::express_write_multi(data, start, src, count) };
+            }
         }
         let now = raw_node.quota.now.get();
         if raw_node.mtime.get() != now || raw_node.ctime.get() != now {
@@ -1105,6 +1975,261 @@ impl RawFileNode {
             raw_node.ctime.set(now);
         }
         Some(count)
+    }
+
+    /// Direct batched express write from up to 5 validated direct-map source
+    /// segments (`lat_fs 4k/10k` unaligned stack writes). Grows backing pages
+    /// once for the combined length and stamps `mtime`/`ctime` once.
+    ///
+    /// # Safety
+    /// Same sole-hart SIE=0, non-aliased `contents`, and disjoint validated
+    /// source segment contract as [`Self::express_write_at`].
+    #[inline]
+    pub unsafe fn express_write_segs(
+        node: *const Self,
+        offset: u64,
+        segs: &[(*const u8, usize)],
+        total: usize,
+    ) -> Option<usize> {
+        if total == 0 {
+            return Some(0);
+        }
+        let start = usize::try_from(offset).ok()?;
+        let end = start.checked_add(total)?;
+        // SAFETY: sole hart, SIE=0, no active borrow on `contents`.
+        let raw_node = unsafe { &(*node).0 };
+        let contents = unsafe { &mut *raw_node.contents.as_ptr() };
+        let Contents::File(data) = contents else {
+            return None;
+        };
+        let old_len = data.length;
+        if end > old_len {
+            if raw_node.mappings.get() != 0 || start > old_len {
+                return None;
+            }
+            if end > data.capacity() {
+                let needed_pages = (end + (FRAME_SIZE - 1)) >> 12;
+                let charge = needed_pages << 12;
+                let q_bytes = raw_node.quota.bytes.get();
+                if old_len == 0
+                    && needed_pages <= INLINE_PAGES
+                    && end <= raw_node.quota.limits.file_bytes
+                    && q_bytes.saturating_add(charge) <= raw_node.quota.limits.data_capacity
+                    && data.try_promote_stashed_inline(&raw_node.quota, needed_pages)
+                {
+                    raw_node.quota.bytes.set(q_bytes + charge);
+                } else {
+                    Self::express_grow_pages(raw_node, data, end)?;
+                }
+            }
+            data.length = end;
+        }
+        if data.has_cow_pages {
+            data.break_cow_range(raw_node.quota.source, start >> 12, ((end - 1) >> 12) + 1)
+                .ok()?;
+        }
+        let mut all_zero = true;
+        for &(src, _) in segs {
+            if !crate::mm::user::is_demand_zero_ptr(src) {
+                all_zero = false;
+                break;
+            }
+        }
+        if all_zero {
+            if let FilePages::Inline { ptrs, .. } = &data.pages {
+                let end_page = (end + (FRAME_SIZE - 1)) >> 12;
+                debug_assert!(end_page <= INLINE_PAGES);
+                let need_mask = (1u8 << end_page) - 1;
+                if (data.zero_mask & need_mask) == need_mask {
+                    // Every touched inline frame is already proven 100% zeroed.
+                } else if old_len == 0 && start == 0 && !data.has_cow_pages {
+                    let mut p = 0usize;
+                    while p < end_page {
+                        if (data.zero_mask & (1u8 << p)) == 0 {
+                            // SAFETY: `p < end_page <= data.page_count()`; sole-hart exclusive RAM page.
+                            unsafe {
+                                phys::fast_zero_bytes(ptrs.get_unchecked(p).as_ptr(), FRAME_SIZE)
+                            };
+                        }
+                        p += 1;
+                    }
+                    data.zero_mask |= need_mask;
+                } else {
+                    // SAFETY: `end <= data.capacity()`.
+                    unsafe { Self::express_zero_multi(data, start, total) };
+                }
+            } else {
+                // SAFETY: `end <= data.capacity()`.
+                unsafe { Self::express_zero_multi(data, start, total) };
+            }
+        } else if let FilePages::Inline { ptrs, .. } = &data.pages {
+            // Snapshot `orig_zero_mask` before any non-zero segment clears a
+            // page's `zero_mask` bit so a subsequent `DEMAND_ZERO_PAGE` segment
+            // landing later in that same `old_len == 0` page still knows its
+            // unwritten bytes are already `0x00`.
+            let orig_zero_mask = if old_len == 0 && !data.has_cow_pages {
+                data.zero_mask
+            } else {
+                0
+            };
+            let mut cursor = start;
+            for &(src, len) in segs {
+                if len == 0 {
+                    continue;
+                }
+                let is_zero = crate::mm::user::is_demand_zero_ptr(src);
+                if is_zero {
+                    let mut done = 0usize;
+                    while done < len {
+                        let at = cursor + done;
+                        let p = at >> 12;
+                        let page_off = at & (FRAME_SIZE - 1);
+                        let step = (FRAME_SIZE - page_off).min(len - done);
+                        if ((data.zero_mask | orig_zero_mask) & (1u8 << p)) != 0 {
+                            // Unwritten bytes at `at..at+step` are already `0x00`.
+                        } else if old_len == 0 && page_off == 0 && !data.has_cow_pages {
+                            // SAFETY: `p < data.page_count()`; `page_off == 0` and
+                            // `old_len == 0` guarantee no live bytes precede `at` in `p`.
+                            unsafe {
+                                phys::fast_zero_bytes(ptrs.get_unchecked(p).as_ptr(), FRAME_SIZE)
+                            };
+                            data.zero_mask |= 1u8 << p;
+                        } else {
+                            // SAFETY: `at + step <= end <= data.capacity()`.
+                            let dst = unsafe { ptrs.get_unchecked(p).as_ptr().add(page_off) };
+                            unsafe { phys::fast_zero_bytes(dst, step) };
+                        }
+                        done += step;
+                    }
+                } else {
+                    let p_lo = cursor >> 12;
+                    let p_hi = (cursor + len - 1) >> 12;
+                    let mut p = p_lo;
+                    while p <= p_hi {
+                        data.zero_mask &= !(1u8 << p);
+                        p += 1;
+                    }
+                    let page_off = cursor & (FRAME_SIZE - 1);
+                    if page_off + len <= FRAME_SIZE {
+                        // SAFETY: `cursor + len <= end <= data.capacity()`.
+                        let dst = unsafe { ptrs.get_unchecked(p_lo).as_ptr().add(page_off) };
+                        unsafe { phys::fast_copy_nonoverlapping(src, dst, len) };
+                    } else {
+                        // SAFETY: `cursor + len <= end <= data.capacity()`.
+                        unsafe { Self::express_write_multi(data, cursor, src, len) };
+                    }
+                }
+                cursor += len;
+            }
+        } else {
+            data.zero_mask = 0;
+            let mut cursor = start;
+            for &(src, len) in segs {
+                let page_off = cursor & (FRAME_SIZE - 1);
+                let is_zero = crate::mm::user::is_demand_zero_ptr(src);
+                if page_off + len <= FRAME_SIZE {
+                    // SAFETY: `cursor + len <= end <= data.capacity()`.
+                    let dst = unsafe { data.ptr_at_unchecked(cursor >> 12).as_ptr().add(page_off) };
+                    // SAFETY: disjoint validated buffers of length `len`.
+                    if is_zero {
+                        unsafe { phys::fast_zero_bytes(dst, len) };
+                    } else {
+                        unsafe { phys::fast_copy_nonoverlapping(src, dst, len) };
+                    }
+                } else if is_zero {
+                    // SAFETY: `cursor + len <= end <= data.capacity()`.
+                    unsafe { Self::express_zero_multi(data, cursor, len) };
+                } else {
+                    // SAFETY: `cursor + len <= end <= data.capacity()`.
+                    unsafe { Self::express_write_multi(data, cursor, src, len) };
+                }
+                cursor += len;
+            }
+        }
+        let now = raw_node.quota.now.get();
+        if raw_node.mtime.get() != now || raw_node.ctime.get() != now {
+            raw_node.mtime.set(now);
+            raw_node.ctime.set(now);
+        }
+        Some(total)
+    }
+
+    /// Direct 2-segment `pos == 0`, `<= 4 KiB` express write onto a freshly
+    /// created empty RAM file (`lat_fs 4k` unaligned stack writes). Promotes a
+    /// stashed inline frame in place and copies both segments without building
+    /// a `segs` array or entering `express_write_segs`.
+    ///
+    /// # Safety
+    /// Same sole-hart SIE=0, non-aliased `contents`, and disjoint validated
+    /// source pointer contract as [`Self::express_write_at`]; `c0 > 0`, `c1 > 0`,
+    /// and `c0 + c1 <= FRAME_SIZE`.
+    #[inline(always)]
+    pub unsafe fn express_write_pair_at0(
+        node: *const Self,
+        s0: *const u8,
+        c0: usize,
+        s1: *const u8,
+        c1: usize,
+    ) -> Option<usize> {
+        let total = c0 + c1;
+        debug_assert!(c0 > 0 && c1 > 0 && total <= FRAME_SIZE);
+        // SAFETY: sole hart, SIE=0, no active borrow on `contents`.
+        let raw_node = unsafe { &(*node).0 };
+        let contents = unsafe { &mut *raw_node.contents.as_ptr() };
+        let Contents::File(data) = contents else {
+            return None;
+        };
+        if data.length != 0 || raw_node.mappings.get() != 0 || data.has_cow_pages {
+            return None;
+        }
+        if data.capacity() < total {
+            let q_bytes = raw_node.quota.bytes.get();
+            if total <= raw_node.quota.limits.file_bytes
+                && q_bytes.saturating_add(FRAME_SIZE) <= raw_node.quota.limits.data_capacity
+                && data.try_promote_stashed_inline(&raw_node.quota, 1)
+            {
+                raw_node.quota.bytes.set(q_bytes + FRAME_SIZE);
+            } else {
+                Self::express_grow_pages(raw_node, data, total)?;
+            }
+        }
+        data.length = total;
+        let FilePages::Inline { ptrs, .. } = &data.pages else {
+            return None;
+        };
+        // SAFETY: `data.capacity() >= total > 0`, so inline page 0 exists.
+        let dst = unsafe { ptrs.get_unchecked(0).as_ptr() };
+        let orig_zero = (data.zero_mask & 1) != 0;
+        let s0_zero = crate::mm::user::is_demand_zero_ptr(s0);
+        let s1_zero = crate::mm::user::is_demand_zero_ptr(s1);
+        if s0_zero && s1_zero {
+            if !orig_zero {
+                unsafe { phys::fast_zero_bytes(dst, FRAME_SIZE) };
+                data.zero_mask |= 1;
+            }
+        } else {
+            data.zero_mask &= !1;
+            if s0_zero {
+                if !orig_zero {
+                    unsafe { phys::fast_zero_bytes(dst, c0) };
+                }
+            } else {
+                unsafe { phys::fast_copy_nonoverlapping(s0, dst, c0) };
+            }
+            if s1_zero {
+                if !orig_zero {
+                    unsafe { phys::fast_zero_bytes(dst.add(c0), c1) };
+                }
+            } else {
+                unsafe { phys::fast_copy_nonoverlapping(s1, dst.add(c0), c1) };
+            }
+        }
+        let now = raw_node.quota.now.get();
+        if raw_node.mtime.get() != now || raw_node.ctime.get() != now {
+            raw_node.mtime.set(now);
+            raw_node.ctime.set(now);
+        }
+        Some(total)
     }
 
     #[inline(never)]
@@ -1127,11 +2252,10 @@ impl RawFileNode {
         if min_charge > available_quota {
             return None;
         }
-        // Zero-Vec fast path for single-page files (`lat_fs 1k/4k`).
-        if old_len == 0 && needed_pages == 1 {
-            let (ptr, backing) = allocate_page_unzeroed(raw_node.quota.source)?;
-            data.pages = FilePages::Inline1 { ptr, backing };
-            raw_node.quota.bytes.set(existing + FRAME_SIZE);
+        // Zero-Vec fast path for small files (`<= 12 KiB`, `lat_fs 1k/4k/10k`).
+        if needed_pages <= INLINE_PAGES && !matches!(data.pages, FilePages::Multi { .. }) {
+            data.grow_inline_pages(&raw_node.quota, needed_pages)?;
+            raw_node.quota.bytes.set(existing + min_charge);
             return Some(());
         }
         if matches!(raw_node.quota.source, PageSource::Frames(..)) {
@@ -1148,47 +2272,68 @@ impl RawFileNode {
             } else {
                 min_growth
             };
-            let (reserve, ptrs, backing) =
-                if let Ok((ptrs, backing)) = data.ensure_multi_for(target_growth) {
-                    if ptrs.try_reserve(target_growth).is_ok()
-                        && backing.try_reserve(target_growth).is_ok()
-                    {
-                        (target_growth, ptrs, backing)
-                    } else {
-                        ptrs.try_reserve(min_growth).ok()?;
-                        backing.try_reserve(min_growth).ok()?;
-                        (min_growth, ptrs, backing)
-                    }
+            let (reserve, ptrs, backing) = if let Ok((ptrs, backing)) =
+                data.ensure_multi_for(&raw_node.quota, target_growth)
+            {
+                if ptrs.try_reserve(target_growth).is_ok()
+                    && backing.try_reserve(target_growth).is_ok()
+                {
+                    (target_growth, ptrs, backing)
                 } else {
-                    let (ptrs, backing) = data.ensure_multi_for(min_growth).ok()?;
                     ptrs.try_reserve(min_growth).ok()?;
                     backing.try_reserve(min_growth).ok()?;
                     (min_growth, ptrs, backing)
-                };
-            let got =
-                raw_node
-                    .quota
-                    .source
-                    .allocate_exclusive_batch_unzeroed(reserve, |ptr, frame| {
+                }
+            } else {
+                let (ptrs, backing) = data.ensure_multi_for(&raw_node.quota, min_growth).ok()?;
+                ptrs.try_reserve(min_growth).ok()?;
+                backing.try_reserve(min_growth).ok()?;
+                (min_growth, ptrs, backing)
+            };
+            let mut got = 0usize;
+            if raw_node.quota.cache_enabled.get() {
+                while got < reserve {
+                    let Some((ptr, frame)) = raw_node.quota.pop_cached_frame() else {
+                        break;
+                    };
+                    ptrs.push(ptr);
+                    backing.push(FilePageBacking::Exclusive(frame));
+                    got += 1;
+                }
+            }
+            if got < reserve {
+                got += raw_node.quota.source.allocate_exclusive_batch_unzeroed(
+                    reserve - got,
+                    |ptr, frame| {
                         ptrs.push(ptr);
                         backing.push(FilePageBacking::Exclusive(frame));
-                    });
+                    },
+                );
+            }
+            if got < min_growth && raw_node.quota.cache_enabled.get() {
+                while got < min_growth {
+                    let Some((ptr, frame)) = raw_node.quota.reclaim_stashed_frame() else {
+                        break;
+                    };
+                    ptrs.push(ptr);
+                    backing.push(FilePageBacking::Exclusive(frame));
+                    got += 1;
+                }
+            }
             if got < min_growth {
-                ptrs.truncate(old_len);
-                backing.truncate(old_len);
+                data.truncate_pages(&raw_node.quota, old_len);
                 return None;
             }
             let new_pages = ptrs.len();
             raw_node.quota.bytes.set(existing + new_pages * FRAME_SIZE);
             return Some(());
         }
-        let (ptrs, backing) = data.ensure_multi_for(min_growth).ok()?;
+        let (ptrs, backing) = data.ensure_multi_for(&raw_node.quota, min_growth).ok()?;
         ptrs.try_reserve(min_growth).ok()?;
         backing.try_reserve(min_growth).ok()?;
         for _ in 0..min_growth {
-            let Some((ptr, b)) = allocate_page_unzeroed(raw_node.quota.source) else {
-                ptrs.truncate(old_len);
-                backing.truncate(old_len);
+            let Some((ptr, b)) = raw_node.quota.allocate_page_unzeroed() else {
+                data.truncate_pages(&raw_node.quota, old_len);
                 return None;
             };
             ptrs.push(ptr);
@@ -1197,6 +2342,21 @@ impl RawFileNode {
         let new_pages = ptrs.len();
         raw_node.quota.bytes.set(existing + new_pages * FRAME_SIZE);
         Some(())
+    }
+
+    #[inline(never)]
+    unsafe fn express_zero_multi(data: &FileData, start: usize, total: usize) {
+        let mut done = 0usize;
+        while done < total {
+            let at = start + done;
+            let page_off = at & (FRAME_SIZE - 1);
+            let step = (FRAME_SIZE - page_off).min(total - done);
+            // SAFETY: `start + total <= data.capacity()`.
+            let dst = unsafe { data.ptr_at_unchecked(at >> 12).as_ptr().add(page_off) };
+            // SAFETY: sole-hart exclusive RAMFS backing page, `page_off + step <= FRAME_SIZE`.
+            unsafe { phys::fast_zero_bytes(dst, step) };
+            done += step;
+        }
     }
 
     #[inline(never)]
@@ -1221,6 +2381,516 @@ impl RawFileNode {
 pub struct Handle(Rc<Node>);
 
 impl Handle {
+    /// Direct clean child directory lookup inside a validated pure-RAMFS
+    /// directory (`overlay::resolve_pure_ram_dir` hot path), rejecting non-dirs
+    /// and symlinks without `RamFs::validate` or `name_valid` overhead.
+    #[inline]
+    pub fn lookup_clean_dir_child(&self, name: &[u8]) -> Option<(Handle, bool)> {
+        let contents = self.0.contents.try_borrow().ok()?;
+        let Contents::Directory(dir) = &*contents else {
+            return None;
+        };
+        let index = dir.find(name)?;
+        let child = dir.entry_ref(index).node.clone();
+        if child.0.kind != Kind::Directory {
+            return None;
+        }
+        let has_sgid = (child.0.mode.get() & 0o2000) != 0;
+        Some((child, has_sgid))
+    }
+
+    /// Direct single-hart `unlink` of a non-directory child inside a validated
+    /// pure-RAMFS directory (`lat_fs` `benchmark_rm` hot path), bypassing
+    /// `dyn FileSystem` / `RootOverlay` vtables and `RefCell` borrow guards.
+    ///
+    /// Current strong reference count of this node handle (used by express
+    /// cached-fd `close` to verify the handle stays live in its parent dir).
+    #[inline(always)]
+    pub fn strong_count(&self) -> usize {
+        Rc::strong_count(&self.0)
+    }
+
+    /// Zero-call leaf unlink for the hot FIFO sequential deletion path
+    /// (`lat_fs` `benchmark_rm`): handles `unlink_hint` hits with `Inline`
+    /// entry names, `live_count > 1`, and pooled in-place recycling without
+    /// emitting any non-tail function calls or callee-saved register spills.
+    ///
+    /// Returns `None` without mutating any state whenever any precondition
+    /// misses so the caller can tail-call the general path.
+    ///
+    /// # Safety
+    /// Same sole-hart SIE=0, non-aliased `contents`, validated writable
+    /// Zero-call leaf sequential `unlink` matching the raw NUL-terminated user
+    /// path tail directly against `dir.entries[dir.unlink_hint]` in a single
+    /// 64-bit word comparison (skipping `scan_clean_leaf` and byte-by-byte
+    /// loops because the existing directory entry is already validated
+    /// non-empty, slash-free, and not `.`/`..`).
+    ///
+    /// # Safety
+    /// Sole hart with SIE=0, no active `RefCell` borrow on `self.0.contents`,
+    /// `self` is a validated writable pure-RAMFS directory, and
+    /// `tail_ptr..tail_ptr + tail_rem` lies within a single validated readable
+    /// user 4 KiB page.
+    #[inline(always)]
+    pub unsafe fn express_unlink_file_hit_tail(
+        &self,
+        tail_ptr: *const u8,
+        tail_rem: usize,
+    ) -> Option<()> {
+        if tail_rem < 16 {
+            return None;
+        }
+        let dir_node = &self.0;
+        // SAFETY: sole hart, SIE=0, no active `RefCell` borrow on `contents`.
+        let Contents::Directory(dir) = (unsafe { &mut *dir_node.contents.as_ptr() }) else {
+            return None;
+        };
+        if dir.live_count <= 1 {
+            return None;
+        }
+        let hint = dir.unlink_hint as usize;
+        if hint >= dir.entries.len() {
+            return None;
+        }
+        // SAFETY: `hint < dir.entries.len()`.
+        let entry_ref = unsafe { dir.entries.get_unchecked(hint) }.as_ref()?;
+        let EntryName::Inline { buf, len } = &entry_ref.name else {
+            return None;
+        };
+        let n = usize::from(*len);
+        if n > 7 {
+            return None;
+        }
+        // Compare all `n` filename bytes plus the trailing NUL byte (`buf[n] == 0`)
+        // in one 64-bit masked XOR. Shift is `(7 - n) * 8` in `0..=48`.
+        #[cfg(target_arch = "loongarch64")]
+        let (u, e) = unsafe {
+            (
+                (tail_ptr as *const u64).read_unaligned(),
+                (buf.as_ptr() as *const u64).read_unaligned(),
+            )
+        };
+        #[cfg(not(target_arch = "loongarch64"))]
+        let (u, e) = {
+            let tail_addr = tail_ptr as usize;
+            let off = tail_addr & 7;
+            let aligned = tail_addr & !7;
+            // SAFETY: `tail_rem >= 16` guarantees `aligned..aligned + 16` stays
+            // inside the validated 4 KiB user page (`aligned <= page_end - 16`).
+            let lo = unsafe { *(aligned as *const u64) };
+            let u = if off + n < 8 {
+                lo >> (off * 8)
+            } else {
+                let hi = unsafe { *((aligned + 8) as *const u64) };
+                (lo >> (off * 8)) | (hi << (64 - off * 8))
+            };
+            let bp = buf.as_ptr();
+            let e = if (bp as usize).is_multiple_of(8) {
+                unsafe { *(bp as *const u64) }
+            } else {
+                unsafe { (bp as *const u64).read_unaligned() }
+            };
+            (u, e)
+        };
+        if ((u ^ e) << ((7 - n) * 8)) != 0 {
+            return None;
+        }
+        let quota = &*dir_node.quota;
+        if !quota.cache_enabled.get() || !matches!(quota.source, PageSource::Frames(..)) {
+            return None;
+        }
+        let target_node = &entry_ref.node.0;
+        if target_node.kind != Kind::File
+            || target_node.mappings.get() != 0
+            || Rc::strong_count(target_node) != 1
+            || Rc::weak_count(target_node) != 0
+        {
+            return None;
+        }
+        // SAFETY: `!Send`/`!Sync` sole-hart mount; non-reentrant `node_cache` access.
+        let cache = unsafe { &mut *quota.node_cache.as_ptr() };
+        let cache_len = cache.len();
+        if cache_len >= NODE_CACHE_CAP || cache_len >= cache.capacity() {
+            return None;
+        }
+        // Single pre-validation of `FileData` recyclability BEFORE mutating any
+        // directory or quota state. When `!has_cow_pages && !has_shared_pages`
+        // on `PageSource::Frames`, every inline slot is proven `Exclusive`.
+        // SAFETY: sole hart, SIE=0, `target_node` has `strong_count == 1` and is
+        // distinct from `dir_node` (`Kind::File != Kind::Directory`).
+        let Contents::File(data_check) = (unsafe { &*target_node.contents.as_ptr() }) else {
+            return None;
+        };
+        if data_check.has_cow_pages || data_check.has_shared_pages {
+            return None;
+        }
+        let cur_pages = match &data_check.pages {
+            FilePages::Empty => 0usize,
+            FilePages::Inline { len, .. } => {
+                let cur = usize::from(*len);
+                if cur != 0 && quota.total_cached_frames() + cur > FRAME_CACHE_CAP {
+                    return None;
+                }
+                cur
+            }
+            FilePages::Multi { .. } => return None,
+        };
+        // Commit point: every precondition passed; zero fallible or cold calls below.
+        let pos = entry_ref.bucket_slot as usize;
+        // SAFETY: `hint < dir.entries.len()`, `entries[hint]` is `Some` whose
+        // `name` was verified `EntryName::Inline` (POD, no drop glue).
+        let mut rc = unsafe { core::ptr::read(&entry_ref.node.0) };
+        unsafe { core::ptr::write(dir.entries.get_unchecked_mut(hint), None) };
+        dir.live_count -= 1;
+        if hint + 1 == dir.entries.len() {
+            // SAFETY: `entries[hint]` was just set to `None`.
+            unsafe { dir.entries.set_len(hint) };
+        } else if hint < dir.first_free {
+            dir.first_free = hint;
+        }
+        if !dir.buckets.is_empty() {
+            let mask = dir.buckets.len() - 1;
+            // SAFETY: `buckets.len()` is a non-zero power of two and `pos <= mask`.
+            if unsafe { *dir.buckets.get_unchecked((pos + 1) & mask) } == 0 {
+                unsafe { *dir.buckets.get_unchecked_mut(pos) = 0 };
+            } else {
+                unsafe { *dir.buckets.get_unchecked_mut(pos) = BUCKET_TOMBSTONE };
+                dir.tombstones += 1;
+            }
+        }
+        dir.unlink_hint = (hint + 1) as u32;
+        let now = quota.now.get();
+        // SAFETY: `Rc::strong_count == 1 && Rc::weak_count == 0` verified above on sole hart.
+        let node = unsafe { Rc::get_mut(&mut rc).unwrap_unchecked() };
+        node.link_count.set(node.link_count.get().saturating_sub(1));
+        node.ctime.set(now);
+        if let Contents::File(data) = node.contents.get_mut() {
+            if cur_pages != 0 {
+                if let FilePages::Inline { len, stashed, .. } = &mut data.pages {
+                    *stashed += *len;
+                    *len = 0;
+                    quota
+                        .bytes
+                        .set(quota.bytes.get().wrapping_sub(cur_pages << 12));
+                    quota
+                        .stashed_frames
+                        .set(quota.stashed_frames.get() + cur_pages);
+                }
+            }
+            data.length = 0;
+        }
+        quota.nodes.set(quota.nodes.get().wrapping_sub(1));
+        node.pooled.set(true);
+        // SAFETY: `cache_len < cache.capacity()` verified above; transfers `rc`
+        // ownership into `node_cache` without emitting `Rc::drop_slow`.
+        unsafe {
+            cache.as_mut_ptr().add(cache_len).write(rc);
+            cache.set_len(cache_len + 1);
+        }
+        dir_node.mtime.set(now);
+        dir_node.ctime.set(now);
+        Some(())
+    }
+
+    /// Zero-call leaf file creation for the hot `lat_fs` `benchmark_mk` path:
+    /// requires a pre-validated, pre-packed `name` (`1 <= n <= 8`), an
+    /// already-built directory hash table with `< 50%` load, sequential
+    /// `entries` spare capacity (`live_count == len < cap`), and a pooled
+    /// `Rc<Node>` ready in `quota.node_cache`. Returns `None` without mutating
+    /// state on any miss so the caller tail-calls the general path.
+    ///
+    /// # Safety
+    /// Same sole-hart SIE=0, non-aliased `contents`, validated writable
+    /// pure-RAMFS directory, and validated `name` contract as [`Self::express_open_create_file`].
+    #[inline(always)]
+    pub unsafe fn express_open_create_file_hit_packed(
+        &self,
+        name_buf: [u8; 15],
+        name_word: u64,
+        n: usize,
+        mode: u32,
+    ) -> Option<Handle> {
+        if n == 0 || n > 8 || self.0.link_count.get() == 0 {
+            return None;
+        }
+        // SAFETY: sole hart, SIE=0, no active `RefCell` borrow on `contents`.
+        let Contents::Directory(dir) = (unsafe { &mut *self.0.contents.as_ptr() }) else {
+            return None;
+        };
+        let blen = dir.buckets.len();
+        let elen = dir.entries.len();
+        if dir.live_count != elen || elen >= dir.entries.capacity() {
+            return None;
+        }
+        if blen == 0 {
+            if elen >= DIR_HASH_THRESHOLD {
+                return None;
+            }
+        } else if (dir.live_count + 1 + dir.tombstones) * 2 >= blen {
+            return None;
+        }
+        let quota = &*self.0.quota;
+        let cur_nodes = quota.nodes.get();
+        let inode = quota.next_inode.get();
+        if !quota.cache_enabled.get() || cur_nodes >= quota.limits.nodes || inode == u64::MAX {
+            return None;
+        }
+        // SAFETY: `!Send`/`!Sync` sole-hart mount; non-reentrant `node_cache` access.
+        let cache = unsafe { &mut *quota.node_cache.as_ptr() };
+        let nlen = cache.len();
+        if nlen == 0 {
+            return None;
+        }
+        // SAFETY: `nlen > 0`. Verify uniqueness before popping so `Rc::get_mut`
+        // cannot fail and no `Rc::drop_slow` is emitted in the leaf.
+        let top_rc = unsafe { cache.get_unchecked(nlen - 1) };
+        if Rc::strong_count(top_rc) != 1 || Rc::weak_count(top_rc) != 0 {
+            return None;
+        }
+        let insert_slot = if blen == 0 {
+            // Small directory (`< 16` entries, e.g. first 16 files of each `lat_fs`
+            // subdir): verify no duplicate inline in 1 word compare per entry.
+            let mut idx = 0usize;
+            while idx < elen {
+                // SAFETY: `idx < elen == dir.entries.len()`.
+                if let Some(entry) = unsafe { dir.entries.get_unchecked(idx) } {
+                    let EntryName::Inline { buf, len } = &entry.name else {
+                        return None;
+                    };
+                    if usize::from(*len) == n {
+                        // SAFETY: `buf` is `[u8; 15]` (zero-padded past `*len <= 8`).
+                        let ew = unsafe { (buf.as_ptr() as *const u64).read_unaligned() };
+                        if ew == name_word {
+                            return None;
+                        }
+                    }
+                }
+                idx += 1;
+            }
+            0usize
+        } else {
+            let mask = blen - 1;
+            let mut slot = hash_dir_name_word(name_word, n) & mask;
+            let mut first_tomb = usize::MAX;
+            loop {
+                // SAFETY: `blen` is a non-zero power of two and `slot <= mask`.
+                let raw = unsafe { *dir.buckets.get_unchecked(slot) };
+                if raw == 0 {
+                    break if first_tomb != usize::MAX {
+                        first_tomb
+                    } else {
+                        slot
+                    };
+                }
+                if raw == BUCKET_TOMBSTONE {
+                    if first_tomb == usize::MAX {
+                        first_tomb = slot;
+                    }
+                } else {
+                    let idx = (raw - 1) as usize;
+                    // SAFETY: every live bucket entry holds `idx + 1` with `idx < entries.len()`.
+                    if let Some(entry) = unsafe { dir.entries.get_unchecked(idx) } {
+                        let EntryName::Inline { buf, len } = &entry.name else {
+                            return None;
+                        };
+                        if usize::from(*len) == n {
+                            // SAFETY: `buf` is `[u8; 15]` (zero-padded past `*len <= 8`).
+                            let ew = unsafe { (buf.as_ptr() as *const u64).read_unaligned() };
+                            if ew == name_word {
+                                return None;
+                            }
+                        }
+                    }
+                }
+                slot = (slot + 1) & mask;
+            }
+        };
+        // Commit point: every precondition passed; zero cold calls below.
+        // SAFETY: `nlen > 0` and uniqueness was verified above.
+        unsafe { cache.set_len(nlen - 1) };
+        let mut rc = unsafe { cache.as_ptr().add(nlen - 1).read() };
+        quota.next_inode.set(inode + 1);
+        quota.nodes.set(cur_nodes + 1);
+        let now = quota.now.get();
+        // SAFETY: `strong_count == 1 && weak_count == 0` verified above on sole hart.
+        let node = unsafe { Rc::get_mut(&mut rc).unwrap_unchecked() };
+        node.inode = inode;
+        node.mode.set(mode & 0o7777);
+        node.uid.set(0);
+        node.gid.set(0);
+        node.link_count.set(1);
+        node.parent_inode.set(self.0.inode);
+        node.atime.set(now);
+        node.mtime.set(now);
+        node.ctime.set(now);
+        node.reserved_end.set(0);
+        node.pooled.set(false);
+        let dir_handle = Handle(Rc::clone(&rc));
+        let was_empty = dir.live_count == 0;
+        // SAFETY: `elen < dir.entries.capacity()` verified above.
+        unsafe {
+            dir.entries.as_mut_ptr().add(elen).write(Some(Entry {
+                name: EntryName::Inline {
+                    buf: name_buf,
+                    len: n as u8,
+                },
+                node: dir_handle,
+                bucket_slot: insert_slot as u32,
+            }));
+            dir.entries.set_len(elen + 1);
+        }
+        if was_empty {
+            dir.unlink_hint = elen as u32;
+        }
+        dir.live_count = elen + 1;
+        if blen != 0 {
+            // SAFETY: `insert_slot < blen`.
+            let slot_ref = unsafe { dir.buckets.get_unchecked_mut(insert_slot) };
+            if *slot_ref == BUCKET_TOMBSTONE {
+                dir.tombstones -= 1;
+            }
+            *slot_ref = (elen + 1) as u32;
+        }
+        self.0.mtime.set(now);
+        self.0.ctime.set(now);
+        Some(Handle(rc))
+    }
+
+    /// # Safety
+    /// Caller must run on the sole hart with SIE=0, hold no active `RefCell`
+    /// borrow on `self.0.contents`, and guarantee `self` is a validated
+    /// writable pure-RAMFS directory and `name` is already validated non-empty,
+    /// `<= 255` bytes, with no `'/'` or NUL and not `"."`/`".."`.
+    #[inline(always)]
+    pub unsafe fn express_unlink_file(&self, name: &[u8]) -> Result<()> {
+        // SAFETY: sole hart, SIE=0, no active `RefCell` borrow on `contents`.
+        let Contents::Directory(dir) = (unsafe { &mut *self.0.contents.as_ptr() }) else {
+            return Err(Error::NotDirectory);
+        };
+        let hint = dir.unlink_hint as usize;
+        let (index, slot) = if hint < dir.entries.len() {
+            // SAFETY: `hint < dir.entries.len()`.
+            match unsafe { dir.entries.get_unchecked(hint) } {
+                Some(entry) if entry.name.eq_slice(name) => (hint, entry.bucket_slot as usize),
+                _ => dir.find_with_slot_cold(name).ok_or(Error::NotFound)?,
+            }
+        } else {
+            dir.find_with_slot_cold(name).ok_or(Error::NotFound)?
+        };
+        let node = &dir.entry_ref(index).node.0;
+        if node.kind == Kind::Directory {
+            return Err(Error::IsDirectory);
+        }
+        node.link_count.set(node.link_count.get().saturating_sub(1));
+        let now = self.0.quota.now.get();
+        node.ctime.set(now);
+        let removed_node = dir.unlink_node_at_slot(index, slot);
+        if dir.live_count != 0 {
+            dir.unlink_hint = (index + 1) as u32;
+        }
+        recycle_unlinked_file(&self.0.quota, removed_node);
+        self.0.mtime.set(now);
+        self.0.ctime.set(now);
+        Ok(())
+    }
+
+    #[inline(never)]
+    unsafe fn express_open_existing_cold(
+        &self,
+        dir: &DirContents,
+        idx: usize,
+        create: bool,
+        excl: bool,
+        trunc: bool,
+    ) -> Result<(Handle, bool)> {
+        if create && excl {
+            return Err(Error::Exists);
+        }
+        let node = dir.entry_ref(idx).node.clone();
+        if node.0.kind != Kind::File {
+            return Err(Error::IsDirectory);
+        }
+        if trunc {
+            if node.0.mappings.get() != 0 {
+                return Err(Error::Busy);
+            }
+            // SAFETY: sole hart, SIE=0, `node` is a distinct regular-file node.
+            let Contents::File(data) = (unsafe { &mut *node.0.contents.as_ptr() }) else {
+                return Err(Error::IsDirectory);
+            };
+            let old_cap = data.capacity();
+            if old_cap != 0 {
+                data.truncate_pages(&self.0.quota, 0);
+                self.0.quota.bytes.set(
+                    self.0
+                        .quota
+                        .bytes
+                        .get()
+                        .checked_sub(old_cap)
+                        .expect("owned RAM bytes"),
+                );
+            }
+            data.length = 0;
+            node.0.reserved_end.set(0);
+            let now = self.0.quota.now.get();
+            node.0.mtime.set(now);
+            node.0.ctime.set(now);
+        }
+        Ok((node, false))
+    }
+
+    /// Direct single-hart open-or-create of a regular file inside a validated
+    /// pure-RAMFS directory (`lat_fs` `benchmark_mk` hot path), bypassing
+    /// `dyn FileSystem` / `RootOverlay` vtables and `RefCell` borrow guards.
+    ///
+    /// # Safety
+    /// Same sole-hart SIE=0, non-aliased `contents`, validated pure-RAMFS
+    /// directory, and validated `name` contract as [`Self::express_unlink_file`].
+    #[inline(always)]
+    pub unsafe fn express_open_create_file(
+        &self,
+        name: &[u8],
+        create: bool,
+        excl: bool,
+        trunc: bool,
+        mode: u32,
+    ) -> Result<(Handle, bool)> {
+        // SAFETY: sole hart, SIE=0, no active `RefCell` borrow on `contents`.
+        let Contents::Directory(dir) = (unsafe { &mut *self.0.contents.as_ptr() }) else {
+            return Err(Error::NotDirectory);
+        };
+        let hash = if !dir.buckets.is_empty() {
+            hash_dir_name(name)
+        } else {
+            0
+        };
+        let insert_slot = match dir.find_or_insert_slot_hashed(name, hash) {
+            Ok((idx, _)) => {
+                // SAFETY: forwarded from caller; `idx` is a live directory entry.
+                return unsafe { self.express_open_existing_cold(dir, idx, create, excl, trunc) };
+            }
+            Err(slot) => slot,
+        };
+        if !create || self.0.link_count.get() == 0 {
+            return Err(Error::NotFound);
+        }
+        let entry_name = EntryName::from_slice(name)?;
+        dir.reserve_entry()?;
+        let node = RamFs::allocate_file_fast(&self.0.quota, self.0.inode, mode)?;
+        dir.push_reserved_at_slot(
+            Entry {
+                name: entry_name,
+                node: node.clone(),
+                bucket_slot: insert_slot as u32,
+            },
+            insert_slot,
+        );
+        let now = self.0.quota.now.get();
+        self.0.mtime.set(now);
+        self.0.ctime.set(now);
+        Ok((node, true))
+    }
+
     /// Return a direct raw pointer to this handle's regular-file node for
     /// express I/O caching while the owning open description remains alive.
     #[inline]
@@ -1286,14 +2956,13 @@ impl Handle {
                 if charge > self.0.quota.limits.data_capacity - existing {
                     return None;
                 }
-                if old_pages == 0 {
-                    let (ptr, backing) = allocate_page_unzeroed(self.0.quota.source)?;
-                    data.pages = FilePages::Inline1 { ptr, backing };
+                if new_pages <= INLINE_PAGES && !matches!(data.pages, FilePages::Multi { .. }) {
+                    data.grow_inline_pages(&self.0.quota, new_pages)?;
                 } else {
-                    let (ptrs, backing) = data.ensure_multi_for(1).ok()?;
+                    let (ptrs, backing) = data.ensure_multi_for(&self.0.quota, 1).ok()?;
                     ptrs.try_reserve(1).ok()?;
                     backing.try_reserve(1).ok()?;
-                    let (ptr, b) = allocate_page_unzeroed(self.0.quota.source)?;
+                    let (ptr, b) = self.0.quota.allocate_page_unzeroed()?;
                     ptrs.push(ptr);
                     backing.push(b);
                 }
@@ -1305,6 +2974,7 @@ impl Handle {
             data.break_cow_range(self.0.quota.source, start >> 12, ((end - 1) >> 12) + 1)
                 .ok()?;
         }
+        data.zero_mask = 0;
         let page_off = start & (FRAME_SIZE - 1);
         if page_off + input.len() <= FRAME_SIZE {
             data.write_page(start / FRAME_SIZE, page_off, input);
@@ -1337,6 +3007,7 @@ impl Handle {
         let Contents::File(data) = &mut *contents else {
             return Err(Error::IsDirectory);
         };
+        data.zero_mask = 0;
         let count = length.div_ceil(FRAME_SIZE);
         let mut out = Vec::new();
         out.try_reserve_exact(count).map_err(|_| Error::NoMemory)?;
@@ -1401,6 +3072,7 @@ impl Handle {
         let Contents::File(data) = &mut *contents else {
             return Err(Error::IsDirectory);
         };
+        data.zero_mask = 0;
         if data.has_cow_pages {
             let n = data.page_count();
             data.break_cow_range(self.0.quota.source, 0, n)?;
@@ -1574,19 +3246,61 @@ impl RamFs {
         {
             return Err(Error::Invalid);
         }
+        let cache_enabled = limits.nodes > 256 && matches!(source, PageSource::Frames(..));
         let quota = Rc::try_new(Quota {
             limits,
             nodes: Cell::new(0),
             bytes: Cell::new(0),
+            stashed_frames: Cell::new(0),
             next_inode: Cell::new(1),
             now: Cell::new(now),
             device: Cell::new(0),
             source,
+            cache_enabled: Cell::new(cache_enabled),
+            frame_cache: RefCell::new(Vec::new()),
+            node_cache: RefCell::new(Vec::new()),
         })
         .map_err(|_| Error::NoMemory)?;
         let root = Self::allocate(&quota, None, 1, Kind::Directory, 0o755)?;
         Ok(Self { quota, root })
     }
+    /// Fast inline regular-file allocation popping from `quota.node_cache` with
+    /// zero stack `Node` construction; falls back to `allocate_cold` on cache miss.
+    #[inline(always)]
+    fn allocate_file_fast(quota: &Rc<Quota>, parent_inode: u64, mode: u32) -> Result<Handle> {
+        if quota.cache_enabled.get() {
+            let cur_nodes = quota.nodes.get();
+            if cur_nodes < quota.limits.nodes {
+                if let Some(mut rc) = quota.pop_cached_node() {
+                    let inode = quota.next_inode.get();
+                    let Some(next) = inode.checked_add(1) else {
+                        // SAFETY: `!Send`/`!Sync` sole-hart mount; push back to cache.
+                        unsafe { (*quota.node_cache.as_ptr()).push(rc) };
+                        return Err(Error::Overflow);
+                    };
+                    quota.next_inode.set(next);
+                    quota.nodes.set(cur_nodes + 1);
+                    let now = quota.now.get();
+                    let node = Rc::get_mut(&mut rc).expect("unique pooled file node");
+                    node.inode = inode;
+                    node.mode.set(mode & 0o7777);
+                    node.uid.set(0);
+                    node.gid.set(0);
+                    node.link_count.set(1);
+                    node.parent_inode.set(parent_inode);
+                    node.atime.set(now);
+                    node.mtime.set(now);
+                    node.ctime.set(now);
+                    node.reserved_end.set(0);
+                    node.pooled.set(false);
+                    return Ok(Handle(rc));
+                }
+            }
+        }
+        Self::allocate(quota, None, parent_inode, Kind::File, mode)
+    }
+
+    #[inline(never)]
     fn allocate(
         quota: &Rc<Quota>,
         parent: Option<Weak<Node>>,
@@ -1604,6 +3318,31 @@ impl RamFs {
         // allocation failure, so Node::drop rolls back this same charge.
         quota.nodes.set(quota.nodes.get() + 1);
         let now = quota.now.get();
+        if kind == Kind::File && quota.cache_enabled.get() {
+            let cached = quota.pop_cached_node();
+            if let Some(mut rc) = cached {
+                let node = Rc::get_mut(&mut rc).expect("unique pooled file node");
+                node.inode = inode;
+                node.mode.set(mode & 0o7777);
+                node.uid.set(0);
+                node.gid.set(0);
+                node.link_count.set(1);
+                node.parent_inode.set(parent_inode);
+                node.atime.set(now);
+                node.mtime.set(now);
+                node.ctime.set(now);
+                node.reserved_end.set(0);
+                node.pooled.set(false);
+                return Ok(Handle(rc));
+            }
+        }
+        // Regular files never query `node.parent` (only directories use it for
+        // `..` lookup and `rename` cycle checks), avoiding Weak refcount churn.
+        let stored_parent = if kind == Kind::Directory {
+            parent
+        } else {
+            None
+        };
         Rc::try_new(Node {
             quota: quota.clone(),
             inode,
@@ -1612,13 +3351,14 @@ impl RamFs {
             uid: Cell::new(0),
             gid: Cell::new(0),
             link_count: Cell::new(1),
-            parent: RefCell::new(parent),
+            parent: RefCell::new(stored_parent),
             parent_inode: Cell::new(parent_inode),
             atime: Cell::new(now),
             mtime: Cell::new(now),
             ctime: Cell::new(now),
             mappings: Cell::new(0),
             reserved_end: Cell::new(0),
+            pooled: Cell::new(false),
             contents: RefCell::new(match kind {
                 Kind::File => Contents::File(FileData::default()),
                 Kind::Directory => Contents::Directory(DirContents::default()),
@@ -1644,7 +3384,11 @@ impl RamFs {
     }
     pub(super) fn retained_frames(&self) -> usize {
         match self.quota.source {
-            PageSource::Frames(..) => self.quota.bytes.get() / FRAME_SIZE,
+            PageSource::Frames(..) => {
+                self.quota.bytes.get() / FRAME_SIZE
+                    + self.quota.frame_cache.borrow().len()
+                    + self.quota.stashed_frames.get()
+            }
             PageSource::Heap => 0,
         }
     }
@@ -1682,7 +3426,7 @@ impl RamFs {
             };
         }
         dir.find(name)
-            .map(|idx| dir.entries[idx].node.clone())
+            .map(|idx| dir.entry_ref(idx).node.clone())
             .ok_or(Error::NotFound)
     }
     pub fn create(
@@ -1705,22 +3449,30 @@ impl RamFs {
         if parent.0.link_count.get() == 0 {
             return Err(Error::NotFound);
         }
-        if dir.find(name).is_some() {
+        let hash = if !dir.buckets.is_empty() {
+            hash_dir_name(name)
+        } else {
+            0
+        };
+        if dir.find_with_slot_hashed(name, hash).is_some() {
             return Err(Error::Exists);
         }
         let name = EntryName::from_slice(name)?;
         dir.reserve_entry()?;
-        let node = Self::allocate(
-            &self.quota,
-            Some(Rc::downgrade(&parent.0)),
-            parent.0.inode,
-            kind,
-            mode,
-        )?;
-        dir.push_reserved(Entry {
-            name,
-            node: node.clone(),
-        });
+        let parent_weak = if kind == Kind::Directory {
+            Some(Rc::downgrade(&parent.0))
+        } else {
+            None
+        };
+        let node = Self::allocate(&self.quota, parent_weak, parent.0.inode, kind, mode)?;
+        dir.push_reserved_hashed(
+            Entry {
+                name,
+                node: node.clone(),
+                bucket_slot: 0,
+            },
+            hash,
+        );
         let now = self.quota.now.get();
         parent.0.mtime.set(now);
         parent.0.ctime.set(now);
@@ -1749,11 +3501,16 @@ impl RamFs {
             let Contents::Directory(dir) = &mut *contents else {
                 return Err(Error::NotDirectory);
             };
-            if let Some(idx) = dir.find(name) {
+            let hash = if !dir.buckets.is_empty() {
+                hash_dir_name(name)
+            } else {
+                0
+            };
+            if let Some((idx, _)) = dir.find_with_slot_hashed(name, hash) {
                 if create && excl {
                     return Err(Error::Exists);
                 }
-                let node = dir.entries[idx].node.clone();
+                let node = dir.entry_ref(idx).node.clone();
                 if node.0.kind != Kind::File {
                     return Err(Error::IsDirectory);
                 }
@@ -1764,17 +3521,15 @@ impl RamFs {
                 }
                 let name = EntryName::from_slice(name)?;
                 dir.reserve_entry()?;
-                let node = Self::allocate(
-                    &self.quota,
-                    Some(Rc::downgrade(&parent.0)),
-                    parent.0.inode,
-                    Kind::File,
-                    mode,
-                )?;
-                dir.push_reserved(Entry {
-                    name,
-                    node: node.clone(),
-                });
+                let node = Self::allocate(&self.quota, None, parent.0.inode, Kind::File, mode)?;
+                dir.push_reserved_hashed(
+                    Entry {
+                        name,
+                        node: node.clone(),
+                        bucket_slot: 0,
+                    },
+                    hash,
+                );
                 let now = self.quota.now.get();
                 parent.0.mtime.set(now);
                 parent.0.ctime.set(now);
@@ -1835,6 +3590,7 @@ impl RamFs {
         dir.push_reserved(Entry {
             name,
             node: node.clone(),
+            bucket_slot: 0,
         });
         let now = self.quota.now.get();
         parent.0.mtime.set(now);
@@ -1887,6 +3643,7 @@ impl RamFs {
         dir.push_reserved(Entry {
             name,
             node: target.clone(),
+            bucket_slot: 0,
         });
         target.0.link_count.set(new_links);
         let now = self.quota.now.get();
@@ -1908,12 +3665,13 @@ impl RamFs {
             return Err(Error::NotDirectory);
         };
         let (index, slot) = dir.find_with_slot(name).ok_or(Error::NotFound)?;
-        let node = &dir.entries[index].node.0;
+        let node = &dir.entry_ref(index).node.0;
         Self::check_removal(node, expected)?;
         node.link_count.set(node.link_count.get().saturating_sub(1));
         let now = self.quota.now.get();
         node.ctime.set(now);
-        dir.remove_at_slot(index, slot);
+        let removed = dir.remove_at_slot(index, slot);
+        recycle_unlinked_file(&self.quota, removed.node);
         parent.0.mtime.set(now);
         parent.0.ctime.set(now);
         Ok(())
@@ -2003,7 +3761,9 @@ impl RamFs {
                 new_dir.remove_at(index);
             }
             new_dir.push_reserved(entry);
-            *source.0.parent.borrow_mut() = Some(Rc::downgrade(&new_parent.0));
+            if source.kind() == Kind::Directory {
+                *source.0.parent.borrow_mut() = Some(Rc::downgrade(&new_parent.0));
+            }
             source.0.parent_inode.set(new_parent.0.inode);
         }
         let now = self.quota.now.get();
@@ -2110,6 +3870,7 @@ impl RamFs {
             data.clear(old, length);
         }
         data.length = length;
+        data.zero_mask = 0;
         Ok(())
     }
 
@@ -2142,6 +3903,7 @@ impl RamFs {
             data.clear(old, write_start);
         }
         data.length = length;
+        data.zero_mask = 0;
         Ok(())
     }
 
@@ -2157,41 +3919,61 @@ impl RamFs {
         let old_len = data.page_count();
         if pages > old_len {
             let growth = pages - old_len;
-            if old_len == 0 && growth == 1 {
-                let (ptr, backing) =
-                    allocate_page_unzeroed(self.quota.source).ok_or(Error::NoMemory)?;
-                data.pages = FilePages::Inline1 { ptr, backing };
+            if pages <= INLINE_PAGES && !matches!(data.pages, FilePages::Multi { .. }) {
+                data.grow_inline_pages(&self.quota, pages)
+                    .ok_or(Error::NoMemory)?;
             } else if growth == 1 {
-                let (ptrs, backing) = data.ensure_multi_for(1)?;
+                let (ptrs, backing) = data.ensure_multi_for(&self.quota, 1)?;
                 ptrs.try_reserve(1).map_err(|_| Error::NoMemory)?;
                 backing.try_reserve(1).map_err(|_| Error::NoMemory)?;
-                let (ptr, b) = allocate_page_unzeroed(self.quota.source).ok_or(Error::NoMemory)?;
+                let (ptr, b) = self.quota.allocate_page_unzeroed().ok_or(Error::NoMemory)?;
                 ptrs.push(ptr);
                 backing.push(b);
             } else if matches!(self.quota.source, PageSource::Frames(..)) {
-                let (ptrs, backing) = data.ensure_multi_for(growth)?;
+                let (ptrs, backing) = data.ensure_multi_for(&self.quota, growth)?;
                 ptrs.try_reserve(growth).map_err(|_| Error::NoMemory)?;
                 backing.try_reserve(growth).map_err(|_| Error::NoMemory)?;
-                let got =
-                    self.quota
-                        .source
-                        .allocate_exclusive_batch_unzeroed(growth, |ptr, frame| {
+                let mut got = 0usize;
+                if self.quota.cache_enabled.get() {
+                    while got < growth {
+                        let Some((ptr, frame)) = self.quota.pop_cached_frame() else {
+                            break;
+                        };
+                        ptrs.push(ptr);
+                        backing.push(FilePageBacking::Exclusive(frame));
+                        got += 1;
+                    }
+                }
+                if got < growth {
+                    got += self.quota.source.allocate_exclusive_batch_unzeroed(
+                        growth - got,
+                        |ptr, frame| {
                             ptrs.push(ptr);
                             backing.push(FilePageBacking::Exclusive(frame));
-                        });
+                        },
+                    );
+                }
+                if got < growth && self.quota.cache_enabled.get() {
+                    while got < growth {
+                        let Some((ptr, frame)) = self.quota.reclaim_stashed_frame() else {
+                            break;
+                        };
+                        ptrs.push(ptr);
+                        backing.push(FilePageBacking::Exclusive(frame));
+                        got += 1;
+                    }
+                }
                 if got < growth {
-                    ptrs.truncate(old_len);
-                    backing.truncate(old_len);
+                    data.truncate_pages(&self.quota, old_len);
                     return Err(Error::NoMemory);
                 }
             } else {
-                let (ptrs, backing) = data.ensure_multi_for(growth)?;
+                let (ptrs, backing) = data.ensure_multi_for(&self.quota, growth)?;
                 ptrs.try_reserve(growth).map_err(|_| Error::NoMemory)?;
                 backing.try_reserve(growth).map_err(|_| Error::NoMemory)?;
                 for _ in 0..growth {
-                    let Some((ptr, b)) = allocate_page_unzeroed(self.quota.source) else {
-                        ptrs.truncate(old_len);
-                        backing.truncate(old_len);
+                    let Some((ptr, b)) = self.quota.allocate_page_unzeroed() else {
+                        data.truncate_pages(&self.quota, old_len);
                         return Err(Error::NoMemory);
                     };
                     ptrs.push(ptr);
@@ -2199,7 +3981,7 @@ impl RamFs {
                 }
             }
         } else {
-            data.truncate_pages(pages);
+            data.truncate_pages(&self.quota, pages);
         }
         self.quota.bytes.set(existing + charge);
         Ok(())
@@ -2221,6 +4003,7 @@ impl RamFs {
         if data.has_cow_pages {
             data.break_cow_range(self.quota.source, start >> 12, ((end - 1) >> 12) + 1)?;
         }
+        data.zero_mask = 0;
         data.write(start, input);
         node.0.mtime.set(self.quota.now.get());
         node.0.ctime.set(self.quota.now.get());
@@ -2255,6 +4038,7 @@ impl RamFs {
         if data.has_cow_pages {
             data.break_cow_range(self.quota.source, start >> 12, ((end - 1) >> 12) + 1)?;
         }
+        data.zero_mask = 0;
         let mut done = 0usize;
         while done < count {
             let at = start + done;
@@ -2423,7 +4207,10 @@ impl RamFs {
                     2 + dir
                         .entries
                         .iter()
-                        .filter(|entry| entry.node.0.kind == Kind::Directory)
+                        .filter(|slot| {
+                            slot.as_ref()
+                                .is_some_and(|entry| entry.node.0.kind == Kind::Directory)
+                        })
                         .count() as u32
                 } else {
                     0
@@ -2472,7 +4259,7 @@ impl RamFs {
             kind: Kind::Directory,
             name: copy_name(b"..")?,
         });
-        for entry in &dir.entries {
+        for entry in dir.entries.iter().flatten() {
             out.push(DirectoryEntry {
                 inode: entry.node.0.inode,
                 kind: entry.node.0.kind,
@@ -2480,6 +4267,12 @@ impl RamFs {
             });
         }
         Ok(out)
+    }
+}
+
+impl Drop for RamFs {
+    fn drop(&mut self) {
+        self.quota.drain_caches();
     }
 }
 
@@ -3320,6 +5113,272 @@ mod tests {
             drop(borrowed);
             drop(h);
             fs.remove(&root, b"cowfile", Kind::File).unwrap();
+        }
+        assert_eq!(pool.free_frames(), baseline);
+    }
+
+    #[test]
+    fn inline3_tombstone_fifo_and_volume_caches_preserve_frame_balance() {
+        use crate::boot::{Region, Regions};
+        use crate::mm::{owned::FramePool, phys::IdentityRam, FrameAllocator};
+        use alloc::vec;
+
+        #[repr(C, align(4096))]
+        #[derive(Clone, Copy)]
+        struct AlignedPage([u8; FRAME_SIZE]);
+
+        const NUM_FRAMES: usize = 64;
+        let backing = vec![AlignedPage([0; FRAME_SIZE]); NUM_FRAMES];
+        let start = backing.as_ptr() as usize;
+        let end = start + NUM_FRAMES * FRAME_SIZE;
+        let mut regions = Regions::default();
+        regions.push(Region { start, end }).unwrap();
+        let mut bitmap = [0u64; 1];
+        let alloc = FrameAllocator::new(regions, &mut bitmap).unwrap();
+        let pool = FramePool::new(alloc);
+        let baseline = pool.free_frames();
+        // SAFETY: `pool` and `backing` outlive `fs` inside the inner block.
+        let pool_static: &'static FramePool<'static> =
+            unsafe { &*core::ptr::from_ref(&pool).cast() };
+        let ram = unsafe { IdentityRam::new() };
+        let source = PageSource::Frames(pool_static, ram);
+        {
+            // `nodes > 256` enables production `frame_cache` and `node_cache`.
+            let mut fs = RamFs::with_backing(
+                Limits {
+                    nodes: 512,
+                    data_capacity: NUM_FRAMES * FRAME_SIZE,
+                    file_bytes: 32 * 1024,
+                },
+                Timestamp::default(),
+                source,
+            )
+            .unwrap();
+            let root = fs.root();
+            let dir = fs.create(&root, b"sub", Kind::Directory, 0o755).unwrap();
+            let payload_10k = vec![0x5au8; 10 * 1024]; // 3 inline pages (Inline3)
+            let payload_20k = vec![0xa5u8; 20 * 1024]; // 5 pages -> Multi promotion
+            let mut names = Vec::new();
+            for i in 0..40usize {
+                names.push(alloc::format!("{i}").into_bytes());
+            }
+            // Two create/unlink FIFO rounds exercise tombstone reuse, free_slots,
+            // Inline3 (10 KiB), and node_cache/frame_cache recycling.
+            for round in 0..2usize {
+                for name in &names {
+                    let (h, created) = unsafe {
+                        dir.express_open_create_file(name, true, true, true, 0o644)
+                            .unwrap()
+                    };
+                    assert!(created);
+                    let raw = h.raw_file_node().unwrap();
+                    let bytes = if round == 0 && name == b"0" {
+                        &payload_20k
+                    } else {
+                        &payload_10k[..FRAME_SIZE]
+                    };
+                    assert_eq!(
+                        unsafe {
+                            RawFileNode::express_write_at(raw, 0, bytes.as_ptr(), bytes.len())
+                        },
+                        Some(bytes.len())
+                    );
+                }
+                assert_eq!(fs.read_dir(&dir).unwrap().len(), 42);
+                for name in &names {
+                    unsafe { dir.express_unlink_file(name).unwrap() };
+                }
+                assert_eq!(fs.usage().nodes, 2); // root + sub
+                assert_eq!(fs.usage().data_capacity, 0);
+                // `free_frames + retained_frames` must stay strictly balanced even while caches hold frames.
+                assert_eq!(pool.free_frames() + fs.retained_frames(), baseline);
+                assert!(fs.retained_frames() > 0);
+            }
+            // Verify 3-page Inline -> 5-page Multi -> truncate -> Inline roundtrip.
+            let (h, _) = unsafe {
+                dir.express_open_create_file(b"grow", true, false, true, 0o644)
+                    .unwrap()
+            };
+            let raw = h.raw_file_node().unwrap();
+            assert_eq!(
+                unsafe {
+                    RawFileNode::express_write_at(raw, 0, payload_10k.as_ptr(), payload_10k.len())
+                },
+                Some(payload_10k.len())
+            );
+            let mut check = vec![0u8; payload_10k.len()];
+            assert_eq!(fs.read_at(&h, 0, &mut check).unwrap(), check.len());
+            assert_eq!(check, payload_10k);
+            assert_eq!(
+                unsafe {
+                    RawFileNode::express_write_at(
+                        raw,
+                        payload_10k.len() as u64,
+                        payload_10k.as_ptr(),
+                        payload_10k.len(),
+                    )
+                },
+                Some(payload_10k.len())
+            );
+            assert_eq!(
+                fs.metadata(&h).unwrap().size,
+                (payload_10k.len() * 2) as u64
+            );
+            drop(h);
+            unsafe { dir.express_unlink_file(b"grow").unwrap() };
+            assert_eq!(pool.free_frames() + fs.retained_frames(), baseline);
+            // Verify 0-byte files reusing stashed nodes report zero blocks/usage,
+            // and reverse-order unlinks fall back cleanly past `unlink_hint`.
+            for name in &names[..10] {
+                let (h0, created) = unsafe {
+                    dir.express_open_create_file(name, true, true, true, 0o644)
+                        .unwrap()
+                };
+                assert!(created);
+                assert_eq!(fs.metadata(&h0).unwrap().size, 0);
+                assert_eq!(fs.metadata(&h0).unwrap().blocks_512, 0);
+            }
+            assert_eq!(fs.usage().data_capacity, 0);
+            assert_eq!(pool.free_frames() + fs.retained_frames(), baseline);
+            for name in names[..10].iter().rev() {
+                unsafe { dir.express_unlink_file(name).unwrap() };
+            }
+            assert_eq!(fs.usage().nodes, 2);
+            assert_eq!(fs.usage().data_capacity, 0);
+            assert_eq!(pool.free_frames() + fs.retained_frames(), baseline);
+        }
+        // `RamFs::drop` drains `node_cache` and `frame_cache` completely.
+        assert_eq!(pool.free_frames(), baseline);
+    }
+
+    #[test]
+    fn zero_mask_invariance_across_recycle_and_overwrite() {
+        use crate::boot::{Region, Regions};
+        use crate::mm::{owned::FramePool, phys::IdentityRam, FrameAllocator};
+        use alloc::vec;
+
+        #[repr(C, align(4096))]
+        #[derive(Clone, Copy)]
+        struct AlignedPage([u8; FRAME_SIZE]);
+
+        const NUM_FRAMES: usize = 64;
+        let backing = vec![AlignedPage([0; FRAME_SIZE]); NUM_FRAMES];
+        let start = backing.as_ptr() as usize;
+        let end = start + NUM_FRAMES * FRAME_SIZE;
+        let mut regions = Regions::default();
+        regions.push(Region { start, end }).unwrap();
+        let mut bitmap = [0u64; 1];
+        let alloc = FrameAllocator::new(regions, &mut bitmap).unwrap();
+        let pool = FramePool::new(alloc);
+        let baseline = pool.free_frames();
+        // SAFETY: `pool` and `backing` outlive `fs` inside the inner block.
+        let pool_static: &'static FramePool<'static> =
+            unsafe { &*core::ptr::from_ref(&pool).cast() };
+        let ram = unsafe { IdentityRam::new() };
+        let source = PageSource::Frames(pool_static, ram);
+        let dz = core::ptr::addr_of!(crate::mm::user::DEMAND_ZERO_PAGE.0) as *const u8;
+        let pattern = [0xA5u8; 4096];
+        {
+            let limits = Limits {
+                nodes: 512,
+                data_capacity: NUM_FRAMES * FRAME_SIZE,
+                file_bytes: 32 * 1024,
+            };
+            let mut fs = RamFs::with_backing(limits, Timestamp::default(), source).unwrap();
+            let root = fs.root();
+            let dir = fs.create(&root, b"zm", Kind::Directory, 0o755).unwrap();
+
+            // 1. Write 10 KiB of non-zero data -> unlink (stashes dirty frames) ->
+            //    recreate -> write 10 KiB via DEMAND_ZERO_PAGE -> must read all 0x00!
+            let (h1, _) = unsafe {
+                dir.express_open_create_file(b"a", true, true, true, 0o644)
+                    .unwrap()
+            };
+            let raw1 = h1.raw_file_node().unwrap();
+            let dirty_segs = [
+                (pattern.as_ptr(), 4096),
+                (pattern.as_ptr(), 4096),
+                (pattern.as_ptr(), 2048),
+            ];
+            assert_eq!(
+                unsafe { RawFileNode::express_write_segs(raw1, 0, &dirty_segs, 10240) },
+                Some(10240)
+            );
+            drop(h1);
+            unsafe { dir.express_unlink_file(b"a").unwrap() };
+
+            // Recreate reuses stashed node (dirty frames, zero_mask == 0); demand-zero
+            // write zeroes full 4 KiB frames and sets zero_mask == 0b111.
+            let (h2, _) = unsafe {
+                dir.express_open_create_file(b"b", true, true, true, 0o644)
+                    .unwrap()
+            };
+            let raw2 = h2.raw_file_node().unwrap();
+            let dz_segs = [(dz, 4096), (dz, 4096), (dz, 2048)];
+            assert_eq!(
+                unsafe { RawFileNode::express_write_segs(raw2, 0, &dz_segs, 10240) },
+                Some(10240)
+            );
+            // `express_meta` must report `synced == false` while `zero_mask != 0`.
+            assert!(!unsafe { RawFileNode::express_meta(raw2).3 });
+            let mut out = vec![0xFFu8; 10240];
+            assert_eq!(fs.read_at(&h2, 0, &mut out).unwrap(), 10240);
+            assert!(out.iter().all(|&b| b == 0));
+            drop(h2);
+            unsafe { dir.express_unlink_file(b"b").unwrap() };
+
+            // 2. Second recycle: zero_mask == 0b111 preserved across unlink; 1 KiB
+            //    and 10 KiB demand-zero writes skip zeroing and still read all 0x00.
+            let (h3, _) = unsafe {
+                dir.express_open_create_file(b"c", true, true, true, 0o644)
+                    .unwrap()
+            };
+            let raw3 = h3.raw_file_node().unwrap();
+            assert_eq!(
+                unsafe { RawFileNode::express_write_at(raw3, 0, dz, 1024) },
+                Some(1024)
+            );
+            // Overwrite [0..512) non-zero -> clears zero_mask -> express_meta becomes synced.
+            assert_eq!(
+                unsafe { RawFileNode::express_write_at(raw3, 0, pattern.as_ptr(), 512) },
+                Some(512)
+            );
+            assert!(unsafe { RawFileNode::express_meta(raw3).3 });
+            // Partial demand-zero overwrite of [0..256) on an existing non-zero file
+            // MUST NOT clobber [256..512)!
+            assert_eq!(
+                unsafe { RawFileNode::express_write_at(raw3, 0, dz, 256) },
+                Some(256)
+            );
+            let mut check = vec![0u8; 1024];
+            assert_eq!(fs.read_at(&h3, 0, &mut check).unwrap(), 1024);
+            assert!(check[..256].iter().all(|&b| b == 0));
+            assert!(check[256..512].iter().all(|&b| b == 0xA5));
+            assert!(check[512..1024].iter().all(|&b| b == 0));
+
+            // 3. Mixed non-zero + demand-zero segments on fresh file + unlink + verify.
+            drop(h3);
+            unsafe { dir.express_unlink_file(b"c").unwrap() };
+            let (h4, _) = unsafe {
+                dir.express_open_create_file(b"d", true, true, true, 0o644)
+                    .unwrap()
+            };
+            let raw4 = h4.raw_file_node().unwrap();
+            let mixed = [(pattern.as_ptr(), 512), (dz, 4096), (dz, 2048)];
+            assert_eq!(
+                unsafe { RawFileNode::express_write_segs(raw4, 0, &mixed, 6656) },
+                Some(6656)
+            );
+            let mut out4 = vec![0xFFu8; 6656];
+            assert_eq!(fs.read_at(&h4, 0, &mut out4).unwrap(), 6656);
+            assert!(out4[..512].iter().all(|&b| b == 0xA5));
+            assert!(out4[512..6656].iter().all(|&b| b == 0));
+            // `shared_mapping` must clear `zero_mask`.
+            let _lease = h4.shared_mapping(0, FRAME_SIZE, true).unwrap();
+            assert!(unsafe { RawFileNode::express_meta(raw4).3 });
+            drop(_lease);
+            drop(h4);
+            unsafe { dir.express_unlink_file(b"d").unwrap() };
         }
         assert_eq!(pool.free_frames(), baseline);
     }

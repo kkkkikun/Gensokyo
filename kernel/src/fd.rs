@@ -75,6 +75,61 @@ impl<T> OpenFiles<T> {
         Ok(Handle { pool: self, index })
     }
 
+    #[inline(never)]
+    fn find_free_slot_cold(slots: &[Option<Description<T>>], hint: usize) -> Option<usize> {
+        let clamped = hint.min(MAX_OPEN_FILES);
+        slots[clamped..]
+            .iter()
+            .position(Option::is_none)
+            .map(|off| clamped + off)
+            .or_else(|| slots[..clamped].iter().position(Option::is_none))
+    }
+
+    /// Sole-hart SIE=0 fast open bypassing `RefCell` borrow guards, checking
+    /// `free_hint` first (100% hit on open/close bursts) and returning both the
+    /// owning handle and a direct pointer to the newly installed `Description<T>`.
+    ///
+    /// # Safety
+    /// Caller must run on the sole hart with interrupts disabled and hold no
+    /// active `RefCell` borrow on `self.slots`.
+    #[inline(always)]
+    unsafe fn open_raw(
+        &self,
+        object: T,
+        status_flags: u32,
+    ) -> Result<(Handle<'_, T>, *mut Description<T>), Error> {
+        let live = self.live.get();
+        if live >= MAX_OPEN_FILES {
+            return Err(Error::OpenFilesFull);
+        }
+        // SAFETY: sole hart, SIE=0, no active `RefCell` borrow on `self.slots`.
+        let slots = unsafe { &mut *self.slots.as_ptr() };
+        let hint = self.free_hint.get();
+        let index = if hint < MAX_OPEN_FILES && unsafe { slots.get_unchecked(hint).is_none() } {
+            hint
+        } else {
+            Self::find_free_slot_cold(slots, hint).ok_or(Error::OpenFilesFull)?
+        };
+        // SAFETY: `slots[index]` was verified `None` above, so `ptr::write`
+        // installs `Some(Description)` without running any old-value drop glue.
+        let slot = unsafe { slots.get_unchecked_mut(index) };
+        unsafe {
+            core::ptr::write(
+                slot,
+                Some(Description {
+                    object,
+                    offset: 0,
+                    status_flags,
+                    references: 1,
+                }),
+            );
+        }
+        let desc_ptr = unsafe { slot.as_mut().unwrap_unchecked() as *mut Description<T> };
+        self.live.set(live + 1);
+        self.free_hint.set(index + 1);
+        Ok((Handle { pool: self, index }, desc_ptr))
+    }
+
     pub fn live_descriptions(&self) -> usize {
         self.live.get()
     }
@@ -129,10 +184,26 @@ struct Descriptor<'a, T> {
     close_on_exec: bool,
 }
 
+/// Statically dispatched sole-hart in-place teardown hook for
+/// [`Table::close_cached_hit_with`] (guarantees `#[inline(always)]` without an
+/// uninlined closure call or callee-saved register spills).
+pub trait FastDropInPlace<T> {
+    /// Release all owned fields inside `obj` in place and return `true`, or
+    /// return `false` without mutating `obj`.
+    ///
+    /// # Safety
+    /// Sole hart with SIE=0; when returning `true`, caller must overwrite the
+    /// slot via `ptr::write(_, None)` without invoking `Drop` on `obj`.
+    unsafe fn try_drop_in_place(obj: &mut T) -> bool;
+}
+
 /// A process-owned table. Dropping it closes all descriptors without allocating.
 /// Slots live on the heap so empty process slots and kernel stacks stay small.
 pub struct Table<'a, T> {
     slots: Vec<Option<Descriptor<'a, T>>>,
+    /// Lower bound on the lowest unused descriptor index: invariant
+    /// `∀ i < free_hint: self.slots[i].is_some()`.
+    free_hint: usize,
 }
 
 impl<'a, T> Table<'a, T> {
@@ -188,7 +259,10 @@ impl<'a, T> Table<'a, T> {
             .map_err(|_| Error::NoMemory)?;
         // Reserve up front so publishing an fd never allocates. The tail past
         // len is implicitly free and costs nothing at fork, exec or drop.
-        Ok(Self { slots })
+        Ok(Self {
+            slots,
+            free_hint: 0,
+        })
     }
 
     #[cfg(test)]
@@ -198,26 +272,39 @@ impl<'a, T> Table<'a, T> {
 
     fn vacant(&self, minimum: usize, limit: usize) -> Result<usize, Error> {
         let end = limit.min(MAX_FDS).min(self.slots.len());
-        if minimum < end {
-            if let Some(i) = self.slots[minimum..end].iter().position(Option::is_none) {
-                return Ok(minimum + i);
+        let start = if minimum == 0 {
+            self.free_hint
+        } else {
+            minimum
+        };
+        if start < end {
+            if let Some(i) = self.slots[start..end].iter().position(Option::is_none) {
+                return Ok(start + i);
             }
         }
-        let next = minimum.max(self.slots.len());
+        let next = start.max(self.slots.len());
         (next < limit.min(MAX_FDS))
             .then_some(next)
             .ok_or(Error::TableFull)
     }
 
+    #[inline(never)]
+    fn grow_slots_cold(&mut self, fd: usize) {
+        self.slots.resize_with(fd + 1, || None);
+    }
+
     fn install(&mut self, fd: usize, handle: Handle<'a, T>, close_on_exec: bool) {
         debug_assert!(fd < MAX_FDS && self.slots.capacity() >= MAX_FDS);
         if fd >= self.slots.len() {
-            self.slots.resize_with(fd + 1, || None);
+            self.grow_slots_cold(fd);
         }
         self.slots[fd] = Some(Descriptor {
             handle,
             close_on_exec,
         });
+        if fd == self.free_hint {
+            self.free_hint = fd + 1;
+        }
     }
 
     /// Trusted bootstrap convenience; user operations use open_limited.
@@ -234,6 +321,159 @@ impl<'a, T> Table<'a, T> {
     ) -> Result<usize, Error> {
         self.open_limited(pool, object, flags, cloexec, MAX_FDS)
     }
+    /// Return the lowest vacant descriptor index `< limit` when both the
+    /// process descriptor table and the shared open-file pool have capacity for
+    /// at least one new open description. Lets side-effecting `openat` preflight
+    /// and publish in a single slot scan.
+    #[inline]
+    pub fn peek_vacant_limited(&self, pool: &OpenFiles<T>, limit: usize) -> Result<usize, Error> {
+        if pool.live.get() >= MAX_OPEN_FILES {
+            return Err(Error::OpenFilesFull);
+        }
+        self.vacant(0, limit)
+    }
+
+    /// Install a new open description at an already-verified vacant descriptor
+    /// slot `fd` returned by [`Self::peek_vacant_limited`] on the sole hart
+    /// with no intervening table/pool mutation.
+    #[inline]
+    pub fn open_at_vacant(
+        &mut self,
+        pool: &'a OpenFiles<T>,
+        fd: usize,
+        object: T,
+        flags: u32,
+        cloexec: bool,
+    ) -> Result<usize, Error> {
+        debug_assert!(fd < MAX_FDS && (fd >= self.slots.len() || self.slots[fd].is_none()));
+        let handle = pool.open(object, flags)?;
+        self.install(fd, handle, cloexec);
+        Ok(fd)
+    }
+
+    /// Zero-call O(1) preflight check returning `(fd, pool_idx)` when both the
+    /// process descriptor table's `free_hint` (already within `slots.len()`)
+    /// and the shared `OpenFiles` `free_hint` point directly to vacant slots.
+    ///
+    /// # Safety
+    /// Sole hart with SIE=0 and no active `RefCell` borrow on `pool.slots`.
+    #[inline(always)]
+    pub unsafe fn peek_vacant_hit(
+        &self,
+        pool: &OpenFiles<T>,
+        limit: usize,
+    ) -> Option<(usize, usize)> {
+        if pool.live.get() >= MAX_OPEN_FILES {
+            return None;
+        }
+        let fd = self.free_hint;
+        let end = limit.min(MAX_FDS).min(self.slots.len());
+        if fd >= end || unsafe { self.slots.get_unchecked(fd).is_some() } {
+            return None;
+        }
+        let pool_idx = pool.free_hint.get();
+        if pool_idx >= MAX_OPEN_FILES {
+            return None;
+        }
+        // SAFETY: sole hart, SIE=0, no active `RefCell` borrow on `pool.slots`.
+        let pslots = unsafe { &*pool.slots.as_ptr() };
+        if unsafe { pslots.get_unchecked(pool_idx).is_some() } {
+            return None;
+        }
+        Some((fd, pool_idx))
+    }
+
+    /// Zero-call O(1) install into verified vacant `(fd, pool_idx)` returned by
+    /// [`Self::peek_vacant_hit`] with no intervening table/pool mutation.
+    ///
+    /// # Safety
+    /// Sole hart with SIE=0, no active `RefCell` borrow on `pool.slots`, and
+    /// `(fd, pool_idx)` just validated vacant by `peek_vacant_hit`.
+    #[inline(always)]
+    pub unsafe fn install_vacant_hit(
+        &mut self,
+        pool: &'a OpenFiles<T>,
+        fd: usize,
+        pool_idx: usize,
+        object: T,
+        flags: u32,
+        cloexec: bool,
+    ) -> *mut Description<T> {
+        // SAFETY: `pool_idx < MAX_OPEN_FILES` and verified `None`.
+        let pslots = unsafe { &mut *pool.slots.as_ptr() };
+        let pslot = unsafe { pslots.get_unchecked_mut(pool_idx) };
+        unsafe {
+            core::ptr::write(
+                pslot,
+                Some(Description {
+                    object,
+                    offset: 0,
+                    status_flags: flags,
+                    references: 1,
+                }),
+            );
+        }
+        let desc_ptr = unsafe { pslot.as_mut().unwrap_unchecked() as *mut Description<T> };
+        pool.live.set(pool.live.get() + 1);
+        pool.free_hint.set(pool_idx + 1);
+        // SAFETY: `fd < self.slots.len()` and verified `None`.
+        unsafe {
+            core::ptr::write(
+                self.slots.get_unchecked_mut(fd),
+                Some(Descriptor {
+                    handle: Handle {
+                        pool,
+                        index: pool_idx,
+                    },
+                    close_on_exec: cloexec,
+                }),
+            );
+        }
+        if fd == self.free_hint {
+            self.free_hint = fd + 1;
+        }
+        desc_ptr
+    }
+
+    /// Install a new open description at an already-verified vacant descriptor
+    /// slot `fd` returned by [`Self::peek_vacant_limited`] on the sole hart
+    /// with no intervening table/pool mutation, returning `(fd, desc_ptr)` so
+    /// express `openat` can pre-arm `EXPRESS_ASM_CTX` with zero follow-up lookup.
+    ///
+    /// # Safety
+    /// Caller must run on the sole hart with SIE=0 and hold no active `RefCell`
+    /// borrow on `pool.slots`.
+    #[inline(always)]
+    pub unsafe fn open_at_vacant_raw(
+        &mut self,
+        pool: &'a OpenFiles<T>,
+        fd: usize,
+        object: T,
+        flags: u32,
+        cloexec: bool,
+    ) -> Result<(usize, *mut Description<T>), Error> {
+        debug_assert!(fd < MAX_FDS && (fd >= self.slots.len() || self.slots[fd].is_none()));
+        // SAFETY: forwarded from caller.
+        let (handle, desc_ptr) = unsafe { pool.open_raw(object, flags)? };
+        if fd >= self.slots.len() {
+            self.grow_slots_cold(fd);
+        }
+        // SAFETY: `fd < self.slots.len()` and caller verified `self.slots[fd]` is `None`.
+        unsafe {
+            core::ptr::write(
+                self.slots.get_unchecked_mut(fd),
+                Some(Descriptor {
+                    handle,
+                    close_on_exec: cloexec,
+                }),
+            );
+        }
+        if fd == self.free_hint {
+            self.free_hint = fd + 1;
+        }
+        Ok((fd, desc_ptr))
+    }
+
     pub fn open_limited(
         &mut self,
         pool: &'a OpenFiles<T>,
@@ -313,6 +553,104 @@ impl<'a, T> Table<'a, T> {
     pub fn close(&mut self, fd: usize) -> Result<(), Error> {
         let slot = self.slots.get_mut(fd).ok_or(Error::BadFd)?;
         drop(slot.take().ok_or(Error::BadFd)?);
+        if fd < self.free_hint {
+            self.free_hint = fd;
+        }
+        Ok(())
+    }
+
+    /// Sole-hart SIE=0 in-place cached-fd close: runs `D::try_drop_in_place`
+    /// in place when `references == 1` (statically dispatched with guaranteed
+    /// inlining and no stack copy of `T`), then clears both descriptor and pool
+    /// slots via `ptr::write(None)` so `drop_in_place::<Option<Description<T>>>`
+    /// is completely bypassed.
+    ///
+    /// Returns `true` if closed, or `false` without mutating state when `fd` is
+    /// invalid or `D::try_drop_in_place` declined (`false`).
+    ///
+    /// # Safety
+    /// Sole hart with SIE=0 and no active `RefCell` borrow on `OpenFiles::slots`.
+    /// When `D::try_drop_in_place` returns `true`, it must have released every
+    /// owned field inside `obj` because `*entry = None` is written via `ptr::write`
+    /// without invoking `Drop` on `obj`.
+    #[inline(always)]
+    pub unsafe fn close_cached_hit_with<D: FastDropInPlace<T>>(&mut self, fd: usize) -> bool {
+        if fd >= self.slots.len() {
+            return false;
+        }
+        // SAFETY: `fd < self.slots.len()`. Reading `pool` and `index` through
+        // `as_ref()` avoids `Option::take()`'s unaligned struct-copy codegen.
+        let slot = unsafe { self.slots.get_unchecked_mut(fd) };
+        let Some(desc_ref) = slot.as_ref() else {
+            return false;
+        };
+        let pool = desc_ref.handle.pool;
+        let index = desc_ref.handle.index;
+        // SAFETY: sole hart, SIE=0, no active `RefCell` borrow on `pool.slots`.
+        let pslots = unsafe { &mut *pool.slots.as_ptr() };
+        let entry = unsafe { pslots.get_unchecked_mut(index) };
+        let Some(description) = entry.as_mut() else {
+            return false;
+        };
+        if description.references == 1 {
+            if !unsafe { D::try_drop_in_place(&mut description.object) } {
+                return false;
+            }
+            // SAFETY: `desc_ref.handle` ownership is released directly below;
+            // `Option<Descriptor>` carries no other drop glue.
+            unsafe { core::ptr::write(slot, None) };
+            if fd < self.free_hint {
+                self.free_hint = fd;
+            }
+            // SAFETY: `D::try_drop_in_place` just released every owned field of
+            // `object`; `ptr::write(entry, None)` skips `drop_in_place`.
+            unsafe { core::ptr::write(entry, None) };
+            pool.live.set(pool.live.get() - 1);
+            if index < pool.free_hint.get() {
+                pool.free_hint.set(index);
+            }
+            true
+        } else {
+            unsafe { core::ptr::write(slot, None) };
+            if fd < self.free_hint {
+                self.free_hint = fd;
+            }
+            description.references -= 1;
+            true
+        }
+    }
+
+    /// Sole-hart SIE=0 fast descriptor close bypassing `RefCell::borrow_mut` on
+    /// `OpenFiles::slots` (`close(57)` express hot path).
+    ///
+    /// # Safety
+    /// Caller must run on the sole hart with SIE=0 and hold no active `RefCell`
+    /// borrow on `OpenFiles::slots`.
+    #[inline(always)]
+    pub unsafe fn close_raw(&mut self, fd: usize) -> Result<(), Error> {
+        let slot = self.slots.get_mut(fd).ok_or(Error::BadFd)?;
+        let desc_ref = slot.as_ref().ok_or(Error::BadFd)?;
+        let pool = desc_ref.handle.pool;
+        let index = desc_ref.handle.index;
+        // SAFETY: `desc_ref.handle` ownership is released directly below.
+        unsafe { core::ptr::write(slot, None) };
+        if fd < self.free_hint {
+            self.free_hint = fd;
+        }
+        // SAFETY: sole hart, SIE=0, no active `RefCell` borrow on `pool.slots`;
+        // `index` was a live owned description in the fixed-capacity `Vec`.
+        let slots = unsafe { &mut *pool.slots.as_ptr() };
+        let entry = unsafe { slots.get_unchecked_mut(index) };
+        let description = entry.as_mut().expect("owned description on close");
+        debug_assert!(description.references != 0);
+        description.references -= 1;
+        if description.references == 0 {
+            *entry = None;
+            pool.live.set(pool.live.get() - 1);
+            if index < pool.free_hint.get() {
+                pool.free_hint.set(index);
+            }
+        }
         Ok(())
     }
 
@@ -436,13 +774,17 @@ impl<'a, T> Table<'a, T> {
                 });
             }
         }
+        child.free_hint = self.free_hint;
         Ok(child)
     }
 
     pub fn close_exec(&mut self) {
-        for slot in &mut self.slots {
+        for (idx, slot) in self.slots.iter_mut().enumerate() {
             if slot.as_ref().is_some_and(|fd| fd.close_on_exec) {
                 *slot = None;
+                if idx < self.free_hint {
+                    self.free_hint = idx;
+                }
             }
         }
     }
