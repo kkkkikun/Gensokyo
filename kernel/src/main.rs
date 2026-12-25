@@ -1,3 +1,17 @@
+//! Gensokyo kernel binary entry point.
+//!
+//! Orchestrates the early boot pipeline shared across `riscv64` and
+//! `loongarch64`: BSS verification and zeroing, trap vector installation,
+//! firmware/DTB memory discovery, physical frame allocator setup, kernel
+//! paging activation, fixed kernel heap initialization, and dispatch to the
+//! selected runtime mode (default `contest` disk suite or development probes).
+//!
+//! # Concurrency & Safety Model
+//! The kernel runs single-core (`-smp 1`) with supervisor/PLV0 interrupts
+//! disabled except for bounded user-mode timer preemption alarms, and always
+//! restores the kernel page table root and audits physical frame / heap
+//! balance upon user program exit.
+
 #![no_std]
 #![no_main]
 #![feature(alloc_error_handler, allocator_api)]
@@ -151,6 +165,16 @@ extern "C" fn rust_main(arg0: usize, arg1: usize, arg2: usize) -> ! {
     // the entry stub/compiler; paging is still off and the firmware data is stable.
     let mut boot_info = unsafe { arch::boot::discover([arg0, arg1, arg2]) }
         .expect("firmware memory discovery failed");
+    #[cfg(target_arch = "riscv64")]
+    println!(
+        "Gensokyo: riscv64 zicboz-64 ready={}",
+        gensokyo::mm::phys::init_riscv64_cboz(boot_info.cboz_block_size)
+    );
+    #[cfg(target_arch = "loongarch64")]
+    println!(
+        "Gensokyo: loongarch64 lasx ready={}",
+        gensokyo::mm::phys::init_loongarch64_lasx()
+    );
     println!(
         "Gensokyo: startup entropy ready={}",
         entropy::initialize(boot_info.entropy.take())

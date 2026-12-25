@@ -1,3 +1,9 @@
+//! RISC-V 64 Sv39 hardware paging, ASID allocation, and TLB maintenance.
+//!
+//! Manages `satp` activation, hardware ASID probing and generation rollover,
+//! targeted/ASID-scoped `sfence.vma` flushes, instruction-cache coherence
+//! (`fence.i`), and paging protection self-test probes (`paging.S`).
+
 use core::arch::{asm, global_asm};
 use core::sync::atomic::{AtomicU16, Ordering};
 use gensokyo::{mm::PhysAddr, paging::Format};
@@ -120,6 +126,45 @@ pub fn flush_va(asid: u16, va: usize) {
     } else {
         // SAFETY: sole hart with SIE=0; invalidates only `va` globally.
         unsafe { asm!("sfence.vma {va}, zero", va = in(reg) va, options(nostack)) };
+    }
+}
+
+/// Invalidate a contiguous range `[lo, hi]` of 4 KiB pages in one ASID,
+/// hoisting the `ASID_MASK` load out of the per-page `sfence.vma` loop.
+#[allow(dead_code)]
+#[inline]
+pub fn flush_va_range(asid: u16, lo: usize, hi: usize) {
+    let max = ASID_MASK.load(Ordering::Relaxed);
+    let mut va = lo & !0xfff;
+    let end = hi & !0xfff;
+    if max != 0 && asid != 0 {
+        let tag = (asid & max) as usize;
+        // SAFETY: sole hart with SIE=0; invalidates only `(va, asid)`.
+        unsafe {
+            loop {
+                asm!(
+                    "sfence.vma {va}, {asid}",
+                    va = in(reg) va,
+                    asid = in(reg) tag,
+                    options(nostack)
+                );
+                if va >= end {
+                    break;
+                }
+                va = va.wrapping_add(0x1000);
+            }
+        }
+    } else {
+        // SAFETY: sole hart with SIE=0; invalidates only `va` globally.
+        unsafe {
+            loop {
+                asm!("sfence.vma {va}, zero", va = in(reg) va, options(nostack));
+                if va >= end {
+                    break;
+                }
+                va = va.wrapping_add(0x1000);
+            }
+        }
     }
 }
 

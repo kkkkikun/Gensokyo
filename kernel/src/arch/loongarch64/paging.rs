@@ -50,11 +50,21 @@ pub unsafe fn activate(roots: [PhysAddr; 2]) {
     let high = roots[1].0;
     let entry = loongarch64_tlb_refill as *const () as usize;
     assert_eq!(entry & 4095, 0);
+    // Hardware page-walk geometry for 48-bit VA, 4 levels × 9 bits, 8-byte PTEs
+    // (LoongArch Vol 1 §7.5.7-7.5.8):
+    // - PWCL (0x1c): PTbase=12, PTwidth=9, Dir1_base=21, Dir1_width=9,
+    //                Dir2_base=30, Dir2_width=9, PTEWidth=0 (64-bit).
+    // - PWCH (0x1d): Dir3_base=39, Dir3_width=9.
+    const PWCL_48: usize = 12 | (9 << 5) | (21 << 10) | (9 << 15) | (30 << 20) | (9 << 25);
+    const PWCH_48: usize = 39 | (9 << 6);
+    let pwcl = PWCL_48;
+    let pwch = PWCH_48;
     // SAFETY: same mapping/lifetime contract as above. CSR writes clobber their
     // input registers. All DMWs are disabled so tests exercise the TLB path.
     unsafe {
         asm!(
             "dbar 0", "csrwr {low}, 0x19", "csrwr {high}, 0x1a",
+            "csrwr {pwcl}, 0x1c", "csrwr {pwch}, 0x1d",
             "csrwr {entry}, 0x88", "csrwr $zero, 0x18",
             "csrwr $zero, 0x180", "csrwr $zero, 0x181",
             "csrwr $zero, 0x182", "csrwr $zero, 0x183",
@@ -62,6 +72,7 @@ pub unsafe fn activate(roots: [PhysAddr; 2]) {
             "li.d {scratch}, 12", "csrwr {scratch}, 0x8e",
             "invtlb 0, $zero, $zero", "li.d {scratch}, 16", "csrwr {scratch}, 0x0", "ibar 0",
             low = inout(reg) low => _, high = inout(reg) high => _,
+            pwcl = inout(reg) pwcl => _, pwch = inout(reg) pwch => _,
             entry = inout(reg) entry => _, scratch = out(reg) _, options(nostack),
         );
     }
@@ -171,6 +182,31 @@ pub fn flush_demand_va(asid: u16, va: usize) {
             options(nostack)
         )
     };
+}
+
+/// Invalidate a contiguous range `[lo, hi]` of 8 KiB dual-page STLB slots in
+/// one ASID with a single leading `dbar 0` instead of one barrier per slot.
+#[allow(dead_code)]
+pub fn flush_va_range(asid: u16, lo: usize, hi: usize) {
+    let tag = (asid & MAX_ASID) as usize;
+    let mut va = lo & !0x1fff;
+    let end = hi & !0x1fff;
+    // SAFETY: sole hart with interrupts disabled; invalidates only `(asid, va)`.
+    unsafe {
+        asm!("dbar 0", options(nostack));
+        loop {
+            asm!(
+                "invtlb 0x5, {asid}, {va}",
+                asid = in(reg) tag,
+                va = in(reg) va,
+                options(nostack)
+            );
+            if va >= end {
+                break;
+            }
+            va = va.wrapping_add(0x2000);
+        }
+    }
 }
 
 pub fn flush() {

@@ -248,15 +248,36 @@ mod tests {
                 .unwrap(),
             (pa.0 as u64 >> 2) | 0x5b
         );
+        // Kernel (`!user`) LoongArch48 4 KiB leaves set Global (bit 6 = 0x40);
+        // user leaves clear Global, and 2 MiB kernel blocks set H (0x40) + HG (0x1000).
         assert_eq!(
             Format::LoongArch48.encode(pa, 0, Permissions::RW).unwrap(),
-            pa.0 as u64 | (1 << 62) | 0x13
+            pa.0 as u64 | (1 << 62) | 0x53
+        );
+        assert_eq!(
+            Format::LoongArch48
+                .encode(
+                    pa,
+                    0,
+                    Permissions {
+                        user: true,
+                        ..Permissions::RW
+                    }
+                )
+                .unwrap(),
+            pa.0 as u64 | (1 << 62) | 0x1f
+        );
+        assert_eq!(
+            Format::LoongArch48
+                .encode(PhysAddr(0x0040_0000), 1, Permissions::RW)
+                .unwrap(),
+            0x0040_0000u64 | (1 << 62) | 0x1053
         );
         assert_eq!(
             Format::LoongArch48
                 .encode(pa, 0, Permissions::DEVICE)
                 .unwrap(),
-            pa.0 as u64 | (1 << 62) | 3
+            pa.0 as u64 | (1 << 62) | 0x43
         );
         assert_eq!(
             Format::LoongArch48
@@ -270,7 +291,7 @@ mod tests {
                     }
                 )
                 .unwrap(),
-            pa.0 as u64 | (1 << 61) | 0x11
+            pa.0 as u64 | (1 << 61) | 0x51
         );
     }
 
@@ -674,13 +695,6 @@ impl Format {
         let shift = if self == Self::Sv39 { 25 } else { 16 };
         (((address.0 as i64) << shift) >> shift) as usize == address.0
     }
-    fn address_mask(self) -> u64 {
-        if self == Self::Sv39 {
-            0x003f_ffff_ffff_fc00
-        } else {
-            0x0000_ffff_ffff_f000
-        }
-    }
     /// Convert a virtual address into the canonical form of this format.
     ///
     /// The result has the same offset inside the format's virtual window, with
@@ -702,13 +716,25 @@ impl Format {
             }
         }
     }
-    fn physical(self, entry: u64) -> PhysAddr {
-        let address = entry & self.address_mask();
-        PhysAddr(if self == Self::Sv39 {
-            (address << 2) as usize
+    #[inline]
+    fn is_present(self, entry: u64, level: usize) -> bool {
+        if self == Self::Sv39 || level == 0 {
+            entry & 1 != 0
         } else {
-            address as usize
-        })
+            entry != 0
+        }
+    }
+    #[inline]
+    fn physical_at(self, entry: u64, level: usize) -> PhysAddr {
+        if self == Self::Sv39 {
+            let address = entry & 0x003f_ffff_ffff_fc00;
+            PhysAddr((address << 2) as usize)
+        } else if level == 1 && (entry & 0x40) != 0 {
+            // Hardware 2 MiB huge-page leaf stores HG in bit 12 and PPN in [47:21].
+            PhysAddr((entry & 0x0000_ffff_ffe0_0000) as usize)
+        } else {
+            PhysAddr((entry & 0x0000_ffff_ffff_f000) as usize)
+        }
     }
     fn check_physical(self, address: PhysAddr, size: usize) -> Result<(), PageError> {
         let bits = if self == Self::Sv39 { 56 } else { 48 };
@@ -727,14 +753,16 @@ impl Format {
         Ok(if self == Self::Sv39 {
             ((address.0 as u64) >> 2) | 1
         } else {
-            address.0 as u64 | 1
+            // Hardware `lddir` indexes the physical base directly; low bits must be 0.
+            address.0 as u64
         })
     }
     fn leaf(self, entry: u64, level: usize) -> bool {
         if self == Self::Sv39 {
             entry & 0xe != 0
         } else {
-            level == 0 || entry & 0x80 != 0
+            // Hardware `lddir`/`ldpte` huge-page marker is bit 6 (`H = 0x40`).
+            level == 0 || entry & 0x40 != 0
         }
     }
     fn encode(
@@ -760,14 +788,21 @@ impl Format {
                 | (u64::from(permissions.write) << 7)
                 | (u64::from(permissions.device) << 8))
         } else {
-            // Hardware ELO layout. Directory bit 7 is our 2 MiB leaf marker;
-            // software refill strips it before publishing a hardware TLB entry.
+            // Hardware LoongArch64 ELO / `ldpte` layout (LoongArch Vol 1):
+            // - Level 0 (4 KiB): bit 6 is `G` (Global) for shared kernel (`!user`) leaves.
+            // - Level 1 (2 MiB): bit 6 is `H` (Huge) and bit 12 is `HG` (Huge Global),
+            //   which `ldpte` converts into two 1 MiB halves (`PS = 20`) with `G = HG`.
+            let global_huge = if level == 1 {
+                0x40 | (u64::from(!permissions.user) << 12)
+            } else {
+                u64::from(!permissions.user) << 6
+            };
             Ok(address.0 as u64
                 | 1
                 | (u64::from(permissions.write) << 1)
                 | (if permissions.user { 3 << 2 } else { 0 })
                 | (if permissions.device { 0 } else { 1 << 4 })
-                | (if level == 1 { 0x80 } else { 0 })
+                | global_huge
                 | (u64::from(!permissions.read) << 61)
                 | (u64::from(!permissions.execute) << 62))
         }
@@ -901,16 +936,16 @@ impl PageTables {
         for level in (target + 1..self.format.levels()).rev() {
             let index = (address.0 >> (12 + 9 * level)) & 511;
             let mut entry = store.read(table, index)?;
-            if entry & 1 == 0 {
+            if !self.format.is_present(entry, level) {
                 entry = self.format.pointer(store.allocate_table()?)?;
                 store.write(table, index, entry)?;
             } else if self.format.leaf(entry, level) {
                 return Err(PageError::HugeConflict);
             }
-            table = self.format.physical(entry);
+            table = self.format.physical_at(entry, level);
         }
         let index = (address.0 >> (12 + 9 * target)) & 511;
-        if store.read(table, index)? & 1 != 0 {
+        if self.format.is_present(store.read(table, index)?, target) {
             return Err(PageError::AlreadyMapped);
         }
         store.write(table, index, encoded)
@@ -924,7 +959,7 @@ impl PageTables {
         for level in (0..self.format.levels()).rev() {
             let index = (address.0 >> (12 + 9 * level)) & 511;
             let entry = store.read(table, index)?;
-            if entry & 1 == 0 {
+            if !self.format.is_present(entry, level) {
                 return Err(PageError::NotMapped);
             }
             if self.format.leaf(entry, level) {
@@ -933,7 +968,7 @@ impl PageTables {
                 }
                 return Ok((table, index, level, entry));
             }
-            table = self.format.physical(entry);
+            table = self.format.physical_at(entry, level);
         }
         Err(PageError::InvalidTable)
     }
@@ -945,7 +980,7 @@ impl PageTables {
         let (_, _, level, entry) = self.find(store, address)?;
         let size = 1 << (12 + 9 * level);
         Ok(Mapping {
-            physical: PhysAddr(self.format.physical(entry).0 + address.0 % size),
+            physical: PhysAddr(self.format.physical_at(entry, level).0 + address.0 % size),
             size,
             permissions: self.format.permissions(entry),
         })
@@ -977,13 +1012,13 @@ impl PageTables {
         for level in (1..self.format.levels()).rev() {
             let index = (address.0 >> (12 + 9 * level)) & 511;
             let entry = store.read(table, index)?;
-            if entry & 1 == 0 {
+            if !self.format.is_present(entry, level) {
                 return Ok(None);
             }
             if self.format.leaf(entry, level) {
                 return Err(PageError::HugeConflict);
             }
-            table = self.format.physical(entry);
+            table = self.format.physical_at(entry, level);
         }
         Ok(Some(table))
     }
@@ -1002,13 +1037,13 @@ impl PageTables {
         for level in (1..self.format.levels()).rev() {
             let index = (address.0 >> (12 + 9 * level)) & 511;
             let mut entry = store.read(table, index)?;
-            if entry & 1 == 0 {
+            if !self.format.is_present(entry, level) {
                 entry = self.format.pointer(store.allocate_table()?)?;
                 store.write(table, index, entry)?;
             } else if self.format.leaf(entry, level) {
                 return Err(PageError::HugeConflict);
             }
-            table = self.format.physical(entry);
+            table = self.format.physical_at(entry, level);
         }
         Ok(table)
     }
@@ -1033,7 +1068,10 @@ impl PageTables {
         if entry & 1 == 0 {
             return Err(PageError::NotMapped);
         }
-        Ok((self.format.physical(entry), self.format.permissions(entry)))
+        Ok((
+            self.format.physical_at(entry, 0),
+            self.format.permissions(entry),
+        ))
     }
 
     /// Return `true` only when no leaf covers any part of `[address, address + size)`.
@@ -1062,14 +1100,14 @@ impl PageTables {
                 let index = (cursor >> (12 + 9 * level)) & 511;
                 let entry = store.read(table, index)?;
                 let level_span = 1usize << (12 + 9 * level);
-                if entry & 1 == 0 {
+                if !self.format.is_present(entry, level) {
                     step = level_span - (cursor % level_span);
                     break;
                 }
                 if self.format.leaf(entry, level) {
                     return Ok(false);
                 }
-                table = self.format.physical(entry);
+                table = self.format.physical_at(entry, level);
             }
             let advance = step.min(remaining);
             cursor = cursor.wrapping_add(advance);
@@ -1112,7 +1150,7 @@ impl PageTables {
             return Err(PageError::InvalidAddress);
         }
         let old = Mapping {
-            physical: self.format.physical(entry),
+            physical: self.format.physical_at(entry, level),
             size,
             permissions: self.format.permissions(entry),
         };
@@ -1151,13 +1189,13 @@ impl PageTables {
         for level in (1..self.format.levels()).rev() {
             let index = (address.0 >> (12 + 9 * level)) & 511;
             let mut entry = store.read(table, index)?;
-            if entry & 1 == 0 {
+            if !self.format.is_present(entry, level) {
                 entry = self.format.pointer(store.allocate_table()?)?;
                 store.write(table, index, entry)?;
             } else if self.format.leaf(entry, level) {
                 return Err(PageError::HugeConflict);
             }
-            table = self.format.physical(entry);
+            table = self.format.physical_at(entry, level);
         }
         let index = (address.0 >> 12) & 511;
         if store.read(table, index)? & 1 != 0 {
@@ -1285,7 +1323,7 @@ impl PageTables {
         let span = 1usize << (12 + 9 * level);
         for index in 0..512 {
             let entry = source_store.read(source_table, index)?;
-            if entry & 1 == 0 {
+            if !source.format.is_present(entry, level) {
                 continue;
             }
             let address = base + index * span;
@@ -1295,7 +1333,7 @@ impl PageTables {
                 self.map(
                     &mut *store,
                     VirtAddr(canonical),
-                    source.format.physical(entry),
+                    source.format.physical_at(entry, level),
                     size,
                     source.format.permissions(entry),
                 )?;
@@ -1303,7 +1341,7 @@ impl PageTables {
                 if level == 0 {
                     return Err(PageError::InvalidTable);
                 }
-                let child = source.format.physical(entry);
+                let child = source.format.physical_at(entry, level);
                 self.copy_level(store, source, source_store, child, level - 1, address)?;
             }
         }
@@ -1322,7 +1360,7 @@ impl PageTables {
         let span = 1usize << (12 + 9 * level);
         for index in 0..512 {
             let entry = source_store.read(table, index).ok()?;
-            if entry & 1 == 0 {
+            if !source.format.is_present(entry, level) {
                 continue;
             }
             let address = base + index * span;
@@ -1334,7 +1372,7 @@ impl PageTables {
                 let canonical = source.format.canonicalize(address);
                 out[*len] = (
                     canonical,
-                    source.format.physical(entry),
+                    source.format.physical_at(entry, level),
                     size,
                     source.format.permissions(entry),
                 );
@@ -1343,7 +1381,7 @@ impl PageTables {
                 if level == 0 {
                     return None;
                 }
-                let child = source.format.physical(entry);
+                let child = source.format.physical_at(entry, level);
                 Self::collect_low_leaves(
                     source,
                     source_store,
@@ -1380,9 +1418,10 @@ impl PageTables {
             low_leaves: [(0, PhysAddr(0), 0, Permissions::READ); 16],
             low_len: 0,
         };
+        let top_level = self.format.levels() - 1;
         for idx in 1..512 {
             let entry = source_store.read(self.roots[0], idx).ok()?;
-            if entry & 1 != 0 {
+            if self.format.is_present(entry, top_level) {
                 if plan.root_len >= plan.root_entries.len() {
                     return None;
                 }
@@ -1393,17 +1432,17 @@ impl PageTables {
         match self.format {
             Format::Sv39 => {
                 let slot0 = source_store.read(self.roots[0], 0).ok()?;
-                if slot0 & 1 != 0 {
+                if self.format.is_present(slot0, 2) {
                     if self.format.leaf(slot0, 2) {
                         plan.low_leaves[0] = (
                             0,
-                            self.format.physical(slot0),
+                            self.format.physical_at(slot0, 2),
                             1 << 30,
                             self.format.permissions(slot0),
                         );
                         plan.low_len = 1;
                     } else {
-                        let child = self.format.physical(slot0);
+                        let child = self.format.physical_at(slot0, 2);
                         Self::collect_low_leaves(
                             self,
                             source_store,
@@ -1418,12 +1457,12 @@ impl PageTables {
             }
             Format::LoongArch48 => {
                 let l3_0 = source_store.read(self.roots[0], 0).ok()?;
-                if l3_0 & 1 != 0 {
+                if self.format.is_present(l3_0, 3) {
                     plan.has_l3_0 = true;
-                    let src_l2 = self.format.physical(l3_0);
+                    let src_l2 = self.format.physical_at(l3_0, 3);
                     for idx in 1..512 {
                         let entry = source_store.read(src_l2, idx).ok()?;
-                        if entry & 1 != 0 {
+                        if self.format.is_present(entry, 2) {
                             if plan.l2_len >= plan.l2_entries.len() {
                                 return None;
                             }
@@ -1432,17 +1471,17 @@ impl PageTables {
                         }
                     }
                     let l2_0 = source_store.read(src_l2, 0).ok()?;
-                    if l2_0 & 1 != 0 {
+                    if self.format.is_present(l2_0, 2) {
                         if self.format.leaf(l2_0, 2) {
                             plan.low_leaves[0] = (
                                 0,
-                                self.format.physical(l2_0),
+                                self.format.physical_at(l2_0, 2),
                                 1 << 30,
                                 self.format.permissions(l2_0),
                             );
                             plan.low_len = 1;
                         } else {
-                            let child = self.format.physical(l2_0);
+                            let child = self.format.physical_at(l2_0, 2);
                             Self::collect_low_leaves(
                                 self,
                                 source_store,
@@ -1508,22 +1547,22 @@ impl PageTables {
                 // Slots 1..512 are immutable kernel subtrees shared directly.
                 for idx in 1..512 {
                     let entry = source_store.read(source.roots[0], idx)?;
-                    if entry & 1 != 0 {
+                    if source.format.is_present(entry, 2) {
                         store.write(self.roots[0], idx, entry)?;
                     }
                 }
                 let slot0 = source_store.read(source.roots[0], 0)?;
-                if slot0 & 1 != 0 {
+                if source.format.is_present(slot0, 2) {
                     if source.format.leaf(slot0, 2) {
                         self.map(
                             store,
                             VirtAddr(0),
-                            source.format.physical(slot0),
+                            source.format.physical_at(slot0, 2),
                             1 << 30,
                             source.format.permissions(slot0),
                         )?;
                     } else {
-                        let child = source.format.physical(slot0);
+                        let child = source.format.physical_at(slot0, 2);
                         self.copy_level(store, source, source_store, child, 1, 0)?;
                     }
                 }
@@ -1533,41 +1572,41 @@ impl PageTables {
                 // PGDH (`roots[1]`) is 100% upper-half kernel space: share L3 entries directly.
                 for idx in 0..512 {
                     let entry = source_store.read(source.roots[1], idx)?;
-                    if entry & 1 != 0 {
+                    if source.format.is_present(entry, 3) {
                         store.write(self.roots[1], idx, entry)?;
                     }
                 }
                 // PGDL (`roots[0]`): L3 slots 1..512 are >= 512 GiB (kernel only).
                 for idx in 1..512 {
                     let entry = source_store.read(source.roots[0], idx)?;
-                    if entry & 1 != 0 {
+                    if source.format.is_present(entry, 3) {
                         store.write(self.roots[0], idx, entry)?;
                     }
                 }
                 // Inside PGDL L3[0], L2 slots 1..512 are >= 1 GiB (kernel RAM/text).
                 let l3_0 = source_store.read(source.roots[0], 0)?;
-                if l3_0 & 1 != 0 {
-                    let src_l2 = source.format.physical(l3_0);
+                if source.format.is_present(l3_0, 3) {
+                    let src_l2 = source.format.physical_at(l3_0, 3);
                     let dst_l2 = store.allocate_table()?;
                     store.write(self.roots[0], 0, self.format.pointer(dst_l2)?)?;
                     for idx in 1..512 {
                         let entry = source_store.read(src_l2, idx)?;
-                        if entry & 1 != 0 {
+                        if source.format.is_present(entry, 2) {
                             store.write(dst_l2, idx, entry)?;
                         }
                     }
                     let l2_0 = source_store.read(src_l2, 0)?;
-                    if l2_0 & 1 != 0 {
+                    if source.format.is_present(l2_0, 2) {
                         if source.format.leaf(l2_0, 2) {
                             self.map(
                                 store,
                                 VirtAddr(0),
-                                source.format.physical(l2_0),
+                                source.format.physical_at(l2_0, 2),
                                 1 << 30,
                                 source.format.permissions(l2_0),
                             )?;
                         } else {
-                            let child = source.format.physical(l2_0);
+                            let child = source.format.physical_at(l2_0, 2);
                             self.copy_level(store, source, source_store, child, 1, 0)?;
                         }
                     }

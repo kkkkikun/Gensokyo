@@ -22,6 +22,7 @@ struct Node<'a> {
     in_reserved: bool,
     chosen: bool,
     cpus: bool,
+    cpu_child: bool,
     seen_child: bool,
     dynamic_reservation: bool,
     reg: Option<&'a [u8]>,
@@ -73,6 +74,7 @@ impl Node<'_> {
         in_reserved: false,
         chosen: false,
         cpus: false,
+        cpu_child: false,
         seen_child: false,
         dynamic_reservation: false,
         reg: None,
@@ -132,6 +134,7 @@ pub fn parse(bytes: &[u8], address: usize) -> Result<BootInfo, BootError> {
         virtio_mmio: VirtioMmioSlots::default(),
         pci_host: None,
         goldfish_rtc: false,
+        cboz_block_size: None,
     };
     loop {
         let start = double_word(bytes, reserve_offset)?;
@@ -156,6 +159,8 @@ pub fn parse(bytes: &[u8], address: usize) -> Result<BootInfo, BootError> {
     let mut root_seen = false;
     let mut initrd = None;
     let mut timebase = None;
+    let mut cboz_block_size: Option<u32> = None;
+    let mut cboz_conflict = false;
     let mut pci_host = None;
     let mut pci_host_count = 0usize;
     let mut rtc_nodes = 0usize;
@@ -203,6 +208,7 @@ pub fn parse(bytes: &[u8], address: usize) -> Result<BootInfo, BootError> {
                 node.reserved_root = depth == 1 && name == b"reserved-memory";
                 node.chosen = depth == 1 && name == b"chosen";
                 node.cpus = depth == 1 && name == b"cpus";
+                node.cpu_child = depth == 2 && stack[depth - 1].cpus;
                 stack[depth] = node;
                 depth += 1;
                 root_seen = true;
@@ -461,6 +467,18 @@ pub fn parse(bytes: &[u8], address: usize) -> Result<BootInfo, BootError> {
                     b"linux,usable-memory-range" if node.chosen => {
                         return Err(BootError::Unsupported("restricted usable memory"));
                     }
+                    b"riscv,cboz-block-size" if node.cpu_child => {
+                        if value.len() == 4 {
+                            let sz = word(value, 0)?;
+                            if sz.is_power_of_two() {
+                                match cboz_block_size {
+                                    None => cboz_block_size = Some(sz),
+                                    Some(prev) if prev == sz => (),
+                                    Some(_) => cboz_conflict = true,
+                                }
+                            }
+                        }
+                    }
                     b"timebase-frequency" if node.cpus => {
                         // The frequency of the time base of the machine. The
                         // device tree specification gives it as a cell, so it
@@ -493,6 +511,7 @@ pub fn parse(bytes: &[u8], address: usize) -> Result<BootInfo, BootError> {
     }
     info.initrd = initrd;
     info.timebase = timebase;
+    info.cboz_block_size = if cboz_conflict { None } else { cboz_block_size };
     info.reserved.push(info.dtb)?;
     info.finish()?;
     // A slot that overlaps the memory of the machine is not a device: it is
@@ -1454,5 +1473,64 @@ mod tests {
         emit_pcie_host(&mut tree, 3, &pcie_ranges_la64(), true);
         let info = parse(&tree.finish(&[(0x2100_0000, 0x1000)]), 0x10_0000).unwrap();
         assert_eq!(info.pci_host, None);
+    }
+
+    #[test]
+    fn parses_consistent_riscv_cboz_block_size_and_rejects_mismatches() {
+        // Consistent 64-byte Zicboz block size across CPUs succeeds.
+        let mut tree = Dtb::new(2, 2);
+        tree.memory(0x8000_0000, 0x1000_0000, true);
+        tree.begin(b"cpus");
+        tree.begin(b"cpu@0");
+        tree.property(b"device_type", b"cpu\0");
+        tree.property(b"riscv,cboz-block-size", &64u32.to_be_bytes());
+        tree.end();
+        tree.begin(b"cpu@1");
+        tree.property(b"device_type", b"cpu\0");
+        tree.property(b"riscv,cboz-block-size", &64u32.to_be_bytes());
+        tree.end();
+        tree.end();
+        assert_eq!(
+            parse(&tree.finish(&[]), 0x8f00_0000)
+                .unwrap()
+                .cboz_block_size,
+            Some(64)
+        );
+
+        // Non-power-of-two block size fails closed to None.
+        let mut tree = Dtb::new(2, 2);
+        tree.memory(0x8000_0000, 0x1000_0000, true);
+        tree.begin(b"cpus");
+        tree.begin(b"cpu@0");
+        tree.property(b"device_type", b"cpu\0");
+        tree.property(b"riscv,cboz-block-size", &48u32.to_be_bytes());
+        tree.end();
+        tree.end();
+        assert_eq!(
+            parse(&tree.finish(&[]), 0x8f00_0000)
+                .unwrap()
+                .cboz_block_size,
+            None
+        );
+
+        // Mismatched block sizes across CPUs fail closed to None.
+        let mut tree = Dtb::new(2, 2);
+        tree.memory(0x8000_0000, 0x1000_0000, true);
+        tree.begin(b"cpus");
+        tree.begin(b"cpu@0");
+        tree.property(b"device_type", b"cpu\0");
+        tree.property(b"riscv,cboz-block-size", &64u32.to_be_bytes());
+        tree.end();
+        tree.begin(b"cpu@1");
+        tree.property(b"device_type", b"cpu\0");
+        tree.property(b"riscv,cboz-block-size", &128u32.to_be_bytes());
+        tree.end();
+        tree.end();
+        assert_eq!(
+            parse(&tree.finish(&[]), 0x8f00_0000)
+                .unwrap()
+                .cboz_block_size,
+            None
+        );
     }
 }

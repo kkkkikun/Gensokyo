@@ -55,7 +55,7 @@ impl AnonVma {
 
 pub(super) struct AnonVmas {
     vmas: Vec<AnonVma>,
-    total_pages: usize,
+    total_pages: u32,
 }
 
 impl AnonVmas {
@@ -68,7 +68,7 @@ impl AnonVmas {
 
     #[inline]
     pub fn total_pages(&self) -> usize {
-        self.total_pages
+        self.total_pages as usize
     }
 
     #[inline]
@@ -207,7 +207,7 @@ impl AnonVmas {
                 self.vmas.insert(idx, vma);
             }
         }
-        self.total_pages += added;
+        self.total_pages += added as u32;
         Ok(())
     }
 
@@ -231,7 +231,7 @@ impl AnonVmas {
             self.vmas[first].end = start;
             self.vmas.insert(first + 1, AnonVma { start: end, ..orig });
             let removed = (end - start) / PAGE_SIZE;
-            self.total_pages -= removed;
+            self.total_pages -= removed as u32;
             return Ok(removed);
         }
         let mut removed = 0usize;
@@ -255,7 +255,7 @@ impl AnonVmas {
         if del_lo < del_hi {
             self.vmas.drain(del_lo..del_hi);
         }
-        self.total_pages -= removed;
+        self.total_pages -= removed as u32;
         Ok(removed)
     }
 
@@ -586,18 +586,37 @@ impl SharedFileVmas {
 /// Compact O(1) VMA backing an immutable read-only ELF loadable segment
 /// (`.text` / `.rodata`) outside `self.pages` and `self.anon_vmas`.
 ///
-/// Cold metadata mutations (`mprotect`, `mlock`, `madvise`, partial `munmap`,
-/// `MAP_FIXED` overlap) materialize overlapping `RoVma`s into per-page
-/// `UserFrame::Cow` records in `self.pages` before running the standard path.
+/// Supports O(1) splitting via `seg_page_off` on partial `munmap` and
+/// read-only/PROT_NONE `mprotect`; writable/lock mutations materialize only the
+/// overlapping sub-range into per-page `UserFrame::Cow` records in `self.pages`.
 pub(super) struct RoVma<'pool, 'storage> {
     pub start: usize,
     pub end: usize,
+    /// Starting page index inside `self.segment` corresponding to `self.start`.
+    pub seg_page_off: usize,
     pub permissions: Permissions,
     pub segment: Rc<RoSegment<'pool, 'storage>>,
     /// Conservative `[mapped_lo, mapped_hi)` VA envelope of installed leaf PTEs
     /// (`mapped_lo >= mapped_hi` means no hardware PTE is currently installed).
     pub mapped_lo: usize,
     pub mapped_hi: usize,
+}
+
+#[inline]
+fn clamp_mapped_span(
+    mapped_lo: usize,
+    mapped_hi: usize,
+    start: usize,
+    end: usize,
+) -> (usize, usize) {
+    if mapped_lo < mapped_hi {
+        let lo = mapped_lo.max(start);
+        let hi = mapped_hi.min(end);
+        if lo < hi {
+            return (lo, hi);
+        }
+    }
+    (usize::MAX, 0)
 }
 
 impl<'pool, 'storage> RoVma<'pool, 'storage> {
@@ -613,12 +632,22 @@ impl<'pool, 'storage> RoVma<'pool, 'storage> {
 
     #[inline]
     pub fn rel_page(&self, page_va: usize) -> usize {
-        (page_va - self.start) / PAGE_SIZE
+        self.seg_page_off + (page_va - self.start) / PAGE_SIZE
     }
 
     #[inline]
     pub fn phys_at(&self, page_va: usize) -> PhysAddr {
         PhysAddr(self.segment.phys_addrs[self.rel_page(page_va)])
+    }
+
+    #[inline]
+    pub fn phys_slice(&self) -> &[usize] {
+        &self.segment.phys_addrs[self.seg_page_off..self.seg_page_off + self.page_count()]
+    }
+
+    #[inline]
+    pub fn frames_slice(&self) -> &[Rc<crate::mm::owned::OwnedFrames<'pool, 'storage>>] {
+        &self.segment.frames[self.seg_page_off..self.seg_page_off + self.page_count()]
     }
 }
 
@@ -721,21 +750,121 @@ impl<'pool, 'storage> RoVmas<'pool, 'storage> {
         Ok(())
     }
 
-    pub fn has_partial_overlap(&self, start: usize, end: usize) -> bool {
+    /// Remove and yield the exact overlapping sub-slices inside `[start, end)`
+    /// in ascending order, splitting edge VMAs in place via `seg_page_off`.
+    ///
+    /// Caller MUST have reserved at least `1` spare slot via
+    /// `reserve_for_insert(1)` before calling when an interior hole split is
+    /// possible; this method then performs zero heap allocations.
+    pub fn remove_range(
+        &mut self,
+        start: usize,
+        end: usize,
+        mut on_removed: impl FnMut(RoVma<'pool, 'storage>),
+    ) {
+        if start >= end || self.vmas.is_empty() {
+            return;
+        }
         let mut idx = self.vmas.partition_point(|v| v.end <= start);
-        while let Some(v) = self.vmas.get(idx) {
-            if v.start >= end {
+        while idx < self.vmas.len() && self.vmas[idx].start < end {
+            let v_start = self.vmas[idx].start;
+            let v_end = self.vmas[idx].end;
+            if v_start >= start && v_end <= end {
+                let removed = self.vmas.remove(idx);
+                self.total_pages -= removed.page_count();
+                on_removed(removed);
+            } else if v_start < start && v_end > end {
+                // Interior hole: keep left in `self.vmas[idx]`, insert right at `idx + 1`.
+                let v = &mut self.vmas[idx];
+                let old_lo = v.mapped_lo;
+                let old_hi = v.mapped_hi;
+                let perms = v.permissions;
+                let base_off = v.seg_page_off;
+                let left_pages = (start - v_start) / PAGE_SIZE;
+                let rem_pages = (end - start) / PAGE_SIZE;
+                let (l_lo, l_hi) = clamp_mapped_span(old_lo, old_hi, v_start, start);
+                let (m_lo, m_hi) = clamp_mapped_span(old_lo, old_hi, start, end);
+                let (r_lo, r_hi) = clamp_mapped_span(old_lo, old_hi, end, v_end);
+                let removed = RoVma {
+                    start,
+                    end,
+                    seg_page_off: base_off + left_pages,
+                    permissions: perms,
+                    segment: Rc::clone(&v.segment),
+                    mapped_lo: m_lo,
+                    mapped_hi: m_hi,
+                };
+                let right = RoVma {
+                    start: end,
+                    end: v_end,
+                    seg_page_off: base_off + left_pages + rem_pages,
+                    permissions: perms,
+                    segment: Rc::clone(&v.segment),
+                    mapped_lo: r_lo,
+                    mapped_hi: r_hi,
+                };
+                v.end = start;
+                v.mapped_lo = l_lo;
+                v.mapped_hi = l_hi;
+                self.vmas.insert(idx + 1, right);
+                self.total_pages -= rem_pages;
+                on_removed(removed);
+                break;
+            } else if v_start < start {
+                // Trim right tail `[start, v_end)` off `self.vmas[idx]`.
+                let v = &mut self.vmas[idx];
+                let old_lo = v.mapped_lo;
+                let old_hi = v.mapped_hi;
+                let left_pages = (start - v_start) / PAGE_SIZE;
+                let rem_pages = (v_end - start) / PAGE_SIZE;
+                let (l_lo, l_hi) = clamp_mapped_span(old_lo, old_hi, v_start, start);
+                let (m_lo, m_hi) = clamp_mapped_span(old_lo, old_hi, start, v_end);
+                let removed = RoVma {
+                    start,
+                    end: v_end,
+                    seg_page_off: v.seg_page_off + left_pages,
+                    permissions: v.permissions,
+                    segment: Rc::clone(&v.segment),
+                    mapped_lo: m_lo,
+                    mapped_hi: m_hi,
+                };
+                v.end = start;
+                v.mapped_lo = l_lo;
+                v.mapped_hi = l_hi;
+                self.total_pages -= rem_pages;
+                on_removed(removed);
+                idx += 1;
+            } else {
+                // Trim left head `[v_start, end)` off `self.vmas[idx]`.
+                let v = &mut self.vmas[idx];
+                let old_lo = v.mapped_lo;
+                let old_hi = v.mapped_hi;
+                let rem_pages = (end - v_start) / PAGE_SIZE;
+                let (m_lo, m_hi) = clamp_mapped_span(old_lo, old_hi, v_start, end);
+                let (r_lo, r_hi) = clamp_mapped_span(old_lo, old_hi, end, v_end);
+                let removed = RoVma {
+                    start: v_start,
+                    end,
+                    seg_page_off: v.seg_page_off,
+                    permissions: v.permissions,
+                    segment: Rc::clone(&v.segment),
+                    mapped_lo: m_lo,
+                    mapped_hi: m_hi,
+                };
+                v.start = end;
+                v.seg_page_off += rem_pages;
+                v.mapped_lo = r_lo;
+                v.mapped_hi = r_hi;
+                self.total_pages -= rem_pages;
+                on_removed(removed);
                 break;
             }
-            if v.start < start || v.end > end {
-                return true;
-            }
-            idx += 1;
         }
-        false
     }
 
-    pub fn take_overlapping(
+    /// Extract only the exact sub-ranges overlapping `[start, end)`, preserving
+    /// any non-overlapping prefix/suffix as compact `RoVma` entries.
+    pub fn take_subrange(
         &mut self,
         start: usize,
         end: usize,
@@ -752,13 +881,11 @@ impl<'pool, 'storage> RoVmas<'pool, 'storage> {
         if count == 0 {
             return Ok(Vec::new());
         }
+        self.reserve_for_insert(1)?;
         let mut out = Vec::new();
         out.try_reserve_exact(count)
             .map_err(|_| UserError::OutOfMemory)?;
-        for v in self.vmas.drain(lo..hi) {
-            self.total_pages -= v.page_count();
-            out.push(v);
-        }
+        self.remove_range(start, end, |v| out.push(v));
         Ok(out)
     }
 
@@ -779,6 +906,7 @@ impl<'pool, 'storage> RoVmas<'pool, 'storage> {
             out.push(RoVma {
                 start: v.start,
                 end: v.end,
+                seg_page_off: v.seg_page_off,
                 permissions: v.permissions,
                 segment: Rc::clone(&v.segment),
                 mapped_lo: usize::MAX,
@@ -796,10 +924,13 @@ impl<'pool, 'storage> RoVmas<'pool, 'storage> {
 }
 
 /// Lazily boxed auxiliary compact VMAs (`MAP_SHARED` RAM files + immutable
-/// read-only ELF segments), keeping `UserAddressSpace` inline size minimal.
+/// read-only ELF segments) plus a 1-slot recycled empty `PageChunk` vector so
+/// empty `Process` table slots pay zero inline bytes while active ELF processes
+/// reuse chunk buffers across LIFO `mmap`/`munmap` cycles without heap leaks.
 pub(super) struct AuxVmas<'pool, 'storage> {
     pub shared: SharedFileVmas,
     pub ro: RoVmas<'pool, 'storage>,
+    pub spare_chunk_vec: Vec<UserPage<'pool, 'storage>>,
 }
 
 impl<'pool, 'storage> AuxVmas<'pool, 'storage> {
@@ -807,6 +938,7 @@ impl<'pool, 'storage> AuxVmas<'pool, 'storage> {
         Self {
             shared: SharedFileVmas::new(),
             ro: RoVmas::new(),
+            spare_chunk_vec: Vec::new(),
         }
     }
 
@@ -843,24 +975,50 @@ impl<'pool, 'storage> PageChunk<'pool, 'storage> {
 
 pub(super) struct PageChunks<'pool, 'storage> {
     chunks: Vec<PageChunk<'pool, 'storage>>,
-    /// Total count of `UserPage` records stored across all chunks.
-    total_pages: usize,
     /// Count of `anonymous == false` pages stored across all chunks.
-    non_anon_pages: usize,
+    non_anon_pages: u32,
 }
 
 impl<'pool, 'storage> PageChunks<'pool, 'storage> {
     pub const fn new() -> Self {
         Self {
             chunks: Vec::new(),
-            total_pages: 0,
             non_anon_pages: 0,
         }
     }
 
     #[inline]
+    fn take_chunk_vec(
+        spare: Option<&mut Vec<UserPage<'pool, 'storage>>>,
+        min_cap: usize,
+    ) -> Result<Vec<UserPage<'pool, 'storage>>, UserError> {
+        let mut pages = spare.map_or_else(Vec::new, core::mem::take);
+        if pages.capacity() < min_cap {
+            pages
+                .try_reserve(min_cap)
+                .or_else(|_| pages.try_reserve(1))
+                .map_err(|_| UserError::OutOfMemory)?;
+        }
+        Ok(pages)
+    }
+
+    #[inline]
+    fn recycle_empty_vec(
+        spare: Option<&mut Vec<UserPage<'pool, 'storage>>>,
+        mut v: Vec<UserPage<'pool, 'storage>>,
+    ) {
+        debug_assert!(v.is_empty());
+        if let Some(slot) = spare {
+            if v.capacity() <= PAGES_PER_CHUNK && v.capacity() > slot.capacity() {
+                v.clear();
+                *slot = v;
+            }
+        }
+    }
+
+    #[inline]
     pub fn non_anon_pages(&self) -> usize {
-        self.non_anon_pages
+        self.non_anon_pages as usize
     }
 
     #[inline]
@@ -972,7 +1130,7 @@ impl<'pool, 'storage> PageChunks<'pool, 'storage> {
 
     /// Count `anonymous == false` pages in `[start, end)`.
     pub fn count_non_anon_in_range(&self, start: usize, end: usize) -> usize {
-        if start >= end || self.chunks.is_empty() {
+        if start >= end || self.non_anon_pages == 0 || self.chunks.is_empty() {
             return 0;
         }
         let first_base = start & CHUNK_MASK;
@@ -1120,6 +1278,7 @@ impl<'pool, 'storage> PageChunks<'pool, 'storage> {
     pub fn insert_page(
         &mut self,
         page: UserPage<'pool, 'storage>,
+        spare: Option<&mut Vec<UserPage<'pool, 'storage>>>,
     ) -> Result<Option<UserPage<'pool, 'storage>>, UserError> {
         debug_assert!(!matches!(page.frame, UserFrame::Reserved));
         let va = page.address;
@@ -1151,7 +1310,6 @@ impl<'pool, 'storage> PageChunks<'pool, 'storage> {
                     } else {
                         chunk.pages.insert(idx, page);
                     }
-                    self.total_pages += 1;
                     if non_anon {
                         self.non_anon_pages += 1;
                     }
@@ -1162,15 +1320,10 @@ impl<'pool, 'storage> PageChunks<'pool, 'storage> {
                 self.chunks
                     .try_reserve(1)
                     .map_err(|_| UserError::OutOfMemory)?;
-                let mut pages = Vec::new();
-                pages
-                    .try_reserve(16)
-                    .or_else(|_| pages.try_reserve(1))
-                    .map_err(|_| UserError::OutOfMemory)?;
+                let mut pages = Self::take_chunk_vec(spare, 16)?;
                 let non_anon = !page.anonymous;
                 pages.push(page);
                 self.chunks.insert(ci, PageChunk { base, pages });
-                self.total_pages += 1;
                 if non_anon {
                     self.non_anon_pages += 1;
                 }
@@ -1193,11 +1346,12 @@ impl<'pool, 'storage> PageChunks<'pool, 'storage> {
         base: usize,
         src: &mut [core::mem::MaybeUninit<UserPage<'pool, 'storage>>],
         count: usize,
+        spare: Option<&mut Vec<UserPage<'pool, 'storage>>>,
     ) -> Result<(), UserError> {
         if count == 0 {
             return Ok(());
         }
-        let mut non_anon = 0usize;
+        let mut non_anon = 0u32;
         for item in &src[..count] {
             // SAFETY: caller guarantees `src[..count]` is initialized.
             if !unsafe { item.assume_init_ref() }.anonymous {
@@ -1230,12 +1384,14 @@ impl<'pool, 'storage> PageChunks<'pool, 'storage> {
                 self.chunks
                     .try_reserve(1)
                     .map_err(|_| UserError::OutOfMemory)?;
-                let mut pages = Vec::new();
                 let cap = count.max(16);
-                pages
-                    .try_reserve(cap)
-                    .or_else(|_| pages.try_reserve_exact(count))
-                    .map_err(|_| UserError::OutOfMemory)?;
+                let mut pages = spare.map_or_else(Vec::new, core::mem::take);
+                if pages.capacity() < count {
+                    pages
+                        .try_reserve(cap)
+                        .or_else(|_| pages.try_reserve_exact(count))
+                        .map_err(|_| UserError::OutOfMemory)?;
+                }
                 // SAFETY: `pages` has capacity >= `count` and `src[..count]` is initialized.
                 unsafe {
                     core::ptr::copy_nonoverlapping(src.as_ptr().cast(), pages.as_mut_ptr(), count);
@@ -1244,7 +1400,6 @@ impl<'pool, 'storage> PageChunks<'pool, 'storage> {
                 self.chunks.insert(ci, PageChunk { base, pages });
             }
         }
-        self.total_pages += count;
         self.non_anon_pages += non_anon;
         Ok(())
     }
@@ -1360,8 +1515,7 @@ impl<'pool, 'storage> PageChunks<'pool, 'storage> {
                     self.chunks.insert(ci, PageChunk { base, pages });
                 }
             }
-            self.total_pages += count;
-            self.non_anon_pages += non_anon;
+            self.non_anon_pages += non_anon as u32;
             i = j;
         }
         // SAFETY: all `len` elements of `fresh` were moved into `self.chunks`.
@@ -1378,12 +1532,74 @@ impl<'pool, 'storage> PageChunks<'pool, 'storage> {
         Ok(())
     }
 
+    /// Remove a pre-located range `lo..hi` inside a single chunk `ci`,
+    /// recycling the chunk's `Vec` into `spare` if emptied.
+    pub fn remove_chunk_slice(
+        &mut self,
+        ci: usize,
+        lo: usize,
+        hi: usize,
+        spare: Option<&mut Vec<UserPage<'pool, 'storage>>>,
+        mut on_removed: impl FnMut(UserPage<'pool, 'storage>),
+    ) {
+        let removed = hi - lo;
+        if removed == 0 {
+            return;
+        }
+        let pages = &mut self.chunks[ci].pages;
+        let old_len = pages.len();
+        if lo == 0 && hi == old_len {
+            let mut empty_vec = core::mem::take(pages);
+            for p in empty_vec.drain(..) {
+                if !p.anonymous {
+                    self.non_anon_pages -= 1;
+                }
+                on_removed(p);
+            }
+            self.chunks.remove(ci);
+            Self::recycle_empty_vec(spare, empty_vec);
+            return;
+        }
+        let tail_elems = old_len - hi;
+        // SAFETY: `lo < hi <= old_len`; every element in `lo..hi` is read out
+        // once, tail `hi..old_len` is shifted down to `lo`, and `set_len`
+        // commits the shorter length before dropping anything.
+        unsafe {
+            let base_ptr = pages.as_mut_ptr();
+            for i in lo..hi {
+                let page = core::ptr::read(base_ptr.add(i));
+                if !page.anonymous {
+                    self.non_anon_pages -= 1;
+                }
+                on_removed(page);
+            }
+            if tail_elems != 0 {
+                let elem_size = core::mem::size_of::<UserPage<'pool, 'storage>>();
+                let gap_bytes = removed * elem_size;
+                let dst = base_ptr.add(lo).cast::<u8>();
+                let src = base_ptr.add(hi).cast::<u8>();
+                let bytes = tail_elems * elem_size;
+                if elem_size >= 32
+                    && elem_size.is_multiple_of(8)
+                    && gap_bytes >= 32
+                    && (dst as usize).is_multiple_of(8)
+                {
+                    phys::fast_shift_left_aligned(dst, src, bytes);
+                } else {
+                    core::ptr::copy(base_ptr.add(hi), base_ptr.add(lo), tail_elems);
+                }
+            }
+            pages.set_len(old_len - removed);
+        }
+    }
+
     /// Remove all stored pages in `[start, end)`, dropping whole 2 MiB chunks
     /// in O(1) and shifting at most 512 entries on partial chunk edges.
     pub fn remove_range(
         &mut self,
         start: usize,
         end: usize,
+        mut spare: Option<&mut Vec<UserPage<'pool, 'storage>>>,
         mut on_removed: impl FnMut(UserPage<'pool, 'storage>),
     ) {
         if start >= end || self.chunks.is_empty() {
@@ -1400,14 +1616,14 @@ impl<'pool, 'storage> PageChunks<'pool, 'storage> {
             }
             if start <= chunk_base && end >= chunk_base + CHUNK_SIZE {
                 // Whole 2 MiB chunk removal: zero `UserPage` memmove!
-                let pages = core::mem::take(&mut self.chunks[ci].pages);
-                self.total_pages -= pages.len();
-                for p in pages {
+                let mut pages = core::mem::take(&mut self.chunks[ci].pages);
+                for p in pages.drain(..) {
                     if !p.anonymous {
                         self.non_anon_pages -= 1;
                     }
                     on_removed(p);
                 }
+                Self::recycle_empty_vec(spare.as_deref_mut(), pages);
                 if drop_lo.is_none() {
                     drop_lo = Some(ci);
                 }
@@ -1452,8 +1668,9 @@ impl<'pool, 'storage> PageChunks<'pool, 'storage> {
                     }
                     pages.set_len(old_len - removed);
                 }
-                self.total_pages -= removed;
                 if pages.is_empty() {
+                    let empty_vec = core::mem::take(pages);
+                    Self::recycle_empty_vec(spare.as_deref_mut(), empty_vec);
                     // Remove empty partial chunk immediately if outside contiguous drop span.
                     if drop_lo.is_none() {
                         drop_lo = Some(ci);
@@ -1479,6 +1696,7 @@ impl<'pool, 'storage> PageChunks<'pool, 'storage> {
         &mut self,
         start: usize,
         end: usize,
+        mut spare: Option<&mut Vec<UserPage<'pool, 'storage>>>,
         mut pred: impl FnMut(&UserPage<'pool, 'storage>) -> bool,
         mut on_removed: impl FnMut(UserPage<'pool, 'storage>),
     ) {
@@ -1533,12 +1751,12 @@ impl<'pool, 'storage> PageChunks<'pool, 'storage> {
                             core::ptr::copy(ptr.add(hi), ptr.add(write), tail);
                         }
                         pages.set_len(old_len - removed);
-                        self.total_pages -= removed;
                     }
                 }
             }
             if self.chunks[ci].pages.is_empty() {
-                self.chunks.remove(ci);
+                let removed_chunk = self.chunks.remove(ci);
+                Self::recycle_empty_vec(spare.as_deref_mut(), removed_chunk.pages);
             } else {
                 ci += 1;
             }
@@ -1557,8 +1775,7 @@ impl<'pool, 'storage> PageChunks<'pool, 'storage> {
             .try_reserve(1)
             .map_err(|_| UserError::OutOfMemory)?;
         let non_anon = pages.iter().filter(|p| !p.anonymous).count();
-        self.total_pages += pages.len();
-        self.non_anon_pages += non_anon;
+        self.non_anon_pages += non_anon as u32;
         self.chunks.push(PageChunk { base, pages });
         Ok(())
     }

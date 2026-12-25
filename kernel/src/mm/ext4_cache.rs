@@ -16,8 +16,10 @@
 //!   `copy_to_user` breaks COW into a fresh private frame without mutating the
 //!   cached page; if the cache later evicts its slot and `strong_count` drops to
 //!   1, the sole remaining process owns the frame exclusively.
-//! - A fixed 2048-slot 2-way set-associative table (48 KiB single `Box`, max
-//!   8 MiB physical frames) plus a `CACHE_MIN_FREE_FRAMES` low-water reserve
+//! - A fixed 4096-slot 4-way sequential set-associative table (1024 sets ×
+//!   4 ways, ~96 KiB slot array + 1 KiB clock state, max 16 MiB physical frames,
+//!   0% self-conflict for `<= 4 MiB` sequential files) plus up to 8 LRU
+//!   [`RoSegment`] entries and a `CACHE_MIN_FREE_FRAMES` low-water reserve
 //!   bounds both heap and physical frame consumption and avoids starving OOM
 //!   stress tests.
 
@@ -43,7 +45,7 @@ const CACHE_MIN_FREE_FRAMES: usize = 2048;
 /// Maximum contiguous pages fetched in one ext4 `read_at` batch on cache miss.
 const READAHEAD_PAGES: usize = 16;
 /// Maximum number of full read-only ELF segments cached per family (LRU).
-const MAX_RO_SEGMENTS: usize = 8;
+const MAX_RO_SEGMENTS: usize = 16;
 /// Upper bound on pages per cached read-only ELF segment (matches startup cap).
 const MAX_RO_SEGMENT_PAGES: usize = 2048;
 

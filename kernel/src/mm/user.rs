@@ -39,9 +39,12 @@ static PENDING_VA_HI: AtomicUsize = AtomicUsize::new(0);
 #[cfg(any(target_arch = "loongarch64", target_arch = "riscv64"))]
 #[inline]
 fn record_pending_va_flush_for(asid: u16, lo: usize, hi: usize) -> bool {
-    // At most 8 × 8 KiB dual-page STLB slots (`invtlb 0x5`) on LoongArch64 or
-    // 16 × 4 KiB targeted `sfence.vma` on RISC-V 64 (covering 64 KiB `bw_file_rd`
-    // zero-copy COW remaps without flushing warm code/stack TLB entries).
+    // At most 32 × 8 KiB dual-page STLB slots (`invtlb 0x5`) on LoongArch64
+    // (avoiding full-ASID STLB flushes and software refill storms on 64K..256K
+    // `munmap`s) or 16 × 4 KiB targeted `sfence.vma` on RISC-V 64.
+    #[cfg(target_arch = "loongarch64")]
+    const MAX_TARGETED_VA_FLUSH: usize = 256 * 1024;
+    #[cfg(target_arch = "riscv64")]
     const MAX_TARGETED_VA_FLUSH: usize = 64 * 1024;
     if hi.saturating_sub(lo) > MAX_TARGETED_VA_FLUSH {
         if PENDING_VA_ASID.load(Ordering::Relaxed) == asid {
@@ -141,6 +144,21 @@ pub const MAX_STACK_BYTES: usize = 8 * 1024 * 1024;
 pub const STACK_GROW_LOW: usize = USER_VA_END - MAX_STACK_BYTES;
 pub const MAX_HEAP_BYTES: usize = 64 * 1024 * 1024;
 
+/// Shared read-only 4 KiB-aligned zero page used by express kernel reads of
+/// unmaterialized demand-zero user pages (`AnonVma` / `UserFrame::Reserved`),
+/// keeping bit 0 clear (`0`) so it is strictly read-only in express page caches.
+#[repr(C, align(4096))]
+pub struct AlignedZeroPage(pub [u8; PAGE_SIZE]);
+
+pub static DEMAND_ZERO_PAGE: AlignedZeroPage = AlignedZeroPage([0u8; PAGE_SIZE]);
+
+/// Return true iff `ptr` points inside [`DEMAND_ZERO_PAGE`].
+#[inline(always)]
+pub fn is_demand_zero_ptr(ptr: *const u8) -> bool {
+    let base = core::ptr::addr_of!(DEMAND_ZERO_PAGE.0) as usize;
+    (ptr as usize).wrapping_sub(base) < PAGE_SIZE
+}
+
 /// The number of pages that the heap of a user program may hold.
 pub const MAX_HEAP_PAGES: usize = MAX_HEAP_BYTES / PAGE_SIZE;
 
@@ -213,6 +231,33 @@ pub fn validate_user_range(address: usize, length: usize) -> Result<(), UserErro
     Ok(())
 }
 
+#[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+#[derive(Clone, Copy)]
+struct RecentOwnedCache {
+    owner_ptr: usize,
+    pages_ptr: usize,
+    pages_len: usize,
+    addrs: [usize; 4],
+}
+
+#[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+struct RecentOwnedCell(core::cell::UnsafeCell<RecentOwnedCache>);
+
+// SAFETY: bare-metal kernel executes `OwnedTableStore` methods strictly on the
+// sole hart with interrupts disabled (`SIE=0` / `CRMD.IE=0`); no nested trap or
+// concurrent thread accesses `RECENT_OWNED`.
+#[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+unsafe impl Sync for RecentOwnedCell {}
+
+#[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+static RECENT_OWNED: RecentOwnedCell =
+    RecentOwnedCell(core::cell::UnsafeCell::new(RecentOwnedCache {
+        owner_ptr: 0,
+        pages_ptr: 0,
+        pages_len: 0,
+        addrs: [usize::MAX; 4],
+    }));
+
 /// Table storage that owns every table page it hands out.
 ///
 /// The kernel root keeps its tables for the whole boot. A finite user address
@@ -222,9 +267,11 @@ struct OwnedTableStore<'pool, 'storage> {
     pool: &'pool FramePool<'storage>,
     ram: &'pool IdentityRam,
     pages: Vec<OwnedFrames<'pool, 'storage>>,
-    /// Single-entry cache of the most recently validated owned table frame so
-    /// contiguous L0 page-table loops avoid O(N) linear scans in `owns()`.
-    last_owned: core::cell::Cell<PhysAddr>,
+    /// Host-test per-instance 4-entry MRU cache; on bare-metal rv64/la64 this
+    /// lives in `.bss` (`RECENT_OWNED`, invalidated on `Drop`) so 512 empty
+    /// `Process` slots pay zero inline bytes.
+    #[cfg(not(any(target_arch = "riscv64", target_arch = "loongarch64")))]
+    recent_owned: core::cell::Cell<[usize; 4]>,
     /// True once immutable kernel page-table subtrees above `USER_VA_END` have
     /// been shared into this space; permits read-only traversal of kernel
     /// table frames in `pool` while `write` still strictly requires `owns()`.
@@ -233,30 +280,136 @@ struct OwnedTableStore<'pool, 'storage> {
     allocation_budget: Option<usize>,
 }
 
+#[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+impl Drop for OwnedTableStore<'_, '_> {
+    #[inline]
+    fn drop(&mut self) {
+        let me = self as *const Self as usize;
+        let p_ptr = self.pages.as_ptr() as usize;
+        // SAFETY: sole hart with interrupts disabled; runs before `self.pages`
+        // frees its backing buffer, invalidating both address and buffer tags.
+        unsafe {
+            let slot = &mut *RECENT_OWNED.0.get();
+            if slot.owner_ptr == me || slot.pages_ptr == p_ptr {
+                slot.owner_ptr = 0;
+            }
+        }
+    }
+}
+
 impl<'pool, 'storage> OwnedTableStore<'pool, 'storage> {
     fn new(pool: &'pool FramePool<'storage>, ram: &'pool IdentityRam) -> Self {
         Self {
             pool,
             ram,
             pages: Vec::new(),
-            last_owned: core::cell::Cell::new(PhysAddr(usize::MAX)),
+            #[cfg(not(any(target_arch = "riscv64", target_arch = "loongarch64")))]
+            recent_owned: core::cell::Cell::new([usize::MAX; 4]),
             borrowed_kernel: false,
             #[cfg(feature = "user-probe")]
             allocation_budget: None,
         }
     }
 
-    #[inline]
-    fn owns(&self, table: PhysAddr) -> bool {
-        if self.last_owned.get() == table {
-            return true;
+    #[inline(always)]
+    fn push_recent_owned(&self, addr: usize) {
+        #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+        {
+            let me = self as *const Self as usize;
+            let p_ptr = self.pages.as_ptr() as usize;
+            let p_len = self.pages.len();
+            // SAFETY: sole hart with interrupts disabled; exclusive writer.
+            unsafe {
+                let slot = &mut *RECENT_OWNED.0.get();
+                if slot.owner_ptr == me && slot.pages_ptr == p_ptr && slot.pages_len == p_len {
+                    let a = slot.addrs;
+                    slot.addrs = [addr, a[0], a[1], a[2]];
+                } else {
+                    *slot = RecentOwnedCache {
+                        owner_ptr: me,
+                        pages_ptr: p_ptr,
+                        pages_len: p_len,
+                        addrs: [addr, usize::MAX, usize::MAX, usize::MAX],
+                    };
+                }
+            }
         }
-        if self.pages.iter().any(|page| page.address() == table) {
-            self.last_owned.set(table);
+        #[cfg(not(any(target_arch = "riscv64", target_arch = "loongarch64")))]
+        {
+            let c = self.recent_owned.get();
+            self.recent_owned.set([addr, c[0], c[1], c[2]]);
+        }
+    }
+
+    #[inline(always)]
+    fn push_recent_owned_after_alloc(&self, addr: usize, prev_ptr: usize, prev_len: usize) {
+        #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+        {
+            let me = self as *const Self as usize;
+            let p_ptr = self.pages.as_ptr() as usize;
+            let p_len = self.pages.len();
+            // SAFETY: sole hart with interrupts disabled; `allocate_table` only
+            // appends to `self.pages`, so prior cached frames remain owned.
+            unsafe {
+                let slot = &mut *RECENT_OWNED.0.get();
+                if slot.owner_ptr == me && slot.pages_ptr == prev_ptr && slot.pages_len == prev_len
+                {
+                    let a = slot.addrs;
+                    slot.pages_ptr = p_ptr;
+                    slot.pages_len = p_len;
+                    slot.addrs = [addr, a[0], a[1], a[2]];
+                } else {
+                    *slot = RecentOwnedCache {
+                        owner_ptr: me,
+                        pages_ptr: p_ptr,
+                        pages_len: p_len,
+                        addrs: [addr, usize::MAX, usize::MAX, usize::MAX],
+                    };
+                }
+            }
+        }
+        #[cfg(not(any(target_arch = "riscv64", target_arch = "loongarch64")))]
+        {
+            let _ = (prev_ptr, prev_len);
+            self.push_recent_owned(addr);
+        }
+    }
+
+    #[inline(never)]
+    fn owns_slow(&self, addr: usize) -> bool {
+        if self.pages.iter().any(|page| page.address().0 == addr) {
+            self.push_recent_owned(addr);
             true
         } else {
             false
         }
+    }
+
+    #[inline(always)]
+    fn owns(&self, table: PhysAddr) -> bool {
+        let addr = table.0;
+        #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+        {
+            let me = self as *const Self as usize;
+            let p_ptr = self.pages.as_ptr() as usize;
+            let p_len = self.pages.len();
+            // SAFETY: sole hart with interrupts disabled; no concurrent mutator.
+            let c = unsafe { *RECENT_OWNED.0.get() };
+            if c.owner_ptr == me && c.pages_ptr == p_ptr && c.pages_len == p_len {
+                let a = c.addrs;
+                if a[0] == addr || a[1] == addr || a[2] == addr || a[3] == addr {
+                    return true;
+                }
+            }
+        }
+        #[cfg(not(any(target_arch = "riscv64", target_arch = "loongarch64")))]
+        {
+            let c = self.recent_owned.get();
+            if c[0] == addr || c[1] == addr || c[2] == addr || c[3] == addr {
+                return true;
+            }
+        }
+        self.owns_slow(addr)
     }
 
     fn can_read(&self, table: PhysAddr) -> bool {
@@ -277,6 +430,8 @@ impl TableStore for OwnedTableStore<'_, '_> {
         // user program cannot make the kernel allocator run out of memory.
         // The list only grows with the page tables of the space, so the
         // reservation is bounded by the address space.
+        let prev_ptr = self.pages.as_ptr() as usize;
+        let prev_len = self.pages.len();
         self.pages
             .try_reserve(1)
             .map_err(|_| PageError::OutOfMemory)?;
@@ -288,7 +443,7 @@ impl TableStore for OwnedTableStore<'_, '_> {
         // mapping of that RAM.
         unsafe { phys::zero_identity(self.ram, address, PAGE_SIZE) };
         self.pages.push(owned);
-        self.last_owned.set(address);
+        self.push_recent_owned_after_alloc(address.0, prev_ptr, prev_len);
         Ok(address)
     }
 
@@ -661,9 +816,9 @@ pub struct UserAddressSpace<'pool, 'storage> {
     mmap_cursor: usize,
     /// Current count of resident (`!beyond_eof && !Reserved`) pages across
     /// `self.pages` and `self.heap`, maintained in O(1).
-    resident_pages: usize,
+    resident_pages: u32,
     /// High-water mark of resident user pages at committed mapping boundaries.
-    peak_resident_pages: usize,
+    peak_resident_pages: u32,
     /// Installed signal-restorer trampoline VA (`0` when absent; packed as
     /// `usize` so `aux_vmas` adds zero inline size to `UserAddressSpace`).
     signal_restorer: usize,
@@ -673,7 +828,7 @@ pub struct UserAddressSpace<'pool, 'storage> {
     /// The heap of the program, if it has one (boxed so unused Process slots pay 8 B).
     heap: Option<Box<UserHeap<'pool, 'storage>>>,
     /// How many heap requests were refused.
-    refused_breaks: usize,
+    refused_breaks: u32,
     /// True when a PTE in this space was modified while its roots may remain
     /// cached in `ActiveRoots` (e.g., COW downgrade or write-fault resolution).
     tlb_dirty: bool,
@@ -681,10 +836,17 @@ pub struct UserAddressSpace<'pool, 'storage> {
     /// is mapped in this address space. When false (the common case), direct
     /// user-slice I/O skips the `owned_page` binary search.
     pub(super) has_shared_file_pages: bool,
+    /// Monotone flag set when any `MAP_SHARED | MAP_ANONYMOUS` or SysV shm page
+    /// (`UserFrame::SharedAnon`) is mapped in this address space.
+    pub(super) has_shared_anon_pages: bool,
     /// Set by `mlockall(MCL_FUTURE)`, cleared by `munlockall()` and across `fork`.
     pub(super) mlock_future: bool,
     /// True when `mlockall(MCL_FUTURE | MCL_ONFAULT)` is active.
     pub(super) mlock_future_onfault: bool,
+    /// Monotone hint set once `mlock`/`mlockall` has locked any page in this
+    /// address space (cleared on `munlockall` and `fork`), allowing `madvise`
+    /// to skip locked-page scans in the 99.9% unlocked case.
+    pub(super) ever_locked: bool,
     /// Hardware ASID tag (`1..=max_asid`; `0` = unassigned) and allocation
     /// generation for TLB-preserving context switches in `ActiveRoots`.
     asid: u16,
@@ -699,6 +861,12 @@ pub struct UserAddressSpace<'pool, 'storage> {
     /// downgraded (COW/mprotect), remapped, or replaced — keeping
     /// `UserAddressSpace` compact (8 B instead of per-process arrays).
     tlb_tag: core::cell::Cell<u64>,
+    /// True once `resolve_private_read_page` has handed out [`DEMAND_ZERO_PAGE`]
+    /// to caller express caches; cleared on the next demand materialization via
+    /// `clear_demand_zero_cache_if_needed()` so workloads that never read
+    /// unmaterialized zero pages (`libcbench` `b_malloc_big`/`b_pthread_*`) do
+    /// not invalidate `SOFT_TLB` or `EXPRESS_ASM_CTX` on every demand fault.
+    has_cached_demand_zero: core::cell::Cell<bool>,
     /// The number of frames that the space may still take.
     ///
     /// The budget exists for the directed probe: it makes the failure of an
@@ -763,10 +931,13 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
             asid: 0,
             asid_gen: 0,
             has_shared_file_pages: false,
+            has_shared_anon_pages: false,
             mlock_future: false,
             mlock_future_onfault: false,
+            ever_locked: false,
             current_sp: 0,
             tlb_tag: core::cell::Cell::new(alloc_tlb_tag()),
+            has_cached_demand_zero: core::cell::Cell::new(false),
             #[cfg(feature = "user-probe")]
             frame_budget: None,
             #[cfg(feature = "user-probe")]
@@ -808,10 +979,13 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
             asid: 0,
             asid_gen: 0,
             has_shared_file_pages: false,
+            has_shared_anon_pages: false,
             mlock_future: false,
             mlock_future_onfault: false,
+            ever_locked: false,
             current_sp: 0,
             tlb_tag: core::cell::Cell::new(alloc_tlb_tag()),
+            has_cached_demand_zero: core::cell::Cell::new(false),
             #[cfg(feature = "user-probe")]
             frame_budget: None,
             #[cfg(feature = "user-probe")]
@@ -849,7 +1023,7 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
     }
 
     pub fn peak_resident_pages(&self) -> usize {
-        self.peak_resident_pages
+        self.peak_resident_pages as usize
     }
 
     /// Return the already-installed signal restorer trampoline VA, if any.
@@ -930,6 +1104,11 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
         !self.eager_anonymous() && !self.use_shadow_tables() && !self.mlock_future
     }
 
+    #[inline(always)]
+    pub fn has_any_shared_pages(&self) -> bool {
+        self.has_shared_file_pages || self.has_shared_anon_pages
+    }
+
     #[inline]
     fn is_shared_file_page(&self, page_va: usize) -> bool {
         self.has_shared_file_pages
@@ -985,6 +1164,14 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
     #[inline]
     pub(super) fn clear_tlb_cache(&self) {
         self.tlb_tag.set(alloc_tlb_tag());
+    }
+
+    #[inline(always)]
+    fn clear_demand_zero_cache_if_needed(&self) {
+        if self.has_cached_demand_zero.get() {
+            self.has_cached_demand_zero.set(false);
+            self.clear_tlb_cache();
+        }
     }
 
     #[inline(always)]
@@ -1366,7 +1553,7 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
                 }
             }
             if added_resident != 0 {
-                self.resident_pages += added_resident;
+                self.resident_pages += added_resident as u32;
                 self.record_resident_peak();
             }
             return Ok(true);
@@ -1595,7 +1782,7 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
                 self.tlb_dirty = true;
             }
             if added_resident != 0 {
-                self.resident_pages += added_resident;
+                self.resident_pages += added_resident as u32;
                 self.record_resident_peak();
             }
             return Ok(true);
@@ -1777,16 +1964,19 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
                         ro_perms,
                     )
                     .map_err(UserError::Page)?;
-                self.pages.insert_page(UserPage {
-                    address: va,
-                    frame: UserFrame::Cow(Rc::clone(typed)),
-                    permissions: vma.permissions,
-                    beyond_eof: false,
-                    anonymous: true,
-                    mapped: true,
-                    locked: false,
-                    lock_onfault: false,
-                })?;
+                self.pages.insert_page(
+                    UserPage {
+                        address: va,
+                        frame: UserFrame::Cow(Rc::clone(typed)),
+                        permissions: vma.permissions,
+                        beyond_eof: false,
+                        anonymous: true,
+                        mapped: true,
+                        locked: false,
+                        lock_onfault: false,
+                    },
+                    self.aux_vmas.as_deref_mut().map(|a| &mut a.spare_chunk_vec),
+                )?;
                 added_resident += 1;
                 changed = true;
             }
@@ -1818,7 +2008,7 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
             self.tlb_dirty = true;
         }
         if added_resident != 0 {
-            self.resident_pages += added_resident;
+            self.resident_pages += added_resident as u32;
             self.record_resident_peak();
         }
         Ok(true)
@@ -1888,7 +2078,10 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
     #[inline]
     pub(super) fn record_resident_peak(&mut self) {
         #[cfg(test)]
-        debug_assert_eq!(self.resident_pages, self.recompute_resident_pages());
+        debug_assert_eq!(
+            self.resident_pages as usize,
+            self.recompute_resident_pages()
+        );
         if self.resident_pages > self.peak_resident_pages {
             self.peak_resident_pages = self.resident_pages;
         }
@@ -2123,7 +2316,7 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
                 }
             };
             self.pages.commit_prepared(staged, prep);
-            self.resident_pages += eager_count;
+            self.resident_pages += eager_count as u32;
             self.record_resident_peak();
         }
         if bss_start < last_page {
@@ -2249,7 +2442,7 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
             }
         };
         self.pages.commit_prepared(staged, prep);
-        self.resident_pages += page_count;
+        self.resident_pages += page_count as u32;
         self.record_resident_peak();
         Ok(())
     }
@@ -2272,16 +2465,19 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
             ..permissions
         };
         let locked = self.mlock_future;
-        if let Err(err) = self.pages.insert_page(UserPage {
-            address,
-            frame: UserFrame::Private(owned),
-            permissions: user_perms,
-            beyond_eof: false,
-            anonymous,
-            mapped: true,
-            locked,
-            lock_onfault: false,
-        }) {
+        if let Err(err) = self.pages.insert_page(
+            UserPage {
+                address,
+                frame: UserFrame::Private(owned),
+                permissions: user_perms,
+                beyond_eof: false,
+                anonymous,
+                mapped: true,
+                locked,
+                lock_onfault: false,
+            },
+            self.aux_vmas.as_deref_mut().map(|a| &mut a.spare_chunk_vec),
+        ) {
             let _ = self.tables.unmap(&mut self.store, VirtAddr(address));
             return Err(err);
         }
@@ -2303,6 +2499,12 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
 
     /// Map one zeroed RW page on demand inside `[STACK_GROW_LOW, USER_VA_END)`.
     /// Refuses already-mapped/PROT_NONE reservations, heap overlap, and excess VM.
+    ///
+    /// Matches Linux `VM_GROWSDOWN` (`expand_stack`) semantics by also reserving
+    /// any contiguous unmapped gap between `page + PAGE_SIZE` and the next higher
+    /// existing mapping (e.g. the initial 64 KiB stack) as a coalesced demand-zero
+    /// `AnonVma` (zero extra physical frames allocated until touched), preventing
+    /// unmapped holes inside large stack frames such as `lat_fs`'s 128 KiB buffer.
     pub fn grow_stack_page(&mut self, fault_address: usize) -> Result<(), UserError> {
         let page = fault_address & !(PAGE_SIZE - 1);
         if !(STACK_GROW_LOW..USER_VA_END).contains(&page) {
@@ -2329,6 +2531,64 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
             return Err(UserError::OutOfMemory);
         }
         self.map_private_zeroed_page(page, Permissions::RW, UserPagePolicy::Strict, true)?;
+        let gap_start = page + PAGE_SIZE;
+        if gap_start < USER_VA_END && !self.mlock_future {
+            let mut gap_end = USER_VA_END;
+            // Clamp `gap_end` to the lowest existing mapping strictly above `page`.
+            let first_base = gap_start & CHUNK_MASK;
+            let chunks = self.pages.as_slice();
+            let ci = chunks.partition_point(|c| c.base < first_base);
+            for chunk in &chunks[ci..] {
+                if chunk.base >= gap_end {
+                    break;
+                }
+                let pi = chunk.pages.partition_point(|p| p.address < gap_start);
+                if let Some(p) = chunk.pages.get(pi) {
+                    gap_end = gap_end.min(p.address);
+                    break;
+                }
+            }
+            let avs = self.anon_vmas.as_slice();
+            let ai = avs.partition_point(|v| v.end <= gap_start);
+            if let Some(v) = avs.get(ai) {
+                gap_end = gap_end.min(v.start);
+            }
+            if let Some(sv) = self.shared_vmas_ref() {
+                let s = sv.as_slice();
+                let si = s.partition_point(|v| v.end <= gap_start);
+                if let Some(v) = s.get(si) {
+                    gap_end = gap_end.min(v.start);
+                }
+            }
+            if let Some(rv) = self.ro_vmas_ref() {
+                let r = rv.as_slice();
+                let ri = r.partition_point(|v| v.end <= gap_start);
+                if let Some(v) = r.get(ri) {
+                    gap_end = gap_end.min(v.start);
+                }
+            }
+            if let Some(h) = self.heap.as_ref() {
+                if h.start >= gap_start {
+                    gap_end = gap_end.min(h.start);
+                }
+            }
+            if gap_end > gap_start && gap_end < USER_VA_END {
+                let gap_pages = (gap_end - gap_start) / PAGE_SIZE;
+                if self.data_pages().saturating_add(gap_pages) <= vm::MAX_VM_PAGES {
+                    let _ = self.anon_vmas.insert_disjoint(AnonVma {
+                        start: gap_start,
+                        end: gap_end,
+                        permissions: Permissions {
+                            user: true,
+                            ..Permissions::RW
+                        },
+                        locked: false,
+                        lock_onfault: false,
+                    });
+                }
+            }
+        }
+        self.clear_demand_zero_cache_if_needed();
         self.tlb_dirty = true;
         Ok(())
     }
@@ -2382,6 +2642,7 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
         #[cfg(not(feature = "user-probe"))]
         let _ = data_budget;
         child.has_shared_file_pages = self.has_shared_file_pages;
+        child.has_shared_anon_pages = self.has_shared_anon_pages;
         child.anon_vmas = self.anon_vmas.clone_for_fork()?;
         let mut child_resident = 0usize;
         if let Some(sv) = self.shared_vmas_ref() {
@@ -2389,6 +2650,7 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
             let boxed = Box::try_new(AuxVmas {
                 shared: cloned,
                 ro: RoVmas::new(),
+                spare_chunk_vec: Vec::new(),
             })
             .map_err(|_| UserError::OutOfMemory)?;
             child.aux_vmas = Some(boxed);
@@ -2401,7 +2663,7 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
                 copied
                     .try_reserve_exact(count)
                     .map_err(|_| UserError::OutOfMemory)?;
-                for (i, &src_pa) in vma.segment.phys_addrs.iter().enumerate() {
+                for (i, &src_pa) in vma.phys_slice().iter().enumerate() {
                     let va = vma.start + i * PAGE_SIZE;
                     let owned = child.allocate_user_frame_uninit()?;
                     // SAFETY: frozen RO segment frame, distinct fresh frame,
@@ -2581,7 +2843,7 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
                 .break_address = heap.break_address;
         }
         child.signal_restorer = self.signal_restorer;
-        child.resident_pages = child_resident;
+        child.resident_pages = child_resident as u32;
         child.record_resident_peak();
         Ok(child)
     }
@@ -2844,6 +3106,7 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
             c
         };
         child.has_shared_file_pages = self.has_shared_file_pages;
+        child.has_shared_anon_pages = self.has_shared_anon_pages;
         child.anon_vmas = self.anon_vmas.clone_for_fork()?;
         let eager = self.eager_anonymous();
         let mut resident = 0usize;
@@ -2863,6 +3126,7 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
             let boxed = Box::try_new(AuxVmas {
                 shared: cloned_shared,
                 ro: cloned_ro,
+                spare_chunk_vec: Vec::new(),
             })
             .map_err(|_| UserError::OutOfMemory)?;
             child.aux_vmas = Some(boxed);
@@ -2871,14 +3135,29 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
                 for idx in 0..ro_len {
                     let info = {
                         let vma = &child.ro_vmas_ref().expect("ro_vmas").as_slice()[idx];
+                        // Eagerly install L0 leaf PTEs for visible `RoVma`s up to 1024 pages
+                        // (covering main binary `.text` and `libc.so.6` / `GNU_RELRO`) in one
+                        // tight direct-mapped loop so `fork+exit` / `fork+execve` children
+                        // avoid extra instruction/data demand-fault traps.
                         if vma.visible() && (eager || vma.page_count() <= 1024) {
-                            Some((vma.start, vma.end, vma.permissions, Rc::clone(&vma.segment)))
+                            Some((
+                                vma.start,
+                                vma.end,
+                                vma.seg_page_off,
+                                vma.page_count(),
+                                vma.permissions,
+                                Rc::clone(&vma.segment),
+                            ))
                         } else {
                             None
                         }
                     };
-                    if let Some((start, end, perms, seg)) = info {
-                        child.map_phys_addrs_l0(start, &seg.phys_addrs, perms)?;
+                    if let Some((start, end, seg_off, count, perms, seg)) = info {
+                        child.map_phys_addrs_l0(
+                            start,
+                            &seg.phys_addrs[seg_off..seg_off + count],
+                            perms,
+                        )?;
                         let vma_mut = &mut child
                             .aux_vmas
                             .as_deref_mut()
@@ -2929,8 +3208,8 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
                 child_heap.break_address = h_brk;
             }
             child.signal_restorer = self.signal_restorer;
-            child.resident_pages = resident;
-            child.peak_resident_pages = resident;
+            child.resident_pages = resident as u32;
+            child.peak_resident_pages = resident as u32;
             return Ok(child);
         }
         child
@@ -3048,8 +3327,8 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
                 .break_address = heap_start.2;
         }
         child.signal_restorer = self.signal_restorer;
-        child.resident_pages = resident;
-        child.peak_resident_pages = resident;
+        child.resident_pages = resident as u32;
+        child.peak_resident_pages = resident as u32;
         Ok(child)
     }
 
@@ -3067,21 +3346,34 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
     /// not a writable COW page.
     pub fn resolve_cow_fault(&mut self, fault_address: usize) -> Result<bool, UserError> {
         let page_va = fault_address & !(PAGE_SIZE - 1);
-        let in_pages = self.pages.get(page_va).is_some();
-        let in_heap = if !in_pages {
-            self.heap
-                .as_ref()
-                .and_then(|h| h.pages.binary_search_by_key(&page_va, |p| p.address).ok())
+        enum CowLoc {
+            Chunk(usize, usize),
+            Heap(usize),
+        }
+        let loc = if let Some((ci, idx)) = self
+            .pages
+            .chunk_index(page_va & CHUNK_MASK)
+            .ok()
+            .and_then(|ci| {
+                self.pages.as_slice()[ci]
+                    .find_index(page_va)
+                    .ok()
+                    .map(|idx| (ci, idx))
+            }) {
+            CowLoc::Chunk(ci, idx)
+        } else if let Some(idx) = self
+            .heap
+            .as_ref()
+            .and_then(|h| h.pages.binary_search_by_key(&page_va, |p| p.address).ok())
+        {
+            CowLoc::Heap(idx)
         } else {
-            None
+            return Ok(false);
         };
-        let (is_cow_writable, unique, was_mapped, src_phys, perms) = {
-            let page = if in_pages {
-                self.pages.get(page_va).expect("checked page")
-            } else if let Some(idx) = in_heap {
-                &self.heap.as_ref().expect("heap").pages[idx]
-            } else {
-                return Ok(false);
+        let (unique, was_mapped, src_phys, perms) = {
+            let page = match loc {
+                CowLoc::Chunk(ci, idx) => &self.pages.as_slice()[ci].pages[idx],
+                CowLoc::Heap(idx) => &self.heap.as_ref().expect("heap").pages[idx],
             };
             if !page.visible() || !page.permissions.write {
                 return Ok(false);
@@ -3090,16 +3382,12 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
                 return Ok(false);
             };
             (
-                true,
                 Rc::strong_count(rc) == 1,
                 page.mapped,
                 rc.address(),
                 page.permissions,
             )
         };
-        if !is_cow_writable {
-            return Ok(false);
-        }
         if unique {
             if was_mapped {
                 self.tables
@@ -3116,10 +3404,9 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
                     )
                     .map_err(UserError::Page)?;
             }
-            let page = if in_pages {
-                self.pages.get_mut(page_va).expect("checked page")
-            } else {
-                &mut self.heap.as_mut().expect("heap").pages[in_heap.unwrap()]
+            let page = match loc {
+                CowLoc::Chunk(ci, idx) => &mut self.pages.as_mut_slice()[ci].pages[idx],
+                CowLoc::Heap(idx) => &mut self.heap.as_mut().expect("heap").pages[idx],
             };
             let UserFrame::Cow(rc) = core::mem::replace(&mut page.frame, UserFrame::Reserved)
             else {
@@ -3166,10 +3453,9 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
                 )
                 .map_err(UserError::Page)?;
         }
-        let page = if in_pages {
-            self.pages.get_mut(page_va).expect("checked page")
-        } else {
-            &mut self.heap.as_mut().expect("heap").pages[in_heap.unwrap()]
+        let page = match loc {
+            CowLoc::Chunk(ci, idx) => &mut self.pages.as_mut_slice()[ci].pages[idx],
+            CowLoc::Heap(idx) => &mut self.heap.as_mut().expect("heap").pages[idx],
         };
         page.frame = UserFrame::Private(owned);
         page.mapped = true;
@@ -3318,6 +3604,16 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
         if address == current {
             return Ok(HeapChange::Unchanged {
                 break_address: current,
+            });
+        }
+        // Sub-page break growth stays within the already-mapped/reserved top
+        // page: update `break_address` in O(1) without Vec reserve or scanning.
+        if address > current && page_ceil(address) == page_ceil(current) {
+            if let Some(heap) = self.heap.as_mut() {
+                heap.break_address = address;
+            }
+            return Ok(HeapChange::Changed {
+                break_address: address,
             });
         }
         let mut may_add_frames = false;
@@ -3530,7 +3826,7 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
     /// The count lets the kernel report the refusals after the program
     /// stopped, without writing into the output of the program itself.
     pub fn refused_breaks(&self) -> usize {
-        self.refused_breaks
+        self.refused_breaks as usize
     }
 
     /// Map one page of the heap.
@@ -3954,6 +4250,9 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
             {
                 return Ok(false);
             }
+            if write && page.permissions.write && matches!(page.frame, UserFrame::Cow(_)) {
+                return self.resolve_cow_fault(page_va);
+            }
             let Some(phys) = page.frame.address() else {
                 return Ok(false);
             };
@@ -3995,16 +4294,30 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
             let chunk_base = page_va & CHUNK_MASK;
             let chunk_end = chunk_base + CHUNK_SIZE;
             let vma_bound = vma.end.min(chunk_end);
-            // Adaptive sequential fault-around: prefault up to 16 forward pages
-            // inside the same 2 MiB chunk when the immediately preceding page
-            // is already mapped (bounded under `RT_GUARD_TICKS` for `cyclictest`).
-            let sequential = page_va > vma.start
+            // Require 2 consecutive prior mapped pages (`prev1 && prev2`) before
+            // prefaulting 4 pages so adjacent-block header/footer touches across
+            // coalesced `AnonVma`s (`musl-la` `mallocng` `b_malloc_big1/2`) never
+            // falsely trigger 4..16-page zeroing; sustained sequential scans
+            // (>= 4 prior pages mapped) ramp to 16 pages.
+            let prev1 = page_va > vma.start
                 && self
                     .pages
                     .get(page_va - PAGE_SIZE)
                     .is_some_and(|p| p.mapped);
-            let mut limit = if sequential && !vma.lock_onfault {
-                ((vma_bound - page_va) / PAGE_SIZE).min(16)
+            let prev2 = prev1
+                && page_va >= vma.start + 2 * PAGE_SIZE
+                && self
+                    .pages
+                    .get(page_va - 2 * PAGE_SIZE)
+                    .is_some_and(|p| p.mapped);
+            let mut limit = if prev2 && !vma.lock_onfault {
+                let prev4 = page_va >= vma.start + 4 * PAGE_SIZE
+                    && self
+                        .pages
+                        .get(page_va - 4 * PAGE_SIZE)
+                        .is_some_and(|p| p.mapped);
+                let cap = if prev4 { 16 } else { 4 };
+                ((vma_bound - page_va) / PAGE_SIZE).min(cap)
             } else {
                 1usize
             };
@@ -4023,102 +4336,37 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
             if limit == 0 {
                 return Ok(false);
             }
-            let owned = self.allocate_user_frame()?;
-            let phys = owned.address();
-            let l0_table = self
-                .tables
-                .map_page_l0(&mut self.store, VirtAddr(page_va), phys, perms)
-                .map_err(UserError::Page)?;
-            let l0_verified = self.store.verify_owned_table(l0_table).is_ok();
-            let mut staged: [core::mem::MaybeUninit<UserPage<'pool, 'storage>>; 16] =
-                [const { core::mem::MaybeUninit::uninit() }; 16];
-            staged[0].write(UserPage {
-                address: page_va,
-                frame: UserFrame::Private(owned),
-                permissions: perms,
-                beyond_eof: false,
-                anonymous: true,
-                mapped: true,
-                locked: vma.locked || vma.lock_onfault,
-                lock_onfault: false,
-            });
-            let mut mapped_count = 1usize;
-            for step in 1..limit {
-                let next_va = page_va + step * PAGE_SIZE;
-                let Ok(extra) = self.allocate_user_frame() else {
-                    break;
-                };
-                let extra_phys = extra.address();
-                let slot = (next_va >> 12) & 511;
-                let mapped = if l0_verified {
-                    if let Ok(encoded) = self.tables.encode_l0_leaf(extra_phys, perms) {
-                        // SAFETY: `l0_table` ownership was verified above, `next_va`
-                        // lies inside `chunk_base..chunk_end` and was verified unmapped,
-                        // and `slot < 512` on the sole hart with SIE=0.
-                        unsafe {
-                            self.store.write_slot_verified(l0_table, slot, encoded);
-                        }
-                        true
-                    } else {
-                        false
-                    }
-                } else {
-                    self.tables
-                        .map_l0_slot(&mut self.store, l0_table, slot, extra_phys, perms)
-                        .is_ok()
-                };
-                if !mapped {
-                    break;
-                }
-                staged[mapped_count].write(UserPage {
-                    address: next_va,
-                    frame: UserFrame::Private(extra),
+            if limit == 1 {
+                let owned = self.allocate_user_frame()?;
+                let phys = owned.address();
+                self.tables
+                    .map_page_l0(&mut self.store, VirtAddr(page_va), phys, perms)
+                    .map_err(UserError::Page)?;
+                let page = UserPage {
+                    address: page_va,
+                    frame: UserFrame::Private(owned),
                     permissions: perms,
                     beyond_eof: false,
                     anonymous: true,
                     mapped: true,
-                    locked: vma.locked,
+                    locked: vma.locked || vma.lock_onfault,
                     lock_onfault: false,
-                });
-                mapped_count += 1;
-            }
-            // SAFETY: `staged[..mapped_count]` is initialized, strictly sorted,
-            // disjoint from existing chunk entries, and lies in `chunk_base`.
-            if let Err(err) = unsafe {
-                self.pages
-                    .insert_uninit_slice_in_chunk(chunk_base, &mut staged, mapped_count)
-            } {
-                for item in &mut staged[..mapped_count] {
-                    // SAFETY: initialized above and ownership stayed with us on Err.
-                    let page = unsafe { item.assume_init_read() };
-                    let _ = self.tables.unmap(&mut self.store, VirtAddr(page.address));
+                };
+                if let Err(err) = self.pages.insert_page(
+                    page,
+                    self.aux_vmas.as_deref_mut().map(|a| &mut a.spare_chunk_vec),
+                ) {
+                    let _ = self.tables.unmap(&mut self.store, VirtAddr(page_va));
+                    return Err(err);
                 }
-                return Err(err);
+                #[cfg(target_arch = "loongarch64")]
+                self.record_va_flush(page_va, page_va);
+                self.clear_demand_zero_cache_if_needed();
+                self.resident_pages += 1;
+                self.record_resident_peak();
+                return Ok(true);
             }
-            let last_mapped_va = page_va + (mapped_count - 1) * PAGE_SIZE;
-            #[cfg(target_arch = "loongarch64")]
-            {
-                let trailing_buddy_mapped = (last_mapped_va & PAGE_SIZE) == 0
-                    && if l0_verified {
-                        let buddy_slot = ((last_mapped_va >> 12) & 511) + 1;
-                        // SAFETY: `l0_table` passed `verify_owned_table` and covers
-                        // `chunk_base..chunk_end`; `last_mapped_va` is even so
-                        // `buddy_slot <= 511` lies in the same L0 table.
-                        (unsafe { self.store.read_slot_verified(l0_table, buddy_slot) } & 1) != 0
-                    } else {
-                        self.user_page_is_mapped(last_mapped_va + PAGE_SIZE)
-                    };
-                if trailing_buddy_mapped {
-                    self.record_va_flush(page_va, last_mapped_va);
-                } else {
-                    self.record_va_flush(page_va, page_va);
-                }
-            }
-            #[cfg(not(target_arch = "loongarch64"))]
-            let _ = last_mapped_va;
-            self.resident_pages += mapped_count;
-            self.record_resident_peak();
-            return Ok(true);
+            return self.resolve_anon_vma_batch(page_va, chunk_base, perms, vma.locked, limit);
         }
 
         // 2b. Check compact `SharedFileVma` (`MAP_SHARED` RAM-file mappings):
@@ -4387,6 +4635,9 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
                 return Ok(false);
             }
             if !page.mapped && !matches!(page.frame, UserFrame::Reserved) {
+                if write && page.permissions.write && matches!(page.frame, UserFrame::Cow(_)) {
+                    return self.resolve_cow_fault(page_va);
+                }
                 let Some(phys) = page.frame.address() else {
                     return Ok(false);
                 };
@@ -4424,17 +4675,311 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
             let _ = extra;
             return Ok(true);
         }
+        // Require 2 consecutive prior materialized pages (`prev1 && prev2`)
+        // before prefaulting 4 pages on `self.heap` (`brk`) so adjacent-block
+        // boundary touches stay at 1 page; sustained sequential scans ramp to 32.
+        let mut heap_limit = 1usize;
+        if let Some(h) = self.heap.as_ref() {
+            let cur_page = &h.pages[idx];
+            let prev2 = !cur_page.lock_onfault
+                && idx >= 2
+                && h.pages[idx - 1].address == page_va.wrapping_sub(PAGE_SIZE)
+                && h.pages[idx - 1].mapped
+                && !matches!(h.pages[idx - 1].frame, UserFrame::Reserved)
+                && h.pages[idx - 2].address == page_va.wrapping_sub(2 * PAGE_SIZE)
+                && h.pages[idx - 2].mapped
+                && !matches!(h.pages[idx - 2].frame, UserFrame::Reserved);
+            if prev2 {
+                let prev4 = idx >= 4
+                    && h.pages[idx - 4].address == page_va.wrapping_sub(4 * PAGE_SIZE)
+                    && h.pages[idx - 4].mapped
+                    && !matches!(h.pages[idx - 4].frame, UserFrame::Reserved);
+                let cap = if prev4 { 32 } else { 4 };
+                while heap_limit < cap {
+                    let next_va = page_va + heap_limit * PAGE_SIZE;
+                    let can_prefault = h.pages.get(idx + heap_limit).is_some_and(|next| {
+                        next.address == next_va
+                            && next.anonymous
+                            && !next.beyond_eof
+                            && !next.lock_onfault
+                            && matches!(next.frame, UserFrame::Reserved)
+                            && next.permissions == perms
+                    });
+                    if !can_prefault {
+                        break;
+                    }
+                    heap_limit += 1;
+                }
+            }
+        }
+        if heap_limit == 1 {
+            let owned = self.allocate_user_frame()?;
+            let phys = owned.address();
+            self.tables
+                .map_page_l0(&mut self.store, VirtAddr(page_va), phys, perms)
+                .map_err(UserError::Page)?;
+            {
+                let hpage = &mut self.heap.as_mut().expect("heap").pages[idx];
+                hpage.frame = UserFrame::Private(owned);
+                hpage.mapped = true;
+                if hpage.lock_onfault {
+                    hpage.locked = true;
+                    hpage.lock_onfault = false;
+                }
+            }
+            #[cfg(target_arch = "loongarch64")]
+            self.record_va_flush(page_va, page_va);
+            self.clear_demand_zero_cache_if_needed();
+            self.resident_pages += 1;
+            self.record_resident_peak();
+            return Ok(true);
+        }
+        self.resolve_heap_batch(idx, page_va, perms, heap_limit)
+    }
+
+    /// Out-of-line batch demand-zero materializer (`2..=16` pages) for `AnonVma`
+    /// sequential fault-around so single-page faults pay zero stack-array setup.
+    #[inline(never)]
+    fn resolve_anon_vma_batch(
+        &mut self,
+        page_va: usize,
+        chunk_base: usize,
+        perms: Permissions,
+        locked: bool,
+        limit: usize,
+    ) -> Result<bool, UserError> {
+        let mut staged: [core::mem::MaybeUninit<UserPage<'pool, 'storage>>; 16] =
+            [const { core::mem::MaybeUninit::uninit() }; 16];
+        let mut got = 0usize;
+        if cfg!(not(feature = "user-probe")) {
+            let pool = self.store.pool;
+            let ram = self.store.ram;
+            pool.allocate_batch(limit, |frame| {
+                // SAFETY: newly allocated exclusive RAM frame; zeroed before user map.
+                unsafe { phys::zero_identity(ram, frame.address(), PAGE_SIZE) };
+                staged[got].write(UserPage {
+                    address: page_va + got * PAGE_SIZE,
+                    frame: UserFrame::Private(frame),
+                    permissions: perms,
+                    beyond_eof: false,
+                    anonymous: true,
+                    mapped: true,
+                    locked,
+                    lock_onfault: false,
+                });
+                got += 1;
+            });
+            if got == 0 {
+                return Err(UserError::NoFrames);
+            }
+        } else {
+            let first = self.allocate_user_frame()?;
+            staged[0].write(UserPage {
+                address: page_va,
+                frame: UserFrame::Private(first),
+                permissions: perms,
+                beyond_eof: false,
+                anonymous: true,
+                mapped: true,
+                locked,
+                lock_onfault: false,
+            });
+            got = 1;
+            while got < limit {
+                let Ok(extra) = self.allocate_user_frame() else {
+                    break;
+                };
+                staged[got].write(UserPage {
+                    address: page_va + got * PAGE_SIZE,
+                    frame: UserFrame::Private(extra),
+                    permissions: perms,
+                    beyond_eof: false,
+                    anonymous: true,
+                    mapped: true,
+                    locked,
+                    lock_onfault: false,
+                });
+                got += 1;
+            }
+        }
+        // SAFETY: `staged[0]` was initialized above with `UserFrame::Private`.
+        let phys0 = unsafe { staged[0].assume_init_ref() }
+            .frame
+            .address()
+            .expect("private frame");
+        let l0_table =
+            match self
+                .tables
+                .map_page_l0(&mut self.store, VirtAddr(page_va), phys0, perms)
+            {
+                Ok(tbl) => tbl,
+                Err(err) => {
+                    for item in &mut staged[..got] {
+                        // SAFETY: `staged[..got]` is initialized and not yet inserted.
+                        unsafe { item.assume_init_drop() };
+                    }
+                    return Err(UserError::Page(err));
+                }
+            };
+        let l0_verified = self.store.verify_owned_table(l0_table).is_ok();
+        let leaf_flags = if l0_verified {
+            self.tables.l0_leaf_flags(perms).ok()
+        } else {
+            None
+        };
+        let is_sv39 = self.tables.format() == crate::paging::Format::Sv39;
+        let l0_ptr = if leaf_flags.is_some() {
+            // SAFETY: `l0_table` passed `verify_owned_table` above; sole hart SIE=0.
+            Some(unsafe { self.store.table_ptr_verified(l0_table) })
+        } else {
+            None
+        };
+        let mut mapped_count = 1usize;
+        while mapped_count < got {
+            let next_va = page_va + mapped_count * PAGE_SIZE;
+            // SAFETY: `staged[mapped_count]` was initialized above.
+            let extra_phys = unsafe { staged[mapped_count].assume_init_ref() }
+                .frame
+                .address()
+                .expect("private frame");
+            let slot = (next_va >> 12) & 511;
+            let mapped = if let (Some(flags), Some(ptr)) = (leaf_flags, l0_ptr) {
+                let encoded = if is_sv39 {
+                    ((extra_phys.0 as u64) >> 2) | flags
+                } else {
+                    (extra_phys.0 as u64) | flags
+                };
+                // SAFETY: `l0_table` verified, `next_va` lies inside
+                // `chunk_base..chunk_end` and was verified unmapped, `slot < 512`.
+                unsafe { ptr.add(slot).write(encoded) };
+                true
+            } else {
+                self.tables
+                    .map_l0_slot(&mut self.store, l0_table, slot, extra_phys, perms)
+                    .is_ok()
+            };
+            if !mapped {
+                break;
+            }
+            mapped_count += 1;
+        }
+        for item in &mut staged[mapped_count..got] {
+            // SAFETY: initialized unmapped tail entries dropped before returning.
+            unsafe { item.assume_init_drop() };
+        }
+        if mapped_count > 1 && l0_ptr.is_some() {
+            core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::Release);
+        }
+        // SAFETY: `staged[..mapped_count]` is initialized, strictly sorted,
+        // disjoint from existing chunk entries, and lies in `chunk_base`.
+        if let Err(err) = unsafe {
+            self.pages.insert_uninit_slice_in_chunk(
+                chunk_base,
+                &mut staged,
+                mapped_count,
+                self.aux_vmas.as_deref_mut().map(|a| &mut a.spare_chunk_vec),
+            )
+        } {
+            for item in &mut staged[..mapped_count] {
+                // SAFETY: initialized above and ownership stayed with us on Err.
+                let page = unsafe { item.assume_init_read() };
+                let _ = self.tables.unmap(&mut self.store, VirtAddr(page.address));
+            }
+            return Err(err);
+        }
+        let last_mapped_va = page_va + (mapped_count - 1) * PAGE_SIZE;
+        #[cfg(target_arch = "loongarch64")]
+        {
+            let trailing_buddy_mapped = (last_mapped_va & PAGE_SIZE) == 0
+                && if l0_verified {
+                    let buddy_slot = ((last_mapped_va >> 12) & 511) + 1;
+                    // SAFETY: `l0_table` passed `verify_owned_table` and covers
+                    // `chunk_base..chunk_end`; `last_mapped_va` is even so
+                    // `buddy_slot <= 511` lies in the same L0 table.
+                    (unsafe { self.store.read_slot_verified(l0_table, buddy_slot) } & 1) != 0
+                } else {
+                    self.user_page_is_mapped(last_mapped_va + PAGE_SIZE)
+                };
+            if trailing_buddy_mapped {
+                self.record_va_flush(page_va, last_mapped_va);
+            } else {
+                self.record_va_flush(page_va, page_va);
+            }
+        }
+        #[cfg(not(target_arch = "loongarch64"))]
+        let _ = last_mapped_va;
+        self.clear_demand_zero_cache_if_needed();
+        self.resident_pages += mapped_count as u32;
+        self.record_resident_peak();
+        Ok(true)
+    }
+
+    /// Out-of-line batch demand-zero materializer (`2..=32` pages) for `UserHeap`
+    /// forward contiguous `Reserved` runs so single-page faults pay zero stack setup.
+    #[inline(never)]
+    fn resolve_heap_batch(
+        &mut self,
+        idx: usize,
+        page_va: usize,
+        perms: Permissions,
+        heap_limit: usize,
+    ) -> Result<bool, UserError> {
         const L0_MASK: usize = !((PAGE_SIZE * 512) - 1);
-        let owned = self.allocate_user_frame()?;
-        let phys = owned.address();
-        let mut l0_table = self
-            .tables
-            .map_page_l0(&mut self.store, VirtAddr(page_va), phys, perms)
-            .map_err(UserError::Page)?;
+        let mut hframes: [core::mem::MaybeUninit<OwnedFrames<'pool, 'storage>>; 32] =
+            [const { core::mem::MaybeUninit::uninit() }; 32];
+        let mut hgot = 0usize;
+        if cfg!(not(feature = "user-probe")) {
+            let pool = self.store.pool;
+            let ram = self.store.ram;
+            pool.allocate_batch(heap_limit, |frame| {
+                // SAFETY: newly allocated exclusive RAM frame; zeroed before user map.
+                unsafe { phys::zero_identity(ram, frame.address(), PAGE_SIZE) };
+                hframes[hgot].write(frame);
+                hgot += 1;
+            });
+            if hgot == 0 {
+                return Err(UserError::NoFrames);
+            }
+        } else {
+            let first = self.allocate_user_frame()?;
+            hframes[0].write(first);
+            hgot = 1;
+            while hgot < heap_limit {
+                let Ok(extra) = self.allocate_user_frame() else {
+                    break;
+                };
+                hframes[hgot].write(extra);
+                hgot += 1;
+            }
+        }
+        // SAFETY: `hframes[0]` was initialized above.
+        let phys = unsafe { hframes[0].assume_init_ref() }.address();
+        let mut l0_table =
+            match self
+                .tables
+                .map_page_l0(&mut self.store, VirtAddr(page_va), phys, perms)
+            {
+                Ok(tbl) => tbl,
+                Err(err) => {
+                    for item in &mut hframes[..hgot] {
+                        // SAFETY: `hframes[..hgot]` is initialized and not yet moved.
+                        unsafe { item.assume_init_drop() };
+                    }
+                    return Err(UserError::Page(err));
+                }
+            };
         let mut l0_base = page_va & L0_MASK;
         let mut l0_verified = self.store.verify_owned_table(l0_table).is_ok();
-        let mut last_mapped_va = page_va;
-        let mut mapped_count = 1usize;
+        let leaf_flags = self.tables.l0_leaf_flags(perms).ok();
+        let is_sv39 = self.tables.format() == crate::paging::Format::Sv39;
+        let mut l0_ptr = if l0_verified && leaf_flags.is_some() {
+            // SAFETY: `l0_table` passed `verify_owned_table`; sole hart SIE=0.
+            Some(unsafe { self.store.table_ptr_verified(l0_table) })
+        } else {
+            None
+        };
+        // SAFETY: `hframes[0]` was initialized and mapped above; ownership moves to `heap.pages[idx]`.
+        let owned = unsafe { hframes[0].assume_init_read() };
         {
             let hpage = &mut self.heap.as_mut().expect("heap").pages[idx];
             hpage.frame = UserFrame::Private(owned);
@@ -4444,38 +4989,37 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
                 hpage.lock_onfault = false;
             }
         }
-        // Fault-around up to 31 forward contiguous Reserved heap pages (128 KiB).
-        for step in 1..32usize {
-            let next_va = page_va + step * PAGE_SIZE;
-            let can_prefault = self
-                .heap
-                .as_ref()
-                .and_then(|h| h.pages.get(idx + step))
-                .is_some_and(|next| {
-                    next.address == next_va
-                        && next.anonymous
-                        && !next.beyond_eof
-                        && !next.lock_onfault
-                        && matches!(next.frame, UserFrame::Reserved)
-                        && next.permissions == perms
-                });
-            if !can_prefault {
-                break;
-            }
-            let Ok(extra) = self.allocate_user_frame() else {
-                break;
-            };
-            let extra_phys = extra.address();
+        let mut last_mapped_va = page_va;
+        let mut mapped_count = 1usize;
+        let mut wrote_direct = false;
+        while mapped_count < hgot {
+            let next_va = page_va + mapped_count * PAGE_SIZE;
+            // SAFETY: `hframes[mapped_count]` was initialized above.
+            let extra_phys = unsafe { hframes[mapped_count].assume_init_ref() }.address();
             let next_base = next_va & L0_MASK;
             let slot = (next_va >> 12) & 511;
-            let mapped = if next_base == l0_base && l0_verified {
-                if let Ok(encoded) = self.tables.encode_l0_leaf(extra_phys, perms) {
-                    // SAFETY: `l0_table` ownership was verified, `next` was
-                    // `Reserved` (unmapped), and `slot < 512`.
-                    unsafe {
-                        self.store.write_slot_verified(l0_table, slot, encoded);
-                    }
+            let mapped = if next_base == l0_base {
+                if let (Some(flags), Some(ptr)) = (leaf_flags, l0_ptr) {
+                    let encoded = if is_sv39 {
+                        ((extra_phys.0 as u64) >> 2) | flags
+                    } else {
+                        (extra_phys.0 as u64) | flags
+                    };
+                    // SAFETY: `l0_table` verified, `next` was `Reserved`, `slot < 512`.
+                    unsafe { ptr.add(slot).write(encoded) };
+                    wrote_direct = true;
                     true
+                } else if l0_verified {
+                    if let Ok(encoded) = self.tables.encode_l0_leaf(extra_phys, perms) {
+                        // SAFETY: `l0_table` ownership was verified, `next` was
+                        // `Reserved` (unmapped), and `slot < 512`.
+                        unsafe {
+                            self.store.write_slot_verified(l0_table, slot, encoded);
+                        }
+                        true
+                    } else {
+                        false
+                    }
                 } else {
                     false
                 }
@@ -4488,6 +5032,12 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
                         l0_base = next_base;
                         l0_table = tbl;
                         l0_verified = self.store.verify_owned_table(tbl).is_ok();
+                        l0_ptr = if l0_verified && leaf_flags.is_some() {
+                            // SAFETY: `l0_table` just passed `verify_owned_table`.
+                            Some(unsafe { self.store.table_ptr_verified(l0_table) })
+                        } else {
+                            None
+                        };
                         true
                     }
                     Err(_) => false,
@@ -4496,11 +5046,20 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
             if !mapped {
                 break;
             }
-            let hp = &mut self.heap.as_mut().expect("heap").pages[idx + step];
+            // SAFETY: `hframes[mapped_count]` was initialized and mapped above.
+            let extra = unsafe { hframes[mapped_count].assume_init_read() };
+            let hp = &mut self.heap.as_mut().expect("heap").pages[idx + mapped_count];
             hp.frame = UserFrame::Private(extra);
             hp.mapped = true;
             last_mapped_va = next_va;
             mapped_count += 1;
+        }
+        for item in &mut hframes[mapped_count..hgot] {
+            // SAFETY: unmapped initialized tail frames dropped before returning.
+            unsafe { item.assume_init_drop() };
+        }
+        if wrote_direct {
+            core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::Release);
         }
         #[cfg(target_arch = "loongarch64")]
         {
@@ -4521,7 +5080,8 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
         }
         #[cfg(not(target_arch = "loongarch64"))]
         let _ = last_mapped_va;
-        self.resident_pages += mapped_count;
+        self.clear_demand_zero_cache_if_needed();
+        self.resident_pages += mapped_count as u32;
         self.record_resident_peak();
         Ok(true)
     }
@@ -5090,7 +5650,19 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
         if self.is_shared_file_page(page_va) {
             return None;
         }
-        let mapping = self.translate_user(address).ok()?;
+        let mapping = match self.translate_user(address) {
+            Ok(m) => m,
+            Err(UserError::NotMapped) if self.is_demand_accessible(page_va, false) => {
+                // Unmaterialized demand-zero `AnonVma`/`Reserved` page: return
+                // the 4 KiB-aligned kernel virtual address of `DEMAND_ZERO_PAGE`
+                // with bit 0 clear (strictly read-only; never inserted into the
+                // physical-address `tlb_cache`). Mark `has_cached_demand_zero`
+                // so the next demand materialization invalidates caller caches.
+                self.has_cached_demand_zero.set(true);
+                return Some(core::ptr::addr_of!(DEMAND_ZERO_PAGE.0) as usize);
+            }
+            Err(_) => return None,
+        };
         if !mapping.permissions.user || mapping.permissions.device || !mapping.permissions.read {
             return None;
         }

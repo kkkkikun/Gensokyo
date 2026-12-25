@@ -50,33 +50,55 @@ impl<'storage> FramePool<'storage> {
     }
 
     /// Allocate up to `count` single frames under a single allocator borrow,
-    /// handing each RAII [`OwnedFrames`] handle to `push`.
+    /// handing each RAII [`OwnedFrames`] handle to `push` without intermediate
+    /// `Option` array zeroing or per-slot drop loops on the normal path.
     pub fn allocate_batch<'pool, F>(&'pool self, count: usize, mut push: F) -> usize
     where
         F: FnMut(OwnedFrames<'pool, 'storage>),
     {
-        let mut addrs = [PhysAddr(0); 16];
+        struct UnpushedGuard<'p, 's> {
+            pool: &'p FramePool<'s>,
+            addrs: [PhysAddr; 32],
+            next: usize,
+            got: usize,
+        }
+        impl Drop for UnpushedGuard<'_, '_> {
+            #[inline]
+            fn drop(&mut self) {
+                if self.next < self.got {
+                    let mut allocator = self.pool.allocator.borrow_mut();
+                    for &addr in &self.addrs[self.next..self.got] {
+                        // SAFETY: every unpushed address in `addrs[next..got]` was
+                        // freshly allocated from `self.pool` and never exposed.
+                        let _ = unsafe { allocator.deallocate(addr) };
+                    }
+                }
+            }
+        }
         let mut total = 0usize;
         while total < count {
-            let step = (count - total).min(addrs.len());
-            let got = self
+            let step = (count - total).min(32);
+            let mut guard = UnpushedGuard {
+                pool: self,
+                addrs: [PhysAddr(0); 32],
+                next: 0,
+                got: 0,
+            };
+            guard.got = self
                 .allocator
                 .borrow_mut()
-                .allocate_batch(&mut addrs[..step]);
-            let mut handles: [Option<OwnedFrames<'_, 'storage>>; 16] = [const { None }; 16];
-            for (slot, &addr) in handles[..got].iter_mut().zip(&addrs[..got]) {
-                *slot = Some(OwnedFrames {
+                .allocate_batch(&mut guard.addrs[..step]);
+            let got = guard.got;
+            while guard.next < got {
+                let addr = guard.addrs[guard.next];
+                guard.next += 1;
+                push(OwnedFrames {
                     pool: self,
                     range: FrameRange {
                         start: addr,
                         count: 1,
                     },
                 });
-            }
-            for slot in &mut handles[..got] {
-                if let Some(frame) = slot.take() {
-                    push(frame);
-                }
             }
             total += got;
             if got < step {

@@ -9,6 +9,123 @@
 //! address space owns; user pointers never become Rust slices directly.
 
 use super::PhysAddr;
+#[cfg(target_arch = "riscv64")]
+use core::sync::atomic::{AtomicBool, Ordering};
+#[cfg(target_arch = "loongarch64")]
+use core::sync::atomic::{AtomicU8, Ordering};
+
+/// Runtime-discovered RV64 `Zicboz` (`cbo.zero`, 64-byte block) capability,
+/// enabled at boot only after confirming DTB `riscv,cboz-block-size == 64` and
+/// passing a live sentinel self-test.
+#[cfg(target_arch = "riscv64")]
+static RISCV64_CBOZ_64: AtomicBool = AtomicBool::new(false);
+
+/// Runtime-discovered LA64 `LASX` (256-bit `xvld`/`xvst`/`xvxor.v`) capability,
+/// enabled at boot only after confirming `cpucfg(2)` advertises `FP | LSX | LASX`
+/// and passing a live sentinel self-test. Exported for `trap.S` pure-asm loops.
+#[cfg(target_arch = "loongarch64")]
+#[no_mangle]
+pub static LOONGARCH64_LASX_ENABLED: AtomicU8 = AtomicU8::new(0);
+
+/// Probe and verify RV64 `Zicboz` (`cbo.zero` with 64-byte block size) from DTB
+/// `riscv,cboz-block-size`. Leaves scalar `sd` zeroing active if absent or != 64.
+#[cfg(target_arch = "riscv64")]
+pub fn init_riscv64_cboz(block_size: Option<u32>) -> bool {
+    if block_size != Some(64) {
+        return false;
+    }
+    #[repr(C, align(64))]
+    struct AlignedBuf([u8; 192]);
+    let mut buf = AlignedBuf([0xA5; 192]);
+    let mid = unsafe { buf.0.as_mut_ptr().add(64) };
+    // SAFETY: `mid` is 64-byte aligned inside `buf` with 64-byte guards on both
+    // sides; DTB reported `riscv,cboz-block-size = 64` and OpenSBI enables
+    // `menvcfg.CBZE` on Zicboz harts.
+    unsafe {
+        core::arch::asm!(
+            ".option push",
+            ".option arch, +zicboz",
+            "cbo.zero 0({d})",
+            ".option pop",
+            d = in(reg) mid,
+            options(nostack),
+        );
+    }
+    let ok = buf.0[..64].iter().all(|&b| b == 0xA5)
+        && buf.0[64..128].iter().all(|&b| b == 0)
+        && buf.0[128..].iter().all(|&b| b == 0xA5);
+    assert!(ok, "Zicboz cbo.zero 64-byte self-test failed");
+    RISCV64_CBOZ_64.store(true, Ordering::Relaxed);
+    true
+}
+
+/// Probe and verify LA64 `LASX` (256-bit SIMD) via `cpucfg(2)` (`FP | LSX | LASX`),
+/// enabling hardware-accelerated zero/copy kernels while preserving user `$f0`
+/// and `EUEN` across every trap.
+#[cfg(target_arch = "loongarch64")]
+pub fn init_loongarch64_lasx() -> bool {
+    let cfg2: u32;
+    // SAFETY: `cpucfg` reads read-only processor capability word 2 without side effects.
+    unsafe {
+        core::arch::asm!(
+            "cpucfg {out}, {idx}",
+            idx = in(reg) 2u32,
+            out = lateout(reg) cfg2,
+            options(nomem, nostack, preserves_flags),
+        );
+    }
+    const FP_LSX_LASX: u32 = (1 << 0) | (1 << 6) | (1 << 7);
+    if (cfg2 & FP_LSX_LASX) != FP_LSX_LASX {
+        return false;
+    }
+    let mut zbuf = [0xA5u8; 192];
+    let mut sbuf = [0u8; 96];
+    let mut dbuf = [0x5Au8; 192];
+    for (i, b) in sbuf.iter_mut().enumerate() {
+        *b = (i as u8).wrapping_mul(37).wrapping_add(11);
+    }
+    // SAFETY: sole boot hart before user mode; exercises `xvld`/`xvst`/`xvxor.v`
+    // on unaligned offsets (+3) and verifies exact bounds + `EUEN == 0` on exit.
+    unsafe {
+        let mut euen_after: usize;
+        core::arch::asm!(
+            "csrrd {euen}, 0x2",
+            "li.d {tmp}, 7",
+            "csrwr {tmp}, 0x2",
+            "xvxor.v $xr0, $xr0, $xr0",
+            "xvst $xr0, {z}, 0",
+            "xvst $xr0, {z}, 32",
+            "xvld $xr0, {s}, 0",
+            "xvst $xr0, {d}, 0",
+            "xvld $xr0, {s}, 32",
+            "xvst $xr0, {d}, 32",
+            "csrwr {euen}, 0x2",
+            "csrrd {euen_after}, 0x2",
+            z = in(reg) zbuf.as_mut_ptr().add(64),
+            s = in(reg) sbuf.as_ptr().add(3),
+            d = in(reg) dbuf.as_mut_ptr().add(67),
+            euen = out(reg) _,
+            tmp = out(reg) _,
+            euen_after = out(reg) euen_after,
+            options(nostack),
+        );
+        assert_eq!(euen_after, 0, "LASX self-test left EUEN non-zero");
+    }
+    assert!(
+        zbuf[..64].iter().all(|&b| b == 0xA5)
+            && zbuf[64..128].iter().all(|&b| b == 0)
+            && zbuf[128..].iter().all(|&b| b == 0xA5),
+        "LASX zero self-test failed"
+    );
+    assert!(
+        dbuf[..67].iter().all(|&b| b == 0x5A)
+            && dbuf[67..131] == sbuf[3..67]
+            && dbuf[131..].iter().all(|&b| b == 0x5A),
+        "LASX copy self-test failed"
+    );
+    LOONGARCH64_LASX_ENABLED.store(1, Ordering::Relaxed);
+    true
+}
 
 /// Kernel direct-map virtual base for physical RAM access after paging turns on.
 ///
@@ -77,6 +194,781 @@ pub unsafe fn write_u64(ram: &IdentityRam, address: PhysAddr, value: u64) {
     let _ = ram;
     // SAFETY: the caller guarantees an aligned, writable RAM slot.
     unsafe { (phys_to_virt(address) as *mut u64).write_volatile(value) };
+}
+
+/// Fast inline byte-slice equality avoiding `compiler_builtins::memcmp`'s
+/// byte-at-a-time loop on hot pathname and filename comparisons (`lat_fs`).
+/// Uses 64-bit word loads whenever both pointers are 8-byte aligned (or always
+/// on LoongArch64, which supports unaligned `ld.d` in hardware).
+#[inline(always)]
+pub fn fast_eq_bytes(a: &[u8], b: &[u8]) -> bool {
+    let mut rem = a.len();
+    if rem != b.len() {
+        return false;
+    }
+    let mut pa = a.as_ptr();
+    let mut pb = b.as_ptr();
+    // SAFETY: `pa` and `pb` are valid for reads of `rem` bytes.
+    unsafe {
+        #[cfg(target_arch = "loongarch64")]
+        {
+            while rem >= 8 {
+                if (pa as *const u64).read_unaligned() != (pb as *const u64).read_unaligned() {
+                    return false;
+                }
+                pa = pa.add(8);
+                pb = pb.add(8);
+                rem -= 8;
+            }
+        }
+        #[cfg(not(target_arch = "loongarch64"))]
+        {
+            let align = (pa as usize) | (pb as usize);
+            if (align & 7) == 0 {
+                while rem >= 8 {
+                    if *(pa as *const u64) != *(pb as *const u64) {
+                        return false;
+                    }
+                    pa = pa.add(8);
+                    pb = pb.add(8);
+                    rem -= 8;
+                }
+            } else if (align & 3) == 0 {
+                while rem >= 4 {
+                    if *(pa as *const u32) != *(pb as *const u32) {
+                        return false;
+                    }
+                    pa = pa.add(4);
+                    pb = pb.add(4);
+                    rem -= 4;
+                }
+            }
+        }
+        while rem > 0 {
+            if *pa != *pb {
+                return false;
+            }
+            pa = pa.add(1);
+            pb = pb.add(1);
+            rem -= 1;
+        }
+    }
+    true
+}
+
+/// Straight-line 256-byte (32 × `usize`) register-file copy for `TrapFrame`
+/// and `UserContext` context switches (`lat_ctx`, `lat_pipe`, `futex`, and
+/// trap unwinds), avoiding `compiler_builtins::mem::memcpy`'s unrolled-1x
+/// 8-byte loop (~200 insns -> 64 insns, zero frame / zero loop overhead).
+///
+/// # Safety
+/// `src` and `dst` must be 8-byte aligned, non-overlapping pointers valid for
+/// reads and writes of 32 `usize` words (256 bytes) respectively.
+#[inline(never)]
+pub unsafe fn copy_regs_256(src: *const usize, dst: *mut usize) {
+    #[cfg(target_arch = "riscv64")]
+    // SAFETY: caller guarantees 8-byte aligned, non-overlapping 256-byte buffers.
+    unsafe {
+        core::arch::asm!(
+            "ld {r0}, 0({s})",
+            "ld {r1}, 8({s})",
+            "ld {r2}, 16({s})",
+            "ld {r3}, 24({s})",
+            "sd {r0}, 0({d})",
+            "sd {r1}, 8({d})",
+            "sd {r2}, 16({d})",
+            "sd {r3}, 24({d})",
+            "ld {r0}, 32({s})",
+            "ld {r1}, 40({s})",
+            "ld {r2}, 48({s})",
+            "ld {r3}, 56({s})",
+            "sd {r0}, 32({d})",
+            "sd {r1}, 40({d})",
+            "sd {r2}, 48({d})",
+            "sd {r3}, 56({d})",
+            "ld {r0}, 64({s})",
+            "ld {r1}, 72({s})",
+            "ld {r2}, 80({s})",
+            "ld {r3}, 88({s})",
+            "sd {r0}, 64({d})",
+            "sd {r1}, 72({d})",
+            "sd {r2}, 80({d})",
+            "sd {r3}, 88({d})",
+            "ld {r0}, 96({s})",
+            "ld {r1}, 104({s})",
+            "ld {r2}, 112({s})",
+            "ld {r3}, 120({s})",
+            "sd {r0}, 96({d})",
+            "sd {r1}, 104({d})",
+            "sd {r2}, 112({d})",
+            "sd {r3}, 120({d})",
+            "ld {r0}, 128({s})",
+            "ld {r1}, 136({s})",
+            "ld {r2}, 144({s})",
+            "ld {r3}, 152({s})",
+            "sd {r0}, 128({d})",
+            "sd {r1}, 136({d})",
+            "sd {r2}, 144({d})",
+            "sd {r3}, 152({d})",
+            "ld {r0}, 160({s})",
+            "ld {r1}, 168({s})",
+            "ld {r2}, 176({s})",
+            "ld {r3}, 184({s})",
+            "sd {r0}, 160({d})",
+            "sd {r1}, 168({d})",
+            "sd {r2}, 176({d})",
+            "sd {r3}, 184({d})",
+            "ld {r0}, 192({s})",
+            "ld {r1}, 200({s})",
+            "ld {r2}, 208({s})",
+            "ld {r3}, 216({s})",
+            "sd {r0}, 192({d})",
+            "sd {r1}, 200({d})",
+            "sd {r2}, 208({d})",
+            "sd {r3}, 216({d})",
+            "ld {r0}, 224({s})",
+            "ld {r1}, 232({s})",
+            "ld {r2}, 240({s})",
+            "ld {r3}, 248({s})",
+            "sd {r0}, 224({d})",
+            "sd {r1}, 232({d})",
+            "sd {r2}, 240({d})",
+            "sd {r3}, 248({d})",
+            s = in(reg) src,
+            d = in(reg) dst,
+            r0 = out(reg) _,
+            r1 = out(reg) _,
+            r2 = out(reg) _,
+            r3 = out(reg) _,
+            options(nostack),
+        );
+    }
+    #[cfg(target_arch = "loongarch64")]
+    // SAFETY: caller guarantees 8-byte aligned, non-overlapping 256-byte buffers.
+    // When `LOONGARCH64_LASX_ENABLED == 1`, copies 8 × 32B via `$xr0` while
+    // saving/restoring user `$f0` via `movfr2gr.d`/`movgr2fr.d` iff `EUEN != 0`.
+    unsafe {
+        if LOONGARCH64_LASX_ENABLED.load(Ordering::Relaxed) != 0 {
+            core::arch::asm!(
+                "csrrd {euen}, 0x2",
+                "li.d {tmp}, 7",
+                "csrwr {tmp}, 0x2",
+                "beqz {euen}, 1f",
+                "movfr2gr.d {save}, $f0",
+                "1:",
+                "xvld $xr0, {s}, 0",
+                "xvst $xr0, {d}, 0",
+                "xvld $xr0, {s}, 32",
+                "xvst $xr0, {d}, 32",
+                "xvld $xr0, {s}, 64",
+                "xvst $xr0, {d}, 64",
+                "xvld $xr0, {s}, 96",
+                "xvst $xr0, {d}, 96",
+                "xvld $xr0, {s}, 128",
+                "xvst $xr0, {d}, 128",
+                "xvld $xr0, {s}, 160",
+                "xvst $xr0, {d}, 160",
+                "xvld $xr0, {s}, 192",
+                "xvst $xr0, {d}, 192",
+                "xvld $xr0, {s}, 224",
+                "xvst $xr0, {d}, 224",
+                "beqz {euen}, 2f",
+                "movgr2fr.d $f0, {save}",
+                "2:",
+                "csrwr {euen}, 0x2",
+                s = in(reg) src,
+                d = in(reg) dst,
+                euen = out(reg) _,
+                tmp = out(reg) _,
+                save = out(reg) _,
+                options(nostack),
+            );
+            return;
+        }
+        core::arch::asm!(
+            "ld.d {r0}, {s}, 0",
+            "ld.d {r1}, {s}, 8",
+            "ld.d {r2}, {s}, 16",
+            "ld.d {r3}, {s}, 24",
+            "st.d {r0}, {d}, 0",
+            "st.d {r1}, {d}, 8",
+            "st.d {r2}, {d}, 16",
+            "st.d {r3}, {d}, 24",
+            "ld.d {r0}, {s}, 32",
+            "ld.d {r1}, {s}, 40",
+            "ld.d {r2}, {s}, 48",
+            "ld.d {r3}, {s}, 56",
+            "st.d {r0}, {d}, 32",
+            "st.d {r1}, {d}, 40",
+            "st.d {r2}, {d}, 48",
+            "st.d {r3}, {d}, 56",
+            "ld.d {r0}, {s}, 64",
+            "ld.d {r1}, {s}, 72",
+            "ld.d {r2}, {s}, 80",
+            "ld.d {r3}, {s}, 88",
+            "st.d {r0}, {d}, 64",
+            "st.d {r1}, {d}, 72",
+            "st.d {r2}, {d}, 80",
+            "st.d {r3}, {d}, 88",
+            "ld.d {r0}, {s}, 96",
+            "ld.d {r1}, {s}, 104",
+            "ld.d {r2}, {s}, 112",
+            "ld.d {r3}, {s}, 120",
+            "st.d {r0}, {d}, 96",
+            "st.d {r1}, {d}, 104",
+            "st.d {r2}, {d}, 112",
+            "st.d {r3}, {d}, 120",
+            "ld.d {r0}, {s}, 128",
+            "ld.d {r1}, {s}, 136",
+            "ld.d {r2}, {s}, 144",
+            "ld.d {r3}, {s}, 152",
+            "st.d {r0}, {d}, 128",
+            "st.d {r1}, {d}, 136",
+            "st.d {r2}, {d}, 144",
+            "st.d {r3}, {d}, 152",
+            "ld.d {r0}, {s}, 160",
+            "ld.d {r1}, {s}, 168",
+            "ld.d {r2}, {s}, 176",
+            "ld.d {r3}, {s}, 184",
+            "st.d {r0}, {d}, 160",
+            "st.d {r1}, {d}, 168",
+            "st.d {r2}, {d}, 176",
+            "st.d {r3}, {d}, 184",
+            "ld.d {r0}, {s}, 192",
+            "ld.d {r1}, {s}, 200",
+            "ld.d {r2}, {s}, 208",
+            "ld.d {r3}, {s}, 216",
+            "st.d {r0}, {d}, 192",
+            "st.d {r1}, {d}, 200",
+            "st.d {r2}, {d}, 208",
+            "st.d {r3}, {d}, 216",
+            "ld.d {r0}, {s}, 224",
+            "ld.d {r1}, {s}, 232",
+            "ld.d {r2}, {s}, 240",
+            "ld.d {r3}, {s}, 248",
+            "st.d {r0}, {d}, 224",
+            "st.d {r1}, {d}, 232",
+            "st.d {r2}, {d}, 240",
+            "st.d {r3}, {d}, 248",
+            s = in(reg) src,
+            d = in(reg) dst,
+            r0 = out(reg) _,
+            r1 = out(reg) _,
+            r2 = out(reg) _,
+            r3 = out(reg) _,
+            options(nostack),
+        );
+    }
+    #[cfg(not(any(target_arch = "riscv64", target_arch = "loongarch64")))]
+    // SAFETY: caller guarantees valid non-overlapping 32-word slices.
+    unsafe {
+        core::ptr::copy_nonoverlapping(src, dst, 32);
+    }
+}
+
+/// Fast straight-line 256-byte (32 × `u64`) all-zero check for inactive
+/// scalar FP register images during in-trap `rt_sigreturn`, avoiding reads
+/// from a separate `ZERO_FREGISTERS` buffer and inner branches.
+///
+/// # Safety
+/// `src` must be 8-byte aligned and valid for reads of 32 `u64` values (256 B).
+#[inline(never)]
+pub unsafe fn is_zero_256_aligned(src: *const u64) -> bool {
+    #[cfg(target_arch = "riscv64")]
+    // SAFETY: caller guarantees 8-byte aligned readable 256-byte buffer.
+    unsafe {
+        let acc: usize;
+        core::arch::asm!(
+            "ld {a0}, 0({s})",
+            "ld {a1}, 8({s})",
+            "ld {a2}, 16({s})",
+            "ld {a3}, 24({s})",
+            "ld {t}, 32({s})",  "or {a0}, {a0}, {t}",
+            "ld {t}, 40({s})",  "or {a1}, {a1}, {t}",
+            "ld {t}, 48({s})",  "or {a2}, {a2}, {t}",
+            "ld {t}, 56({s})",  "or {a3}, {a3}, {t}",
+            "ld {t}, 64({s})",  "or {a0}, {a0}, {t}",
+            "ld {t}, 72({s})",  "or {a1}, {a1}, {t}",
+            "ld {t}, 80({s})",  "or {a2}, {a2}, {t}",
+            "ld {t}, 88({s})",  "or {a3}, {a3}, {t}",
+            "ld {t}, 96({s})",  "or {a0}, {a0}, {t}",
+            "ld {t}, 104({s})", "or {a1}, {a1}, {t}",
+            "ld {t}, 112({s})", "or {a2}, {a2}, {t}",
+            "ld {t}, 120({s})", "or {a3}, {a3}, {t}",
+            "ld {t}, 128({s})", "or {a0}, {a0}, {t}",
+            "ld {t}, 136({s})", "or {a1}, {a1}, {t}",
+            "ld {t}, 144({s})", "or {a2}, {a2}, {t}",
+            "ld {t}, 152({s})", "or {a3}, {a3}, {t}",
+            "ld {t}, 160({s})", "or {a0}, {a0}, {t}",
+            "ld {t}, 168({s})", "or {a1}, {a1}, {t}",
+            "ld {t}, 176({s})", "or {a2}, {a2}, {t}",
+            "ld {t}, 184({s})", "or {a3}, {a3}, {t}",
+            "ld {t}, 192({s})", "or {a0}, {a0}, {t}",
+            "ld {t}, 200({s})", "or {a1}, {a1}, {t}",
+            "ld {t}, 208({s})", "or {a2}, {a2}, {t}",
+            "ld {t}, 216({s})", "or {a3}, {a3}, {t}",
+            "ld {t}, 224({s})", "or {a0}, {a0}, {t}",
+            "ld {t}, 232({s})", "or {a1}, {a1}, {t}",
+            "ld {t}, 240({s})", "or {a2}, {a2}, {t}",
+            "ld {t}, 248({s})", "or {a3}, {a3}, {t}",
+            "or {a0}, {a0}, {a1}",
+            "or {a2}, {a2}, {a3}",
+            "or {a0}, {a0}, {a2}",
+            s = in(reg) src,
+            a0 = out(reg) acc,
+            a1 = out(reg) _,
+            a2 = out(reg) _,
+            a3 = out(reg) _,
+            t = out(reg) _,
+            options(nostack, readonly),
+        );
+        acc == 0
+    }
+    #[cfg(target_arch = "loongarch64")]
+    // SAFETY: caller guarantees 8-byte aligned readable 256-byte buffer.
+    unsafe {
+        let acc: usize;
+        core::arch::asm!(
+            "ld.d {a0}, {s}, 0",
+            "ld.d {a1}, {s}, 8",
+            "ld.d {a2}, {s}, 16",
+            "ld.d {a3}, {s}, 24",
+            "ld.d {t}, {s}, 32",  "or {a0}, {a0}, {t}",
+            "ld.d {t}, {s}, 40",  "or {a1}, {a1}, {t}",
+            "ld.d {t}, {s}, 48",  "or {a2}, {a2}, {t}",
+            "ld.d {t}, {s}, 56",  "or {a3}, {a3}, {t}",
+            "ld.d {t}, {s}, 64",  "or {a0}, {a0}, {t}",
+            "ld.d {t}, {s}, 72",  "or {a1}, {a1}, {t}",
+            "ld.d {t}, {s}, 80",  "or {a2}, {a2}, {t}",
+            "ld.d {t}, {s}, 88",  "or {a3}, {a3}, {t}",
+            "ld.d {t}, {s}, 96",  "or {a0}, {a0}, {t}",
+            "ld.d {t}, {s}, 104", "or {a1}, {a1}, {t}",
+            "ld.d {t}, {s}, 112", "or {a2}, {a2}, {t}",
+            "ld.d {t}, {s}, 120", "or {a3}, {a3}, {t}",
+            "ld.d {t}, {s}, 128", "or {a0}, {a0}, {t}",
+            "ld.d {t}, {s}, 136", "or {a1}, {a1}, {t}",
+            "ld.d {t}, {s}, 144", "or {a2}, {a2}, {t}",
+            "ld.d {t}, {s}, 152", "or {a3}, {a3}, {t}",
+            "ld.d {t}, {s}, 160", "or {a0}, {a0}, {t}",
+            "ld.d {t}, {s}, 168", "or {a1}, {a1}, {t}",
+            "ld.d {t}, {s}, 176", "or {a2}, {a2}, {t}",
+            "ld.d {t}, {s}, 184", "or {a3}, {a3}, {t}",
+            "ld.d {t}, {s}, 192", "or {a0}, {a0}, {t}",
+            "ld.d {t}, {s}, 200", "or {a1}, {a1}, {t}",
+            "ld.d {t}, {s}, 208", "or {a2}, {a2}, {t}",
+            "ld.d {t}, {s}, 216", "or {a3}, {a3}, {t}",
+            "ld.d {t}, {s}, 224", "or {a0}, {a0}, {t}",
+            "ld.d {t}, {s}, 232", "or {a1}, {a1}, {t}",
+            "ld.d {t}, {s}, 240", "or {a2}, {a2}, {t}",
+            "ld.d {t}, {s}, 248", "or {a3}, {a3}, {t}",
+            "or {a0}, {a0}, {a1}",
+            "or {a2}, {a2}, {a3}",
+            "or {a0}, {a0}, {a2}",
+            s = in(reg) src,
+            a0 = out(reg) acc,
+            a1 = out(reg) _,
+            a2 = out(reg) _,
+            a3 = out(reg) _,
+            t = out(reg) _,
+            options(nostack, readonly),
+        );
+        acc == 0
+    }
+    #[cfg(not(any(target_arch = "riscv64", target_arch = "loongarch64")))]
+    {
+        let mut acc = 0u64;
+        for i in 0..32 {
+            // SAFETY: caller guarantees valid readable 32-word buffer.
+            acc |= unsafe { *src.add(i) };
+        }
+        acc == 0
+    }
+}
+
+#[cfg(target_arch = "riscv64")]
+#[inline(always)]
+unsafe fn zero_aligned8_cboz(mut d: *mut u8, mut rem: usize) {
+    debug_assert!((d as usize).is_multiple_of(8));
+    let head = (64usize.wrapping_sub(d as usize)) & 63;
+    if head != 0 {
+        let mut h = head.min(rem);
+        while h >= 8 {
+            // SAFETY: `d` is 8-byte aligned and `h <= rem`.
+            unsafe {
+                *(d as *mut u64) = 0;
+                d = d.add(8);
+            }
+            h -= 8;
+            rem -= 8;
+        }
+    }
+    let bulk256 = rem & !255;
+    if bulk256 != 0 {
+        // SAFETY: `d` is 64-byte aligned with `bulk256` writable bytes (`% 256 == 0`).
+        let end = unsafe { d.add(bulk256) };
+        unsafe {
+            core::arch::asm!(
+                ".option push",
+                ".option arch, +zicboz",
+                "1:",
+                "cbo.zero 0({d})",
+                "addi {d}, {d}, 64",
+                "cbo.zero 0({d})",
+                "addi {d}, {d}, 64",
+                "cbo.zero 0({d})",
+                "addi {d}, {d}, 64",
+                "cbo.zero 0({d})",
+                "addi {d}, {d}, 64",
+                "bltu {d}, {end}, 1b",
+                ".option pop",
+                d = inout(reg) d,
+                end = in(reg) end,
+                options(nostack),
+            );
+        }
+        rem -= bulk256;
+    }
+    let bulk64 = rem & !63;
+    if bulk64 != 0 {
+        // SAFETY: `d` is 64-byte aligned with `bulk64` writable bytes (`% 64 == 0`).
+        let end = unsafe { d.add(bulk64) };
+        unsafe {
+            core::arch::asm!(
+                ".option push",
+                ".option arch, +zicboz",
+                "1:",
+                "cbo.zero 0({d})",
+                "addi {d}, {d}, 64",
+                "bltu {d}, {end}, 1b",
+                ".option pop",
+                d = inout(reg) d,
+                end = in(reg) end,
+                options(nostack),
+            );
+        }
+        rem -= bulk64;
+    }
+    while rem >= 8 {
+        // SAFETY: `d` is 8-byte aligned with `rem >= 8`.
+        unsafe {
+            *(d as *mut u64) = 0;
+            d = d.add(8);
+        }
+        rem -= 8;
+    }
+    while rem != 0 {
+        // SAFETY: `rem > 0` within caller's writable range.
+        unsafe {
+            *d = 0;
+            d = d.add(1);
+        }
+        rem -= 1;
+    }
+}
+
+/// Zero the non-GPR gaps of an inactive-FP Linux signal frame in a single
+/// zero-frame leaf without tail loops:
+/// - RV64 (`FRAME_SIZE = 1088`): `[0..304)` and `[560..1088)` (leaving
+///   `[304..560)` for `copy_regs_256` + `cur_pc`).
+/// - LA64 (`FRAME_SIZE = 880`): `[0..304)` and `[568..880)` (leaving
+///   `[304..568)` for `cur_pc` + `copy_regs_256`).
+///
+/// # Safety
+/// `dst` must be 8-byte aligned and valid for writes of `FRAME_SIZE` bytes
+/// (`1088` on RV64, `880` on LA64).
+#[inline(never)]
+pub unsafe fn zero_signal_frame_inactive(dst: *mut u8) {
+    #[cfg(target_arch = "riscv64")]
+    // SAFETY: caller guarantees 8-byte aligned writable 1088-byte buffer.
+    unsafe {
+        if RISCV64_CBOZ_64.load(Ordering::Relaxed) {
+            zero_aligned8_cboz(dst, 304);
+            zero_aligned8_cboz(dst.add(560), 528);
+            return;
+        }
+        zero_aligned_256(dst, 256);
+        let p = dst.add(256).cast::<u64>();
+        *p.add(0) = 0;
+        *p.add(1) = 0;
+        *p.add(2) = 0;
+        *p.add(3) = 0;
+        *p.add(4) = 0;
+        *p.add(5) = 0;
+        zero_aligned_256(dst.add(560), 512);
+        let q = dst.add(1072).cast::<u64>();
+        *q.add(0) = 0;
+        *q.add(1) = 0;
+    }
+    #[cfg(target_arch = "loongarch64")]
+    // SAFETY: caller guarantees 8-byte aligned writable 880-byte buffer.
+    unsafe {
+        if LOONGARCH64_LASX_ENABLED.load(Ordering::Relaxed) != 0 {
+            core::arch::asm!(
+                "csrrd {euen}, 0x2",
+                "li.d {tmp}, 7",
+                "csrwr {tmp}, 0x2",
+                "beqz {euen}, 1f",
+                "movfr2gr.d {save}, $f0",
+                "1:",
+                "xvxor.v $xr0, $xr0, $xr0",
+                // `[0..304)`: 9 × 32B (288B) + 16B
+                "xvst $xr0, {d}, 0",
+                "xvst $xr0, {d}, 32",
+                "xvst $xr0, {d}, 64",
+                "xvst $xr0, {d}, 96",
+                "xvst $xr0, {d}, 128",
+                "xvst $xr0, {d}, 160",
+                "xvst $xr0, {d}, 192",
+                "xvst $xr0, {d}, 224",
+                "xvst $xr0, {d}, 256",
+                "st.d $zero, {d}, 288",
+                "st.d $zero, {d}, 296",
+                // `[568..880)`: 9 × 32B (288B) + 24B
+                "xvst $xr0, {d}, 568",
+                "xvst $xr0, {d}, 600",
+                "xvst $xr0, {d}, 632",
+                "xvst $xr0, {d}, 664",
+                "xvst $xr0, {d}, 696",
+                "xvst $xr0, {d}, 728",
+                "xvst $xr0, {d}, 760",
+                "xvst $xr0, {d}, 792",
+                "xvst $xr0, {d}, 824",
+                "st.d $zero, {d}, 856",
+                "st.d $zero, {d}, 864",
+                "st.d $zero, {d}, 872",
+                "beqz {euen}, 2f",
+                "movgr2fr.d $f0, {save}",
+                "2:",
+                "csrwr {euen}, 0x2",
+                d = in(reg) dst,
+                euen = out(reg) _,
+                tmp = out(reg) _,
+                save = out(reg) _,
+                options(nostack),
+            );
+            return;
+        }
+        zero_aligned_256(dst, 256);
+        let p = dst.add(256).cast::<u64>();
+        *p.add(0) = 0;
+        *p.add(1) = 0;
+        *p.add(2) = 0;
+        *p.add(3) = 0;
+        *p.add(4) = 0;
+        *p.add(5) = 0;
+        zero_aligned_256(dst.add(568), 256);
+        let q = dst.add(824).cast::<u64>();
+        *q.add(0) = 0;
+        *q.add(1) = 0;
+        *q.add(2) = 0;
+        *q.add(3) = 0;
+        *q.add(4) = 0;
+        *q.add(5) = 0;
+        *q.add(6) = 0;
+    }
+    #[cfg(not(any(target_arch = "riscv64", target_arch = "loongarch64")))]
+    // SAFETY: host test fallback zeroes 880 bytes.
+    unsafe {
+        core::ptr::write_bytes(dst, 0, 880);
+    }
+}
+
+/// Stream `n_pages` full 4 KiB source pages into `n_pages + 1` destination
+/// pages starting at byte offset `off` (`0 < off < 4096`), eliminating per-page
+/// `fast_copy_large` call overhead on mismatched-offset bulk pipe transfers
+/// (`lmbench bw_pipe`: writer offset 0, reader offset 128).
+///
+/// # Safety
+/// - `0 < off < 4096`.
+/// - `src_bases` points to `n_pages` readable 4 KiB-aligned kernel direct-map
+///   page bases (`PAGE_SIZE` readable bytes each).
+/// - `dst_bases` points to `n_pages + 1` writable 4 KiB-aligned kernel
+///   direct-map page bases covering `[dst_bases[0] + off .. dst_bases[n_pages] + off)`.
+/// - Every destination byte range is strictly disjoint from every source page.
+#[inline(never)]
+pub unsafe fn copy_pages_offset(
+    src_bases: *const usize,
+    dst_bases: *const usize,
+    n_pages: usize,
+    off: usize,
+) {
+    const PAGE: usize = crate::mm::paging::PAGE_SIZE;
+    debug_assert!(off > 0 && off < PAGE);
+    let first_chunk = PAGE - off;
+    #[cfg(target_arch = "loongarch64")]
+    if (off & 7) == 0 && LOONGARCH64_LASX_ENABLED.load(Ordering::Relaxed) != 0 {
+        let first_256 = first_chunk & !255;
+        let first_has_128 = (first_chunk & 128) != 0;
+        let first_rem8 = first_chunk & 127;
+        let off_256 = off & !255;
+        let off_has_128 = (off & 128) != 0;
+        let off_rem8 = off & 127;
+        // Hoist `EUEN` LASX enable/restore once across all `n_pages` (`bw_pipe` 64 KiB).
+        let saved_euen: usize;
+        let saved_f0: usize;
+        unsafe {
+            core::arch::asm!(
+                "csrrd {euen}, 0x2",
+                "li.d {tmp}, 7",
+                "csrwr {tmp}, 0x2",
+                "move {save}, $zero",
+                "beqz {euen}, 1f",
+                "movfr2gr.d {save}, $f0",
+                "1:",
+                euen = out(reg) saved_euen,
+                tmp = out(reg) _,
+                save = out(reg) saved_f0,
+                options(nostack),
+            );
+        }
+        let mut i = 0usize;
+        while i < n_pages {
+            // SAFETY: caller guarantees valid disjoint 4 KiB pages and `EUEN == 7`.
+            unsafe {
+                let mut s = (*src_bases.add(i)) as *const u8;
+                let mut d1 = ((*dst_bases.add(i)) + off) as *mut u8;
+                if first_256 != 0 {
+                    copy_lasx_256_armed(s, d1, first_256);
+                    s = s.add(first_256);
+                    d1 = d1.add(first_256);
+                }
+                if first_has_128 {
+                    copy_lasx_128_armed(s, d1, 128);
+                    s = s.add(128);
+                    d1 = d1.add(128);
+                }
+                let mut r = first_rem8;
+                while r >= 32 {
+                    core::arch::asm!(
+                        "xvld $xr0, {s}, 0",
+                        "xvst $xr0, {d}, 0",
+                        s = in(reg) s,
+                        d = in(reg) d1,
+                        options(nostack),
+                    );
+                    s = s.add(32);
+                    d1 = d1.add(32);
+                    r -= 32;
+                }
+                while r >= 8 {
+                    *(d1 as *mut u64) = *(s as *const u64);
+                    s = s.add(8);
+                    d1 = d1.add(8);
+                    r -= 8;
+                }
+                let mut d2 = (*dst_bases.add(i + 1)) as *mut u8;
+                if off_256 != 0 {
+                    copy_lasx_256_armed(s, d2, off_256);
+                    s = s.add(off_256);
+                    d2 = d2.add(off_256);
+                }
+                if off_has_128 {
+                    copy_lasx_128_armed(s, d2, 128);
+                    s = s.add(128);
+                    d2 = d2.add(128);
+                }
+                let mut r2 = off_rem8;
+                while r2 >= 32 {
+                    core::arch::asm!(
+                        "xvld $xr0, {s}, 0",
+                        "xvst $xr0, {d}, 0",
+                        s = in(reg) s,
+                        d = in(reg) d2,
+                        options(nostack),
+                    );
+                    s = s.add(32);
+                    d2 = d2.add(32);
+                    r2 -= 32;
+                }
+                while r2 >= 8 {
+                    *(d2 as *mut u64) = *(s as *const u64);
+                    s = s.add(8);
+                    d2 = d2.add(8);
+                    r2 -= 8;
+                }
+            }
+            i += 1;
+        }
+        unsafe {
+            core::arch::asm!(
+                "beqz {euen}, 1f",
+                "movgr2fr.d $f0, {save}",
+                "1:",
+                "csrwr {euen}, 0x2",
+                euen = in(reg) saved_euen,
+                save = in(reg) saved_f0,
+                options(nostack),
+            );
+        }
+        return;
+    }
+    #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+    if (off & 7) == 0 {
+        let first_256 = first_chunk & !255;
+        let first_has_128 = (first_chunk & 128) != 0;
+        let first_rem8 = first_chunk & 127;
+        let off_256 = off & !255;
+        let off_has_128 = (off & 128) != 0;
+        let off_rem8 = off & 127;
+        let mut i = 0usize;
+        while i < n_pages {
+            // SAFETY: caller guarantees `src_bases[i]` and `dst_bases[i..=i+1]`
+            // are 4 KiB-aligned valid disjoint pages and `off % 8 == 0`.
+            unsafe {
+                let mut s = (*src_bases.add(i)) as *const u8;
+                let mut d1 = ((*dst_bases.add(i)) + off) as *mut u8;
+                if first_256 != 0 {
+                    copy_aligned_256(s, d1, first_256);
+                    s = s.add(first_256);
+                    d1 = d1.add(first_256);
+                }
+                if first_has_128 {
+                    copy_aligned_128(s, d1, 128);
+                    s = s.add(128);
+                    d1 = d1.add(128);
+                }
+                let mut r = first_rem8;
+                while r >= 8 {
+                    *(d1 as *mut u64) = *(s as *const u64);
+                    s = s.add(8);
+                    d1 = d1.add(8);
+                    r -= 8;
+                }
+                let mut d2 = (*dst_bases.add(i + 1)) as *mut u8;
+                if off_256 != 0 {
+                    copy_aligned_256(s, d2, off_256);
+                    s = s.add(off_256);
+                    d2 = d2.add(off_256);
+                }
+                if off_has_128 {
+                    copy_aligned_128(s, d2, 128);
+                    s = s.add(128);
+                    d2 = d2.add(128);
+                }
+                let mut r2 = off_rem8;
+                while r2 >= 8 {
+                    *(d2 as *mut u64) = *(s as *const u64);
+                    s = s.add(8);
+                    d2 = d2.add(8);
+                    r2 -= 8;
+                }
+            }
+            i += 1;
+        }
+        return;
+    }
+    let mut i = 0usize;
+    while i < n_pages {
+        // SAFETY: caller guarantees valid disjoint source and destination pages.
+        unsafe {
+            let s = (*src_bases.add(i)) as *const u8;
+            let d1 = ((*dst_bases.add(i)) + off) as *mut u8;
+            let d2 = (*dst_bases.add(i + 1)) as *mut u8;
+            fast_copy_nonoverlapping(s, d1, first_chunk);
+            fast_copy_nonoverlapping(s.add(first_chunk), d2, off);
+        }
+        i += 1;
+    }
 }
 
 /// Fast non-overlapping byte copy using 128-byte unrolled 64-bit loops on
@@ -174,6 +1066,11 @@ unsafe fn fast_copy_large(src: *const u8, dst: *mut u8, len: usize) {
     }
 }
 
+/// Unrolled 256B/128B non-overlapping copy for `len >= 64` on RISC-V 64.
+///
+/// # Safety
+/// `src` and `dst` must be valid for reads/writes of `len` bytes respectively
+/// and must not overlap.
 #[cfg(target_arch = "riscv64")]
 #[inline(never)]
 unsafe fn fast_copy_large(src: *const u8, dst: *mut u8, len: usize) {
@@ -458,6 +1355,13 @@ unsafe fn fast_zero_large(dst: *mut u8, len: usize) {
         // SAFETY: `lead < 8 <= rem`.
         d = unsafe { d.add(lead) };
         rem -= lead;
+    }
+    #[cfg(target_arch = "riscv64")]
+    if RISCV64_CBOZ_64.load(Ordering::Relaxed) && rem >= 64 {
+        // SAFETY: `d` is 8-byte aligned with `rem >= 64` writable bytes;
+        // `zero_aligned8_cboz` aligns up to 64B before issuing `cbo.zero`.
+        unsafe { zero_aligned8_cboz(d, rem) };
+        return;
     }
     let bulk256 = rem & !255;
     if bulk256 != 0 {
@@ -783,12 +1687,119 @@ unsafe fn zero_aligned_128(dst: *mut u8, bulk: usize) {
 
 #[cfg(target_arch = "loongarch64")]
 #[inline(always)]
-unsafe fn copy_aligned_256(src: *const u8, dst: *mut u8, bulk: usize) {
+unsafe fn copy_lasx_256_armed(src: *const u8, dst: *mut u8, bulk: usize) {
     debug_assert!(bulk != 0 && bulk % 256 == 0);
-    // SAFETY: caller guarantees non-overlapping ranges of `bulk` bytes; LA64
-    // natively supports both aligned and unaligned `ld.d`/`st.d`.
+    // SAFETY: caller enabled `EUEN = 7`, saved `$f0` if needed, and vouches
+    // for `bulk` readable/writable bytes in ascending <=32B blocks.
     let end = unsafe { dst.add(bulk) };
     unsafe {
+        core::arch::asm!(
+            "1:",
+            "xvld $xr0, {s}, 0",
+            "xvst $xr0, {d}, 0",
+            "xvld $xr0, {s}, 32",
+            "xvst $xr0, {d}, 32",
+            "xvld $xr0, {s}, 64",
+            "xvst $xr0, {d}, 64",
+            "xvld $xr0, {s}, 96",
+            "xvst $xr0, {d}, 96",
+            "xvld $xr0, {s}, 128",
+            "xvst $xr0, {d}, 128",
+            "xvld $xr0, {s}, 160",
+            "xvst $xr0, {d}, 160",
+            "xvld $xr0, {s}, 192",
+            "xvst $xr0, {d}, 192",
+            "xvld $xr0, {s}, 224",
+            "xvst $xr0, {d}, 224",
+            "addi.d {s}, {s}, 256",
+            "addi.d {d}, {d}, 256",
+            "bltu {d}, {end}, 1b",
+            s = inout(reg) src => _,
+            d = inout(reg) dst => _,
+            end = in(reg) end,
+            options(nostack),
+        );
+    }
+}
+
+#[cfg(target_arch = "loongarch64")]
+#[inline(always)]
+unsafe fn copy_lasx_128_armed(src: *const u8, dst: *mut u8, bulk: usize) {
+    debug_assert!(bulk != 0 && bulk % 128 == 0);
+    // SAFETY: caller enabled `EUEN = 7`, saved `$f0` if needed, and vouches
+    // for `bulk` readable/writable bytes in ascending <=32B blocks.
+    let end = unsafe { dst.add(bulk) };
+    unsafe {
+        core::arch::asm!(
+            "1:",
+            "xvld $xr0, {s}, 0",
+            "xvst $xr0, {d}, 0",
+            "xvld $xr0, {s}, 32",
+            "xvst $xr0, {d}, 32",
+            "xvld $xr0, {s}, 64",
+            "xvst $xr0, {d}, 64",
+            "xvld $xr0, {s}, 96",
+            "xvst $xr0, {d}, 96",
+            "addi.d {s}, {s}, 128",
+            "addi.d {d}, {d}, 128",
+            "bltu {d}, {end}, 1b",
+            s = inout(reg) src => _,
+            d = inout(reg) dst => _,
+            end = in(reg) end,
+            options(nostack),
+        );
+    }
+}
+
+#[cfg(target_arch = "loongarch64")]
+#[inline(always)]
+unsafe fn copy_aligned_256(src: *const u8, dst: *mut u8, bulk: usize) {
+    debug_assert!(bulk != 0 && bulk % 256 == 0);
+    // SAFETY: caller guarantees valid non-overlapping (or `dst + 32 <= src`)
+    // ranges of `bulk` bytes; LA64 handles unaligned `xvld`/`xvst` & `ld.d`/`st.d`.
+    let end = unsafe { dst.add(bulk) };
+    unsafe {
+        if LOONGARCH64_LASX_ENABLED.load(Ordering::Relaxed) != 0 {
+            core::arch::asm!(
+                "csrrd {euen}, 0x2",
+                "li.d {tmp}, 7",
+                "csrwr {tmp}, 0x2",
+                "beqz {euen}, 1f",
+                "movfr2gr.d {save}, $f0",
+                "1:",
+                "xvld $xr0, {s}, 0",
+                "xvst $xr0, {d}, 0",
+                "xvld $xr0, {s}, 32",
+                "xvst $xr0, {d}, 32",
+                "xvld $xr0, {s}, 64",
+                "xvst $xr0, {d}, 64",
+                "xvld $xr0, {s}, 96",
+                "xvst $xr0, {d}, 96",
+                "xvld $xr0, {s}, 128",
+                "xvst $xr0, {d}, 128",
+                "xvld $xr0, {s}, 160",
+                "xvst $xr0, {d}, 160",
+                "xvld $xr0, {s}, 192",
+                "xvst $xr0, {d}, 192",
+                "xvld $xr0, {s}, 224",
+                "xvst $xr0, {d}, 224",
+                "addi.d {s}, {s}, 256",
+                "addi.d {d}, {d}, 256",
+                "bltu {d}, {end}, 1b",
+                "beqz {euen}, 2f",
+                "movgr2fr.d $f0, {save}",
+                "2:",
+                "csrwr {euen}, 0x2",
+                s = inout(reg) src => _,
+                d = inout(reg) dst => _,
+                end = in(reg) end,
+                euen = out(reg) _,
+                tmp = out(reg) _,
+                save = out(reg) _,
+                options(nostack),
+            );
+            return;
+        }
         core::arch::asm!(
             "1:",
             "ld.d {r0}, {s}, 0",
@@ -874,10 +1885,43 @@ unsafe fn copy_aligned_256(src: *const u8, dst: *mut u8, bulk: usize) {
 #[inline(always)]
 unsafe fn copy_aligned_128(src: *const u8, dst: *mut u8, bulk: usize) {
     debug_assert!(bulk != 0 && bulk % 128 == 0);
-    // SAFETY: caller guarantees non-overlapping ranges of `bulk` bytes; LA64
-    // natively supports both aligned and unaligned `ld.d`/`st.d`.
+    // SAFETY: caller guarantees valid non-overlapping (or `dst + 32 <= src`)
+    // ranges of `bulk` bytes; LA64 handles unaligned `xvld`/`xvst` & `ld.d`/`st.d`.
     let end = unsafe { dst.add(bulk) };
     unsafe {
+        if LOONGARCH64_LASX_ENABLED.load(Ordering::Relaxed) != 0 {
+            core::arch::asm!(
+                "csrrd {euen}, 0x2",
+                "li.d {tmp}, 7",
+                "csrwr {tmp}, 0x2",
+                "beqz {euen}, 1f",
+                "movfr2gr.d {save}, $f0",
+                "1:",
+                "xvld $xr0, {s}, 0",
+                "xvst $xr0, {d}, 0",
+                "xvld $xr0, {s}, 32",
+                "xvst $xr0, {d}, 32",
+                "xvld $xr0, {s}, 64",
+                "xvst $xr0, {d}, 64",
+                "xvld $xr0, {s}, 96",
+                "xvst $xr0, {d}, 96",
+                "addi.d {s}, {s}, 128",
+                "addi.d {d}, {d}, 128",
+                "bltu {d}, {end}, 1b",
+                "beqz {euen}, 2f",
+                "movgr2fr.d $f0, {save}",
+                "2:",
+                "csrwr {euen}, 0x2",
+                s = inout(reg) src => _,
+                d = inout(reg) dst => _,
+                end = in(reg) end,
+                euen = out(reg) _,
+                tmp = out(reg) _,
+                save = out(reg) _,
+                options(nostack),
+            );
+            return;
+        }
         core::arch::asm!(
             "1:",
             "ld.d {r0}, {s}, 0",
@@ -934,6 +1978,39 @@ unsafe fn zero_aligned_256(dst: *mut u8, bulk: usize) {
     // SAFETY: caller guarantees 8-byte aligned writable range of `bulk` bytes.
     let end = unsafe { dst.add(bulk) };
     unsafe {
+        if LOONGARCH64_LASX_ENABLED.load(Ordering::Relaxed) != 0 {
+            core::arch::asm!(
+                "csrrd {euen}, 0x2",
+                "li.d {tmp}, 7",
+                "csrwr {tmp}, 0x2",
+                "beqz {euen}, 1f",
+                "movfr2gr.d {save}, $f0",
+                "1:",
+                "xvxor.v $xr0, $xr0, $xr0",
+                "2:",
+                "xvst $xr0, {d}, 0",
+                "xvst $xr0, {d}, 32",
+                "xvst $xr0, {d}, 64",
+                "xvst $xr0, {d}, 96",
+                "xvst $xr0, {d}, 128",
+                "xvst $xr0, {d}, 160",
+                "xvst $xr0, {d}, 192",
+                "xvst $xr0, {d}, 224",
+                "addi.d {d}, {d}, 256",
+                "bltu {d}, {end}, 2b",
+                "beqz {euen}, 3f",
+                "movgr2fr.d $f0, {save}",
+                "3:",
+                "csrwr {euen}, 0x2",
+                d = inout(reg) dst => _,
+                end = in(reg) end,
+                euen = out(reg) _,
+                tmp = out(reg) _,
+                save = out(reg) _,
+                options(nostack),
+            );
+            return;
+        }
         core::arch::asm!(
             "1:",
             "st.d $zero, {d}, 0",
@@ -984,6 +2061,35 @@ unsafe fn zero_aligned_128(dst: *mut u8, bulk: usize) {
     // SAFETY: caller guarantees 8-byte aligned writable range of `bulk` bytes.
     let end = unsafe { dst.add(bulk) };
     unsafe {
+        if LOONGARCH64_LASX_ENABLED.load(Ordering::Relaxed) != 0 {
+            core::arch::asm!(
+                "csrrd {euen}, 0x2",
+                "li.d {tmp}, 7",
+                "csrwr {tmp}, 0x2",
+                "beqz {euen}, 1f",
+                "movfr2gr.d {save}, $f0",
+                "1:",
+                "xvxor.v $xr0, $xr0, $xr0",
+                "2:",
+                "xvst $xr0, {d}, 0",
+                "xvst $xr0, {d}, 32",
+                "xvst $xr0, {d}, 64",
+                "xvst $xr0, {d}, 96",
+                "addi.d {d}, {d}, 128",
+                "bltu {d}, {end}, 2b",
+                "beqz {euen}, 3f",
+                "movgr2fr.d $f0, {save}",
+                "3:",
+                "csrwr {euen}, 0x2",
+                d = inout(reg) dst => _,
+                end = in(reg) end,
+                euen = out(reg) _,
+                tmp = out(reg) _,
+                save = out(reg) _,
+                options(nostack),
+            );
+            return;
+        }
         core::arch::asm!(
             "1:",
             "st.d $zero, {d}, 0",
@@ -1190,6 +2296,58 @@ mod tests {
                 unsafe { fast_shift_left_aligned(dst, src, len_words * 8) };
                 assert_eq!(&buf[..len_words], expected.as_slice());
             }
+        }
+    }
+
+    #[test]
+    fn copy_regs_256_and_copy_pages_offset_preserve_exact_bytes() {
+        let mut src_regs = [0usize; 32];
+        for (i, slot) in src_regs.iter_mut().enumerate() {
+            *slot = 0x1111_0000usize.wrapping_add(i.wrapping_mul(0x0101_0003));
+        }
+        let mut dst_regs = [0usize; 32];
+        // SAFETY: aligned non-overlapping 32-word arrays.
+        unsafe { copy_regs_256(src_regs.as_ptr(), dst_regs.as_mut_ptr()) };
+        assert_eq!(dst_regs, src_regs);
+
+        const PAGE: usize = crate::mm::paging::PAGE_SIZE;
+        let mut s0 = [0u8; PAGE];
+        let mut s1 = [0u8; PAGE];
+        for i in 0..PAGE {
+            s0[i] = ((i * 37 + 11) & 0xff) as u8;
+            s1[i] = ((i * 53 + 29) & 0xff) as u8;
+        }
+        let mut d0 = [0xEEu8; PAGE];
+        let mut d1 = [0xEEu8; PAGE];
+        let mut d2 = [0xEEu8; PAGE];
+        for &off in &[8usize, 13, 128, 4088] {
+            d0.fill(0xEE);
+            d1.fill(0xEE);
+            d2.fill(0xEE);
+            let src_bases = [s0.as_ptr() as usize, s1.as_ptr() as usize];
+            let dst_bases = [
+                d0.as_mut_ptr() as usize,
+                d1.as_mut_ptr() as usize,
+                d2.as_mut_ptr() as usize,
+            ];
+            // SAFETY: valid disjoint page buffers with `0 < off < PAGE`.
+            unsafe { copy_pages_offset(src_bases.as_ptr(), dst_bases.as_ptr(), 2, off) };
+            assert!(d0[..off].iter().all(|&b| b == 0xEE));
+            assert_eq!(&d0[off..], &s0[..PAGE - off]);
+            assert_eq!(&d1[..off], &s0[PAGE - off..]);
+            assert_eq!(&d1[off..], &s1[..PAGE - off]);
+            assert_eq!(&d2[..off], &s1[PAGE - off..]);
+            assert!(d2[off..].iter().all(|&b| b == 0xEE));
+        }
+
+        let mut fp = [0u64; 32];
+        // SAFETY: 32 aligned `u64` words.
+        assert!(unsafe { is_zero_256_aligned(fp.as_ptr()) });
+        for idx in [0usize, 1, 15, 31] {
+            fp[idx] = 1;
+            // SAFETY: 32 aligned `u64` words.
+            assert!(!unsafe { is_zero_256_aligned(fp.as_ptr()) });
+            fp[idx] = 0;
         }
     }
 }

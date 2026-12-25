@@ -244,6 +244,9 @@ pub struct BootInfo {
     pub pci_host: Option<PciHostBridge>,
     /// QEMU virt advertised its fixed Goldfish RTC window (RV64).
     pub goldfish_rtc: bool,
+    /// Uniform `riscv,cboz-block-size` (in bytes) advertised across CPU nodes
+    /// in the DTB, when present and consistent.
+    pub cboz_block_size: Option<u32>,
 }
 
 impl BootInfo {
@@ -369,6 +372,7 @@ mod tests {
             virtio_mmio: VirtioMmioSlots::default(),
             pci_host: None,
             goldfish_rtc: false,
+            cboz_block_size: None,
         };
         info.ram
             .push(Region {
@@ -441,6 +445,7 @@ mod tests {
             virtio_mmio: VirtioMmioSlots::default(),
             pci_host: None,
             goldfish_rtc: false,
+            cboz_block_size: None,
         };
         info.ram
             .push(Region {

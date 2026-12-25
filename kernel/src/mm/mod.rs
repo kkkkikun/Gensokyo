@@ -129,12 +129,17 @@ impl<'a> FrameAllocator<'a> {
     }
 
     /// Allocate up to `out.len()` single physical frames in one bitmap scan,
-    /// amortizing borrow/cursor overhead on sequential RAM-file growth.
+    /// amortizing borrow/cursor overhead and caching the active region across
+    /// sequential RAM-file and demand-zero growth.
     pub fn allocate_batch(&mut self, out: &mut [PhysAddr]) -> usize {
         let want = out.len().min(self.total - self.allocated);
         if want == 0 {
             return 0;
         }
+        let regions = self.regions.as_slice();
+        let mut reg_base_idx = 0usize;
+        let mut reg_end_idx = (regions[0].end - regions[0].start) >> 12;
+        let mut reg_start = regions[0].start;
         let words = self.total.div_ceil(64);
         let mut word_idx = self.cursor / 64;
         let mut start_bit = self.cursor % 64;
@@ -147,15 +152,38 @@ impl<'a> FrameAllocator<'a> {
             } else {
                 (1u64 << valid_bits) - 1
             };
-            let mut free = (!self.bitmap[word_idx]) & valid_mask & (!0u64 << start_bit);
-            while free != 0 && got < want {
-                let bit = free.trailing_zeros() as usize;
-                free &= free - 1;
-                self.bitmap[word_idx] |= 1u64 << bit;
-                let index = word_idx * 64 + bit;
-                out[got] = PhysAddr(self.address_at(index));
-                got += 1;
-                last_index = index;
+            let mut word = self.bitmap[word_idx];
+            let mut free = (!word) & valid_mask & (!0u64 << start_bit);
+            if free != 0 {
+                let idx_base = word_idx * 64;
+                while free != 0 && got < want {
+                    let bit = free.trailing_zeros() as usize;
+                    free &= free - 1;
+                    word |= 1u64 << bit;
+                    let index = idx_base + bit;
+                    let addr = if index >= reg_base_idx && index < reg_end_idx {
+                        reg_start + ((index - reg_base_idx) << 12)
+                    } else {
+                        let mut base = 0usize;
+                        let mut found = 0usize;
+                        for r in regions {
+                            let cnt = (r.end - r.start) >> 12;
+                            if index < base + cnt {
+                                reg_base_idx = base;
+                                reg_end_idx = base + cnt;
+                                reg_start = r.start;
+                                found = r.start + ((index - base) << 12);
+                                break;
+                            }
+                            base += cnt;
+                        }
+                        found
+                    };
+                    out[got] = PhysAddr(addr);
+                    got += 1;
+                    last_index = index;
+                }
+                self.bitmap[word_idx] = word;
             }
             if got < want {
                 word_idx += 1;
