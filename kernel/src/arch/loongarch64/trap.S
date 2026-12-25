@@ -295,6 +295,48 @@ loongarch64_trap_entry:
     st.d $t0, $sp, {estat}
     move $t3, $t5
     li.d $t6, 2
+    la.local $t0, LOONGARCH64_LASX_ENABLED
+    ld.bu $t0, $t0, 0
+    beqz $t0, 6f
+    csrrd $t0, 0x2
+    li.d $t1, 7
+    csrwr $t1, 0x2
+    beqz $t0, 10f
+    movfr2gr.d $t1, $f0
+10:
+    li.d $t8, 4096
+    add.d $t8, $t4, $t8
+11:
+    xvld $xr0, $t3, 0
+    xvst $xr0, $t4, 0
+    xvld $xr0, $t3, 32
+    xvst $xr0, $t4, 32
+    xvld $xr0, $t3, 64
+    xvst $xr0, $t4, 64
+    xvld $xr0, $t3, 96
+    xvst $xr0, $t4, 96
+    xvld $xr0, $t3, 128
+    xvst $xr0, $t4, 128
+    xvld $xr0, $t3, 160
+    xvst $xr0, $t4, 160
+    xvld $xr0, $t3, 192
+    xvst $xr0, $t4, 192
+    xvld $xr0, $t3, 224
+    xvst $xr0, $t4, 224
+    addi.d $t3, $t3, 256
+    addi.d $t4, $t4, 256
+    bltu $t4, $t8, 11b
+    addi.d $t6, $t6, -1
+    beqz $t6, 12f
+    ld.d $t3, $sp, {badv}
+    ld.d $t4, $sp, {estat}
+    b 10b
+12:
+    beqz $t0, 13f
+    movgr2fr.d $f0, $t1
+13:
+    csrwr $t0, 0x2
+    b 8f
 6:
     li.d $t8, 4096
     add.d $t8, $t4, $t8
@@ -377,7 +419,60 @@ loongarch64_trap_entry:
 
 .Lasm_copy_aligned_128:
     # Inline 256B + optional 128B non-overlapping copy:
-    # $t3 = src, $t4 = dst, $t7 = len (>= 128, % 128 == 0; LA64 natively handles unaligned ld.d/st.d).
+    # $t3 = src, $t4 = dst, $t7 = len (>= 128, % 128 == 0).
+    # When boot-probed LASX is active, uses 256-bit `$xr0` (`xvld`/`xvst`) while
+    # preserving `$f0` and `EUEN` when user scalar FP is live.
+    la.local $t0, LOONGARCH64_LASX_ENABLED
+    ld.bu $t0, $t0, 0
+    beqz $t0, .Lasm_copy_scalar_128
+    csrrd $t0, 0x2
+    li.d $t1, 7
+    csrwr $t1, 0x2
+    beqz $t0, 1f
+    movfr2gr.d $t1, $f0
+1:
+    srli.d $t6, $t7, 8
+    slli.d $t6, $t6, 8
+    beqz $t6, 3f
+    add.d $t8, $t4, $t6
+2:
+    xvld $xr0, $t3, 0
+    xvst $xr0, $t4, 0
+    xvld $xr0, $t3, 32
+    xvst $xr0, $t4, 32
+    xvld $xr0, $t3, 64
+    xvst $xr0, $t4, 64
+    xvld $xr0, $t3, 96
+    xvst $xr0, $t4, 96
+    xvld $xr0, $t3, 128
+    xvst $xr0, $t4, 128
+    xvld $xr0, $t3, 160
+    xvst $xr0, $t4, 160
+    xvld $xr0, $t3, 192
+    xvst $xr0, $t4, 192
+    xvld $xr0, $t3, 224
+    xvst $xr0, $t4, 224
+    addi.d $t3, $t3, 256
+    addi.d $t4, $t4, 256
+    bltu $t4, $t8, 2b
+3:
+    andi $t6, $t7, 128
+    beqz $t6, 4f
+    xvld $xr0, $t3, 0
+    xvst $xr0, $t4, 0
+    xvld $xr0, $t3, 32
+    xvst $xr0, $t4, 32
+    xvld $xr0, $t3, 64
+    xvst $xr0, $t4, 64
+    xvld $xr0, $t3, 96
+    xvst $xr0, $t4, 96
+4:
+    beqz $t0, 5f
+    movgr2fr.d $f0, $t1
+5:
+    csrwr $t0, 0x2
+    b .Lasm_copy_done
+.Lasm_copy_scalar_128:
     srli.d $t6, $t7, 8
     slli.d $t6, $t6, 8
     beqz $t6, .Lasm_copy_128_tail
@@ -669,6 +764,8 @@ loongarch64_trap_entry:
     la.local $t0, EXPRESS_NON_IO_LUT
     ldx.bu $t0, $t0, $r11
     beqz $t0, .Luser_full_from_scratch
+    li.d $t1, 9
+    bgeu $t0, $t1, .Ltry_express_fs_leaf
     li.d $t1, 1
     beq $t0, $t1, .Ltry_fs_meta
     li.d $t1, 4
@@ -681,7 +778,62 @@ loongarch64_trap_entry:
     beq $t0, $t1, .Ltry_asm_sigaction
     li.d $t1, 2
     beq $t0, $t1, .Ltry_asm_sigprocmask
+    li.d $t1, 8
+    beq $t0, $t1, .Ltry_fast_sig_trap
     b .Ltry_futex_guard
+.Ltry_express_fs_leaf:
+    # Direct 1-hop caller-saved Rust express leaves for unlinkat(35, flags==0 -> 9),
+    # openat(56 -> 10), and close(57 -> 11). `budget` bounds calls (<= 4096) and
+    # each Rust leaf checks `watchdog::has_fatal_alarm()`, so skipping `ctx_stride`
+    # avoids wiping `SliceCache::parent_dir` every 256 calls.
+    move $t2, $t0
+    csrrd $t0, 0x5
+    bstrpick.d $t1, $t0, 21, 16
+    addi.d $t1, $t1, -11
+    bnez $t1, .Luser_full_from_scratch
+    andi $t1, $t0, 0x800
+    bnez $t1, .Luser_full_from_scratch
+    la.local $t6, EXPRESS_ASM_CTX
+    ld.bu $t1, $t6, {ctx_enabled}
+    beqz $t1, .Luser_full_from_scratch
+    ld.d $t1, $t6, {ctx_budget}
+    beqz $t1, .Luser_full_from_scratch
+    st.d $r1, $sp, 1*8
+    st.d $r2, $sp, 2*8
+    st.d $r4, $sp, 4*8
+    st.d $r5, $sp, 5*8
+    st.d $r6, $sp, 6*8
+    st.d $r7, $sp, 7*8
+    st.d $r8, $sp, 8*8
+    st.d $r9, $sp, 9*8
+    st.d $r10, $sp, 10*8
+    st.d $r11, $sp, 11*8
+    st.d $r21, $sp, 21*8
+    csrrd $t1, 0x30
+    st.d $t1, $sp, 3*8
+    csrwr $zero, 0x30
+    la.local $t1, LOONGARCH64_USER_ENTRY_CONTEXT
+    ld.d $t1, $t1, 0
+    ld.d $r21, $t1, {kernel_r21}
+    ld.d $r2, $t1, {kernel_tp}
+    li.d $t0, 9
+    bne $t2, $t0, 1f
+    bstrpick.d $t0, $r6, 31, 0
+    bnez $t0, 2f
+    bl loongarch64_express_unlink
+    b .Lexpress_rust_done
+1:
+    li.d $t0, 10
+    bne $t2, $t0, 3f
+    bl loongarch64_express_openat
+    b .Lexpress_rust_done
+3:
+    bl loongarch64_express_close
+    b .Lexpress_rust_done
+2:
+    move $r10, $r11
+    bl loongarch64_express_io
+    b .Lexpress_rust_done
 .Ltry_fs_meta:
     csrrd $t0, 0x5
     # Check Ecode == 11 (SYS) and no latched TI pending (ESTAT.IS[11] == 0).
@@ -1165,7 +1317,8 @@ loongarch64_trap_entry:
     move $r4, $zero
     b .Lasm_express_done
 .Ltry_futex_guard:
-    # Pure-assembly express lane for uncontended FUTEX_WAKE (op & !0x80 == 1)
+    # Pure-assembly express lane for uncontended FUTEX_WAKE (op & !0x80 == 1),
+    # caller-saved Rust express wake for contended FUTEX_WAKE_PRIVATE,
     # and mismatched FUTEX_WAIT (op & !0x80 == 0, timeout == NULL, *uaddr != val).
     andi $t0, $r4, 3
     bnez $t0, .Luser_full_from_scratch
@@ -1176,22 +1329,13 @@ loongarch64_trap_entry:
     bnez $t0, .Luser_full_from_scratch
     slli.w $t0, $r6, 0
     blt $t0, $zero, .Luser_full_from_scratch
-    la.local $t6, EXPRESS_ASM_CTX
-    ld.d $t1, $t6, {ctx_futex_waiter_bloom}
-    beqz $t1, 1f
-    srli.d $t0, $r4, 2
-    srli.d $t2, $r4, 8
-    xor $t0, $t0, $t2
-    srl.d $t1, $t1, $t0
-    andi $t1, $t1, 1
-    bnez $t1, .Luser_full_from_scratch
-1:
     csrrd $t0, 0x5
     bstrpick.d $t1, $t0, 21, 16
     addi.d $t1, $t1, -11
     bnez $t1, .Luser_full_from_scratch
     andi $t1, $t0, 0x800
     bnez $t1, .Luser_full_from_scratch
+    la.local $t6, EXPRESS_ASM_CTX
     ld.bu $t1, $t6, {ctx_enabled}
     beqz $t1, .Luser_full_from_scratch
     ld.bu $t1, $t6, {ctx_stride}
@@ -1202,6 +1346,16 @@ loongarch64_trap_entry:
     ld.d $t1, $t6, {ctx_budget}
     ld.d $t2, $t6, {ctx_heavy_step}
     bgeu $t2, $t1, .Luser_full_from_scratch
+    ld.d $t3, $t6, {ctx_futex_waiter_bloom}
+    beqz $t3, 1f
+    srli.d $t0, $r4, 2
+    srli.d $t4, $r4, 8
+    xor $t0, $t0, $t4
+    srl.d $t3, $t3, $t0
+    andi $t3, $t3, 1
+    beqz $t3, 1f
+    b .Lexpress_rust_from_scratch
+1:
     bstrpick.d $t5, $r4, 11, 0
     sub.d $t0, $r4, $t5
     ld.d $t4, $t6, {ctx_user_va_page}
@@ -1453,6 +1607,7 @@ loongarch64_trap_entry:
     ld.d $r2, $t1, {kernel_tp}
     move $r10, $r11
     bl loongarch64_express_io
+.Lexpress_rust_done:
     beqz $r5, .Lexpress_fallback
     # Rust express HIT: advance ERA by 4, re-arm SAVE0 from $sp+frame_size,
     # restore caller-saved regs (keeping $r4/$a0 = syscall return value), ertn.
@@ -1595,12 +1750,66 @@ loongarch64_trap_entry:
     csrrd $t0, 0x4
     st.d $t0, $sp, {ecfg}
     csrwr $zero, 0x30
+    b .Lcall_handler
+.Ltry_fast_sig_trap:
+    # Direct full-frame fast signal trap for kill(129), tgkill(131), and
+    # rt_sigreturn(139): saves the identical TrapFrame as `.Luser_full_from_scratch`
+    # and calls `loongarch64_fast_sig_trap` directly, bypassing `loongarch64_trap_handler`.
+    csrrd $t0, 0x5
+    bstrpick.d $t1, $t0, 21, 16
+    addi.d $t1, $t1, -11
+    bnez $t1, .Luser_full_from_scratch
+    andi $t1, $t0, 0x800
+    bnez $t1, .Luser_full_from_scratch
+    st.d $zero, $sp, 0*8
+    st.d $r1, $sp, 1*8
+    st.d $r2, $sp, 2*8
+    st.d $r4, $sp, 4*8
+    st.d $r5, $sp, 5*8
+    st.d $r6, $sp, 6*8
+    st.d $r7, $sp, 7*8
+    st.d $r8, $sp, 8*8
+    st.d $r9, $sp, 9*8
+    st.d $r10, $sp, 10*8
+    st.d $r11, $sp, 11*8
+    st.d $r21, $sp, 21*8
+    st.d $r22, $sp, 22*8
+    st.d $r23, $sp, 23*8
+    st.d $r24, $sp, 24*8
+    st.d $r25, $sp, 25*8
+    st.d $r26, $sp, 26*8
+    st.d $r27, $sp, 27*8
+    st.d $r28, $sp, 28*8
+    st.d $r29, $sp, 29*8
+    st.d $r30, $sp, 30*8
+    st.d $r31, $sp, 31*8
+    st.d $t0, $sp, {estat}
+    csrrd $t0, 0x6
+    st.d $t0, $sp, {era}
+    csrrd $t0, 0x7
+    st.d $t0, $sp, {badv}
+    csrrd $t0, 0x1
+    st.d $t0, $sp, {prmd}
+    csrrd $t0, 0x30
+    st.d $t0, $sp, 3*8
+    la.local $t1, LOONGARCH64_USER_ENTRY_CONTEXT
+    ld.d $t1, $t1, 0
+    ld.d $r21, $t1, {kernel_r21}
+    ld.d $r2, $t1, {kernel_tp}
+    csrwr $zero, 0x30
+    move $a0, $sp
+    bl loongarch64_fast_sig_trap
+    beqz $a0, .Lresume_plv3
+    addi.d $t0, $a0, -1
+    beqz $t0, .Lterminate
+    b .Lcall_handler
 .Lcall_handler:
     move $a0, $sp
     bl loongarch64_trap_handler
     bnez $a0, .Lterminate
+.Lresume_plv3:
     # Resume PLV3 user mode: restore ERA, reinstall user PRMD only if changed,
-    # re-arm SAVE0, and restore GPRs ($sp last). EUEN already matches active FP.
+    # re-arm SAVE0 from $sp + frame_size, and restore GPRs ($sp last).
     ld.d $t0, $sp, {era}
     csrwr $t0, 0x6
     ld.d $t1, $sp, {prmd}
@@ -1609,9 +1818,7 @@ loongarch64_trap_entry:
     beq $t0, $t1, 3f
     csrwr $t0, 0x1
 3:
-    la.local $t0, LOONGARCH64_TRAP_STACK
-    li.d $t1, {trap_stack_size}
-    add.d $t0, $t0, $t1
+    addi.d $t0, $sp, {frame_size}
     csrwr $t0, 0x30
     ld.d $r1, $sp, 1*8
     ld.d $r2, $sp, 2*8

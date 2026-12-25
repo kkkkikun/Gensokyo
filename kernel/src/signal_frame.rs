@@ -203,21 +203,31 @@ const SP_REG: usize = 2;
 #[cfg(target_arch = "loongarch64")]
 const SP_REG: usize = 3;
 
+/// Naturally aligned little-endian word accessors for 16-byte-aligned in-trap
+/// signal frames, preventing LLVM from expanding slice byte-copies into 4–8
+/// `sb`/`lbu` instructions on RV64 `riscv64imac`.
+///
+/// # Safety
+/// `ptr` must be 8-byte aligned with `offset + 8 <= FRAME_SIZE` and `offset % 8 == 0`.
 #[inline(always)]
-fn put64_slice(dst: &mut [u8], offset: usize, value: u64) {
-    dst[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+unsafe fn put64_aligned(ptr: *mut u8, offset: usize, value: u64) {
+    debug_assert!((ptr as usize).is_multiple_of(8) && offset.is_multiple_of(8));
+    unsafe { *(ptr.add(offset) as *mut u64) = value };
 }
 #[inline(always)]
-fn put32_slice(dst: &mut [u8], offset: usize, value: u32) {
-    dst[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+unsafe fn put32_aligned(ptr: *mut u8, offset: usize, value: u32) {
+    debug_assert!((ptr as usize).is_multiple_of(4) && offset.is_multiple_of(4));
+    unsafe { *(ptr.add(offset) as *mut u32) = value };
 }
 #[inline(always)]
-fn get64_slice(src: &[u8], offset: usize) -> u64 {
-    u64::from_le_bytes(src[offset..offset + 8].try_into().unwrap())
+unsafe fn get64_aligned(ptr: *const u8, offset: usize) -> u64 {
+    debug_assert!((ptr as usize).is_multiple_of(8) && offset.is_multiple_of(8));
+    unsafe { *(ptr.add(offset) as *const u64) }
 }
 #[inline(always)]
-fn get32_slice(src: &[u8], offset: usize) -> u32 {
-    u32::from_le_bytes(src[offset..offset + 4].try_into().unwrap())
+unsafe fn get32_aligned(ptr: *const u8, offset: usize) -> u32 {
+    debug_assert!((ptr as usize).is_multiple_of(4) && offset.is_multiple_of(4));
+    unsafe { *(ptr.add(offset) as *const u32) }
 }
 
 static ZERO_FREGISTERS: [u64; 32] = [0; 32];
@@ -269,6 +279,11 @@ impl SignalFastCache {
             stack_va_page2: usize::MAX,
             stack_pa2: 0,
         }
+    }
+
+    #[inline(always)]
+    pub fn is_dirty(&self) -> bool {
+        self.tlb_tag != u64::MAX
     }
 
     #[inline(always)]
@@ -400,84 +415,94 @@ unsafe fn fill_in_trap_frame(
 ) {
     // SAFETY: `dst_ptr` points to 16-byte aligned writable memory of length
     // `FRAME_SIZE`. Zero only gaps not overwritten below:
-    // - RV64: `[0..MCONTEXT+8]` (312 B), `[MCONTEXT+256..FRAME_SIZE]` (528 B if !fp.active,
-    //   or `[MCONTEXT+512..FRAME_SIZE]` = 272 B if fp.active).
-    // - LA64: `[0..MCONTEXT+16]` (320 B), `[MCONTEXT+264..FRAME_SIZE]` (312 B if !fp.active,
-    //   or `[FPU+256..FRAME_SIZE]` = 32 B if fp.active).
+    // - RV64: `[0..304)` and `[560..1088)` when `!fp.active` (`[304..560)` is
+    //   written by `copy_regs_256` + `cur_pc` at `304`), or `[0..304)` +
+    //   `[816..1088)` when `fp.active`.
+    // - LA64: `[0..304)` and `[568..880)` when `!fp.active` (`[304..312)` is
+    //   `cur_pc`, `[312..568)` is written by `copy_regs_256` with `regs[0]==0`),
+    //   or `[0..304)` + `[568..592)` + `[848..880)` when `fp.active`.
     unsafe {
-        let dst = core::slice::from_raw_parts_mut(dst_ptr, FRAME_SIZE);
         #[cfg(target_arch = "riscv64")]
         {
-            gensokyo::mm::phys::fast_zero_bytes(dst_ptr, MCONTEXT + 8);
-            info.write_into_zeroed(dst);
-            put32_slice(dst, STACK_FLAGS, SS_DISABLE);
-            put64_slice(dst, SIGMASK, saved_mask);
-            put64_slice(dst, MCONTEXT, cur_pc as u64);
-            gensokyo::mm::phys::fast_copy_nonoverlapping(
-                regs.as_ptr().add(1).cast::<u8>(),
-                dst_ptr.add(MCONTEXT + 8),
-                31 * 8,
-            );
-            put64_slice(dst, MCONTEXT + 8 * ARG0, saved_arg0 as u64);
-            if fp.active {
-                gensokyo::mm::phys::fast_copy_nonoverlapping(
-                    fp.fregisters.as_ptr().cast::<u8>(),
-                    dst_ptr.add(MCONTEXT + 256),
-                    32 * 8,
+            if !fp.active {
+                gensokyo::mm::phys::zero_signal_frame_inactive(dst_ptr);
+                info.write_into_zeroed_aligned(dst_ptr);
+                put32_aligned(dst_ptr, STACK_FLAGS, SS_DISABLE);
+                put64_aligned(dst_ptr, SIGMASK, saved_mask);
+                gensokyo::mm::phys::copy_regs_256(
+                    regs.as_ptr(),
+                    dst_ptr.add(MCONTEXT).cast::<usize>(),
+                );
+                put64_aligned(dst_ptr, MCONTEXT, cur_pc as u64);
+                put64_aligned(dst_ptr, MCONTEXT + 8 * ARG0, saved_arg0 as u64);
+            } else {
+                gensokyo::mm::phys::fast_zero_bytes(dst_ptr, MCONTEXT);
+                info.write_into_zeroed_aligned(dst_ptr);
+                put32_aligned(dst_ptr, STACK_FLAGS, SS_DISABLE);
+                put64_aligned(dst_ptr, SIGMASK, saved_mask);
+                gensokyo::mm::phys::copy_regs_256(
+                    regs.as_ptr(),
+                    dst_ptr.add(MCONTEXT).cast::<usize>(),
+                );
+                put64_aligned(dst_ptr, MCONTEXT, cur_pc as u64);
+                put64_aligned(dst_ptr, MCONTEXT + 8 * ARG0, saved_arg0 as u64);
+                gensokyo::mm::phys::copy_regs_256(
+                    fp.fregisters.as_ptr().cast::<usize>(),
+                    dst_ptr.add(MCONTEXT + 256).cast::<usize>(),
                 );
                 gensokyo::mm::phys::fast_zero_bytes(
                     dst_ptr.add(MCONTEXT + 512),
                     FRAME_SIZE - (MCONTEXT + 512),
                 );
-                put32_slice(dst, MCONTEXT + 512, fp.fcsr as u32);
-            } else {
-                gensokyo::mm::phys::fast_zero_bytes(
-                    dst_ptr.add(MCONTEXT + 256),
-                    FRAME_SIZE - (MCONTEXT + 256),
-                );
+                put32_aligned(dst_ptr, MCONTEXT + 512, fp.fcsr as u32);
             }
         }
         #[cfg(target_arch = "loongarch64")]
         {
-            gensokyo::mm::phys::fast_zero_bytes(dst_ptr, MCONTEXT + 16);
-            info.write_into_zeroed(dst);
-            put32_slice(dst, STACK_FLAGS, SS_DISABLE);
-            put64_slice(dst, SIGMASK, saved_mask);
-            put64_slice(dst, MCONTEXT, cur_pc as u64);
-            gensokyo::mm::phys::fast_copy_nonoverlapping(
-                regs.as_ptr().add(1).cast::<u8>(),
-                dst_ptr.add(MCONTEXT + 16),
-                31 * 8,
-            );
-            put64_slice(dst, MCONTEXT + 8 + 8 * ARG0, saved_arg0 as u64);
-            if fp.active {
+            debug_assert_eq!(regs[0], 0);
+            if !fp.active {
+                gensokyo::mm::phys::zero_signal_frame_inactive(dst_ptr);
+                info.write_into_zeroed_aligned(dst_ptr);
+                put32_aligned(dst_ptr, STACK_FLAGS, SS_DISABLE);
+                put64_aligned(dst_ptr, SIGMASK, saved_mask);
+                put64_aligned(dst_ptr, MCONTEXT, cur_pc as u64);
+                gensokyo::mm::phys::copy_regs_256(
+                    regs.as_ptr(),
+                    dst_ptr.add(MCONTEXT + 8).cast::<usize>(),
+                );
+                put64_aligned(dst_ptr, MCONTEXT + 8 + 8 * ARG0, saved_arg0 as u64);
+                put32_aligned(dst_ptr, SC_FLAGS, 1);
+                put32_aligned(dst_ptr, FPU_HEADER, FPU_MAGIC);
+                put32_aligned(dst_ptr, FPU_HEADER + 4, FPU_SIZE as u32);
+            } else {
+                gensokyo::mm::phys::fast_zero_bytes(dst_ptr, MCONTEXT);
+                info.write_into_zeroed_aligned(dst_ptr);
+                put32_aligned(dst_ptr, STACK_FLAGS, SS_DISABLE);
+                put64_aligned(dst_ptr, SIGMASK, saved_mask);
+                put64_aligned(dst_ptr, MCONTEXT, cur_pc as u64);
+                gensokyo::mm::phys::copy_regs_256(
+                    regs.as_ptr(),
+                    dst_ptr.add(MCONTEXT + 8).cast::<usize>(),
+                );
+                put64_aligned(dst_ptr, MCONTEXT + 8 + 8 * ARG0, saved_arg0 as u64);
                 // Zero padding/header gaps `[MCONTEXT+264..FPU]` (24 B) and `[FPU+256..FRAME_SIZE]` (32 B).
                 gensokyo::mm::phys::fast_zero_bytes(
                     dst_ptr.add(MCONTEXT + 264),
                     FPU - (MCONTEXT + 264),
                 );
-                put32_slice(dst, SC_FLAGS, 1);
-                put32_slice(dst, FPU_HEADER, FPU_MAGIC);
-                put32_slice(dst, FPU_HEADER + 4, FPU_SIZE as u32);
-                gensokyo::mm::phys::fast_copy_nonoverlapping(
-                    fp.fregisters.as_ptr().cast::<u8>(),
-                    dst_ptr.add(FPU),
-                    32 * 8,
+                put32_aligned(dst_ptr, SC_FLAGS, 1);
+                put32_aligned(dst_ptr, FPU_HEADER, FPU_MAGIC);
+                put32_aligned(dst_ptr, FPU_HEADER + 4, FPU_SIZE as u32);
+                gensokyo::mm::phys::copy_regs_256(
+                    fp.fregisters.as_ptr().cast::<usize>(),
+                    dst_ptr.add(FPU).cast::<usize>(),
                 );
                 gensokyo::mm::phys::fast_zero_bytes(
                     dst_ptr.add(FPU + 256),
                     FRAME_SIZE - (FPU + 256),
                 );
-                put64_slice(dst, FPU + 256, fp.fcc as u64);
-                put32_slice(dst, FPU + 264, fp.fcsr as u32);
-            } else {
-                gensokyo::mm::phys::fast_zero_bytes(
-                    dst_ptr.add(MCONTEXT + 264),
-                    FRAME_SIZE - (MCONTEXT + 264),
-                );
-                put32_slice(dst, SC_FLAGS, 1);
-                put32_slice(dst, FPU_HEADER, FPU_MAGIC);
-                put32_slice(dst, FPU_HEADER + 4, FPU_SIZE as u32);
+                put64_aligned(dst_ptr, FPU + 256, fp.fcc as u64);
+                put32_aligned(dst_ptr, FPU + 264, fp.fcsr as u32);
             }
         }
     }
@@ -513,6 +538,7 @@ unsafe fn fill_in_trap_frame_split(
 /// Zero-unwind in-trap signal frame push when the signal restorer page is
 /// already mapped and the frame fits within 1–2 materialized writable user
 /// stack pages. Supports both inactive and active scalar FP state.
+#[inline(always)]
 #[allow(clippy::too_many_arguments)]
 pub fn enter_in_trap(
     space: &mut UserAddressSpace<'_, '_>,
@@ -565,49 +591,58 @@ unsafe fn decode_in_trap_frame(
     // SAFETY: `src_ptr` points to 8-byte aligned readable memory covering
     // `FRAME_SIZE` bytes on the sole hart with SIE=0.
     let (pc, mask, next_sp) = unsafe {
-        let src = core::slice::from_raw_parts(src_ptr, FRAME_SIZE);
         #[cfg(target_arch = "riscv64")]
         {
-            if get32_slice(src, 1076) != 0
-                || get32_slice(src, 1080) != 0
-                || get32_slice(src, 1084) != 0
-                || ((get32_slice(src, MCONTEXT + 512) & 0xff) as usize) != (live_fp.fcsr & 0xff)
+            if get32_aligned(src_ptr, 1076) != 0
+                || get32_aligned(src_ptr, 1080) != 0
+                || get32_aligned(src_ptr, 1084) != 0
+                || ((get32_aligned(src_ptr, MCONTEXT + 512) & 0xff) as usize)
+                    != (live_fp.fcsr & 0xff)
             {
                 return None;
             }
-            if !fp_regs_equal(
-                src_ptr.add(MCONTEXT + 256).cast::<u64>(),
-                live_fp.fregisters,
-            ) {
+            let fp_ptr = src_ptr.add(MCONTEXT + 256).cast::<u64>();
+            let fp_ok = if !live_fp.active {
+                gensokyo::mm::phys::is_zero_256_aligned(fp_ptr)
+            } else {
+                fp_regs_equal(fp_ptr, live_fp.fregisters)
+            };
+            if !fp_ok {
                 return None;
             }
-            let pc = get64_slice(src, MCONTEXT) as usize;
-            let next_sp = get64_slice(src, MCONTEXT + 8 * SP_REG) as usize;
-            (pc, get64_slice(src, SIGMASK), next_sp)
+            let pc = get64_aligned(src_ptr, MCONTEXT) as usize;
+            let next_sp = get64_aligned(src_ptr, MCONTEXT + 8 * SP_REG) as usize;
+            (pc, get64_aligned(src_ptr, SIGMASK), next_sp)
         }
         #[cfg(target_arch = "loongarch64")]
         {
-            if get32_slice(src, SC_FLAGS) != 1
-                || get32_slice(src, FPU_HEADER) != FPU_MAGIC
-                || get32_slice(src, FPU_HEADER + 4) != FPU_SIZE as u32
-                || get64_slice(src, FPU_HEADER + FPU_SIZE) != 0
+            if get32_aligned(src_ptr, SC_FLAGS) != 1
+                || get32_aligned(src_ptr, FPU_HEADER) != FPU_MAGIC
+                || get32_aligned(src_ptr, FPU_HEADER + 4) != FPU_SIZE as u32
+                || get64_aligned(src_ptr, FPU_HEADER + FPU_SIZE) != 0
             {
                 return None;
             }
-            let frame_fcc = (get64_slice(src, FPU + 256) & 0xff) as usize;
-            let frame_fcsr = get32_slice(src, FPU + 264) & 0x1f1f_031f;
+            let frame_fcc = (get64_aligned(src_ptr, FPU + 256) & 0xff) as usize;
+            let frame_fcsr = get32_aligned(src_ptr, FPU + 264) & 0x1f1f_031f;
             if frame_fcsr & ((frame_fcsr & 0x1f) << 24) != 0
                 || frame_fcc != (live_fp.fcc & 0xff)
                 || (frame_fcsr as usize) != (live_fp.fcsr & 0x1f1f_031f)
             {
                 return None;
             }
-            if !fp_regs_equal(src_ptr.add(FPU).cast::<u64>(), live_fp.fregisters) {
+            let fp_ptr = src_ptr.add(FPU).cast::<u64>();
+            let fp_ok = if !live_fp.active {
+                gensokyo::mm::phys::is_zero_256_aligned(fp_ptr)
+            } else {
+                fp_regs_equal(fp_ptr, live_fp.fregisters)
+            };
+            if !fp_ok {
                 return None;
             }
-            let pc = get64_slice(src, MCONTEXT) as usize;
-            let next_sp = get64_slice(src, MCONTEXT + 8 + 8 * SP_REG) as usize;
-            (pc, get64_slice(src, SIGMASK), next_sp)
+            let pc = get64_aligned(src_ptr, MCONTEXT) as usize;
+            let next_sp = get64_aligned(src_ptr, MCONTEXT + 8 + 8 * SP_REG) as usize;
+            (pc, get64_aligned(src_ptr, SIGMASK), next_sp)
         }
     };
     if !cache.check_executable(space, pc)
@@ -615,22 +650,21 @@ unsafe fn decode_in_trap_frame(
     {
         return None;
     }
-    out_regs[0] = 0;
-    // SAFETY: `src_ptr` is validated readable `FRAME_SIZE` RAM, disjoint from `out_regs`.
+    // SAFETY: `src_ptr` is validated 8-byte aligned readable `FRAME_SIZE` RAM,
+    // disjoint from `out_regs`; slot 0 is reset to `0` after the 256B copy.
     unsafe {
         #[cfg(target_arch = "riscv64")]
-        gensokyo::mm::phys::fast_copy_nonoverlapping(
-            src_ptr.add(MCONTEXT + 8),
-            out_regs.as_mut_ptr().add(1).cast::<u8>(),
-            31 * 8,
+        gensokyo::mm::phys::copy_regs_256(
+            src_ptr.add(MCONTEXT).cast::<usize>(),
+            out_regs.as_mut_ptr(),
         );
         #[cfg(target_arch = "loongarch64")]
-        gensokyo::mm::phys::fast_copy_nonoverlapping(
-            src_ptr.add(MCONTEXT + 16),
-            out_regs.as_mut_ptr().add(1).cast::<u8>(),
-            31 * 8,
+        gensokyo::mm::phys::copy_regs_256(
+            src_ptr.add(MCONTEXT + 8).cast::<usize>(),
+            out_regs.as_mut_ptr(),
         );
     }
+    out_regs[0] = 0;
     Some((pc, mask))
 }
 
@@ -661,6 +695,7 @@ unsafe fn restore_in_trap_split(
 /// Zero-unwind in-trap `rt_sigreturn` frame restore. Succeeds whenever the
 /// frame's scalar FP state matches `live_fp` (including 2-page-straddling
 /// stack frames); falls back (`None`) if the handler mutated FP or `ucontext`.
+#[inline(always)]
 pub fn restore_in_trap(
     space: &mut UserAddressSpace<'_, '_>,
     cache: &mut SignalFastCache,
@@ -668,6 +703,9 @@ pub fn restore_in_trap(
     live_fp: &TrapFpRef,
     out_regs: &mut [usize; 32],
 ) -> Option<(usize, u64)> {
+    if !base.is_multiple_of(8) {
+        return None;
+    }
     cache.sync_tag(space);
     let (p0, head, p1, tail) = cache.resolve_stack_frame(space, base)?;
     if tail == 0 {

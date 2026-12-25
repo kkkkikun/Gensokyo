@@ -235,6 +235,30 @@ unsafe extern "C" {
 ///
 /// # Safety
 /// Sole hart in S-mode with interrupts disabled while handling a user trap.
+/// Inline fast check for inactive scalar FP state (`!fp_live && fp_enabled == 0`)
+/// before falling back to the out-of-line [`capture_trap_fp`] save path.
+///
+/// # Safety
+/// Sole hart in S-mode with interrupts disabled while handling a user trap.
+#[inline(always)]
+#[cfg(all(
+    any(feature = "user-elf", feature = "disk-elf"),
+    not(feature = "user-probe")
+))]
+pub(super) unsafe fn capture_trap_fp_fast(
+    sstatus: &mut usize,
+) -> (crate::signal_frame::TrapFpRef, bool) {
+    let fp_live = unsafe { core::ptr::addr_of!(RISCV64_USER_FP_ENABLED).read_volatile() != 0 };
+    if !fp_live {
+        let src = unsafe { core::ptr::addr_of!(RISCV64_USER_FP_SOURCE).read_volatile() }
+            as *const UserContext;
+        if src.is_null() || unsafe { (*src).fp_enabled == 0 } {
+            return (crate::signal_frame::TrapFpRef::ZERO, false);
+        }
+    }
+    unsafe { capture_trap_fp(sstatus) }
+}
+
 #[inline(never)]
 #[cfg(all(
     any(feature = "user-elf", feature = "disk-elf"),
@@ -324,6 +348,130 @@ pub(super) unsafe fn park_user_fp_for_switch(sstatus: &mut usize) -> bool {
     }
     *sstatus &= !SSTATUS_FS_MASK;
     true
+}
+
+/// Switch hardware FP ownership from the outgoing thread (`RISCV64_USER_FP_SOURCE`)
+/// to incoming sibling `next` during an in-trap direct futex switch.
+///
+/// Saves outgoing FP only if hardware FP is dirty (preserving hot `fp_enabled = 3`
+/// hysteresis), updates `RISCV64_USER_FP_SOURCE` to `next`, and eagerly restores
+/// `next`'s FP with `FS = Clean` when `(*next).fp_enabled >= 2` (eliminating
+/// immediate lazy-FP traps in glibc `start_thread`/`_setjmp`), while keeping
+/// integer threads (`fp_enabled <= 1`) at `FS = Off` with zero FP work.
+///
+/// # Safety
+/// Sole hart in S-mode with interrupts disabled while handling a user trap;
+/// `next` points to the incoming thread's live `UserContext`.
+#[inline]
+#[cfg(all(
+    any(feature = "user-elf", feature = "disk-elf"),
+    not(feature = "user-probe")
+))]
+pub(super) unsafe fn switch_user_fp_for_switch(
+    sstatus: &mut usize,
+    next: *const UserContext,
+) -> bool {
+    let fp_live = unsafe { core::ptr::addr_of!(RISCV64_USER_FP_ENABLED).read_volatile() != 0 };
+    if fp_live && (*sstatus & SSTATUS_FS_MASK) == SSTATUS_FS_DIRTY {
+        let src = unsafe { core::ptr::addr_of!(RISCV64_USER_FP_SOURCE).read_volatile() }
+            as *mut UserContext;
+        if !src.is_null() {
+            unsafe {
+                riscv64_save_user_fp(
+                    core::ptr::addr_of_mut!((*src).fregisters).cast::<u64>(),
+                    core::ptr::addr_of_mut!((*src).fcsr),
+                );
+                (*src).fp_enabled = 3;
+            }
+        }
+    }
+    unsafe {
+        core::ptr::addr_of_mut!(RISCV64_USER_FP_SOURCE).write_volatile(next as usize);
+        core::ptr::addr_of_mut!(RISCV64_USER_FP_TRAPPED).write_volatile(0);
+    }
+    if !next.is_null() && unsafe { (*next).fp_enabled >= 2 } {
+        unsafe { riscv64_restore_user_fp(next) };
+        // `riscv64_restore_user_fp` clears hardware `sstatus.FS` to `Off`, so
+        // always return `true` (`RESUME_WITH_SSTATUS`) to install `FS = Clean`.
+        *sstatus = (*sstatus & !SSTATUS_FS_MASK) | SSTATUS_FS_CLEAN;
+        true
+    } else {
+        unsafe { core::ptr::addr_of_mut!(RISCV64_USER_FP_ENABLED).write_volatile(0) };
+        if (*sstatus & SSTATUS_FS_MASK) != 0 {
+            *sstatus &= !SSTATUS_FS_MASK;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Snapshot the running parent's dirty hardware FP registers into its
+/// `UserContext` before an in-trap `clone(CLONE_THREAD)` so the child inherits
+/// exact FP state while keeping hardware FP `FS = Clean` for the parent.
+///
+/// # Safety
+/// Sole hart in S-mode with interrupts disabled while handling a user trap.
+#[inline]
+#[cfg(all(
+    any(feature = "user-elf", feature = "disk-elf"),
+    not(feature = "user-probe")
+))]
+pub(super) unsafe fn save_user_fp_for_clone(sstatus: &mut usize) -> bool {
+    let fp_live = unsafe { core::ptr::addr_of!(RISCV64_USER_FP_ENABLED).read_volatile() != 0 };
+    if fp_live && (*sstatus & SSTATUS_FS_MASK) == SSTATUS_FS_DIRTY {
+        let src = unsafe { core::ptr::addr_of!(RISCV64_USER_FP_SOURCE).read_volatile() }
+            as *mut UserContext;
+        if !src.is_null() {
+            unsafe {
+                riscv64_save_user_fp(
+                    core::ptr::addr_of_mut!((*src).fregisters).cast::<u64>(),
+                    core::ptr::addr_of_mut!((*src).fcsr),
+                );
+                (*src).fp_enabled = 3;
+            }
+            // Hardware FP registers still hold the parent's exact values; mark
+            // `FS = Clean` so the returning parent incurs zero lazy-FP traps.
+            *sstatus = (*sstatus & !SSTATUS_FS_MASK) | SSTATUS_FS_CLEAN;
+            return true;
+        }
+    }
+    false
+}
+
+/// Discard the dying thread's hardware FP ownership (without dereferencing the
+/// old `RISCV64_USER_FP_SOURCE`, which has already been dropped) and switch to
+/// incoming sibling `next` during an in-trap `exit(93)` handoff.
+///
+/// # Safety
+/// Sole hart in S-mode with interrupts disabled while handling a user trap;
+/// `next` points to the incoming sibling thread's live `UserContext`.
+#[inline]
+#[cfg(all(
+    any(feature = "user-elf", feature = "disk-elf"),
+    not(feature = "user-probe")
+))]
+pub(super) unsafe fn discard_user_fp_for_exit(
+    sstatus: &mut usize,
+    next: *const UserContext,
+) -> bool {
+    unsafe {
+        core::ptr::addr_of_mut!(RISCV64_USER_FP_SOURCE).write_volatile(next as usize);
+        core::ptr::addr_of_mut!(RISCV64_USER_FP_TRAPPED).write_volatile(0);
+    }
+    if !next.is_null() && unsafe { (*next).fp_enabled >= 2 } {
+        unsafe { riscv64_restore_user_fp(next) };
+        *sstatus = (*sstatus & !SSTATUS_FS_MASK) | SSTATUS_FS_CLEAN;
+        true
+    } else {
+        unsafe { core::ptr::addr_of_mut!(RISCV64_USER_FP_ENABLED).write_volatile(0) };
+        if (*sstatus & SSTATUS_FS_MASK) != 0 {
+            *sstatus &= !SSTATUS_FS_MASK;
+            true
+        } else {
+            false
+        }
+    }
 }
 
 pub(super) unsafe fn activate_user_fp() -> usize {

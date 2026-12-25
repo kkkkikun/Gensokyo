@@ -1,3 +1,22 @@
+//! In-kernel loopback IPv4 (`AF_INET`) and UNIX domain (`AF_UNIX`) sockets.
+//!
+//! Implements non-blocking and blocking TCP stream rings (`StreamRing`),
+//! UDP/UNIX datagram queues, socketpairs, `bind`/`listen`/`accept4`/`connect`,
+//! `sendto`/`recvfrom`/`sendmsg`/`recvmsg`/`sendmmsg`/`recvmmsg`, `shutdown`,
+//! and `setsockopt`/`getsockopt` without external network stack dependencies.
+//!
+//! # Performance & Ownership Invariants
+//! - Large loopback TCP transfers support zero-copy COW page flipping between
+//!   peer address spaces, while large loopback UDP packets (`>= 16 KiB`) use
+//!   pooled `Box<CowDatagram>` interior page gifting (`DatagramPayload::Cow`)
+//!   to keep small-packet `Datagram` descriptors compact (~32 B).
+//! - A global `STREAM_HEAP_BUDGET` applies `-EAGAIN` backpressure under heavy
+//!   socketpair fan-out (e.g., 400-task `hackbench`) so the kernel heap cannot
+//!   be exhausted.
+//! - Lockless single-hart generation counters (`DATAGRAM_ROUTE_GEN` /
+//!   `STREAM_PEER_GEN`) invalidate per-slice express FD route caches whenever
+//!   socket bindings or peer connections change.
+
 use super::{fd_error, FileOutcome, Files, Target};
 use crate::syscall::FileRequest;
 use alloc::{
@@ -199,13 +218,26 @@ impl StreamRing {
         if next.try_reserve_exact(target).is_err() {
             return Err(if self.length > 0 { -11 } else { -12 });
         }
-        next.resize(target, 0);
-        if self.length > 0 {
-            let first = self.length.min(cur - self.head);
-            next[..first].copy_from_slice(&self.bytes[self.head..self.head + first]);
-            if first < self.length {
-                next[first..self.length].copy_from_slice(&self.bytes[..self.length - first]);
+        // SAFETY: `try_reserve_exact(target)` guarantees `next.capacity() >= target`
+        // writable bytes. Copy live `[0..self.length)` from `self.bytes` via wide
+        // copy and zero `[self.length..target)` via `fast_zero_bytes` (Zicboz/LASX)
+        // before `set_len(target)`, avoiding byte-by-byte `memset`/`memcpy` stalls
+        // (~390-760 us on 64-128 KiB growth under `-icount` that delayed RT tasks).
+        unsafe {
+            let dst = next.as_mut_ptr();
+            if self.length > 0 {
+                let first = self.length.min(cur - self.head);
+                phys::fast_copy_nonoverlapping(self.bytes.as_ptr().add(self.head), dst, first);
+                if first < self.length {
+                    phys::fast_copy_nonoverlapping(
+                        self.bytes.as_ptr(),
+                        dst.add(first),
+                        self.length - first,
+                    );
+                }
             }
+            phys::fast_zero_bytes(dst.add(self.length), target - self.length);
+            next.set_len(target);
         }
         self.bytes = next;
         self.head = 0;
@@ -894,7 +926,7 @@ impl Socket {
         head: &[u8],
         tail: &[u8],
         waiter_idx: Option<u16>,
-    ) -> Option<Result<usize, ()>> {
+    ) -> Option<Result<(usize, bool), ()>> {
         let total = head.len().saturating_add(tail.len());
         if self.datagram || self.shut_wr || total == 0 {
             return None;
@@ -957,10 +989,15 @@ impl Socket {
         if count > n1 {
             rx.push_slice(&tail[..count - n1]);
         }
+        // Yield before the stream ring approaches `STREAM_CAP` so blocking
+        // small-message senders (e.g. `netperf TCP_STREAM` 1000 B writes) let
+        // the peer drain instead of hitting a short write at the tail of the
+        // 1 MiB power-of-two ring.
+        let near_full = rx.writable_bytes() < 65536;
         peer_s.notify_read_waiter();
         drop(peer_s);
         drop(upgraded);
-        Some(Ok(count))
+        Some(Ok((count, near_full)))
     }
 
     /// Zero-walk caller-saved express TCP receive for connected loopback stream
@@ -1044,13 +1081,13 @@ impl Socket {
     #[inline]
     fn notify_read_waiter(&mut self) {
         let w = core::mem::replace(&mut self.read_waiter, u16::MAX);
-        gensokyo::pipe::record_io_wake_hint(w);
+        gensokyo::pipe::record_socket_wake_hint(w);
     }
 
     #[inline]
     fn notify_write_waiter(&mut self) {
         let w = core::mem::replace(&mut self.write_waiter, u16::MAX);
-        gensokyo::pipe::record_io_wake_hint(w);
+        gensokyo::pipe::record_socket_wake_hint(w);
     }
 }
 
@@ -2412,12 +2449,16 @@ impl<'a> Files<'a> {
                     }
                     let mut bytes = free_bufs.pop().unwrap_or_default();
                     if bytes.len() < a[2] {
+                        let old_len = bytes.len();
                         if bytes.capacity() < a[2] {
-                            bytes
-                                .try_reserve_exact(a[2] - bytes.len())
-                                .map_err(|_| -12)?;
+                            bytes.try_reserve_exact(a[2] - old_len).map_err(|_| -12)?;
                         }
-                        bytes.resize(a[2], 0);
+                        // SAFETY: `bytes.capacity() >= a[2]`; zero `[old_len..a[2])`
+                        // via wide `fast_zero_bytes` before exposing `a[2]` bytes.
+                        unsafe {
+                            phys::fast_zero_bytes(bytes.as_mut_ptr().add(old_len), a[2] - old_len);
+                            bytes.set_len(a[2]);
+                        }
                     } else {
                         bytes.truncate(a[2]);
                     }

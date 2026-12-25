@@ -1,3 +1,11 @@
+//! LoongArch 64 PLV0 trap vector setup, exception diagnosis, and express syscall dispatch.
+//!
+//! Coordinates with `trap.S` via compile-time `offset_of!`/`size_of!` layout
+//! bindings for `TrapFrame`, `ExpressAsmCtx`, `ClockAsmCtx`, `StatAsmCtx`, and
+//! `SelectAsmCtx`. Handles user `syscall 0` fast/express lanes, Lazy FPU/FCC
+//! activation (`CSR_EUEN`), page-fault and core-timer preemption callbacks,
+//! and fatal PLV0 exception diagnostics.
+
 use core::{
     arch::{asm, global_asm},
     mem::{offset_of, size_of},
@@ -29,7 +37,10 @@ impl TrapFrame {
         // and FP is saved only when hardware FP was activated or copied cross-slot.
         unsafe {
             let dst = crate::user::active_context_dst();
-            (*dst).registers = self.registers;
+            gensokyo::mm::phys::copy_regs_256(
+                self.registers.as_ptr(),
+                (*dst).registers.as_mut_ptr(),
+            );
             (*dst).pc = self.era;
             super::user::snapshot_user_fp_in_place(dst);
         }
@@ -40,12 +51,54 @@ impl TrapFrame {
 const RESUME: usize = 0;
 /// End the user slice and unwind to the saved kernel continuation point.
 const TERMINATE: usize = 1;
+/// Fall back from `loongarch64_fast_sig_trap` to full `loongarch64_trap_handler`.
+const FALLBACK_FULL: usize = 3;
 
-#[repr(C)]
-struct ExpressReturn {
-    val: i64,
-    ok: usize,
+#[no_mangle]
+extern "C" fn loongarch64_fast_sig_trap(frame: &mut TrapFrame) -> usize {
+    #[cfg(all(
+        any(feature = "user-elf", feature = "disk-elf"),
+        not(feature = "user-probe")
+    ))]
+    {
+        let nr = frame.registers[11];
+        // SAFETY: sole hart in PLV0 with interrupts disabled while handling a PLV3 `syscall`.
+        let fp = unsafe { super::user::capture_trap_fp_fast() };
+        let handled = if nr == 139 {
+            crate::process::try_fast_sigreturn(&mut frame.registers, &mut frame.era, &fp)
+        } else {
+            let a0 = frame.registers[4];
+            let a1 = frame.registers[5];
+            let a2 = frame.registers[6];
+            crate::process::try_fast_self_signal(
+                &mut frame.registers,
+                &mut frame.era,
+                nr,
+                a0,
+                a1,
+                a2,
+                Some(&fp),
+            )
+        };
+        if handled {
+            #[cfg(feature = "disk-suite")]
+            return fast_signal_resume_guard(frame);
+            #[cfg(not(feature = "disk-suite"))]
+            return RESUME;
+        }
+        FALLBACK_FULL
+    }
+    #[cfg(not(all(
+        any(feature = "user-elf", feature = "disk-elf"),
+        not(feature = "user-probe")
+    )))]
+    {
+        let _ = frame;
+        FALLBACK_FULL
+    }
 }
+
+use crate::user::ExpressReturn;
 
 #[no_mangle]
 extern "C" fn loongarch64_express_io(
@@ -62,11 +115,7 @@ extern "C" fn loongarch64_express_io(
         not(feature = "user-probe")
     ))]
     {
-        let res = crate::process::try_express_io(a0, a1, a2, a3, a4, a5, nr);
-        ExpressReturn {
-            val: res.val,
-            ok: res.ok,
-        }
+        crate::process::try_express_io(a0, a1, a2, a3, a4, a5, nr)
     }
     #[cfg(not(all(
         any(feature = "user-elf", feature = "disk-elf"),
@@ -74,7 +123,69 @@ extern "C" fn loongarch64_express_io(
     )))]
     {
         let _ = (a0, a1, a2, a3, a4, a5, nr);
-        ExpressReturn { val: 0, ok: 0 }
+        ExpressReturn::FALLBACK
+    }
+}
+
+#[no_mangle]
+extern "C" fn loongarch64_express_unlink(a0: usize, a1: usize) -> ExpressReturn {
+    #[cfg(all(
+        any(feature = "user-elf", feature = "disk-elf"),
+        not(feature = "user-probe")
+    ))]
+    {
+        crate::process::try_express_unlink(a0, a1)
+    }
+    #[cfg(not(all(
+        any(feature = "user-elf", feature = "disk-elf"),
+        not(feature = "user-probe")
+    )))]
+    {
+        let _ = (a0, a1);
+        ExpressReturn::FALLBACK
+    }
+}
+
+#[no_mangle]
+extern "C" fn loongarch64_express_openat(
+    a0: usize,
+    a1: usize,
+    a2: usize,
+    a3: usize,
+) -> ExpressReturn {
+    #[cfg(all(
+        any(feature = "user-elf", feature = "disk-elf"),
+        not(feature = "user-probe")
+    ))]
+    {
+        crate::process::try_express_openat(a0, a1, a2, a3)
+    }
+    #[cfg(not(all(
+        any(feature = "user-elf", feature = "disk-elf"),
+        not(feature = "user-probe")
+    )))]
+    {
+        let _ = (a0, a1, a2, a3);
+        ExpressReturn::FALLBACK
+    }
+}
+
+#[no_mangle]
+extern "C" fn loongarch64_express_close(a0: usize) -> ExpressReturn {
+    #[cfg(all(
+        any(feature = "user-elf", feature = "disk-elf"),
+        not(feature = "user-probe")
+    ))]
+    {
+        crate::process::try_express_close(a0)
+    }
+    #[cfg(not(all(
+        any(feature = "user-elf", feature = "disk-elf"),
+        not(feature = "user-probe")
+    )))]
+    {
+        let _ = a0;
+        ExpressReturn::FALLBACK
     }
 }
 
@@ -87,7 +198,6 @@ global_asm!(
     prmd = const offset_of!(TrapFrame, prmd),
     crmd = const offset_of!(TrapFrame, crmd),
     ecfg = const offset_of!(TrapFrame, ecfg),
-    trap_stack_size = const super::user::TRAP_STACK_SIZE,
     kernel_r21 = const super::user::CONTEXT_R21_OFFSET,
     kernel_tp = const super::user::CONTEXT_TP_OFFSET,
     ctx_cached_fd = const offset_of!(crate::user::ExpressAsmCtx, cached_fd),
@@ -297,6 +407,7 @@ pub fn last_user_trap() -> Option<UserTrapRecord> {
     any(feature = "user-elf", feature = "disk-elf"),
     not(feature = "user-probe")
 ))]
+#[inline(always)]
 fn fast_signal_resume_guard(frame: &TrapFrame) -> usize {
     static FAST_SIG_WATCHDOG_STRIDE: core::sync::atomic::AtomicU8 =
         core::sync::atomic::AtomicU8::new(0);
@@ -309,7 +420,7 @@ fn fast_signal_resume_guard(frame: &TrapFrame) -> usize {
             return TERMINATE;
         }
     }
-    if super::watchdog::current_fatal_alarm_due() {
+    if super::watchdog::has_fatal_alarm() && super::watchdog::current_fatal_alarm_due() {
         frame.save_user_context();
         crate::user::record_yield();
         return TERMINATE;
@@ -459,7 +570,12 @@ fn handle_user_trap(frame: &mut TrapFrame) -> usize {
         {
             let nr = frame.registers[11];
             let pre_wait = crate::process::take_express_pre_wait();
-            if pre_wait || (nr == 63 && gensokyo::pipe::peek_io_wake_hint().is_some()) {
+            if pre_wait
+                || (nr == 63
+                    && (gensokyo::pipe::peek_io_wake_hint().is_some()
+                        || frame.registers[6] >= gensokyo::pipe::COW_MIN_BYTES))
+                || (nr == 64 && frame.registers[6] >= gensokyo::pipe::COW_MIN_BYTES)
+            {
                 let request = crate::syscall::FileRequest {
                     number: nr,
                     args: [
@@ -489,6 +605,60 @@ fn handle_user_trap(frame: &mut TrapFrame) -> usize {
                     frame.save_user_context();
                     crate::user::record_process_event(crate::user::UserEvent::File { request });
                     return TERMINATE;
+                }
+            }
+            if nr == 98 {
+                let args = [
+                    frame.registers[4],
+                    frame.registers[5],
+                    frame.registers[6],
+                    frame.registers[7],
+                    frame.registers[8],
+                    frame.registers[9],
+                ];
+                // SAFETY: sole hart with CRMD.IE=0 inside user trap.
+                if unsafe {
+                    crate::process::try_in_trap_futex_switch(
+                        &mut frame.registers,
+                        &mut frame.era,
+                        args,
+                        |next_ctx| super::user::switch_user_fp_for_switch(next_ctx),
+                    )
+                } {
+                    return RESUME;
+                }
+            }
+            if nr == 220 {
+                let args = [
+                    frame.registers[4],
+                    frame.registers[5],
+                    frame.registers[6],
+                    frame.registers[7],
+                    frame.registers[8],
+                    frame.registers[9],
+                ];
+                // SAFETY: sole hart with CRMD.IE=0 inside user trap.
+                if unsafe {
+                    crate::process::try_in_trap_clone_thread(
+                        &mut frame.registers,
+                        &mut frame.era,
+                        args,
+                        || super::user::save_user_fp_for_clone(),
+                    )
+                } {
+                    return RESUME;
+                }
+            }
+            if nr == 93 {
+                // SAFETY: sole hart with CRMD.IE=0 inside user trap.
+                if unsafe {
+                    crate::process::try_in_trap_exit_thread(
+                        &mut frame.registers,
+                        &mut frame.era,
+                        |next_ctx| super::user::discard_user_fp_for_exit(next_ctx),
+                    )
+                } {
+                    return RESUME;
                 }
             }
             if matches!(nr, 129 | 130 | 131 | 139 | 226) {

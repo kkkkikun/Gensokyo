@@ -372,23 +372,30 @@ pub fn publish_clock_asm_realtime(tick: u64, sec: i64, ns: i64) {
 /// - `5`: `newfstatat(79)` / `fstat(80)` / `statx(291)` pure-assembly cached stat lane
 /// - `6`: `pselect6(72)` pure-assembly cached single-set all-regular lane
 /// - `7`: `rt_sigaction(134)` pure-assembly single-threaded caught-handler lane
+/// - `8`: direct full-frame fast signal trap for `kill(129)`, `tgkill(131)`, `rt_sigreturn(139)`
+/// - `9`: `unlinkat(35)` direct caller-saved Rust express leaf (`flags == 0`)
+/// - `10`: `openat(56)` direct caller-saved Rust express leaf
+/// - `11`: `close(57)` direct caller-saved Rust express leaf
 #[used]
 #[no_mangle]
 #[allow(dead_code)]
 pub static EXPRESS_NON_IO_LUT: [u8; 296] = {
     let mut lut = [0u8; 296];
     lut[34] = 1; // mkdirat
-    lut[35] = 1; // unlinkat
-    lut[56] = 1; // openat
-    lut[57] = 1; // close
+    lut[35] = 9; // unlinkat (direct caller-saved Rust leaf when flags == 0)
+    lut[56] = 10; // openat (direct caller-saved Rust leaf)
+    lut[57] = 11; // close (direct caller-saved Rust leaf)
     lut[72] = 6; // pselect6 (pure-asm cached single-set regular lane)
     lut[79] = 5; // newfstatat (pure-asm cached stat lane)
     lut[80] = 5; // fstat (pure-asm cached stat lane)
     lut[98] = 3; // futex (pure-asm uncontended wake / mismatched wait)
     lut[99] = 1; // set_robust_list
     lut[113] = 4; // clock_gettime (pure-asm fast lane)
+    lut[129] = 8; // kill (direct full-frame fast signal trap)
+    lut[131] = 8; // tgkill (direct full-frame fast signal trap)
     lut[134] = 7; // rt_sigaction (pure-asm single-threaded caught-handler lane)
     lut[135] = 2; // rt_sigprocmask (pure-asm fast lane)
+    lut[139] = 8; // rt_sigreturn (direct full-frame fast signal trap)
     lut[169] = 4; // gettimeofday (pure-asm fast lane)
     lut[206] = 1; // sendto
     lut[207] = 1; // recvfrom
@@ -400,6 +407,28 @@ pub static EXPRESS_NON_IO_LUT: [u8; 296] = {
     lut[291] = 5; // statx (pure-asm cached stat lane)
     lut
 };
+
+/// Two-register ABI return value shared by assembly express trap trampolines
+/// and Rust express handlers (`a0`/`$r4` = syscall return value, `a1`/`$r5` = 1
+/// if handled, 0 to fall back). Sharing one `#[repr(C)]` layout enables
+/// zero-stack-frame sibling tail calls from express leaves to slow fallbacks.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ExpressReturn {
+    pub val: i64,
+    pub ok: usize,
+}
+
+impl ExpressReturn {
+    #[allow(dead_code)]
+    pub const FALLBACK: Self = Self { val: 0, ok: 0 };
+
+    #[allow(dead_code)]
+    #[inline(always)]
+    pub const fn handled(val: i64) -> Self {
+        Self { val, ok: 1 }
+    }
+}
 
 /// The user address space that is currently running.
 ///

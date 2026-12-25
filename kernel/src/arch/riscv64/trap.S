@@ -1,3 +1,12 @@
+# RISC-V 64 unified S-mode trap entry (`stvec` Direct mode) and pure-assembly
+# express syscall lanes.
+#
+# Layout invariants: `TrapFrame` field offsets and `ExpressAsmCtx` / `ClockAsmCtx` /
+# `StatAsmCtx` / `SelectAsmCtx` offsets are injected from Rust `offset_of!` /
+# `size_of!` at compile time. Kernel code executes with `sscratch == 0` and
+# `sstatus.FS == Off`; user traps swap `sp` with `sscratch` onto the private
+# kernel trap stack, saving 9 caller-saved scratch registers first for express
+# lanes before falling back to full 32-GPR frame save when required.
 .section .text.trap, "ax"
 .balign 4096
 .globl riscv64_trap_entry
@@ -740,6 +749,8 @@ riscv64_trap_entry:
     add t0, t0, a7
     lbu t0, 0(t0)
     beqz t0, .Luser_full_from_scratch
+    li t1, 9
+    bgeu t0, t1, .Ltry_express_fs_leaf
     li t1, 1
     beq t0, t1, .Ltry_fs_meta
     li t1, 4
@@ -752,7 +763,58 @@ riscv64_trap_entry:
     beq t0, t1, .Ltry_asm_sigaction
     li t1, 2
     beq t0, t1, .Ltry_asm_sigprocmask
+    li t1, 8
+    beq t0, t1, .Ltry_fast_sig_trap
     j .Ltry_futex_guard
+.Ltry_express_fs_leaf:
+    # Direct 1-hop caller-saved Rust express leaves for unlinkat(35, flags==0 -> 9),
+    # openat(56 -> 10), and close(57 -> 11). `budget` bounds calls (<= 4096) and
+    # each Rust leaf checks `watchdog::has_fatal_alarm()`, so skipping `ctx_stride`
+    # avoids wiping `SliceCache::parent_dir` every 256 calls.
+    mv t2, t0
+    csrr t0, scause
+    li t1, 8
+    bne t0, t1, .Luser_full_from_scratch
+    la t6, EXPRESS_ASM_CTX
+    lbu t1, {ctx_enabled}(t6)
+    beqz t1, .Luser_full_from_scratch
+    ld t1, {ctx_budget}(t6)
+    beqz t1, .Luser_full_from_scratch
+    sd ra, 1*8(sp)
+    sd gp, 3*8(sp)
+    sd tp, 4*8(sp)
+    sd a0, 10*8(sp)
+    sd a1, 11*8(sp)
+    sd a2, 12*8(sp)
+    sd a3, 13*8(sp)
+    sd a4, 14*8(sp)
+    sd a7, 17*8(sp)
+    csrr t1, sscratch
+    sd t1, 2*8(sp)
+    csrw sscratch, zero
+    la t1, RISCV64_USER_ENTRY_CONTEXT
+    ld t1, 0(t1)
+    ld gp, {kernel_gp}(t1)
+    ld tp, {kernel_tp}(t1)
+    li t0, 9
+    bne t2, t0, 1f
+    slli t0, a2, 32
+    bnez t0, 2f
+    call riscv64_express_unlink
+    j .Lexpress_rust_done
+1:
+    li t0, 10
+    bne t2, t0, 3f
+    call riscv64_express_openat
+    j .Lexpress_rust_done
+3:
+    call riscv64_express_close
+    j .Lexpress_rust_done
+2:
+    ld a5, 15*8(sp)
+    mv a6, a7
+    call riscv64_express_io
+    j .Lexpress_rust_done
 .Ltry_fs_meta:
     csrr t0, scause
     li t1, 8
@@ -1234,7 +1296,8 @@ riscv64_trap_entry:
     li a0, 0
     j .Lasm_express_done
 .Ltry_futex_guard:
-    # Pure-assembly express lane for uncontended FUTEX_WAKE (op & !0x80 == 1)
+    # Pure-assembly express lane for uncontended FUTEX_WAKE (op & !0x80 == 1),
+    # caller-saved Rust express wake for contended FUTEX_WAKE_PRIVATE,
     # and mismatched FUTEX_WAIT (op & !0x80 == 0, timeout == NULL, *uaddr != val).
     andi t0, a0, 3
     bnez t0, .Luser_full_from_scratch
@@ -1246,19 +1309,10 @@ riscv64_trap_entry:
     bnez t0, .Luser_full_from_scratch
     sext.w t0, a2
     bltz t0, .Luser_full_from_scratch
-    la t6, EXPRESS_ASM_CTX
-    ld t1, {ctx_futex_waiter_bloom}(t6)
-    beqz t1, 1f
-    srli t0, a0, 2
-    srli t2, a0, 8
-    xor t0, t0, t2
-    srl t1, t1, t0
-    andi t1, t1, 1
-    bnez t1, .Luser_full_from_scratch
-1:
     csrr t0, scause
     li t1, 8
     bne t0, t1, .Luser_full_from_scratch
+    la t6, EXPRESS_ASM_CTX
     lbu t1, {ctx_enabled}(t6)
     beqz t1, .Luser_full_from_scratch
     lbu t1, {ctx_stride}(t6)
@@ -1269,6 +1323,16 @@ riscv64_trap_entry:
     ld t1, {ctx_budget}(t6)
     ld t2, {ctx_heavy_step}(t6)
     bleu t1, t2, .Luser_full_from_scratch
+    ld t3, {ctx_futex_waiter_bloom}(t6)
+    beqz t3, 1f
+    srli t0, a0, 2
+    srli t4, a0, 8
+    xor t0, t0, t4
+    srl t3, t3, t0
+    andi t3, t3, 1
+    beqz t3, 1f
+    j .Lexpress_rust_from_scratch
+1:
     slli t5, a0, 52
     srli t5, t5, 52
     sub t0, a0, t5
@@ -1523,6 +1587,7 @@ riscv64_trap_entry:
     ld a5, 15*8(sp)
     mv a6, a7
     call riscv64_express_io
+.Lexpress_rust_done:
     beqz a1, .Lexpress_fallback
     # Rust express HIT: advance sepc by 4, re-arm sscratch from sp+frame_size,
     # restore caller-saved regs (keeping a0 = syscall return value), and sret.
@@ -1665,6 +1730,58 @@ riscv64_trap_entry:
     addi t0, sp, {frame_size}
     sd t0, 2*8(sp)
     csrw sscratch, zero
+    j .Lcall_handler
+.Ltry_fast_sig_trap:
+    # Direct full-frame fast signal trap for kill(129), tgkill(131), and
+    # rt_sigreturn(139): saves the identical TrapFrame as `.Luser_full_from_scratch`
+    # and calls `riscv64_fast_sig_trap` directly, bypassing `riscv64_trap_handler`.
+    csrr t0, scause
+    li t1, 8
+    bne t0, t1, .Luser_full_from_scratch
+    sd zero, 0*8(sp)
+    sd ra, 1*8(sp)
+    sd gp, 3*8(sp)
+    sd tp, 4*8(sp)
+    sd s0, 8*8(sp)
+    sd s1, 9*8(sp)
+    sd a0, 10*8(sp)
+    sd a1, 11*8(sp)
+    sd a2, 12*8(sp)
+    sd a3, 13*8(sp)
+    sd a4, 14*8(sp)
+    sd a7, 17*8(sp)
+    sd s2, 18*8(sp)
+    sd s3, 19*8(sp)
+    sd s4, 20*8(sp)
+    sd s5, 21*8(sp)
+    sd s6, 22*8(sp)
+    sd s7, 23*8(sp)
+    sd s8, 24*8(sp)
+    sd s9, 25*8(sp)
+    sd s10, 26*8(sp)
+    sd s11, 27*8(sp)
+    sd t0, {scause}(sp)
+    csrr t0, sstatus
+    sd t0, {sstatus}(sp)
+    csrr t0, sepc
+    sd t0, {sepc}(sp)
+    csrr t0, stval
+    sd t0, {stval}(sp)
+    csrr t0, sscratch
+    sd t0, 2*8(sp)
+    la t1, RISCV64_USER_ENTRY_CONTEXT
+    ld t1, 0(t1)
+    ld gp, {kernel_gp}(t1)
+    ld tp, {kernel_tp}(t1)
+    csrw sscratch, zero
+    mv a0, sp
+    call riscv64_fast_sig_trap
+    beqz a0, .Lresume_no_sstatus
+    addi a0, a0, -1
+    beqz a0, .Lterminate
+    addi a0, a0, -1
+    beqz a0, .Lresume_with_sstatus
+    j .Lcall_handler
 .Lcall_handler:
     mv a0, sp
     call riscv64_trap_handler
@@ -1673,15 +1790,14 @@ riscv64_trap_entry:
     beqz a0, .Lresume_no_sstatus
     addi a0, a0, -1
     beqz a0, .Lterminate
+.Lresume_with_sstatus:
     ld t1, {sstatus}(sp)
     csrw sstatus, t1
 .Lresume_no_sstatus:
-    # Resume: restore sepc, re-arm user trap stack, restore GPRs, and sret.
+    # Resume: restore sepc, re-arm user trap stack from sp+frame_size, restore GPRs, and sret.
     ld t1, {sepc}(sp)
     csrw sepc, t1
-    la t2, RISCV64_TRAP_STACK
-    li t3, {trap_stack_size}
-    add t2, t2, t3
+    addi t2, sp, {frame_size}
     csrw sscratch, t2
     ld ra, 1*8(sp)
     ld gp, 3*8(sp)

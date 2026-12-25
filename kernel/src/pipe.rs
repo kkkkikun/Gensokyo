@@ -22,22 +22,52 @@ use crate::mm::{
 pub const COW_MIN_BYTES: usize = 4 * PAGE_SIZE;
 
 const NO_WAITER: u16 = u16::MAX;
+/// Tag bit marking a socket (rather than pipe) wakeup inside [`IO_WAKE_HINT`].
+/// Keeps pipe-fairness budget capping isolated from loopback TCP/UDP bursts
+/// while preserving O(1) direct scheduler handoff for both pipes and sockets.
+const SOCKET_WAKE_FLAG: u16 = 0x8000;
+const WAITER_IDX_MASK: u16 = 0x7fff;
 static IO_WAKE_HINT: AtomicU16 = AtomicU16::new(NO_WAITER);
 
 /// Record a thread slot index that was just made potentially runnable by a
-/// pipe or socket I/O completion. Used by the scheduler for O(1) direct handoff.
+/// pipe I/O completion. Used by the scheduler for O(1) direct handoff and by
+/// pipe-fairness budget capping.
 #[inline]
 pub fn record_io_wake_hint(thread_idx: u16) {
-    if thread_idx != NO_WAITER {
+    if thread_idx < SOCKET_WAKE_FLAG {
         IO_WAKE_HINT.store(thread_idx, Ordering::Relaxed);
     }
 }
 
-/// Read the most recently recorded I/O wakeup hint without consuming it.
+/// Record a thread slot index that was just made potentially runnable by a
+/// loopback socket I/O completion. Used for O(1) direct handoff without
+/// triggering pipe-specific slice capping.
+#[inline]
+pub fn record_socket_wake_hint(thread_idx: u16) {
+    if thread_idx < SOCKET_WAKE_FLAG {
+        IO_WAKE_HINT.store(thread_idx | SOCKET_WAKE_FLAG, Ordering::Relaxed);
+    }
+}
+
+/// Read the most recently recorded pipe or socket I/O wakeup hint without
+/// consuming it.
 #[inline]
 pub fn peek_io_wake_hint() -> Option<usize> {
     let v = IO_WAKE_HINT.load(Ordering::Relaxed);
     if v == NO_WAITER {
+        None
+    } else {
+        Some((v & WAITER_IDX_MASK) as usize)
+    }
+}
+
+/// Read the most recently recorded pipe-only wakeup hint without consuming it.
+/// Returns `None` for socket wakeups so loopback TCP/UDP streams are never
+/// capped to pipe fairness windows.
+#[inline]
+pub fn peek_pipe_wake_hint() -> Option<usize> {
+    let v = IO_WAKE_HINT.load(Ordering::Relaxed);
+    if v == NO_WAITER || (v & SOCKET_WAKE_FLAG) != 0 {
         None
     } else {
         Some(v as usize)
@@ -51,7 +81,7 @@ pub fn take_io_wake_hint() -> Option<usize> {
     if v == NO_WAITER {
         None
     } else {
-        Some(v as usize)
+        Some((v & WAITER_IDX_MASK) as usize)
     }
 }
 
@@ -175,14 +205,26 @@ impl Ring {
         let mut next = Vec::new();
         next.try_reserve_exact(target)
             .map_err(|_| Error::NoMemory)?;
-        next.resize(target, 0);
-        if self.length > 0 {
-            let cap = self.bytes.len();
-            let first = self.length.min(cap - self.head);
-            next[..first].copy_from_slice(&self.bytes[self.head..self.head + first]);
-            if first < self.length {
-                next[first..self.length].copy_from_slice(&self.bytes[..self.length - first]);
+        // SAFETY: `try_reserve_exact(target)` guarantees `next.capacity() >= target`
+        // writable bytes. Copy live `[0..self.length)` from `self.bytes` via wide
+        // copy and zero `[self.length..target)` via `fast_zero_bytes` before
+        // `set_len(target)`, eliminating byte-by-byte `memset`/`memcpy` ring growth.
+        unsafe {
+            let dst = next.as_mut_ptr();
+            if self.length > 0 {
+                let cap = self.bytes.len();
+                let first = self.length.min(cap - self.head);
+                phys::fast_copy_nonoverlapping(self.bytes.as_ptr().add(self.head), dst, first);
+                if first < self.length {
+                    phys::fast_copy_nonoverlapping(
+                        self.bytes.as_ptr(),
+                        dst.add(first),
+                        self.length - first,
+                    );
+                }
             }
+            phys::fast_zero_bytes(dst.add(self.length), target - self.length);
+            next.set_len(target);
         }
         self.bytes = next;
         self.head = 0;
@@ -365,8 +407,38 @@ impl Endpoint {
     pub fn set_read_waiter(&self, thread_idx: u16) {
         self.shared.read_waiter.set(thread_idx);
     }
+    #[inline]
+    pub fn peek_read_waiter(&self) -> Option<usize> {
+        let w = self.shared.read_waiter.get();
+        if w == NO_WAITER {
+            None
+        } else {
+            Some(usize::from(w))
+        }
+    }
+    #[inline]
+    pub fn clear_read_waiter(&self) {
+        self.shared.read_waiter.set(NO_WAITER);
+    }
     pub fn set_write_waiter(&self, thread_idx: u16) {
         self.shared.write_waiter.set(thread_idx);
+    }
+    #[inline]
+    pub fn peek_write_waiter(&self) -> Option<usize> {
+        let w = self.shared.write_waiter.get();
+        if w == NO_WAITER {
+            None
+        } else {
+            Some(usize::from(w))
+        }
+    }
+    #[inline]
+    pub fn clear_write_waiter(&self) {
+        self.shared.write_waiter.set(NO_WAITER);
+    }
+    #[inline]
+    pub fn shared_id(&self) -> usize {
+        Rc::as_ptr(&self.shared) as usize
     }
     pub fn inode(&self) -> u64 {
         self.shared.inode
@@ -653,41 +725,37 @@ impl Endpoint {
             let take_pages = n_pages.min(MAX_DIRECT_COW_PAGES);
             let off = buf & (PAGE_SIZE - 1);
             let first_chunk = PAGE_SIZE - off;
-            let mut dst_bases =
-                [core::mem::MaybeUninit::<usize>::uninit(); MAX_DIRECT_COW_PAGES + 1];
+            let mut dst_bases = [0usize; MAX_DIRECT_COW_PAGES + 1];
             let mut cursor = UserL0Cursor::new();
             let Some(b0) = cursor.resolve_private_write_page_base(space, buf, first_chunk) else {
                 return Ok(None);
             };
-            dst_bases[0].write(b0);
+            dst_bases[0] = b0;
             for (i, slot) in dst_bases.iter_mut().enumerate().take(take_pages).skip(1) {
                 let va = (buf & !(PAGE_SIZE - 1)) + i * PAGE_SIZE;
                 let Some(bi) = cursor.resolve_private_write_page_base(space, va, PAGE_SIZE) else {
                     return Ok(None);
                 };
-                slot.write(bi);
+                *slot = bi;
             }
             let last_va = (buf & !(PAGE_SIZE - 1)) + take_pages * PAGE_SIZE;
             let Some(blast) = cursor.resolve_private_write_page_base(space, last_va, off) else {
                 return Ok(None);
             };
-            dst_bases[take_pages].write(blast);
-            for i in 0..take_pages {
-                let page = ring.cow_pages.pop_front().expect("checked take_pages");
-                let src = phys::phys_to_virt(page.address()) as *const u8;
-                // SAFETY: `dst_bases[0..=take_pages]` were all initialized above.
-                let (b_cur, b_next) =
-                    unsafe { (dst_bases[i].assume_init(), dst_bases[i + 1].assume_init()) };
-                let d1 = (b_cur + off) as *mut u8;
-                let d2 = b_next as *mut u8;
-                // SAFETY: `src` is a live owned RAM frame (`PAGE_SIZE` bytes),
-                // `d1..d1+first_chunk` and `d2..d2+off` are validated private-
-                // writable user RAM pages disjoint from the read-only COW frame
-                // on the sole hart with SIE=0.
-                unsafe {
-                    phys::fast_copy_nonoverlapping(src, d1, first_chunk);
-                    phys::fast_copy_nonoverlapping(src.add(first_chunk), d2, off);
-                }
+            dst_bases[take_pages] = blast;
+            let mut src_bases = [0usize; MAX_DIRECT_COW_PAGES];
+            for (i, slot) in src_bases.iter_mut().enumerate().take(take_pages) {
+                *slot = phys::phys_to_virt(ring.cow_pages[i].address());
+            }
+            // SAFETY: `src_bases[0..take_pages]` are live owned COW RAM frames
+            // kept alive in `ring.cow_pages` during the copy; `dst_bases[0..=take_pages]`
+            // are validated private-writable user RAM pages strictly disjoint from
+            // read-only COW frames on the sole hart with SIE=0; `0 < off < PAGE_SIZE`.
+            unsafe {
+                phys::copy_pages_offset(src_bases.as_ptr(), dst_bases.as_ptr(), take_pages, off);
+            }
+            for _ in 0..take_pages {
+                ring.cow_pages.pop_front();
             }
             let page_bytes = take_pages * PAGE_SIZE;
             ring.cow_bytes -= page_bytes;
@@ -745,6 +813,84 @@ impl Endpoint {
             }
             _ => Ok(None),
         }
+    }
+
+    /// Ultra-fast inline 1..=8 byte read from an already-populated contiguous
+    /// byte ring (`lat_ctx` 4-byte / `lat_pipe` 1-byte in-trap handoff), using
+    /// `try_borrow_mut` to omit panic cold stubs and specializing 1/4-byte loads.
+    ///
+    /// # Safety
+    /// `dst` must be valid for writes of `max_len` bytes and disjoint from the
+    /// pipe ring buffer on the sole hart with SIE=0.
+    #[inline(always)]
+    pub unsafe fn try_take_small(&self, dst: *mut u8, max_len: usize) -> Option<usize> {
+        if !self.readable || max_len == 0 || max_len > 8 {
+            return None;
+        }
+        let mut ring = self.shared.ring.try_borrow_mut().ok()?;
+        if ring.cow_bytes != 0 || ring.length == 0 {
+            return None;
+        }
+        let count = max_len.min(ring.length);
+        let cap = ring.bytes.len();
+        let end = ring.head + count;
+        if end > cap {
+            return None;
+        }
+        // SAFETY: `ring.head + count <= cap == ring.bytes.len()`, disjoint `dst`.
+        unsafe {
+            let src = ring.bytes.as_ptr().add(ring.head);
+            if count == 4 {
+                (dst as *mut u32).write_unaligned((src as *const u32).read_unaligned());
+            } else if count == 1 {
+                *dst = *src;
+            } else {
+                core::ptr::copy_nonoverlapping(src, dst, count);
+            }
+        }
+        ring.length -= count;
+        ring.head = if ring.length == 0 || end >= cap {
+            0
+        } else {
+            end
+        };
+        let w = self.shared.write_waiter.replace(NO_WAITER);
+        record_io_wake_hint(w);
+        Some(count)
+    }
+
+    /// Ultra-fast inline 1..=8 byte write into an already-allocated empty byte
+    /// ring (`lat_ctx` 4-byte / `lat_pipe` 1-byte express write), avoiding
+    /// out-of-line `Endpoint::write` call and `RefCell` panic cold stubs.
+    ///
+    /// # Safety
+    /// `src` must be valid for reads of `len` bytes and disjoint from the pipe
+    /// ring buffer on the sole hart with SIE=0.
+    #[inline(always)]
+    pub unsafe fn try_write_small_empty(&self, src: *const u8, len: usize) -> Option<usize> {
+        if !self.writable || len == 0 || len > 8 || !self.has_readers() {
+            return None;
+        }
+        let mut ring = self.shared.ring.try_borrow_mut().ok()?;
+        if ring.length != 0 || ring.cow_bytes != 0 || len > ring.bytes.len() {
+            return None;
+        }
+        // SAFETY: `len <= ring.bytes.len()`, disjoint `src`.
+        unsafe {
+            let dst = ring.bytes.as_mut_ptr();
+            if len == 4 {
+                (dst as *mut u32).write_unaligned((src as *const u32).read_unaligned());
+            } else if len == 1 {
+                *dst = *src;
+            } else {
+                core::ptr::copy_nonoverlapping(src, dst, len);
+            }
+        }
+        ring.head = 0;
+        ring.length = len;
+        let r = self.shared.read_waiter.replace(NO_WAITER);
+        record_io_wake_hint(r);
+        Some(len)
     }
 
     /// Single-borrow read + discard for already-validated private-writable user

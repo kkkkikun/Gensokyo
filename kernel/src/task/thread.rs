@@ -71,6 +71,10 @@ impl ThreadState {
     pub fn robust_head(&self) -> usize {
         self.robust_head
     }
+    #[inline(always)]
+    pub fn clear_tid(&self) -> usize {
+        self.clear_tid
+    }
     /// Revoke both registrations before walking. Errors are best-effort user
     /// cleanup, never a reason to retain the dead task or panic. Linux clears
     /// child_tid only with mm_users>1; production currently always passes false.

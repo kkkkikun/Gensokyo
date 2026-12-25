@@ -223,11 +223,38 @@ pub(super) fn user_fp_enabled() -> bool {
 ///
 /// # Safety
 /// Sole hart in PLV0 with interrupts disabled while handling a PLV3 trap.
+/// Inline fast check for inactive scalar FP state (`!EUEN.FPE && fp_enabled == 0`)
+/// before falling back to the out-of-line [`capture_trap_fp`] save path.
+///
+/// # Safety
+/// Sole hart in PLV0 with interrupts disabled while handling a PLV3 trap.
+#[inline(always)]
+#[cfg(all(
+    any(feature = "user-elf", feature = "disk-elf"),
+    not(feature = "user-probe")
+))]
+pub(super) unsafe fn capture_trap_fp_fast() -> crate::signal_frame::TrapFpRef {
+    if !user_fp_enabled() {
+        let src = unsafe { core::ptr::addr_of!(LOONGARCH64_USER_FP_SOURCE).read_volatile() }
+            as *const UserContext;
+        if src.is_null() || unsafe { (*src).fp_enabled == 0 } {
+            return crate::signal_frame::TrapFpRef::ZERO;
+        }
+    }
+    unsafe { capture_trap_fp() }
+}
+
 #[inline(never)]
 #[cfg(all(
     any(feature = "user-elf", feature = "disk-elf"),
     not(feature = "user-probe")
 ))]
+/// Capture live or parked scalar FP/FCC state for in-trap signal delivery.
+///
+/// # Safety
+/// Sole hart in PLV0 with interrupts disabled while handling a PLV3 trap;
+/// `LOONGARCH64_USER_FP_SOURCE` must be null or point to the active thread's
+/// live `UserContext` for the duration of the returned reference.
 pub(super) unsafe fn capture_trap_fp() -> crate::signal_frame::TrapFpRef {
     let src = unsafe { core::ptr::addr_of!(LOONGARCH64_USER_FP_SOURCE).read_volatile() }
         as *mut UserContext;
@@ -294,6 +321,112 @@ pub(super) unsafe fn park_user_fp_for_switch() {
     }
 }
 
+/// Switch hardware scalar FP ownership from the outgoing thread
+/// (`LOONGARCH64_USER_FP_SOURCE`) to incoming sibling `next` during an in-trap
+/// direct futex switch.
+///
+/// Saves outgoing FP if active (`EUEN.FPE == 1`), updates `LOONGARCH64_USER_FP_SOURCE`
+/// to `next`, and eagerly restores `next`'s FP (re-enabling `EUEN.FPE = 1`) when
+/// `(*next).fp_enabled != 0` so glibc `start_thread`/`_setjmp` incurs zero FPD
+/// traps while integer threads (`fp_enabled == 0`) remain `EUEN.FPE = 0`.
+///
+/// # Safety
+/// Sole hart in PLV0 with interrupts disabled while handling a PLV3 trap;
+/// `next` points to the incoming thread's live `UserContext`.
+#[inline]
+#[cfg(all(
+    any(feature = "user-elf", feature = "disk-elf"),
+    not(feature = "user-probe")
+))]
+pub(super) unsafe fn switch_user_fp_for_switch(next: *const UserContext) {
+    if user_fp_enabled() {
+        let src = unsafe { core::ptr::addr_of!(LOONGARCH64_USER_FP_SOURCE).read_volatile() }
+            as *mut UserContext;
+        if !src.is_null() {
+            unsafe {
+                loongarch64_save_user_fp(
+                    core::ptr::addr_of_mut!((*src).fregisters).cast::<u64>(),
+                    core::ptr::addr_of_mut!((*src).fcsr),
+                    core::ptr::addr_of_mut!((*src).fcc),
+                );
+                (*src).fp_enabled = 1;
+            }
+        }
+    }
+    unsafe {
+        core::ptr::addr_of_mut!(LOONGARCH64_USER_FP_SOURCE).write_volatile(next as usize);
+    }
+    if !next.is_null() && unsafe { (*next).fp_enabled != 0 } {
+        unsafe { loongarch64_restore_user_fp(next) };
+    } else {
+        unsafe { core::ptr::addr_of_mut!(LOONGARCH64_USER_FP_ENABLED).write_volatile(0) };
+    }
+}
+
+/// Snapshot the running parent's active hardware scalar FP registers into its
+/// `UserContext` before an in-trap `clone(CLONE_THREAD)` so the child inherits
+/// exact FP state while keeping `EUEN.FPE = 1` live for the returning parent.
+///
+/// # Safety
+/// Sole hart in PLV0 with interrupts disabled while handling a PLV3 trap.
+#[inline]
+#[cfg(all(
+    any(feature = "user-elf", feature = "disk-elf"),
+    not(feature = "user-probe")
+))]
+pub(super) unsafe fn save_user_fp_for_clone() {
+    if user_fp_enabled() {
+        let src = unsafe { core::ptr::addr_of!(LOONGARCH64_USER_FP_SOURCE).read_volatile() }
+            as *mut UserContext;
+        if !src.is_null() {
+            unsafe {
+                loongarch64_save_user_fp(
+                    core::ptr::addr_of_mut!((*src).fregisters).cast::<u64>(),
+                    core::ptr::addr_of_mut!((*src).fcsr),
+                    core::ptr::addr_of_mut!((*src).fcc),
+                );
+                (*src).fp_enabled = 1;
+                // Re-enable `EUEN.FPE = 1`: hardware FP regs still hold the
+                // parent's exact values, avoiding an immediate FPD trap on return.
+                core::arch::asm!("li.d $t0, 1", "csrwr $t0, 0x2", out("$t0") _, options(nostack));
+            }
+        }
+    }
+}
+
+/// Discard the dying thread's hardware scalar FP ownership (without reading or
+/// writing the already-dropped `LOONGARCH64_USER_FP_SOURCE`) and switch to
+/// incoming sibling `next` during an in-trap `exit(93)` handoff.
+///
+/// # Safety
+/// Sole hart in PLV0 with interrupts disabled while handling a PLV3 trap;
+/// `next` points to the incoming sibling thread's live `UserContext`.
+#[inline]
+#[cfg(all(
+    any(feature = "user-elf", feature = "disk-elf"),
+    not(feature = "user-probe")
+))]
+pub(super) unsafe fn discard_user_fp_for_exit(next: *const UserContext) {
+    unsafe {
+        core::ptr::addr_of_mut!(LOONGARCH64_USER_FP_SOURCE).write_volatile(next as usize);
+    }
+    if !next.is_null() && unsafe { (*next).fp_enabled != 0 } {
+        unsafe { loongarch64_restore_user_fp(next) };
+    } else if user_fp_enabled() {
+        unsafe {
+            core::arch::asm!("csrwr $zero, 0x2", options(nostack));
+            core::ptr::addr_of_mut!(LOONGARCH64_USER_FP_ENABLED).write_volatile(0);
+        }
+    }
+}
+
+/// Lazily activate PLV3 hardware scalar FP (`EUEN.FPE = 1`) on first FP fault,
+/// restoring from `LOONGARCH64_USER_FP_SOURCE` if previously enabled or
+/// zero-initializing registers otherwise.
+///
+/// # Safety
+/// Sole hart in PLV0 with interrupts disabled while handling a PLV3 FPD trap;
+/// `LOONGARCH64_USER_FP_SOURCE` must be null or point to a valid `UserContext`.
 pub(super) unsafe fn activate_user_fp() {
     let src = unsafe { core::ptr::addr_of!(LOONGARCH64_USER_FP_SOURCE).read_volatile() }
         as *const UserContext;

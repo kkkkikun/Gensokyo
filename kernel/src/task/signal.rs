@@ -151,6 +151,42 @@ impl SignalInfo {
         }
     }
 
+    /// Write `siginfo_t` fields directly into an already-zeroed 8-byte-aligned
+    /// buffer of length `>= SIGINFO_BYTES` using naturally aligned word stores
+    /// (avoiding byte-at-a-time `sb` expansion on RV64 `sig_overhead`).
+    ///
+    /// # Safety
+    /// `dst` must be 8-byte aligned and valid for writes of `SIGINFO_BYTES` bytes.
+    #[inline(always)]
+    pub unsafe fn write_into_zeroed_aligned(&self, dst: *mut u8) {
+        debug_assert!((dst as usize).is_multiple_of(8));
+        // SAFETY: `dst` is 8-byte aligned with `>= 128` writable bytes; every
+        // offset (`0, 8, 16, 20, 24, 32, 40`) is naturally aligned.
+        unsafe {
+            *(dst as *mut i32) = i32::from(self.number);
+            *(dst.add(8) as *mut i32) = self.code;
+            if let Some(child) = self.child {
+                *(dst.add(16) as *mut u32) = child.pid;
+                *(dst.add(20) as *mut u32) = super::ROOT_UID;
+                let signal = child.wait_status & 0x7f;
+                let status = if signal != 0 {
+                    signal
+                } else {
+                    child.wait_status >> 8
+                };
+                *(dst.add(24) as *mut i32) = status;
+                *(dst.add(32) as *mut i64) = child.user_time;
+                *(dst.add(40) as *mut i64) = child.system_time;
+            } else if let Some(addr) = self.addr {
+                *(dst.add(16) as *mut u64) = addr as u64;
+            } else if self.code != 0x80 {
+                // SI_KERNEL has no sender payload.
+                *(dst.add(16) as *mut u32) = self.sender;
+                *(dst.add(20) as *mut u32) = super::ROOT_UID;
+            }
+        }
+    }
+
     pub fn to_bytes(&self) -> [u8; SIGINFO_BYTES] {
         let mut bytes = [0; SIGINFO_BYTES];
         self.write_into_zeroed(&mut bytes);
@@ -954,6 +990,27 @@ impl SignalState {
         (1u8..=64)
             .filter(|&sig| unblocked & (1u64 << (sig - 1)) != 0)
             .find_map(check)
+    }
+
+    /// Inline handler-entry mask/oneshot update when the caller has already
+    /// verified `self.pending == 0 && thread.pending == 0` (hot in-trap self-signal).
+    #[inline(always)]
+    pub fn enter_handler_no_pending(
+        &mut self,
+        thread: &mut ThreadSignals,
+        signal: u8,
+        action: SigAction,
+    ) {
+        let bit = 1u64 << (signal - 1);
+        thread.mask |= action.mask & !UNMASKABLE_MASK;
+        if action.flags & SA_NODEFER == 0 {
+            thread.mask |= bit;
+        }
+        if action.flags & SA_RESETHAND != 0 {
+            if let Some(table) = self.actions.as_mut() {
+                table[usize::from(signal - 1)] = SigAction::default();
+            }
+        }
     }
 
     pub fn enter_handler_for(&mut self, thread: &mut ThreadSignals, signal: u8, action: SigAction) {
