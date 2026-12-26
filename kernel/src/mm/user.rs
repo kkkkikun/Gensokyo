@@ -5611,6 +5611,98 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
         self.tlb_tag.get()
     }
 
+    /// Resolve a resident, strictly read-only executable user text page at `pc`
+    /// to its 4 KiB-aligned kernel direct-map address without faulting or
+    /// mutating page tables. Returns `None` for writable, unmapped, non-exec,
+    /// or out-of-range addresses.
+    pub fn resolve_ro_exec_page(&self, pc: usize) -> Option<*const u8> {
+        user_window_end(pc)?;
+        let page_va = pc & !(PAGE_SIZE - 1);
+        let mapping = self.tables.translate(&self.store, VirtAddr(page_va)).ok()?;
+        let perms = mapping.permissions;
+        if !perms.user || perms.device || !perms.read || !perms.execute || perms.write {
+            return None;
+        }
+        let pa = PhysAddr(mapping.physical.0 & !(PAGE_SIZE - 1));
+        Some(phys::phys_to_virt(pa) as *const u8)
+    }
+
+    /// Walk resident user pages covering `[address, address + max_bytes)` using
+    /// single-walk L0 translation, coalescing physically contiguous pages into
+    /// `(direct_map_ptr, byte_len)` entries inside `out`.
+    ///
+    /// Never faults, never allocates frames, never breaks COW, and stops at the
+    /// first non-resident, executable, device, or permission-mismatched page
+    /// (and rejects `MAP_SHARED` file pages when `write == true`). Returns
+    /// `(run_count, total_covered_bytes)`.
+    pub fn resolve_resident_runs(
+        &self,
+        address: usize,
+        max_bytes: usize,
+        write: bool,
+        out: &mut [(usize, usize)],
+    ) -> (usize, usize) {
+        let Some(win_end) = user_window_end(address) else {
+            return (0, 0);
+        };
+        let max_bytes = max_bytes.min(win_end - address);
+        if max_bytes == 0 || out.is_empty() {
+            return (0, 0);
+        }
+        const L0_MASK: usize = !((PAGE_SIZE * 512) - 1);
+        let mut covered = 0usize;
+        let mut run_count = 0usize;
+        let mut l0_base = usize::MAX;
+        let mut l0_table = PhysAddr(0);
+
+        while covered < max_bytes {
+            let cursor = address + covered;
+            let page_va = cursor & !(PAGE_SIZE - 1);
+            let base = cursor & L0_MASK;
+            let slot = (cursor >> 12) & 511;
+            if base != l0_base {
+                match self.tables.find_l0_table(&self.store, VirtAddr(cursor)) {
+                    Ok((table, _)) => {
+                        l0_base = base;
+                        l0_table = table;
+                    }
+                    Err(_) => break,
+                }
+            }
+            let Ok((page_pa, perms)) = self.tables.translate_l0_slot(&self.store, l0_table, slot)
+            else {
+                break;
+            };
+            if !perms.user || perms.device || perms.execute || !perms.read {
+                break;
+            }
+            if write
+                && (!perms.write
+                    || (self.has_shared_file_pages && self.is_shared_file_page(page_va)))
+            {
+                break;
+            }
+            let off = cursor & (PAGE_SIZE - 1);
+            let chunk = (PAGE_SIZE - off).min(max_bytes - covered);
+            let kvirt = phys::phys_to_virt(PhysAddr((page_pa.0 & !(PAGE_SIZE - 1)) + off));
+            if run_count > 0 {
+                let prev = &mut out[run_count - 1];
+                if prev.0 + prev.1 == kvirt {
+                    prev.1 += chunk;
+                    covered += chunk;
+                    continue;
+                }
+            }
+            if run_count == out.len() {
+                break;
+            }
+            out[run_count] = (kvirt, chunk);
+            run_count += 1;
+            covered += chunk;
+        }
+        (run_count, covered)
+    }
+
     /// O(1) lookup in the bare-metal software micro-TLB for an already-validated
     /// exclusively writable non-shared user page containing `va` (zero page-table
     /// walk; returns `(va_page, direct_map_page_va | 1)`).

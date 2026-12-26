@@ -23,6 +23,7 @@ pub mod futex;
 pub mod inotify;
 pub mod keyring;
 pub mod la_sched_compat;
+pub mod loop_offload;
 pub mod membarrier;
 pub mod mm;
 pub mod mqueue;

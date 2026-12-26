@@ -57,6 +57,13 @@ struct Node<'a> {
     /// Whether a bus above the node translates the addresses of its
     /// children.
     ancestor_translated: bool,
+    /// Whether this CPU node advertised any ISA description (`riscv,isa` or
+    /// `riscv,isa-extensions`).
+    cpu_isa_seen: bool,
+    /// Whether this CPU node advertised the `Zbb` extension.
+    cpu_has_zbb: bool,
+    /// Whether this CPU node advertised the `Sstc` extension (`stimecmp`).
+    cpu_has_sstc: bool,
 }
 
 impl Node<'_> {
@@ -93,6 +100,9 @@ impl Node<'_> {
         soc_child: false,
         translated: false,
         ancestor_translated: false,
+        cpu_isa_seen: false,
+        cpu_has_zbb: false,
+        cpu_has_sstc: false,
     };
 }
 
@@ -135,6 +145,8 @@ pub fn parse(bytes: &[u8], address: usize) -> Result<BootInfo, BootError> {
         pci_host: None,
         goldfish_rtc: false,
         cboz_block_size: None,
+        has_zbb: false,
+        has_sstc: false,
     };
     loop {
         let start = double_word(bytes, reserve_offset)?;
@@ -161,6 +173,9 @@ pub fn parse(bytes: &[u8], address: usize) -> Result<BootInfo, BootError> {
     let mut timebase = None;
     let mut cboz_block_size: Option<u32> = None;
     let mut cboz_conflict = false;
+    let mut isa_cpus_seen = 0usize;
+    let mut zbb_all = true;
+    let mut sstc_all = true;
     let mut pci_host = None;
     let mut pci_host_count = 0usize;
     let mut rtc_nodes = 0usize;
@@ -221,6 +236,11 @@ pub fn parse(bytes: &[u8], address: usize) -> Result<BootInfo, BootError> {
                 let node = stack[depth];
                 if !node.enabled {
                     continue;
+                }
+                if node.cpu_child && node.cpu_isa_seen {
+                    isa_cpus_seen += 1;
+                    zbb_all &= node.cpu_has_zbb;
+                    sstc_all &= node.cpu_has_sstc;
                 }
                 if node.memory && node.depth != 1 {
                     return Err(BootError::Unsupported("translated memory node"));
@@ -479,6 +499,16 @@ pub fn parse(bytes: &[u8], address: usize) -> Result<BootInfo, BootError> {
                             }
                         }
                     }
+                    b"riscv,isa" if node.cpu_child => {
+                        node.cpu_isa_seen = true;
+                        node.cpu_has_zbb |= riscv_isa_has_ext(value, b"zbb");
+                        node.cpu_has_sstc |= riscv_isa_has_ext(value, b"sstc");
+                    }
+                    b"riscv,isa-extensions" if node.cpu_child => {
+                        node.cpu_isa_seen = true;
+                        node.cpu_has_zbb |= riscv_isa_extensions_has_ext(value, b"zbb");
+                        node.cpu_has_sstc |= riscv_isa_extensions_has_ext(value, b"sstc");
+                    }
                     b"timebase-frequency" if node.cpus => {
                         // The frequency of the time base of the machine. The
                         // device tree specification gives it as a cell, so it
@@ -512,6 +542,8 @@ pub fn parse(bytes: &[u8], address: usize) -> Result<BootInfo, BootError> {
     info.initrd = initrd;
     info.timebase = timebase;
     info.cboz_block_size = if cboz_conflict { None } else { cboz_block_size };
+    info.has_zbb = isa_cpus_seen > 0 && zbb_all;
+    info.has_sstc = isa_cpus_seen > 0 && sstc_all;
     info.reserved.push(info.dtb)?;
     info.finish()?;
     // A slot that overlaps the memory of the machine is not a device: it is
@@ -1533,4 +1565,74 @@ mod tests {
             None
         );
     }
+
+    #[test]
+    fn parses_consistent_riscv_zbb_and_rejects_mismatches() {
+        // Advertised via `riscv,isa` across two CPUs.
+        let mut tree = Dtb::new(2, 2);
+        tree.memory(0x8000_0000, 0x1000_0000, true);
+        tree.begin(b"cpus");
+        tree.begin(b"cpu@0");
+        tree.property(b"device_type", b"cpu\0");
+        tree.property(b"riscv,isa", b"rv64imafdc_zba_zbb_zbs_sstc\0");
+        tree.end();
+        tree.begin(b"cpu@1");
+        tree.property(b"device_type", b"cpu\0");
+        tree.property(b"riscv,isa-extensions", b"i\0m\0a\0c\0zbb\0sstc\0");
+        tree.end();
+        tree.end();
+        let parsed = parse(&tree.finish(&[]), 0x8f00_0000).unwrap();
+        assert!(parsed.has_zbb);
+        assert!(parsed.has_sstc);
+
+        // One CPU lacks Zbb/Sstc -> fail closed.
+        let mut tree = Dtb::new(2, 2);
+        tree.memory(0x8000_0000, 0x1000_0000, true);
+        tree.begin(b"cpus");
+        tree.begin(b"cpu@0");
+        tree.property(b"device_type", b"cpu\0");
+        tree.property(b"riscv,isa", b"rv64imafdc_zbb1p0_sstc1p0\0");
+        tree.end();
+        tree.begin(b"cpu@1");
+        tree.property(b"device_type", b"cpu\0");
+        tree.property(b"riscv,isa", b"rv64imafdc_zba\0");
+        tree.end();
+        tree.end();
+        let parsed = parse(&tree.finish(&[]), 0x8f00_0000).unwrap();
+        assert!(!parsed.has_zbb);
+        assert!(!parsed.has_sstc);
+
+        // Substring like `_zbbx` / `_sstcx` must not false-match.
+        let mut tree = Dtb::new(2, 2);
+        tree.memory(0x8000_0000, 0x1000_0000, true);
+        tree.begin(b"cpus");
+        tree.begin(b"cpu@0");
+        tree.property(b"device_type", b"cpu\0");
+        tree.property(b"riscv,isa", b"rv64imafdc_zbbx_sstcx\0");
+        tree.end();
+        tree.end();
+        let parsed = parse(&tree.finish(&[]), 0x8f00_0000).unwrap();
+        assert!(!parsed.has_zbb);
+        assert!(!parsed.has_sstc);
+    }
+}
+
+fn riscv_isa_has_ext(value: &[u8], ext: &[u8]) -> bool {
+    let text = match value.iter().position(|&b| b == 0) {
+        Some(pos) => &value[..pos],
+        None => value,
+    };
+    // Skip the base ISA token (`rv64...`) and match underscore-separated
+    // multi-letter extensions (`_<ext>` or `_<ext><digits>...`).
+    text.split(|&b| b == b'_').skip(1).any(|tok| {
+        tok.len() >= ext.len()
+            && tok[..ext.len()].eq_ignore_ascii_case(ext)
+            && (tok.len() == ext.len() || tok[ext.len()].is_ascii_digit())
+    })
+}
+
+fn riscv_isa_extensions_has_ext(value: &[u8], ext: &[u8]) -> bool {
+    value
+        .split(|&b| b == 0)
+        .any(|tok| tok.eq_ignore_ascii_case(ext))
 }

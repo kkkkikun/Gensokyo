@@ -247,6 +247,12 @@ pub struct BootInfo {
     /// Uniform `riscv,cboz-block-size` (in bytes) advertised across CPU nodes
     /// in the DTB, when present and consistent.
     pub cboz_block_size: Option<u32>,
+    /// True when every CPU node in the DTB consistently advertises the RISC-V
+    /// `Zbb` basic bit-manipulation extension (`orc.b`, etc.).
+    pub has_zbb: bool,
+    /// True when every CPU node in the DTB consistently advertises the RISC-V
+    /// `Sstc` supervisor timer compare extension (`stimecmp`, CSR `0x14d`).
+    pub has_sstc: bool,
 }
 
 impl BootInfo {
@@ -373,6 +379,8 @@ mod tests {
             pci_host: None,
             goldfish_rtc: false,
             cboz_block_size: None,
+            has_zbb: false,
+            has_sstc: false,
         };
         info.ram
             .push(Region {
@@ -446,6 +454,8 @@ mod tests {
             pci_host: None,
             goldfish_rtc: false,
             cboz_block_size: None,
+            has_zbb: false,
+            has_sstc: false,
         };
         info.ram
             .push(Region {
