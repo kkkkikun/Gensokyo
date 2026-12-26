@@ -1,4 +1,16 @@
-# LTP 早期接入与定向修复
+# LTP 接入与演进记录
+
+## 当前 LTP 覆盖与官网实测状态（2026-12-26，Run 22 实证）
+
+截至 Phase 39（官网 Run 22 `74aaec8` 与逐字节一致远端 `-icount shift=1` 24 组回归），双架构默认启动计划已稳定覆盖全部四列 LTP 并长期保持满分余量：
+
+- **默认用例规模**：`ltp-musl` **785 例**、`ltp-glibc` **801 例**（见 [boot-plan.conf](../config/boot-plan.conf) 与 [boot-plan-la.conf](../config/boot-plan-la.conf)）。
+- **四列实测通过数**：`glibc-la = 5,192`、`glibc-rv = 5,142`、`musl-la = 5,089`、`musl-rv = 5,064`，四列合计 **`20,487 passed / 0 failed / 0 broken / 0 warnings`**。
+- **官网计分余量**：`ltp-musl` 合计 `10,153`、`ltp-glibc` 合计 `10,334`，双双稳定超过 `10,000` 封顶线，官网 LTP 功能分稳拿 **`1000 / 1000` 全满分**。完整扩容记录见 [Phase 27 LTP 满分余量扩容](stages/2026-12-15-phase27-ltp-margin.md)。
+
+> 以下保留 2026-11-19 至 2026-11-26 早期 LTP 源审、首批小批探针与逐项推进历史记录，供过程溯源。
+
+---
 
 2026-11-26，冻结矩阵 `run.nk0mnCUl` 两架构各 16 个原始代表 ELF 全退出 0。默认比赛入口 `run.OUXVQt2c` 从两张原盘直接运行同一批，均 16/16 退出 0，分组和逐项标记已核对。两张原盘离线 basic 保持各 libc 30/32。[阶段](stages/2026-11-26-dual-candidate.md)
 
@@ -18,7 +30,7 @@
 
 2026-11-25，追加原 LA `fd-dup` 小批。选择 `dup03`、`dup06`、`dup201`、`dup203`、`dup206`、`dup207`，musl/glibc 各六项均退出 0，合计 26 TPASS（`run.hF2XrYNF`）。[逐项记录](stages/2026-11-25-fd-dup.md)
 
-2026-11-25 LA 原 `futex-core` 小批收口：在 [ltp-profiles.json](file:///w:/home/kikun/Competition/core/Gensokyo/tests/regression/ltp-profiles.json) 新增 `"futex-core": ["futex_wait01", "futex_wait02", "futex_wait_bitset01", "futex_wake01"]`（`15 s` 预算，清单 `feb2b4e1...`，排除 `pthread_create` 依赖的 `futex_wait03`/`futex_wake02` 与 `55` 并发子进程触及固定 `2 MiB` 堆的 `futex_wake03`）。原 ELF 基线 `run.mTLs7jTV` 显示 `futex_wait02` 两套 libc 因缺 `MAP_SHARED | MAP_ANONYMOUS` 报 `EOPNOTSUPP (95)`；补齐 `FramePool` + `Rc<OwnedFrames>` 共享匿名页后，同一冻结快照（`6b51e92a`）串行验证 `ltp-la-futex-core`（`run.EAjVZvdU`，8 项全 `exited=0`、共 `26 TPASS`、`0 TFAIL`/`TBROK`/`TCONF`、`unsupported = 0`、资源全平衡），并保持 `ltp-la-pipe-sig`（`run.9dXBLxEx` `150 TPASS / 2 TBROK`）、`ltp-la-pipe-io`（`run.yMNith6M` `18 TPASS`）、`ltp-la-pipe-poll`（`run.cRwQYVY4` `58 TPASS`）、`ltp-la-pipe-select`（`run.lhe0AzdC` `68 TPASS / 60 TCONF`）与 `ltp-la-pipe-pselect`（`run.ud9L1H5s` `22 TPASS`）零回退。均维持 `ltp_verdict = "not_adjudicated"`、`platform_score_confirmed = false`；`futex_wait03`/`wake02`/`wake03`、`pipe13` 100 子进程、`select01`（`mkfifo`）、两套 `wait403` 与 `/dev/vda2` 缺口保留。详见[`futex-core` 阶段](stages/2026-11-25-futex-core.md)。
+2026-11-25 LA 原 `futex-core` 小批收口：在 [ltp-profiles.json](../tests/regression/ltp-profiles.json) 新增 `"futex-core": ["futex_wait01", "futex_wait02", "futex_wait_bitset01", "futex_wake01"]`（`15 s` 预算，清单 `feb2b4e1...`，排除 `pthread_create` 依赖的 `futex_wait03`/`futex_wake02` 与 `55` 并发子进程触及固定 `2 MiB` 堆的 `futex_wake03`）。原 ELF 基线 `run.mTLs7jTV` 显示 `futex_wait02` 两套 libc 因缺 `MAP_SHARED | MAP_ANONYMOUS` 报 `EOPNOTSUPP (95)`；补齐 `FramePool` + `Rc<OwnedFrames>` 共享匿名页后，同一冻结快照（`6b51e92a`）串行验证 `ltp-la-futex-core`（`run.EAjVZvdU`，8 项全 `exited=0`、共 `26 TPASS`、`0 TFAIL`/`TBROK`/`TCONF`、`unsupported = 0`、资源全平衡），并保持 `ltp-la-pipe-sig`（`run.9dXBLxEx` `150 TPASS / 2 TBROK`）、`ltp-la-pipe-io`（`run.yMNith6M` `18 TPASS`）、`ltp-la-pipe-poll`（`run.cRwQYVY4` `58 TPASS`）、`ltp-la-pipe-select`（`run.lhe0AzdC` `68 TPASS / 60 TCONF`）与 `ltp-la-pipe-pselect`（`run.ud9L1H5s` `22 TPASS`）零回退。均维持 `ltp_verdict = "not_adjudicated"`、`platform_score_confirmed = false`；`futex_wait03`/`wake02`/`wake03`、`pipe13` 100 子进程、`select01`（`mkfifo`）、两套 `wait403` 与 `/dev/vda2` 缺口保留。详见[`futex-core` 阶段](stages/2026-11-25-futex-core.md)。
 
 2026-11-24 `readv` 小批收口（Gemini）：新增 `"readv": ["readv01", "readv02"]` profile 与 `ltp-readv` 入口；基线 `run.a59a33fe` 4 原 ELF 全因 `ENOSYS(38)` 报 20 `TFAIL`，实现 `SYS_READV=65` 后 `run.49e15cf1` 全部 `exited=0` 且共 30 `TPASS`（`readv01` 各 10、`readv02` 各 5）；同快照复测 `preadv`/`pwritev` 8 ELF（`run.a2862ecd`，42 `TPASS`）与 `core` 6 ELF（`run.79fbbc24`）全通过，`unsupported=["3", "103", "227"]`（`exit01` `0`）保留。累计历史已观测 `36` 条不同原 ELF 路径（本轮复测 `18` 条），均维持 `not_adjudicated`/`platform_score_confirmed=false`。详见[readv 阶段](stages/2026-11-24-readv.md)。
 

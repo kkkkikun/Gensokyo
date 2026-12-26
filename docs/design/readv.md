@@ -4,9 +4,9 @@
 
 ## 目标与入口设计
 
-在复用前序[标量定位 IO](positioned-io.md)与[定位向量 IO](positioned-vector-io.md)的基础上，接入 RV64 raw `readv = 65`（[syscall.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/syscall.rs) 加入 `SYS_READV`，经 `SyscallOutcome::File` 在内核 root、`SIE=0`、活动用户借用已清除且单一 hart 的边界服务，不在 trap 内访问后端或持有用户空间引用）。
+在复用前序[标量定位 IO](positioned-io.md)与[定位向量 IO](positioned-vector-io.md)的基础上，接入 RV64 raw `readv = 65`（[syscall.rs](../../kernel/src/syscall.rs) 加入 `SYS_READV`，经 `SyscallOutcome::File` 在内核 root、`SIE=0`、活动用户借用已清除且单一 hart 的边界服务，不在 trap 内访问后端或持有用户空间引用）。
 
-1. **共享 `iovec` 解析与有界快照（[file.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/file.rs)）**：
+1. **共享 `iovec` 解析与有界快照（[file.rs](../../kernel/src/file.rs)）**：
    - 提取单一共享校验循环 `Files::for_each_iov`，统一执行 `iovcnt <= 1024`（拒绝负值或越界 `UIO_MAXIOV` 返回 `-22`/`EINVAL`）、`iovcnt == 0` 提前返回 `0`（不解引用表地址）、用户态可读区预检（`-14`/`EFAULT`）、逐 16B 记录长度解析及总长 `<= isize::MAX` 溢出校验（`-22`/`EINVAL`）。
    - 提取 `Files::validate_iovecs`（零堆分配，供写路径与阻塞管道预检复用）与 `Files::snapshot_iovecs`：新增栈内固定 `FAST_IOV = 8` 快照枚举 `IovSnapshot::{Inline, Heap}`，常见不超过 8 个向量完全不分配内核堆；超过 8 且至多 `1024` 个向量时先验证表可读性，再通过 `try_reserve_exact`（失败 `-12`/`ENOMEM`）落盘快照，并在内核 root 服务结束前 RAII 释放。
    - 提前快照的意义与 `preadv` 一致：用户输出缓冲区可能与 `iovec` 表地址别名重叠，先冻结再散射写回可防止前一段拷贝覆写后续向量描述；同时提取共享 `Files::read_node_vectors` 与 `preadv` 共用单次 `<= 4096 B` 短读与逐向量可写预检逻辑，避免代码重复。
@@ -17,7 +17,7 @@
 3. **管道阻塞、EOF 与部分消费（`Files::pipe_io` `65` 分支）**：
    - 先验读端方向（写端返回 `-9`/`EBADF`），再在**阻塞或 `EAGAIN` 检查前**调用零堆分配的 `validate_iovecs`：`iovcnt > 1024` / 溢出报 `-22`，非法表报 `-14`，总长 `0` 直接返回 `Ok(0)` 而不触发阻塞或 `EAGAIN`、亦不触碰 `iov_base`。
    - 对非零总长调用 `pipe.peek(&mut buffer[..total.min(CAPACITY)])`：空缓冲且仍有 writer 时返回 `-11`（由外层 `pipe_io` 按 `O_NONBLOCK` 转为 `FileOutcome::Wait` 或直接返回 `-EAGAIN`），阻塞等待期间**零内核堆分配且未消费字节**；空缓冲且无 writer 时立即返回 `Ok(0)`（EOF），同样不触碰 `iov_base`。
-   - 当且仅当 `available > 0` 时调用 `snapshot_iovecs` 冻结向量描述并逐向量散射写回；首向量错误返回 `-14` 且不调用 `pipe.discard`（缓冲全量保留）；若前序向量成功后再遇不可写向量，仅通过 `pipe.discard(copied)` 消费已成功拷贝给用户空间的 `copied` 字节并保留后续管道数据，随后返回 `Ok(copied)`（由 [pipe.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/pipe.rs) 宿主测试与 RV 探针双重验证）。
+   - 当且仅当 `available > 0` 时调用 `snapshot_iovecs` 冻结向量描述并逐向量散射写回；首向量错误返回 `-14` 且不调用 `pipe.discard`（缓冲全量保留）；若前序向量成功后再遇不可写向量，仅通过 `pipe.discard(copied)` 消费已成功拷贝给用户空间的 `copied` 字节并保留后续管道数据，随后返回 `Ok(copied)`（由 [pipe.rs](../../kernel/src/pipe.rs) 宿主测试与 RV 探针双重验证）。
 
 ## 安全与明确非宣称边界
 
@@ -28,7 +28,7 @@
 
 ## LoongArch 64 用户/PCI 主线优先级评估
 
-结合当前仓库结构（[main.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/main.rs)、[Cargo.toml](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/Cargo.toml)、[kernel/src/arch/loongarch64/](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/arch/loongarch64)）、时间窗口（距离 2026-12-27 约余 33 天）与实证收益对比：
+结合当前仓库结构（[main.rs](../../kernel/src/main.rs)、[Cargo.toml](../../kernel/Cargo.toml)、[kernel/src/arch/loongarch64/](../../kernel/src/arch/loongarch64)）、时间窗口（距离 2026-12-27 约余 33 天）与实证收益对比：
 
 | 维度 | 继续 RV64 长尾 / `mount` (`vfat`) | 启动 LA64 用户/PCI 独立主线 |
 | --- | --- | --- |

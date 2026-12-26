@@ -12,9 +12,9 @@ Phase 3r（`run.1aYNPpbr`）将四组 `libctest` 的未支持系统调用清零�
 
 ## 设计与实现
 
-- **信号队列与投递**：[signal.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/task/signal.rs) 新增 `pub const SIGRT_32: u8 = 32`，纳入 `DEFAULT_FATAL` 与 `CAUGHT_SIGNALS`，在 `ThreadSignals` 中为信号 32 与 33 各自维护独立的 8 槽有界 FIFO（`RT_QUEUE_CAPACITY = 8`，满返回 `-EAGAIN`），沿用既有 `SI_TKILL` 编码、屏蔽保留、单次消费及处置重置清理规则。
-- **系统调用入口**：[process.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/process.rs) 在 `tkill`/`tgkill` 放行 `SIGRT_32`，双架构 RV64/LA64 共用同一投递与 `rt_sigreturn` 路径。
-- **测试覆盖**：[signal.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/task/signal.rs) 将原 `realtime_33_*` 单测扩展为 `realtime_32_and_33_preserve_sender_fifo_mask_and_capacity`（宿主单测 342 项）；[pthread_clone.c](file:///w:/home/kikun/Competition/core/Gensokyo/tests/user/pthread_clone.c) 与 [pthread-probe.sh](file:///w:/home/kikun/Competition/core/Gensokyo/scripts/pthread-probe.sh) 泛化定向实时信号探针，同时验证信号 32 与 33 的屏蔽入队、取消屏蔽 FIFO 交付与停驻 futex `EINTR`（输出 `DIRECTED RT32 SI_TKILL FIFO AND FUTEX EINTR OK` 与 `DIRECTED RT33 SI_TKILL FIFO AND FUTEX EINTR OK`）。
+- **信号队列与投递**：[signal.rs](../../kernel/src/task/signal.rs) 新增 `pub const SIGRT_32: u8 = 32`，纳入 `DEFAULT_FATAL` 与 `CAUGHT_SIGNALS`，在 `ThreadSignals` 中为信号 32 与 33 各自维护独立的 8 槽有界 FIFO（`RT_QUEUE_CAPACITY = 8`，满返回 `-EAGAIN`），沿用既有 `SI_TKILL` 编码、屏蔽保留、单次消费及处置重置清理规则。
+- **系统调用入口**：[process.rs](../../kernel/src/process.rs) 在 `tkill`/`tgkill` 放行 `SIGRT_32`，双架构 RV64/LA64 共用同一投递与 `rt_sigreturn` 路径。
+- **测试覆盖**：[signal.rs](../../kernel/src/task/signal.rs) 将原 `realtime_33_*` 单测扩展为 `realtime_32_and_33_preserve_sender_fifo_mask_and_capacity`（宿主单测 342 项）；[pthread_clone.c](../../tests/user/pthread_clone.c) 与 [pthread-probe.sh](../../scripts/pthread-probe.sh) 泛化定向实时信号探针，同时验证信号 32 与 33 的屏蔽入队、取消屏蔽 FIFO 交付与停驻 futex `EINTR`（输出 `DIRECTED RT32 SI_TKILL FIFO AND FUTEX EINTR OK` 与 `DIRECTED RT33 SI_TKILL FIFO AND FUTEX EINTR OK`）。
 
 ## 比赛服务器实测
 

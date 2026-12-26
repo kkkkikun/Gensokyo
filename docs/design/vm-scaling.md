@@ -10,20 +10,20 @@ Phase 2b（对应 [roadmap.md](../roadmap.md) Phase 2 第二阶段）围绕 Phas
 ## 关键不变量
 
 1. **分级堆预算与惰性预约**：
-   - [heap.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/heap.rs)：`HEAP_BYTES` 在 `cfg(feature = "disk-suite")` 下设为 `8 * 1024 * 1024`（`2048` 物理帧），其余构建（含 `heap-probe` 与宿主单测）保持 `2 * 1024 * 1024`，守住原 `2 MiB` 堆回归语义与帧核算平衡。
-   - [mm/user.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/mm/user.rs)：`MAX_HEAP_BYTES = 64 * 1024 * 1024`；`UserHeap::new` 不再预先全量 `try_reserve` 全部上限页向量，而由 `set_break` 与 `fork_copy_inner` 按需调用 `try_reserve` 增量扩容，并在收缩时通过 `partition_point` 截取有序页集合 `unmap_heap_pages`。
+   - [heap.rs](../../kernel/src/heap.rs)：`HEAP_BYTES` 在 `cfg(feature = "disk-suite")` 下设为 `8 * 1024 * 1024`（`2048` 物理帧），其余构建（含 `heap-probe` 与宿主单测）保持 `2 * 1024 * 1024`，守住原 `2 MiB` 堆回归语义与帧核算平衡。
+   - [mm/user.rs](../../kernel/src/mm/user.rs)：`MAX_HEAP_BYTES = 64 * 1024 * 1024`；`UserHeap::new` 不再预先全量 `try_reserve` 全部上限页向量，而由 `set_break` 与 `fork_copy_inner` 按需调用 `try_reserve` 增量扩容，并在收缩时通过 `partition_point` 截取有序页集合 `unmap_heap_pages`。
 2. **`UserVm` 有序分页与就地页表更新**：
-   - [mm/user_vm.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/mm/user_vm.rs) 与 [mm/user.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/mm/user.rs)：`MAX_MAP_BYTES = 64 * 1024 * 1024`、`MAX_VM_PAGES = 49152`、`MMAP_END = STACK_GROW_LOW`。
+   - [mm/user_vm.rs](../../kernel/src/mm/user_vm.rs) 与 [mm/user.rs](../../kernel/src/mm/user.rs)：`MAX_MAP_BYTES = 64 * 1024 * 1024`、`MAX_VM_PAGES = 49152`、`MMAP_END = STACK_GROW_LOW`。
    - `self.pages` / `heap.pages` 经 `insert_page_sorted` 按页地址严格升序维护，`owned_page` 采用二分查找 `O(log P)`；`find_mapping` 依托 `mmap_cursor` 与有序间隙跳跃完成映射槽分配并回写游标。
    - `map_region`、`unmap_region` 与 `protect_region` 直接对共享活动根页表执行就地修改与回滚，仅当 `#[cfg(feature = "user-probe")] self.vm_table_budget.is_some()` 时保留 `shadow_tables()` 预算路径，兼容既有 `probe_vm_table_budget` 故障注入探针而不影响竞赛路径性能。
 3. **双架构按需用户栈边界**：
    - `MAX_STACK_BYTES = 8 * 1024 * 1024`，`STACK_GROW_LOW = USER_VA_END - MAX_STACK_BYTES`，且固定在 `MMAP_END` 之上，避免匿名/文件 `mmap` 侵入栈增长带。
-   - [arch/riscv64/trap.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/arch/riscv64/trap.rs) 与 [arch/loongarch64/trap.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/arch/loongarch64/trap.rs) 在用户加载/存储页故障时，对落入 `[STACK_GROW_LOW, USER_VA_END)` 且满足 `addr >= sp.saturating_sub(4096)` 的访问返回 `UserEvent::PageFault`（[user.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/user.rs)）。
-   - [process.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/process.rs) 收到 `UserEvent::PageFault` 后调用 `grow_stack_page` 分配零页并续传 `keep_slice_cursor`；若越界或此前已用 `mprotect(..., PROT_NONE)` 保护（由 `user_vm.rs` 单元测试覆盖），仍按常规缺页失败向用户态递送 `SIGSEGV`。
+   - [arch/riscv64/trap.rs](../../kernel/src/arch/riscv64/trap.rs) 与 [arch/loongarch64/trap.rs](../../kernel/src/arch/loongarch64/trap.rs) 在用户加载/存储页故障时，对落入 `[STACK_GROW_LOW, USER_VA_END)` 且满足 `addr >= sp.saturating_sub(4096)` 的访问返回 `UserEvent::PageFault`（[user.rs](../../kernel/src/user.rs)）。
+   - [process.rs](../../kernel/src/process.rs) 收到 `UserEvent::PageFault` 后调用 `grow_stack_page` 分配零页并续传 `keep_slice_cursor`；若越界或此前已用 `mprotect(..., PROT_NONE)` 保护（由 `user_vm.rs` 单元测试覆盖），仍按常规缺页失败向用户态递送 `SIGSEGV`。
 4. **`/proc/self/smaps` 与 `SYS_READLINKAT (78)`**：
-   - [syscall.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/syscall.rs) 接入 `SYS_READLINKAT = 78` 至 `SyscallOutcome::File`；[file.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/file.rs) 实现 `Files::readlinkat`，解析 `/proc/self` -> `<pid>`、`/proc/self/exe` 与 `/proc/<pid>/exe` -> `Process::exec_path`，按 POSIX 语义校验非法参数、缓冲大小与截断写入。
-   - [process.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/process.rs) 的 `resolve_exec_image` 返回 `(node, size, resolved)` 并跟踪 `Process::exec_path`（跨 `fork` 继承、`execve` 更新），`refresh_proc` 调用 `memory_stats_kib()` 更新当前 `ProcTask` 的 `vm_kib`/`rss_kib`/`private_dirty_kib` 与 `ReadOnlyProc::set_current_pid`。
-   - [fs/procfs.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/fs/procfs.rs) 暴露 `ProcKind::Smaps` 与 `/proc/self` 解析，输出 `00010000-00011000 rw-p 00000000 00:00 0 [heap]` 及真实 `Size:`、`Rss:`、`Private_Dirty:`，满足用户态 `print_stats` 解析要求。
+   - [syscall.rs](../../kernel/src/syscall.rs) 接入 `SYS_READLINKAT = 78` 至 `SyscallOutcome::File`；[file.rs](../../kernel/src/file.rs) 实现 `Files::readlinkat`，解析 `/proc/self` -> `<pid>`、`/proc/self/exe` 与 `/proc/<pid>/exe` -> `Process::exec_path`，按 POSIX 语义校验非法参数、缓冲大小与截断写入。
+   - [process.rs](../../kernel/src/process.rs) 的 `resolve_exec_image` 返回 `(node, size, resolved)` 并跟踪 `Process::exec_path`（跨 `fork` 继承、`execve` 更新），`refresh_proc` 调用 `memory_stats_kib()` 更新当前 `ProcTask` 的 `vm_kib`/`rss_kib`/`private_dirty_kib` 与 `ReadOnlyProc::set_current_pid`。
+   - [fs/procfs.rs](../../kernel/src/fs/procfs.rs) 暴露 `ProcKind::Smaps` 与 `/proc/self` 解析，输出 `00010000-00011000 rw-p 00000000 00:00 0 [heap]` 及真实 `Size:`、`Rss:`、`Private_Dirty:`，满足用户态 `print_stats` 解析要求。
 
 ## 实测结果与保留缺口
 
@@ -38,7 +38,7 @@ RV64 与 LA64 共用该机制。单次映射上限为 128 MiB，地址空间页�
 
 ## Phase 3r 私有匿名 `mremap(216)`
 
-`SYS_MREMAP (216)` 在 [file.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/file.rs) 校验 `flags`（支持 `0` 与 `MREMAP_MAYMOVE = 1`，其余合法位组合返回 `-EOPNOTSUPP`，非法位返回 `-EINVAL`），由 [user_vm.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/mm/user_vm.rs) 的 `remap_private_anonymous` 执行：
+`SYS_MREMAP (216)` 在 [file.rs](../../kernel/src/file.rs) 校验 `flags`（支持 `0` 与 `MREMAP_MAYMOVE = 1`，其余合法位组合返回 `-EOPNOTSUPP`，非法位返回 `-EINVAL`），由 [user_vm.rs](../../kernel/src/mm/user_vm.rs) 的 `remap_private_anonymous` 执行：
 - 源区间必须为页对齐、权限一致的连续私有匿名映射，且不与 `brk` 保留区或信号 restorer 重叠。
 - 缩小直接调用 `unmap_region` 回收尾页；扩展优先原地追加零页（`PROT_NONE` 保持 `UserFrame::Reserved`）。
 - 原地尾部被占且设置 `MREMAP_MAYMOVE` 时，`move_anonymous_pages` 在候选页表（`shadow_tables()`）上先移除旧 PTE、以原物理帧安装新址 PTE 并映射新尾页，成功后再切换活动表并更新 `self.pages` 地址，确保搬移或页表分配失败时不丢失原映射且不泄漏临时帧。成功后执行双架构 `flush_instructions()`。验证记录见 [Phase 3r 阶段记录](../stages/2026-11-28-phase3r-mremap.md)。

@@ -10,9 +10,9 @@
 
 ## 设计与实现
 
-- **启动计划上限**：[boot_plan.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/boot_plan.rs) 将 `MAX_SELECTED` 由 `12` 扩至 `48`、`MAX_BYTES` 由 `4096` 扩至 `8192`（均为编译期只读切片的解析边界，`Group::selection` 仅持有 `Option<&'a str>`，不增加栈或堆占用）。
-- **默认启动计划**：[boot-plan.conf](file:///w:/home/kikun/Competition/core/Gensokyo/config/boot-plan.conf) 与 [boot-plan-la.conf](file:///w:/home/kikun/Competition/core/Gensokyo/config/boot-plan-la.conf) 的 `ltp-musl` 与 `ltp-glibc` 各自追加 29 例：`brk01`、`close01`、`dup01`、`dup02`、`dup03`、`dup201`、`dup202`、`exit02`、`ftruncate01`、`futex_wait01`、`futex_wait_bitset01`、`futex_wake01`、`getcwd01`、`getrandom01`–`04`、`getrusage01`–`02`、`gettimeofday01`、`getuid01`、`pread01`、`pwrite01`、`readv01`–`02`、`times01`、`umask01`、`uname02`、`writev01`。
-- **检查器**：[check-default-entry.py](file:///w:/home/kikun/Competition/core/Gensokyo/scripts/check-default-entry.py) 将全部 29 例纳入 `ADDED_LTP`，确保每例都通过 `RUN LTP CASE` / `FAIL LTP CASE : 0`、单条 `Summary:` 块、`passed > 0`、`failed == broken == 0`、`exited=0` 与 `unsupported_calls == [0, 0, 0]` 校验。
+- **启动计划上限**：[boot_plan.rs](../../kernel/src/boot_plan.rs) 将 `MAX_SELECTED` 由 `12` 扩至 `48`、`MAX_BYTES` 由 `4096` 扩至 `8192`（均为编译期只读切片的解析边界，`Group::selection` 仅持有 `Option<&'a str>`，不增加栈或堆占用）。
+- **默认启动计划**：[boot-plan.conf](../../config/boot-plan.conf) 与 [boot-plan-la.conf](../../config/boot-plan-la.conf) 的 `ltp-musl` 与 `ltp-glibc` 各自追加 29 例：`brk01`、`close01`、`dup01`、`dup02`、`dup03`、`dup201`、`dup202`、`exit02`、`ftruncate01`、`futex_wait01`、`futex_wait_bitset01`、`futex_wake01`、`getcwd01`、`getrandom01`–`04`、`getrusage01`–`02`、`gettimeofday01`、`getuid01`、`pread01`、`pwrite01`、`readv01`–`02`、`times01`、`umask01`、`uname02`、`writev01`。
+- **检查器**：[check-default-entry.py](../../scripts/check-default-entry.py) 将全部 29 例纳入 `ADDED_LTP`，确保每例都通过 `RUN LTP CASE` / `FAIL LTP CASE : 0`、单条 `Summary:` 块、`passed > 0`、`failed == broken == 0`、`exited=0` 与 `unsupported_calls == [0, 0, 0]` 校验。
 
 ## 比赛服务器实测
 

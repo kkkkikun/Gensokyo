@@ -4,12 +4,12 @@
 
 ## 问题定位与实现
 
-1. **非 `/proc` 系统调用跳过全量 `refresh_proc`**：本地 RV64 基线（`logs/phase3d-lmbench.TYXrf2Gy/`）发现 `service_file` 与 `UserEvent::Memory` 在每次文件/内存调用前均无条件刷新 `ReadOnlyProc`（遍历全部进程与页表）。在 [file.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/file.rs) 新增 `fd_is_proc`/`cwd_is_proc`，在 [process.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/process.rs) 仅对路径前缀为 `/proc`、当前目录位于 `/proc` 或目标 FD 为 `Node::Proc` 的调用执行 `refresh_proc`，并移除 `UserEvent::Memory` 的无效刷新。
-2. **`mkdir("/")` 返回 `-EEXIST`**：`lmbench_testcode.sh` 执行 `mkdir -p /var/tmp` 时因 `ReadOnlyProc::create` / `RootOverlay::create` 对 `"/"` 返回 `InvalidName`（`-EINVAL`）失败。在 [procfs.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/fs/procfs.rs) 与 [overlay.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/fs/overlay.rs) 改为对 `"/"` 返回 `FsError::AlreadyExists`（`-17 EEXIST`）。
+1. **非 `/proc` 系统调用跳过全量 `refresh_proc`**：本地 RV64 基线（`logs/phase3d-lmbench.TYXrf2Gy/`）发现 `service_file` 与 `UserEvent::Memory` 在每次文件/内存调用前均无条件刷新 `ReadOnlyProc`（遍历全部进程与页表）。在 [file.rs](../../kernel/src/file.rs) 新增 `fd_is_proc`/`cwd_is_proc`，在 [process.rs](../../kernel/src/process.rs) 仅对路径前缀为 `/proc`、当前目录位于 `/proc` 或目标 FD 为 `Node::Proc` 的调用执行 `refresh_proc`，并移除 `UserEvent::Memory` 的无效刷新。
+2. **`mkdir("/")` 返回 `-EEXIST`**：`lmbench_testcode.sh` 执行 `mkdir -p /var/tmp` 时因 `ReadOnlyProc::create` / `RootOverlay::create` 对 `"/"` 返回 `InvalidName`（`-EINVAL`）失败。在 [procfs.rs](../../kernel/src/fs/procfs.rs) 与 [overlay.rs](../../kernel/src/fs/overlay.rs) 改为对 `"/"` 返回 `FsError::AlreadyExists`（`-17 EEXIST`）。
 3. **捕获 `SIGUSR1`/`SIGUSR2` 与 `SA_RESTART`**：
-   - 在 [signal.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/task/signal.rs) 与 [process.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/process.rs) 接入 `SIGUSR1 (10)` 与 `SIGUSR2 (12)` 的默认终止与捕获信号帧交付，解锁 `lmbench` `lat_sig catch`。
-   - 串行回归 `run.rxSLz3cL` 在 LA64 `futex_wait02` 捕获真实回归：LTP 父进程在 `waitpid` 中收到带 `SA_RESTART (0x1000_0000)` 标志的 `SIGUSR1` 时被错误打断返回 `EINTR`。在 [process.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/process.rs) 的 `deliver_pending` 中为 `State::Waiting` 实现 `SA_RESTART`（`context.pc = context.pc.wrapping_sub(4)`，在 `rt_sigreturn` 后以原始寄存器重执行 4 字节 `ecall`/`syscall`）。
-4. **双架构探针与原盘入口**：在 [proc-stat.c](file:///w:/home/kikun/Competition/core/Gensokyo/tests/user/proc-stat.c) 与 [proc-stat-probe.sh](file:///w:/home/kikun/Competition/core/Gensokyo/scripts/proc-stat-probe.sh) 新增 `test_mkdir_root_and_sigusr1`（`MKDIR ROOT EEXIST AND CAUGHT SIGUSR1 OK`，含 `SA_RESTART` `wait4` 复现）；新增 [lmbench-probe.sh](file:///w:/home/kikun/Competition/core/Gensokyo/scripts/lmbench-probe.sh) 与 `scripts/remote.sh lmbench-baseline`。
+   - 在 [signal.rs](../../kernel/src/task/signal.rs) 与 [process.rs](../../kernel/src/process.rs) 接入 `SIGUSR1 (10)` 与 `SIGUSR2 (12)` 的默认终止与捕获信号帧交付，解锁 `lmbench` `lat_sig catch`。
+   - 串行回归 `run.rxSLz3cL` 在 LA64 `futex_wait02` 捕获真实回归：LTP 父进程在 `waitpid` 中收到带 `SA_RESTART (0x1000_0000)` 标志的 `SIGUSR1` 时被错误打断返回 `EINTR`。在 [process.rs](../../kernel/src/process.rs) 的 `deliver_pending` 中为 `State::Waiting` 实现 `SA_RESTART`（`context.pc = context.pc.wrapping_sub(4)`，在 `rt_sigreturn` 后以原始寄存器重执行 4 字节 `ecall`/`syscall`）。
+4. **双架构探针与原盘入口**：在 [proc-stat.c](../../tests/user/proc-stat.c) 与 [proc-stat-probe.sh](../../scripts/proc-stat-probe.sh) 新增 `test_mkdir_root_and_sigusr1`（`MKDIR ROOT EEXIST AND CAUGHT SIGUSR1 OK`，含 `SA_RESTART` `wait4` 复现）；新增 [lmbench-probe.sh](../../scripts/lmbench-probe.sh) 与 `scripts/remote.sh lmbench-baseline`。
 
 ## 中间失败与最终验证
 

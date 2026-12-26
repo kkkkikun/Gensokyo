@@ -35,12 +35,12 @@
 
 ### 2.3 `check`（`bash scripts/remote.sh check`）
 
-- 结果：状态 0。远端快照 `/home/kikun/Competition/Gensokyo/runs/run.8aywyNtX`，本地产物 `logs/remote/run.8aywyNtX/`。
+- 结果：状态 0。远端快照 `<remote-work>/runs/run.8aywyNtX`，本地产物 `logs/remote/run.8aywyNtX/`。
 - 内容：rustfmt 通过；宿主算法测试 24 项全部通过；两个架构默认特性 Clippy（`-D warnings`）通过。
 
 ### 2.4 `smoke`（`bash scripts/remote.sh smoke`）
 
-- 结果：状态 0。远端快照 `/home/kikun/Competition/Gensokyo/runs/run.AL5ryz9Y`，本地产物 `logs/remote/run.AL5ryz9Y/`。
+- 结果：状态 0。远端快照 `<remote-work>/runs/run.AL5ryz9Y`，本地产物 `logs/remote/run.AL5ryz9Y/`。
 - 末行汇总：`QEMU cases: 46 passed, 2 known failures (XFAIL, not passes)`。
 - 覆盖范围与逐条 PASS 归属（合计 114 条 PASS 行，全部来自实际 QEMU 运行或 ELF 检查）：
   - `scripts/check-memory.py` 16 条（RAM/空洞/保留区/元数据与帧计数，覆盖 512M/1G/2G/4G）；
@@ -77,7 +77,7 @@
 | 项目 | 值 |
 | --- | --- |
 | 仓库 | `oscomp/testsuits-for-oskernel`（GitHub） |
-| 本地路径 | `/home/kikun/Competition/core/oscomp-2027/04-往年测例/testsuits-for-oskernel` |
+| 本地路径 | `<local-ref>/testsuits-for-oskernel` |
 | 本地可用 ref | `origin/pre-2025` = `8b58dd16d26d30f7c74d48d5832d870d3051b703`（"change image to 20250624"），与 `docs/roadmap.md` 记录一致 |
 | 本地当前检出分支 | `final-2026`（决赛 CAgent + BuildStorm 测例，**不含** `basic`） |
 | `basic` 目录 | 仅存在于 `origin/pre-2025`，共 98 个文件 |

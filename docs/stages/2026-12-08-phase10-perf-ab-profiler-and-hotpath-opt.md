@@ -11,9 +11,9 @@
 
 ## 2. 新增性能工程工具
 
-- [scripts/perf-score.py](file:///w:/home/kikun/Competition/core/Gensokyo/scripts/perf-score.py) 与 [tests/regression/test_perf_score.py](file:///w:/home/kikun/Competition/core/Gensokyo/tests/regression/test_perf_score.py)：解析 6 套件（`lmbench`/`iozone`/`libcbench`/`iperf`/`netperf`/`cyclictest`）四列全量指标，支持多轮中位数聚合、自动回退告警（`<= -5%`）与按官网权重估算的离线加权指标（`Weighted Perf Index` / `Offline Proxy ΔScore`，明确区分于官网判分）。
-- [scripts/perf-ab.sh](file:///w:/home/kikun/Competition/core/Gensokyo/scripts/perf-ab.sh) 与 [scripts/remote.sh](file:///w:/home/kikun/Competition/core/Gensokyo/scripts/remote.sh) `perf-ab`：同次远端任务内打包当前工作区与任意基线 commit（`git archive`），使用完全一致的最小性能 `boot-plan` 与 `FEATURES=contest` 编译，只读官方盘每架构仅解压一次，按 `A -> B`（多轮 `ABBA`）同机交错运行并自动输出 Markdown/JSON 报告。
-- [kernel/src/perf_prof.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/perf_prof.rs)、[scripts/perf-profile.sh](file:///w:/home/kikun/Competition/core/Gensokyo/scripts/perf-profile.sh) 与 `remote.sh perf-profile`：仅在 `--features perf-profile` 下编译的零开销静态 `.bss` 计数器，按测试组输出 `user / fast_sys / slow_evt / sched` 占比、事件分布及 Top-15 系统调用（快/慢路径次数与平均微秒）。
+- [scripts/perf-score.py](../../scripts/perf-score.py) 与 [tests/regression/test_perf_score.py](../../tests/regression/test_perf_score.py)：解析 6 套件（`lmbench`/`iozone`/`libcbench`/`iperf`/`netperf`/`cyclictest`）四列全量指标，支持多轮中位数聚合、自动回退告警（`<= -5%`）与按官网权重估算的离线加权指标（`Weighted Perf Index` / `Offline Proxy ΔScore`，明确区分于官网判分）。
+- [scripts/perf-ab.sh](../../scripts/perf-ab.sh) 与 [scripts/remote.sh](../../scripts/remote.sh) `perf-ab`：同次远端任务内打包当前工作区与任意基线 commit（`git archive`），使用完全一致的最小性能 `boot-plan` 与 `FEATURES=contest` 编译，只读官方盘每架构仅解压一次，按 `A -> B`（多轮 `ABBA`）同机交错运行并自动输出 Markdown/JSON 报告。
+- [kernel/src/perf_prof.rs](../../kernel/src/perf_prof.rs)、[scripts/perf-profile.sh](../../scripts/perf-profile.sh) 与 `remote.sh perf-profile`：仅在 `--features perf-profile` 下编译的零开销静态 `.bss` 计数器，按测试组输出 `user / fast_sys / slow_evt / sched` 占比、事件分布及 Top-15 系统调用（快/慢路径次数与平均微秒）。
 
 ## 3. 基于剖析数据的定向优化
 

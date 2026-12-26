@@ -10,9 +10,9 @@ Phase 2b 收口时仍遗留三项重点问题：
 ## 设计理由与实现入口
 
 详见 [preemption-madvise.md](../design/preemption-madvise.md)，主要代码与脚本改动：
-- 双架构时间片抢占与超时线程诊断：[process.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/process.rs)（`Family::run` `10 ms` 多就绪线程抢占、`ClockSleeping`/`FutexWaiting`/`Polling` 截止点并入 `publish_alarm`、`report_timeout_threads`）。
-- `SYS_MADVISE (233)`：[syscall.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/syscall.rs)、[mm/user.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/mm/user.rs)（`UserPage::anonymous` 与 `map_private_zeroed_page`）、[mm/user_vm.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/mm/user_vm.rs)（`madvise_range` 与 `madvise_dontneed_zeroes_private_anon_and_rejects_unmapped` 宿主单测）、[file.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/file.rs)。
-- 探针与基线脚本：[tests/user/pthread_clone.c](file:///w:/home/kikun/Competition/core/Gensokyo/tests/user/pthread_clone.c)（新增 `madvise(233)` 正反例与纯用户态无 `sched_yield` 自旋抢占验证）、[scripts/libctest-probe.sh](file:///w:/home/kikun/Competition/core/Gensokyo/scripts/libctest-probe.sh)、[scripts/remote.sh](file:///w:/home/kikun/Competition/core/Gensokyo/scripts/remote.sh)（接入 `libctest-baseline`）。
+- 双架构时间片抢占与超时线程诊断：[process.rs](../../kernel/src/process.rs)（`Family::run` `10 ms` 多就绪线程抢占、`ClockSleeping`/`FutexWaiting`/`Polling` 截止点并入 `publish_alarm`、`report_timeout_threads`）。
+- `SYS_MADVISE (233)`：[syscall.rs](../../kernel/src/syscall.rs)、[mm/user.rs](../../kernel/src/mm/user.rs)（`UserPage::anonymous` 与 `map_private_zeroed_page`）、[mm/user_vm.rs](../../kernel/src/mm/user_vm.rs)（`madvise_range` 与 `madvise_dontneed_zeroes_private_anon_and_rejects_unmapped` 宿主单测）、[file.rs](../../kernel/src/file.rs)。
+- 探针与基线脚本：[tests/user/pthread_clone.c](../../tests/user/pthread_clone.c)（新增 `madvise(233)` 正反例与纯用户态无 `sched_yield` 自旋抢占验证）、[scripts/libctest-probe.sh](../../scripts/libctest-probe.sh)、[scripts/remote.sh](../../scripts/remote.sh)（接入 `libctest-baseline`）。
 
 ## 双架构差异
 
@@ -27,7 +27,7 @@ Phase 2b 收口时仍遗留三项重点问题：
 | 远端运行 | 命令 | 状态 | 核心实证结果 |
 | --- | --- | --- | --- |
 | `run.pfYoNPbA` | `bash scripts/remote.sh pthread-check` | `Status: 0` | `fmt --check`、**327** 宿主单测、双架构默认+`contest` Clippy `-D warnings`、RV64/LA64 `pthread-probe`（含 `madvise` + 纯 CPU 自旋抢占）、`thread`/`proc-stat`/`wait-rusage`/`exec`/`abi`/`msync` 与 `make all` 全过 |
-| `run.1Fv8anN3` | `bash scripts/remote.sh contest-check` | `Status: 0` | `make check`、双架构 `contest` Clippy 与 [contest-boot.sh](file:///w:/home/kikun/Competition/core/Gensokyo/scripts/contest-boot.sh) 全过（`CONTEST BOOT OK`） |
+| `run.1Fv8anN3` | `bash scripts/remote.sh contest-check` | `Status: 0` | `make check`、双架构 `contest` Clippy 与 [contest-boot.sh](../../scripts/contest-boot.sh) 全过（`CONTEST BOOT OK`） |
 | `run.SSfxBlAY` | `bash scripts/remote.sh default-entry-check run.OUXVQt2c` | `Status: 0` | RV64/LA64 全 8 组零回归：Basic 各 **30/32**、LTP 各 **8/8** `113 passed`、BusyBox 四组 **53/53**、Lua 四组 **9/9**、86/86 ELF 帧守恒、根命名空间帧（RV64 `259354`、LA64 `259312`）与 `8 MiB` 根堆 `balanced=true` |
 | `run.ETWWRKsn` | `bash scripts/remote.sh libcbench-baseline run.OUXVQt2c` | `Status: 0` | RV64/LA64 `/musl/libc-bench` **27 项全过 `Exited(0)` 且双架构均 `unsupported syscalls count=0`**；`/glibc/libc-bench` 完成前 6 项且 `unsupported=0`，并在超时现场打印出精确 `timeout thread` 寄存器定位 |
 | `run.UmP6KdaS` | `bash scripts/remote.sh libctest-baseline run.OUXVQt2c` | `Status: 0` | RV64/LA64 `/musl/busybox sh /musl/libctest_testcode.sh` 均 `exited=0`、0 PANIC/TRAP、帧与根堆回收平衡；暴露出无 shebang 子脚本因未绑定 `/bin/sh` 而未展开执行（RV64 `not found` / LA64 `Exec format error`，`static_starts=0 dynamic_starts=0`） |
@@ -49,5 +49,5 @@ Phase 2b 收口时仍遗留三项重点问题：
 
 ## 限制与后续（Phase 2d）
 
-1. **`libctest` 原盘入口补充 `/bin/sh` 绑定**：原盘 `/musl/run-static.sh` 与 `/musl/run-dynamic.sh` 均无 `#!` shebang；在 [libctest-probe.sh](file:///w:/home/kikun/Competition/core/Gensokyo/scripts/libctest-probe.sh) 临时启动计划增加 `bind-file-optional /bin/sh /musl/busybox`（或直接在临时计划运行 `sh ./run-static.sh && sh ./run-dynamic.sh` 并对比无 `/bin/sh` 的原行为），即可得到双架构静态/动态 `Pass!`/`FAIL` 完整清单。
+1. **`libctest` 原盘入口补充 `/bin/sh` 绑定**：原盘 `/musl/run-static.sh` 与 `/musl/run-dynamic.sh` 均无 `#!` shebang；在 [libctest-probe.sh](../../scripts/libctest-probe.sh) 临时启动计划增加 `bind-file-optional /bin/sh /musl/busybox`（或直接在临时计划运行 `sh ./run-static.sh && sh ./run-dynamic.sh` 并对比无 `/bin/sh` 的原行为），即可得到双架构静态/动态 `Pass!`/`FAIL` 完整清单。
 2. **`/glibc/libc-bench` `pc=0x38bfe` 根因推进**：结合只读反汇编，glibc `arena.c` 线程堆在 `b_malloc_thread_stress` 尝试 `64 MiB` / `128 MiB` `mmap` 超过 `MAX_MAP_BYTES = 64 MiB` 或引发高频失败循环；Phase 2d 须核对 `new_heap` / `aligned_heap_area` 实际请求大小及惰性按需分页/虚存上限策略。

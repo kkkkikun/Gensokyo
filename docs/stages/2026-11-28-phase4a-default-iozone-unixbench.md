@@ -13,15 +13,15 @@ Phase 3q–3v 已整理为 7 笔本地 Conventional Commits（`9c9e35b`..`7c6e7f
 ## 设计与实现
 
 - **帧后端 RAMFS 配额**：
-  - [ramfs.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/fs/ramfs.rs)：`RamFs::with_backing` 区分 `PageSource::Frames`（上限放宽至 `128 MiB`）与 `PageSource::Heap`（维持 `16 MiB` 上限，堆夹具不放宽）。
-  - [overlay.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/fs/overlay.rs)：`RootState::new` 对帧后端设置 `data_capacity = 96 MiB`、`file_bytes = 48 MiB`（占 1 GiB 物理内存 <10%，命名空间释放时全数归还）。
-  - [proc-stat.c](file:///w:/home/kikun/Competition/core/Gensokyo/tests/user/proc-stat.c)：同步将 `test_boot_file_quota` 预期上限更新为 `48 MiB` 单文件 / `96 MiB` 总量（继续验证 `-EFBIG`、`-ENOSPC` 与截断回收复用）。
+  - [ramfs.rs](../../kernel/src/fs/ramfs.rs)：`RamFs::with_backing` 区分 `PageSource::Frames`（上限放宽至 `128 MiB`）与 `PageSource::Heap`（维持 `16 MiB` 上限，堆夹具不放宽）。
+  - [overlay.rs](../../kernel/src/fs/overlay.rs)：`RootState::new` 对帧后端设置 `data_capacity = 96 MiB`、`file_bytes = 48 MiB`（占 1 GiB 物理内存 <10%，命名空间释放时全数归还）。
+  - [proc-stat.c](../../tests/user/proc-stat.c)：同步将 `test_boot_file_quota` 预期上限更新为 `48 MiB` 单文件 / `96 MiB` 总量（继续验证 `-EFBIG`、`-ENOSPC` 与截断回收复用）。
 - **启动计划上限与配置**：
-  - [boot_plan.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/boot_plan.rs)：`MAX_GROUPS` 由 `16` 增至 `20`，单组预算上限 `MAX_BUDGET_SECONDS` 由 `300` 扩至 `600`（满足 `unixbench_testcode.sh` 约 330–400 s 的计时总时长）；同步更新预算单测（20 组总预算 `2600` s）。
-  - [boot-plan.conf](file:///w:/home/kikun/Competition/core/Gensokyo/config/boot-plan.conf) 与 [boot-plan-la.conf](file:///w:/home/kikun/Competition/core/Gensokyo/config/boot-plan-la.conf)：追加 `iozone-musl`/`iozone-glibc`（各 300 s）与 `unixbench-musl`/`unixbench-glibc`（各 540 s，新增 `/bin/true` 绑定至对应 `busybox`；LA64 glibc 沿用 `/usr` 与 `/usr/lib64` 绑定，合共 8 项恰好满足 `MAX_BINDINGS = 8`）。
+  - [boot_plan.rs](../../kernel/src/boot_plan.rs)：`MAX_GROUPS` 由 `16` 增至 `20`，单组预算上限 `MAX_BUDGET_SECONDS` 由 `300` 扩至 `600`（满足 `unixbench_testcode.sh` 约 330–400 s 的计时总时长）；同步更新预算单测（20 组总预算 `2600` s）。
+  - [boot-plan.conf](../../config/boot-plan.conf) 与 [boot-plan-la.conf](../../config/boot-plan-la.conf)：追加 `iozone-musl`/`iozone-glibc`（各 300 s）与 `unixbench-musl`/`unixbench-glibc`（各 540 s，新增 `/bin/true` 绑定至对应 `busybox`；LA64 glibc 沿用 `/usr` 与 `/usr/lib64` 绑定，合共 8 项恰好满足 `MAX_BINDINGS = 8`）。
 - **检查器**：
-  - [check-default-entry.py](file:///w:/home/kikun/Competition/core/Gensokyo/scripts/check-default-entry.py)：将上述 4 组纳入 `EXPECTED_GROUPS`，新增 `check_iozone_group`（校验 8 段顺序、7/8 正数吞吐/自动段、`unsupported=0`、END 后退出 0 及第 8 段原盘二进制不可用提示）与 `check_unixbench_group`（校验全部 24 项 `Unixbench <NAME> test(...): <positive>` 正数结果、`unsupported=0` 及 END 后退出 0）。
-  - [default-entry-check.sh](file:///w:/home/kikun/Competition/core/Gensokyo/scripts/default-entry-check.sh)：宿主机单架构 QEMU 超时放宽至 `1800s`。
+  - [check-default-entry.py](../../scripts/check-default-entry.py)：将上述 4 组纳入 `EXPECTED_GROUPS`，新增 `check_iozone_group`（校验 8 段顺序、7/8 正数吞吐/自动段、`unsupported=0`、END 后退出 0 及第 8 段原盘二进制不可用提示）与 `check_unixbench_group`（校验全部 24 项 `Unixbench <NAME> test(...): <positive>` 正数结果、`unsupported=0` 及 END 后退出 0）。
+  - [default-entry-check.sh](../../scripts/default-entry-check.sh)：宿主机单架构 QEMU 超时放宽至 `1800s`。
 
 ## 比赛服务器实测
 

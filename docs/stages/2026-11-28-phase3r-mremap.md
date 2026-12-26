@@ -8,12 +8,12 @@ Phase 3q（`run.2rcKsoEa`）在双架构原盘 glibc `libctest` 中各记录了 
 
 ## 设计与实现
 
-- **系统调用入口**：[syscall.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/syscall.rs) 注册 `SYS_MREMAP = 216` 分派至 `SyscallOutcome::Memory`；[file.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/file.rs) 校验 `flags`（支持 `0` 与 `MREMAP_MAYMOVE=1`，非法位或未带 `MAYMOVE` 的 `FIXED`/`DONTUNMAP` 返回 `-EINVAL`，其余 `MREMAP_FIXED`/`MREMAP_DONTUNMAP` 返回 `-EOPNOTSUPP`），成功后调用 `flush_instructions()`。`syscall-audit-detail` 特性下输出调用参数与结果。
-- **核心虚存操作**：[user_vm.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/mm/user_vm.rs) 新增 `UserAddressSpace::remap_private_anonymous` 与 `move_anonymous_pages`：
+- **系统调用入口**：[syscall.rs](../../kernel/src/syscall.rs) 注册 `SYS_MREMAP = 216` 分派至 `SyscallOutcome::Memory`；[file.rs](../../kernel/src/file.rs) 校验 `flags`（支持 `0` 与 `MREMAP_MAYMOVE=1`，非法位或未带 `MAYMOVE` 的 `FIXED`/`DONTUNMAP` 返回 `-EINVAL`，其余 `MREMAP_FIXED`/`MREMAP_DONTUNMAP` 返回 `-EOPNOTSUPP`），成功后调用 `flush_instructions()`。`syscall-audit-detail` 特性下输出调用参数与结果。
+- **核心虚存操作**：[user_vm.rs](../../kernel/src/mm/user_vm.rs) 新增 `UserAddressSpace::remap_private_anonymous` 与 `move_anonymous_pages`：
   - 仅允许页对齐、权限一致的连续私有匿名映射，排除 `brk` 堆保留区、共享/文件映射与信号 restorer。
   - 缩小直接调用 `unmap_region` 释放尾部；等长直接返回原地址。
   - 扩展优先原地提交新增零页（`PROT_NONE` 保持 `UserFrame::Reserved`）；若尾部被占且允许 `MREMAP_MAYMOVE`，通过 `find_mapping` 选定新址并在候选页表（`shadow_tables()`）上先完成旧页重映射与新尾页安装，任一步骤失败均保留原映射与数据并归还临时帧。
-- **测试覆盖**：[user_vm.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/mm/user_vm.rs) 新增 `anonymous_remap_table_failure_keeps_source_and_frames`（验证页表分配失败时保留原映射且无帧泄漏，宿主单测增至 342 项）；[proc-stat.c](file:///w:/home/kikun/Competition/core/Gensokyo/tests/user/proc-stat.c) 与 [proc-stat-probe.sh](file:///w:/home/kikun/Competition/core/Gensokyo/scripts/proc-stat-probe.sh) 新增 `test_mremap_private_anonymous`（验证原地扩展、受阻拒绝、带 `MREMAP_MAYMOVE` 搬移、旧址释放、缩小截断与非法参数校验，输出 `MREMAP PRIVATE GROW MOVE SHRINK AND GUARD OK`）。
+- **测试覆盖**：[user_vm.rs](../../kernel/src/mm/user_vm.rs) 新增 `anonymous_remap_table_failure_keeps_source_and_frames`（验证页表分配失败时保留原映射且无帧泄漏，宿主单测增至 342 项）；[proc-stat.c](../../tests/user/proc-stat.c) 与 [proc-stat-probe.sh](../../scripts/proc-stat-probe.sh) 新增 `test_mremap_private_anonymous`（验证原地扩展、受阻拒绝、带 `MREMAP_MAYMOVE` 搬移、旧址释放、缩小截断与非法参数校验，输出 `MREMAP PRIVATE GROW MOVE SHRINK AND GUARD OK`）。
 
 ## 比赛服务器实测
 

@@ -4,8 +4,8 @@
 
 ## 对象关系与所有权
 
-- **核心表**：[shm.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/shm.rs) 定义 `ShmTable<'pool, 'storage>`，由 `Family` 独占持有；每个段持有 `Vec<Rc<OwnedFrames<'pool, 'storage>>>`（从启动 `FramePool` 分配并清零）、`key`、`requested_size`、`mode`、`cpid`/`lpid`、`atime`/`dtime`/`ctime`、`nattch` 与 `removed` 标志。
-- **地址空间映射**：[user_vm.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/mm/user_vm.rs) 抽出共享的事务提交逻辑 `commit_mapped_pages`，新增 `UserAddressSpace::map_shared_frames`，将段的 `Rc<OwnedFrames>` 以 `UserFrame::SharedAnon` 直接映射至非活动用户地址空间，与既有 `MAP_SHARED | MAP_ANONYMOUS` 共用 `fork_copy`、`mprotect`、`unmap_region`、`msync` 与 `futex` 路径。
+- **核心表**：[shm.rs](../../kernel/src/shm.rs) 定义 `ShmTable<'pool, 'storage>`，由 `Family` 独占持有；每个段持有 `Vec<Rc<OwnedFrames<'pool, 'storage>>>`（从启动 `FramePool` 分配并清零）、`key`、`requested_size`、`mode`、`cpid`/`lpid`、`atime`/`dtime`/`ctime`、`nattch` 与 `removed` 标志。
+- **地址空间映射**：[user_vm.rs](../../kernel/src/mm/user_vm.rs) 抽出共享的事务提交逻辑 `commit_mapped_pages`，新增 `UserAddressSpace::map_shared_frames`，将段的 `Rc<OwnedFrames>` 以 `UserFrame::SharedAnon` 直接映射至非活动用户地址空间，与既有 `MAP_SHARED | MAP_ANONYMOUS` 共用 `fork_copy`、`mprotect`、`unmap_region`、`msync` 与 `futex` 路径。
 - **每进程挂载表**：`Process` 持有 `shm_attaches: Vec<ShmAttach>`（记录 `shmid`、起始虚地址与整页长度），使 `shmdt(shmaddr)` 无需用户传入长度即可按 Linux ABI 精确卸载整段。
 
 ## 关键不变量与生命周期

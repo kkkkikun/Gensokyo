@@ -15,13 +15,13 @@
 
 保持原盘脚本、原盘 ELF、真实时钟语义与 `lmbench` 自动校准不变（未设置 `ENOUGH`/`LOOP_O`/`TIMING_O`），落地三项通用改动：
 
-1. **进程族活动页表根缓存 `ActiveRoots`**（[kernel/src/user.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/user.rs)、[kernel/src/process.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/process.rs)）：
+1. **进程族活动页表根缓存 `ActiveRoots`**（[kernel/src/user.rs](../../kernel/src/user.rs)、[kernel/src/process.rs](../../kernel/src/process.rs)）：
    - 在 `Family` 内持有 `ActiveRoots`（单核 `SIE=0`），跟踪当前硬件激活的页表根。同进程恢复执行（`space.roots() == active_roots`）跳过 `activate()` 与 TLB 刷新；跨进程切换仅执行 1 次 `activate()`。
    - **安全不变量**：在 `Family::drop`、`finish_process`（释放 `UserAddressSpace` 前）、`SYS_EXECVE`（替换旧 `space` 前）、`UserEvent::Memory`（`mmap`/`munmap`/`mprotect`/`mremap`/`shmat`/`shmdt` 变更 PTE 前）与 `UserEvent::PageFault` 路径均先恢复 `kernel_roots` 并刷新 TLB；`ActiveRoots::drop` 兜底恢复 `kernel_roots`。
-2. **首次信号跳板页映射 TLB 刷新**（[kernel/src/mm/user_vm.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/mm/user_vm.rs)、[kernel/src/signal_frame.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/signal_frame.rs)）：
+2. **首次信号跳板页映射 TLB 刷新**（[kernel/src/mm/user_vm.rs](../../kernel/src/mm/user_vm.rs)、[kernel/src/signal_frame.rs](../../kernel/src/signal_frame.rs)）：
    - 首轮服务器全量回归 `run.xynGOdBU` 捕获 LA64 `tgkill01`（musl/glibc）报 `TBROK: Test killed by SIGSEGV!`：根因为 `ActiveRoots` 保持用户根激活时，`signal_frame::enter` 首次调用 `install_signal_restorer` 映射私有 RX 跳板页仅执行了 `flush_instructions()`（`ibar 0`），未在 LA64 软件 TLB 重填路径刷新 TLB。
    - 修改 `install_signal_restorer` 返回 `(address, newly_installed)`，仅在每进程首次新映射跳板页时调用 `crate::arch::paging::flush()` + `flush_instructions()`，既消除 LA64 `tgkill01` 回归，又保持后续信号投递热路径无额外 TLB 刷新。
-3. **空路径 `*at` 快速跳过 `refresh_proc` 与 `lmbench` 预算放宽**（[kernel/src/process.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/process.rs)、[kernel/src/boot_plan.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/boot_plan.rs)、[config/boot-plan.conf](file:///w:/home/kikun/Competition/core/Gensokyo/config/boot-plan.conf)、[config/boot-plan-la.conf](file:///w:/home/kikun/Competition/core/Gensokyo/config/boot-plan-la.conf)）：
+3. **空路径 `*at` 快速跳过 `refresh_proc` 与 `lmbench` 预算放宽**（[kernel/src/process.rs](../../kernel/src/process.rs)、[kernel/src/boot_plan.rs](../../kernel/src/boot_plan.rs)、[config/boot-plan.conf](../../config/boot-plan.conf)、[config/boot-plan-la.conf](../../config/boot-plan-la.conf)）：
    - `prefix[0] == 0` 时对 `statfs`/`truncate` 返回 `false`，对 `*at` 系列仅在 `fd_is_proc(dirfd)` 时刷新 `/proc`。
    - `MAX_BUDGET_SECONDS` 由 `900` 扩至 `1200`，同步更新默认计划中双架构 `lmbench-musl`/`lmbench-glibc` 预算至 `1200 s` 及 `boot_plan.rs` 单测。
 

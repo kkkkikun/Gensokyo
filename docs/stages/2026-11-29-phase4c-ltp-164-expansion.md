@@ -12,9 +12,9 @@ Phase 4b 完成官方 12/12 套件（双架构各 24 组）默认启动覆盖后
   - RV64（musl + glibc）：从 297 个候选中筛选出 125 个双 libc 均全过用例。
   - LA64（musl + glibc）：复测全部 125 个 RV64 通过用例，最终锁定 **123 个**在 RV64/LA64 × musl/glibc 四组全部通过的用例（LA64 侧仅这 123 例新增 `+1,013 TPASS`，四组合计新增约 `+2,026 TPASS`，默认 LTP 总计由 894 TPASS 扩至约 **2,920+ TPASS**）。
 - **改动入口**：
-  - [boot_plan.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/boot_plan.rs)：`MAX_BYTES` 由 `8192` 扩至 `32768`，`MAX_SELECTED` 由 `48` 扩至 `256`。
-  - [boot-plan.conf](file:///w:/home/kikun/Competition/core/Gensokyo/config/boot-plan.conf) 与 [boot-plan-la.conf](file:///w:/home/kikun/Competition/core/Gensokyo/config/boot-plan-la.conf)：`ltp-musl` 与 `ltp-glibc` 各追加全部 123 例（每组 41 → **164 例**，覆盖 `alarm`/`brk`/`chdir`/`chmod`/`chown`/`clock_getres`/`close`/`creat`/`dup*`/`exit_group`/`fallocate`/`fchmod*`/`fchown*`/`fcntl`/`fork`/`fstat`/`fstatfs`/`ftruncate`/`geteuid`/`getpgid`/`getpgrp`/`getpid`/`getppid`/`getrlimit`/`getsid`/`kill`/`lseek`/`mmap`/`nanosleep`/`open*`/`pipe*`/`pread*`/`pselect`/`pwrite*`/`read`/`rmdir`/`sched_get_priority_*`/`select`/`sendfile`/`setpgid`/`shmdt`/`signal`/`socket*`/`stat`/`tgkill`/`time`/`tkill`/`truncate`/`unlink*`/`wait*`/`write*`）。
-  - [check-default-entry.py](file:///w:/home/kikun/Competition/core/Gensokyo/scripts/check-default-entry.py)：将全部 123 例加入 `ADDED_LTP` 逐例断言。
+  - [boot_plan.rs](../../kernel/src/boot_plan.rs)：`MAX_BYTES` 由 `8192` 扩至 `32768`，`MAX_SELECTED` 由 `48` 扩至 `256`。
+  - [boot-plan.conf](../../config/boot-plan.conf) 与 [boot-plan-la.conf](../../config/boot-plan-la.conf)：`ltp-musl` 与 `ltp-glibc` 各追加全部 123 例（每组 41 → **164 例**，覆盖 `alarm`/`brk`/`chdir`/`chmod`/`chown`/`clock_getres`/`close`/`creat`/`dup*`/`exit_group`/`fallocate`/`fchmod*`/`fchown*`/`fcntl`/`fork`/`fstat`/`fstatfs`/`ftruncate`/`geteuid`/`getpgid`/`getpgrp`/`getpid`/`getppid`/`getrlimit`/`getsid`/`kill`/`lseek`/`mmap`/`nanosleep`/`open*`/`pipe*`/`pread*`/`pselect`/`pwrite*`/`read`/`rmdir`/`sched_get_priority_*`/`select`/`sendfile`/`setpgid`/`shmdt`/`signal`/`socket*`/`stat`/`tgkill`/`time`/`tkill`/`truncate`/`unlink*`/`wait*`/`write*`）。
+  - [check-default-entry.py](../../scripts/check-default-entry.py)：将全部 123 例加入 `ADDED_LTP` 逐例断言。
 
 ## 验证证据
 

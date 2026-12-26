@@ -12,14 +12,14 @@
 
 ## 2. 关键设计与实现
 
-- **16 字节软件 micro-TLB 缓存**（[mm/user.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/mm/user.rs)）：在 `UserAddressSpace` 内置单槽私有非共享页缓存 `(tlb_va, tlb_pa | writable)`（仅增 16 B，保持 `abi-probe` `< 1.4 MiB` 堆峰值门禁），命中时直接跳过 3 级页表遍历与 `owned_page` 查表；在所有 `unmap`/`protect`/`madvise`/`fork_cow`/`resolve_cow_fault`/`brk` 收缩与 `mark_tlb_dirty()` 处统一清空，保证零陈旧别名。
-- **VM 精准刷表与线性 `madvise`**（[mm/user_vm.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/mm/user_vm.rs)、[process.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/process.rs)）：
+- **16 字节软件 micro-TLB 缓存**（[mm/user.rs](../../kernel/src/mm/user.rs)）：在 `UserAddressSpace` 内置单槽私有非共享页缓存 `(tlb_va, tlb_pa | writable)`（仅增 16 B，保持 `abi-probe` `< 1.4 MiB` 堆峰值门禁），命中时直接跳过 3 级页表遍历与 `owned_page` 查表；在所有 `unmap`/`protect`/`madvise`/`fork_cow`/`resolve_cow_fault`/`brk` 收缩与 `mark_tlb_dirty()` 处统一清空，保证零陈旧别名。
+- **VM 精准刷表与线性 `madvise`**（[mm/user_vm.rs](../../kernel/src/mm/user_vm.rs)、[process.rs](../../kernel/src/process.rs)）：
   - `UserEvent::Memory` 仅在 `SYS_MREMAP` 或 `uses_shadow_tables()` 时调用 `restore_kernel()`；`mmap`/`munmap`/`mprotect`/`madvise` 仅在实际修改或建立硬件 PTE 时置 `tlb_dirty`（同步覆盖 LA64 负 TLB 项失效语义），未物化 `Reserved` 页的 `mmap`/`mprotect` 零切根、零刷表。
   - `madvise_range` 改用单次 `partition_point` 切片扫描替代每页 3 次 `binary_search`；`wake_futex_address` 先查私有等待者再按需计算共享 key。
-- **零堆分配陷内 `pselect6(72)` / `ppoll(73)` 与零克隆 I/O**（[file.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/file.rs)、[syscall.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/syscall.rs)）：
+- **零堆分配陷内 `pselect6(72)` / `ppoll(73)` 与零克隆 I/O**（[file.rs](../../kernel/src/file.rs)、[syscall.rs](../../kernel/src/syscall.rs)）：
   - `pselect6`（无信号掩码切换、已有就绪 FD 或 0 超时）与 `ppoll`（`<= 16` FD）全部在栈上完成扫描与结果回写，零堆分配、零陷阱退栈。
   - 消除 `dispatch_fast_io` 中 `read`/`write`/`pread64`/`pwrite64` 的 `Node::clone()`。
-- **细粒度陷内配额**（[process.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/process.rs)）：区分 `CALL_QUANTUM_SOLO = 1024`（单线程且无等待者）、`CALL_QUANTUM_SINGLE = 64`（存在等待者，严格维持 `pipe-probe` 公平性）、`CALL_QUANTUM_SHARED = 256`（2–8 就绪线程，大幅减少 4 进程 `iozone` 与双进程 `iperf` 切换）与 `CALL_QUANTUM_CONTENDED = 16`（>8 就绪线程）；存在 RT 等待者时仍强制 `fast_budget = 0`。
+- **细粒度陷内配额**（[process.rs](../../kernel/src/process.rs)）：区分 `CALL_QUANTUM_SOLO = 1024`（单线程且无等待者）、`CALL_QUANTUM_SINGLE = 64`（存在等待者，严格维持 `pipe-probe` 公平性）、`CALL_QUANTUM_SHARED = 256`（2–8 就绪线程，大幅减少 4 进程 `iozone` 与双进程 `iperf` 切换）与 `CALL_QUANTUM_CONTENDED = 16`（>8 就绪线程）；存在 RT 等待者时仍强制 `fast_budget = 0`。
 
 ## 3. 实测验证与性能对比
 

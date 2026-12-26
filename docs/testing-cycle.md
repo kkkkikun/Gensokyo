@@ -1,5 +1,19 @@
 # 分层构建、测试与修复循环
 
+## 当前五层质量门禁与确定性性能回归体系（2026-12-26，Phase 39）
+
+经过 39 个阶段的持续演进，本项目已形成完整的五层自动化验证闭环（详见 [操作系统设计与分析文档](final-design-report.md) 第九章）：
+
+1. **L1 静态格式与编译门禁**：`cargo +nightly-2025-05-20 fmt --all --check` + 6 组双架构 `clippy -- -D warnings`（`riscv64imac` / `loongarch64-softfloat` × `default` / `contest` / `disk-suite` 全 0 告警）。
+2. **L2 宿主算法单测**：`cargo test --lib --config config/cargo.toml --offline --locked`（**400 / 400 PASS**，覆盖页表、帧池、堆、两级惰性虚存、硬件 `W=0` 快照与双架构指令解码/BMH、COW、文件系统、调度与信号）。
+3. **L3 宿主脚本与评分解析回归**：`python3 -m unittest discover -s tests/regression -v`（**36 / 36 PASS**）。
+4. **L4 独立用户态安全探针与启动自检**：`make smoke` + 全部 **27 / 27** 双架构安全/FP/FCC/异常/分页探针（含 `abi-probe` 根堆峰值严格 `< 1,400,000 B`［实测 `1,395,216 B`］与双架构 `pipe-probe` 64 调用公平性）+ 洁净 `make all` 二进制 SHA-256 逐字节核验。
+5. **L5 官方镜像 `-icount shift=1` 性能 A/B 与 24 组双架构只读原盘严格验收**：`scripts/perf-ab.sh` + `scripts/perf-score.py` 执行 6 套件全指标确定性 A/B 回归拦截；`scripts/check-default-entry.py` 在只读未修改官方原盘上验收 **RV64 24/24 & LA64 24/24 `DEFAULT ENTRY PASS`**（0 PANIC/TRAP、`heap`/`frames balanced=true`、只读双盘哈希不变、`libctest-musl = 217/217 × 2`、LTP 四列 **`20,487 / 0 / 0`**）。
+
+> 以下保留 2026-11-19 至 2026-11-26 早期测试循环建立与各阶段增量验证历史记录，供过程溯源。
+
+---
+
 2026-11-26 [冻结矩阵与比赛入口](stages/2026-11-26-dual-candidate.md)。固定源码先验两张原盘 basic 与代表 LTP 子集，入口集成后同一归档按两张完整原盘串行验证选中的八个 LTP ELF/每 libc。测试入口、输出协议和快照分别记录。
 
 2026-11-26 `wait-rusage-check` 增加双架构 clone3 ABI 与私有子进程探针。原 LA `ltp-la-clone3-base run.RDUEbjw6` 固定八个 ELF，每项 15 s，含 libc 回退对照。[验证](stages/2026-11-26-clone3.md)

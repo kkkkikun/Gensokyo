@@ -1,4 +1,7 @@
-# WSL不可启动命令时的服务器临时通道
+# WSL 不可启动命令时的服务器临时通道（2026-11-19–20 历史记录）
+
+> [!NOTE]
+> **历史辅助脚本记录**：本文档记录 2026-11-19–20 期间本机 WSL 服务短时异常时启用的临时原生 PowerShell SSH 运输脚本设计（含临时私钥 ACL 保护与清理机制）。该脚本仅作开发期可选辅助，**不是**内核构建或评测依赖；正式离线构建入口统一为根目录 [Makefile](../Makefile) 与 [Dockerfile](../Dockerfile)。
 
 11/20新增固定platform-probe数据运输：已核对官方pre-20250615 RV压缩盘id264113517/284247048字节和发布SHA2b59aee4…，仅该公开数据独立上传并服务端验摘要；整个平台资产目录（含partial）不进源码包。原raw只在新server runtime保留、readonly=on，不反复回传4GiB副本。固定镜像/资源/隔离及凭据租约不变，未增加privileged/host根挂载或恢复原AgentHub。实际66拒绝而非通过，见platform-image-audit.md。
 

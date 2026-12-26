@@ -18,13 +18,13 @@ Stage 2 目标是在不修改 `vendor/`、不污染 `PGDL` 用户窗口的前提
 
 ## 核心设计与关键不变量
 
-### 1. 有界 DTB `pci-host-ecam-generic` 解析（[boot/mod.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/boot/mod.rs)、[boot/fdt.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/boot/fdt.rs)）
+### 1. 有界 DTB `pci-host-ecam-generic` 解析（[boot/mod.rs](../../kernel/src/boot/mod.rs)、[boot/fdt.rs](../../kernel/src/boot/fdt.rs)）
 
 - 定义无堆结构 `PciWindow { pci_start, cpu_start, size }` 与 `PciHostBridge { ecam, bus_start, bus_end, mmio32, mmio64, dma_coherent }`，挂入 `BootInfo::pci_host: Option<PciHostBridge>`，并新增 `BootInfo::overlaps_memory_or_reserved(&self, region)` 检查。
 - `parse_pci_host_bridge` 仅接受根下深度为 1（`!node.ambiguous && !node.ancestor_translated`）的 `pci-host-ecam-generic` 节点，强制校对子 `#address-cells = 3`、`#size-cells = 2`、父 cells `1..=2`、`reg` 长度匹配且 ECAM 大小不少于 `(bus_end - bus_start + 1) * 0x10_0000`、8 字节 `bus-range`，按 `phys_hi >> 24 & 0x3` 解码 `ranges`（忽略 `1` PIO、各至多一个 `2` `mmio32` / `3` `mmio64`、拒绝未知空间码与溢出）。重复主桥或与 RAM/保留区重叠一律拒绝。
 - **验证入口**：宿主单测 `parses_loongarch_pcie_host_bridge_with_and_without_dma_coherent` 与 `rejects_malformed_duplicate_nested_and_overlapping_pci_hosts`。
 
-### 2. 高半区 `PGDH` 设备映射与用户隔离（[mm/paging.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/mm/paging.rs)、[paging.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/paging.rs)）
+### 2. 高半区 `PGDH` 设备映射与用户隔离（[mm/paging.rs](../../kernel/src/mm/paging.rs)、[paging.rs](../../kernel/src/paging.rs)）
 
 - 固定两块互斥高半区 `PGDH` 窗口（与物理窗口按偏移一一对应）：
   - ECAM：`[0x2000_0000, 0x2800_0000)` -> `LA64_PCI_ECAM_VA_BASE = 0xffff_ff80_0000_0000`（校验 helper：`la64_pci_ecam_va`）；
@@ -33,17 +33,17 @@ Stage 2 目标是在不修改 `vendor/`、不污染 `PGDL` 用户窗口的前提
   - **关键硬件位（LoongArch48）**：`U=0`（内核特权独占）、`NX=1`（不可执行）、`MAT=0`（强序非缓存 `entry & 0x30 == 0`），彻底避免普通缓存写合并破环设备寄存器语义，也不经 DMW 裸露访问。
 - **用户隔离验证**：`virtio_probe` 在 LA64 下构建用户地址空间并验证 `0xffff_ff80_0000_0000` 对用户不可见且 `map` 拒绝 `OutOfRange`；低地址 `0x2000_0000` 在用户 `PGDL` 中保持未映射，用户空间销毁后全量页框回收无泄漏（如 `virtio-without-disk` `261039`、`block-with-disk` `260962`）。宿主单测：`la64_pci_high_half_windows_encode_device_without_user_access`。
 
-### 3. `GensokyoHal` 故障关闭 MMIO 注册表（[mm/dma.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/mm/dma.rs)）
+### 3. `GensokyoHal` 故障关闭 MMIO 注册表（[mm/dma.rs](../../kernel/src/mm/dma.rs)）
 
 - 新增静态定容 `MmioRegistry`（`MAX_MMIO_WINDOWS = 8`）与 `register_mmio_window(paddr, vaddr, size)`，强制页对齐、非零长度、防溢出及物理/虚拟区间无重叠加性检查（`MmioWindowError::{InvalidRange, Overlap, Capacity}`）。
 - `GensokyoHal::mmio_phys_to_virt(paddr, size)` 改为仅查询已注册窗口，未命中或越界直接 panic，不猜测恒等映射；RISC-V 现有逻辑亦在映射时登记或经同一接口保障故障关闭边界。宿主单测：`mmio_registry_translates_and_enforces_bounds`。
 
-### 4. 只读 Bus 0 扫描器（零 `virtio-drivers` 依赖）（[arch/loongarch64/virtio.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/arch/loongarch64/virtio.rs)）
+### 4. 只读 Bus 0 扫描器（零 `virtio-drivers` 依赖）（[arch/loongarch64/virtio.rs](../../kernel/src/arch/loongarch64/virtio.rs)）
 
 - `virtio-probe` 仅依赖 `arch/loongarch64/virtio.rs`，通过 `validate_and_map_ecam` 校验 DTB 主桥边界及无 RAM 重叠后映射 `ecam_va`，并以 32 位只读易失读取（`config_read32`）枚举 Bus 0（32 slot × 8 function）与 capability 链表（`PCI_CAP_ID_VNDR = 0x09`，上限 `MAX_CAP_STEPS = 48` 防环/越界）。
 - **验证边界**：`la-pci-probe.sh` 对 `virtio-probe` 构建产物显式断言 `! grep -q virtio_drivers kernel-la`，确保发现阶段不拖入驱动库符号。
 
-### 5. VirtIO-PCI 块驱动、BAR 次序与 `FencedTransport`（[arch/loongarch64/block.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/arch/loongarch64/block.rs)）
+### 5. VirtIO-PCI 块驱动、BAR 次序与 `FencedTransport`（[arch/loongarch64/block.rs](../../kernel/src/arch/loongarch64/block.rs)）
 
 - **唯一设备与一致性前置**：仅当 DTB 声明 `dma_coherent == true` 且 Bus 0 恰好发现 1 台 VirtIO 块设备时继续；`0` 台报 `BlockError::NoDevice`，超过 `1` 台报 `BlockError::MoreThanOneBlock`（`block-multi-disk` 实测拒绝 2 块盘并停机 panic，不猜测主盘）。
 - **`Command=0` BAR 分配时序**：

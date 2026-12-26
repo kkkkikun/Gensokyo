@@ -7,11 +7,11 @@
 - **首轮原盘定位**（本地 RV64 隔离目录 `logs/phase3-iozone.sagun0p1/`）：
   - `serial.log`：初版临时计划未绑定 musl 加载器路径，`/musl/iozone` 报 `rejected=interpreter path lookup failed`。
   - `serial-retry.log`：补齐加载器绑定后，`/musl/iozone -a -r 1k -s 4m` 在写入第 128 个 `1 KiB` 块时触发既有 `Limits::default()` 单文件 `128 KiB` 上限，报 `Error writing block 128, fd= 3` / `write: File too large` 并 `Exited(74)`；四进程吞吐 `/musl/iozone -t 4 -i 0 -i 1 -r 1k -s 1m` 独立停在未实现的 `shmget(194)`，报 `Unable to get shared memory segment(shmget)`、`Error 38` 并 `Exited(119)`。
-- **配额分层设计**：在 [overlay.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/fs/overlay.rs) 的 `RootState::new` 中区分载荷后端：仅当 `PageSource::Frames(..)`（启动期 `FramePool` 支撑的 RAMFS）时，将总量配额提升为 `8 MiB`（`data_capacity`）、单文件上限提升为 `4 MiB`（`file_bytes`），`nodes` 保持 `256`；堆后端夹具（`PageSource::Heap`）保持 `Limits::default()`（`512 KiB` / `128 KiB`），不占用固定内核堆预算。
+- **配额分层设计**：在 [overlay.rs](../../kernel/src/fs/overlay.rs) 的 `RootState::new` 中区分载荷后端：仅当 `PageSource::Frames(..)`（启动期 `FramePool` 支撑的 RAMFS）时，将总量配额提升为 `8 MiB`（`data_capacity`）、单文件上限提升为 `4 MiB`（`file_bytes`），`nodes` 保持 `256`；堆后端夹具（`PageSource::Heap`）保持 `Limits::default()`（`512 KiB` / `128 KiB`），不占用固定内核堆预算。
 - **实现与探针入口**：
-  - [overlay.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/fs/overlay.rs)：`RootState::new` 按 `PageSource` 分流配额。
-  - [proc-stat.c](file:///w:/home/kikun/Competition/core/Gensokyo/tests/user/proc-stat.c) 与 [proc-stat-probe.sh](file:///w:/home/kikun/Competition/core/Gensokyo/scripts/proc-stat-probe.sh)：新增 `test_boot_file_quota`（`BOOT RAMFS FOUR MIB AND AGGREGATE QUOTA OK`），覆盖 `4 MiB` 单文件分配与末字节写入、超单文件返回 `-27 EFBIG`、第二文件占满 `8 MiB` 总量、第三文件写返回 `-28 ENOSPC`、截断释放后容量可复用及删除回收。
-  - [iozone-probe.sh](file:///w:/home/kikun/Competition/core/Gensokyo/scripts/iozone-probe.sh) 与 [remote.sh](file:///w:/home/kikun/Competition/core/Gensokyo/scripts/remote.sh)：新增 `iozone-baseline` 远端任务，复用 `run.OUXVQt2c` 只读原盘并核对前后磁盘 SHA-256。
+  - [overlay.rs](../../kernel/src/fs/overlay.rs)：`RootState::new` 按 `PageSource` 分流配额。
+  - [proc-stat.c](../../tests/user/proc-stat.c) 与 [proc-stat-probe.sh](../../scripts/proc-stat-probe.sh)：新增 `test_boot_file_quota`（`BOOT RAMFS FOUR MIB AND AGGREGATE QUOTA OK`），覆盖 `4 MiB` 单文件分配与末字节写入、超单文件返回 `-27 EFBIG`、第二文件占满 `8 MiB` 总量、第三文件写返回 `-28 ENOSPC`、截断释放后容量可复用及删除回收。
+  - [iozone-probe.sh](../../scripts/iozone-probe.sh) 与 [remote.sh](../../scripts/remote.sh)：新增 `iozone-baseline` 远端任务，复用 `run.OUXVQt2c` 只读原盘并核对前后磁盘 SHA-256。
 
 ## 已执行验证
 

@@ -11,14 +11,14 @@ Phase 4a 将双架构默认启动计划扩至 20 组（覆盖 10/12 套官方基
 ## 设计与实现
 
 - **进程与打开文件容量扩容**：
-  - [task/mod.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/task/mod.rs)：`MAX_LIVE_PROCESSES` 扩至 `512`；`TaskTable::live` 改为构造期一次性预分配的 `Vec<Option<ProcessIdentity>>`，保持 spawn/exit 路径零堆分配且避免增大 LA64 64 KiB 启动栈占用。
-  - [fd.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/fd.rs)：`MAX_OPEN_FILES` 扩至 `1024`，同步泛化 `open_description_limit_is_distinct_from_per_process_limit` 单测按 `MAX_OPEN_FILES / MAX_FDS` 填充。
+  - [task/mod.rs](../../kernel/src/task/mod.rs)：`MAX_LIVE_PROCESSES` 扩至 `512`；`TaskTable::live` 改为构造期一次性预分配的 `Vec<Option<ProcessIdentity>>`，保持 spawn/exit 路径零堆分配且避免增大 LA64 64 KiB 启动栈占用。
+  - [fd.rs](../../kernel/src/fd.rs)：`MAX_OPEN_FILES` 扩至 `1024`，同步泛化 `open_description_limit_is_distinct_from_per_process_limit` 单测按 `MAX_OPEN_FILES / MAX_FDS` 填充。
 - **调度热路径高水位优化**：
-  - [process.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/process.rs)：在 `Family` 新增 `proc_high` / `thread_high` 与 `trim_proc_high` / `trim_thread_high`，将主调度循环、等待者唤醒（`wake_waiters`/`complete_wait`）、孤儿回收（`reap_orphans`）、定时/轮询/文件重试与时间片计算全部收束到 `..proc_high` 与 `..thread_high`。修正初版 `cursor` 提前取模导致 `nofile-probe`（`run.5zaL0AF7`）父进程先于新 fork 子进程运行的轮转顺序问题（改为 `cursor = index + 1`，仅在选择时按 `thread_high` 取模）。
+  - [process.rs](../../kernel/src/process.rs)：在 `Family` 新增 `proc_high` / `thread_high` 与 `trim_proc_high` / `trim_thread_high`，将主调度循环、等待者唤醒（`wake_waiters`/`complete_wait`）、孤儿回收（`reap_orphans`）、定时/轮询/文件重试与时间片计算全部收束到 `..proc_high` 与 `..thread_high`。修正初版 `cursor` 提前取模导致 `nofile-probe`（`run.5zaL0AF7`）父进程先于新 fork 子进程运行的轮转顺序问题（改为 `cursor = index + 1`，仅在选择时按 `thread_high` 取模）。
 - **默认启动计划与检查器（24 组 / 12 套全覆盖）**：
-  - [boot_plan.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/boot_plan.rs)：`MAX_GROUPS` 扩至 `24`，`MAX_BUDGET_SECONDS` 扩至 `900`（总预算单测更新为 `4460` s）。
-  - [boot-plan.conf](file:///w:/home/kikun/Competition/core/Gensokyo/config/boot-plan.conf) 与 [boot-plan-la.conf](file:///w:/home/kikun/Competition/core/Gensokyo/config/boot-plan-la.conf)：接入 `cyclictest-musl`/`glibc`（各 30 s，附 `/bin/sleep` 绑定）与 `lmbench-musl`/`glibc`（各 900 s，附 `/bin/cp` 绑定）。
-  - [check-default-entry.py](file:///w:/home/kikun/Competition/core/Gensokyo/scripts/check-default-entry.py) 与 [default-entry-check.sh](file:///w:/home/kikun/Competition/core/Gensokyo/scripts/default-entry-check.sh)：新增 `check_cyclictest_group`（校验 4 阶段标记与 `kill hackbench: success`）与 `check_lmbench_group`（校验核心延迟/带宽与全部 8 档 `lat_ctx` 2..96、`unsupported=0`、`exited=0`），宿主机预算放宽至 `3600s`。
+  - [boot_plan.rs](../../kernel/src/boot_plan.rs)：`MAX_GROUPS` 扩至 `24`，`MAX_BUDGET_SECONDS` 扩至 `900`（总预算单测更新为 `4460` s）。
+  - [boot-plan.conf](../../config/boot-plan.conf) 与 [boot-plan-la.conf](../../config/boot-plan-la.conf)：接入 `cyclictest-musl`/`glibc`（各 30 s，附 `/bin/sleep` 绑定）与 `lmbench-musl`/`glibc`（各 900 s，附 `/bin/cp` 绑定）。
+  - [check-default-entry.py](../../scripts/check-default-entry.py) 与 [default-entry-check.sh](../../scripts/default-entry-check.sh)：新增 `check_cyclictest_group`（校验 4 阶段标记与 `kill hackbench: success`）与 `check_lmbench_group`（校验核心延迟/带宽与全部 8 档 `lat_ctx` 2..96、`unsupported=0`、`exited=0`），宿主机预算放宽至 `3600s`。
 
 ## 比赛服务器实测
 

@@ -24,19 +24,19 @@
 
 ### 2.1 RV64 单次 `ITIMER_REAL` 对齐
 
-- [watchdog.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/arch/riscv64/watchdog.rs)：新增 `ALARM_DEADLINE` 与 `CURRENT_FATAL_ALARM`、`can_schedule_alarm()`、`next_interrupt()`、`publish_alarm(earliest, current_fatal)`（通过 SBI `TIME` `EID=0x54494d45`/`FID=0` 仅调整下一次绝对截止值 `budget.min(alarm)`）、`current_fatal_alarm_due()`、`TimerInterrupt::{BudgetExpired, PollAlarms, Continue}`，并在 `arm()` 与 `Budget::drop()` 清理 alarm 状态。
-- [trap.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/arch/riscv64/trap.rs)：
+- [watchdog.rs](../../kernel/src/arch/riscv64/watchdog.rs)：新增 `ALARM_DEADLINE` 与 `CURRENT_FATAL_ALARM`、`can_schedule_alarm()`、`next_interrupt()`、`publish_alarm(earliest, current_fatal)`（通过 SBI `TIME` `EID=0x54494d45`/`FID=0` 仅调整下一次绝对截止值 `budget.min(alarm)`）、`current_fatal_alarm_due()`、`TimerInterrupt::{BudgetExpired, PollAlarms, Continue}`，并在 `arm()` 与 `Budget::drop()` 清理 alarm 状态。
+- [trap.rs](../../kernel/src/arch/riscv64/trap.rs)：
   - `scause.Interrupt=1/code=5` 分支按 `TimerInterrupt` 分流：仅在 `BudgetExpired(outcome)` 打印 `watchdog trap stack:` 并终止；`PollAlarms` 原样经 `record_yield(frame.to_user_context())` 交还进程族调度循环扫描到期任务（不污染 `watchdog trap stack:`）；`Continue` 直接 `RESUME`。
   - `SyscallOutcome::Return(value)` 在推进 `frame.sepc += 4` 并写回 `a0` 后检查 `current_fatal_alarm_due()`，避免从内核睡眠/阻塞返回后再泄漏执行一条用户指令。
-- [time.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/arch/riscv64/time.rs)：`wait_until()` 协同检查 `super::watchdog::expired().is_some() || super::watchdog::current_fatal_alarm_due()`。
-- 跨架构门禁放开：将 [main.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/main.rs)、[syscall.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/syscall.rs)、[process.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/process.rs) 中 8 处 `#[cfg(all(target_arch = "loongarch64", feature = "disk-suite"))]` 统一放宽为 `#[cfg(feature = "disk-suite")]`，并更新 [itimer.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/itimer.rs) 与 [la64-itimer.md](file:///w:/home/kikun/Competition/core/Gensokyo/docs/design/la64-itimer.md)。
-- **双架构探测扩展**：[la64-itimer.c](file:///w:/home/kikun/Competition/core/Gensokyo/tests/user/la64-itimer.c) 增加 `#if defined(__riscv)` `ecall` 分支；[la-itimer-probe.sh](file:///w:/home/kikun/Competition/core/Gensokyo/scripts/la-itimer-probe.sh) 串行编测 `riscv64` 与 `loongarch64`（`control`/`spin`/`sleep`/`blocked`/`caught` 五模式各 5 个 ELF），验证 `control` `exited=0`、四类到期 `Signaled(14)`、`unsupported syscalls count=0`、`watchdog trap stack:` 零误报、`frames`/`heap` 守恒及 `sie-after=0`/`ecfg-after=0` 硬件恢复。
+- [time.rs](../../kernel/src/arch/riscv64/time.rs)：`wait_until()` 协同检查 `super::watchdog::expired().is_some() || super::watchdog::current_fatal_alarm_due()`。
+- 跨架构门禁放开：将 [main.rs](../../kernel/src/main.rs)、[syscall.rs](../../kernel/src/syscall.rs)、[process.rs](../../kernel/src/process.rs) 中 8 处 `#[cfg(all(target_arch = "loongarch64", feature = "disk-suite"))]` 统一放宽为 `#[cfg(feature = "disk-suite")]`，并更新 [itimer.rs](../../kernel/src/itimer.rs) 与 [la64-itimer.md](../design/la64-itimer.md)。
+- **双架构探测扩展**：[la64-itimer.c](../../tests/user/la64-itimer.c) 增加 `#if defined(__riscv)` `ecall` 分支；[la-itimer-probe.sh](../../scripts/la-itimer-probe.sh) 串行编测 `riscv64` 与 `loongarch64`（`control`/`spin`/`sleep`/`blocked`/`caught` 五模式各 5 个 ELF），验证 `control` `exited=0`、四类到期 `Signaled(14)`、`unsupported syscalls count=0`、`watchdog trap stack:` 零误报、`frames`/`heap` 守恒及 `sie-after=0`/`ecfg-after=0` 硬件恢复。
 
 ### 2.2 中间失败与前置 `check-disk-suite.py` 修正
 
-- 保留中间失败快照 **`run.0YjDqlWT`**（`watchdog-check`）：`make check`（310 宿主）、3 组 `disk-suite` Clippy、RV64 `spinning`/`zero-sp`（`watchdog interrupt: code=5` ＋ `watchdog trap stack:`）、`long-sleep`（`timed-out deadline=155204668 observed=155204677`、`context resumptions: 0`）与全部 6 项 adapted `basic` 原 checker 均正常通过，唯独在 [check-disk-suite.py](file:///w:/home/kikun/Competition/core/Gensokyo/scripts/check-disk-suite.py#L48) 断言 `text.count("Gensokyo: watchdog syscall boundary: ") == 1` 时失败（实测 `0`）。
-- **根因（基线 `c7b28fc` 前置既定事实，非本次改动引入）**：`SYS_NANOSLEEP` (`101`) 已在前序 `caught-sigint` 阶段于 `kernel/src/syscall.rs:382` 接入进程族 `SyscallOutcome::Thread` 协作成睡（`State::ClockSleeping`），因此 `long-sleep` 在 [process.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/process.rs#L1223) 的内核循环头检查预算超时并返回，不再经由 `trap.rs` 打印 `watchdog syscall boundary:`。
-- **修正**：更新 [check-disk-suite.py](file:///w:/home/kikun/Competition/core/Gensokyo/scripts/check-disk-suite.py#L48-L54)，显式切片检查 `/musl/basic/long-sleep` 无 U 态定时器中断与 `watchdog trap stack:` 且 `context resumptions: 0`。
+- 保留中间失败快照 **`run.0YjDqlWT`**（`watchdog-check`）：`make check`（310 宿主）、3 组 `disk-suite` Clippy、RV64 `spinning`/`zero-sp`（`watchdog interrupt: code=5` ＋ `watchdog trap stack:`）、`long-sleep`（`timed-out deadline=155204668 observed=155204677`、`context resumptions: 0`）与全部 6 项 adapted `basic` 原 checker 均正常通过，唯独在 [check-disk-suite.py](../../scripts/check-disk-suite.py#L48) 断言 `text.count("Gensokyo: watchdog syscall boundary: ") == 1` 时失败（实测 `0`）。
+- **根因（基线 `c7b28fc` 前置既定事实，非本次改动引入）**：`SYS_NANOSLEEP` (`101`) 已在前序 `caught-sigint` 阶段于 `kernel/src/syscall.rs:382` 接入进程族 `SyscallOutcome::Thread` 协作成睡（`State::ClockSleeping`），因此 `long-sleep` 在 [process.rs](../../kernel/src/process.rs#L1223) 的内核循环头检查预算超时并返回，不再经由 `trap.rs` 打印 `watchdog syscall boundary:`。
+- **修正**：更新 [check-disk-suite.py](../../scripts/check-disk-suite.py#L48-L54)，显式切片检查 `/musl/basic/long-sleep` 无 U 态定时器中断与 `watchdog trap stack:` 且 `context resumptions: 0`。
 
 ---
 

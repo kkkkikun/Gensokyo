@@ -6,13 +6,13 @@ Phase 2a（对应 [roadmap.md](../roadmap.md) Phase 2 第一阶段）将原先�
 
 ## 关键不变量
 
-1. **ID 命名空间统一性**：[task/mod.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/task/mod.rs) 在同一 `TaskTable` 上共享 PID/TID 分配空间（`MAX_LIVE_THREADS = 64` 增量线程槽，加上 `64` 个进程/主线程槽），主线程保持 `tid == tgid`，次级线程持独立 `tid != tgid` 且 `thread_group(tid) == Some(tgid)`。
+1. **ID 命名空间统一性**：[task/mod.rs](../../kernel/src/task/mod.rs) 在同一 `TaskTable` 上共享 PID/TID 分配空间（`MAX_LIVE_THREADS = 64` 增量线程槽，加上 `64` 个进程/主线程槽），主线程保持 `tid == tgid`，次级线程持独立 `tid != tgid` 且 `thread_group(tid) == Some(tgid)`。
 2. **双架构 TLS 寄存器与上下文**：
-   - RISC-V 64：[arch/riscv64/user.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/arch/riscv64/user.rs) `UserContext::set_tls` 写 `registers[4]`（`tp`/`x4`）；`clone(2)` 参数顺序为 `(flags, stack, ptid, tls, ctid)`。
-   - LoongArch 64：[arch/loongarch64/user.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/arch/loongarch64/user.rs) `UserContext::set_tls` 写 `registers[2]`（`$tp`/`$r2`）；`clone(2)` 参数顺序为 `(flags, stack, ptid, ctid, tls)`。
+   - RISC-V 64：[arch/riscv64/user.rs](../../kernel/src/arch/riscv64/user.rs) `UserContext::set_tls` 写 `registers[4]`（`tp`/`x4`）；`clone(2)` 参数顺序为 `(flags, stack, ptid, tls, ctid)`。
+   - LoongArch 64：[arch/loongarch64/user.rs](../../kernel/src/arch/loongarch64/user.rs) `UserContext::set_tls` 写 `registers[2]`（`$tp`/`$r2`）；`clone(2)` 参数顺序为 `(flags, stack, ptid, ctid, tls)`。
    - `clone3(435)` 统一从第 8 个字段 `field(7)` 读取 `tls`，并以 `stack + stack_size` 作为新线程栈顶。
 3. **借用隔离与唤醒顺序**：
-   - `Family::spawn_thread`（[process.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/process.rs)）先校验 `stack != 0`、`flags`（允许合法线程旗标并拒绝 `CLONE_DETACHED` 在 `clone3` 的使用、仅对 `clone(2)` 兼容忽略 `CLONE_DETACHED`）、可读可写 `parent_tid`（先写后回滚）及可用线程槽，发布 `tid`、`child_tid`（当 `CLONE_CHILD_SETTID`）与可选 `tls`（`CLONE_SETTLS`）和子线程返回 `0`、父线程返回 `tid`。
+   - `Family::spawn_thread`（[process.rs](../../kernel/src/process.rs)）先校验 `stack != 0`、`flags`（允许合法线程旗标并拒绝 `CLONE_DETACHED` 在 `clone3` 的使用、仅对 `clone(2)` 兼容忽略 `CLONE_DETACHED`）、可读可写 `parent_tid`（先写后回滚）及可用线程槽，发布 `tid`、`child_tid`（当 `CLONE_CHILD_SETTID`）与可选 `tls`（`CLONE_SETTLS`）和子线程返回 `0`、父线程返回 `tid`。
    - 次级线程经 `SYS_EXIT (93)` 退出时触发 `UserEvent::ExitThread`，执行 `finish_thread_and_wake`：先在活跃进程地址空间上清理 `robust_list`（标记 `FUTEX_OWNER_DIED` 并通过 `wake_futex_address` 唤醒等待者），再向 `clear_tid` 写 `0` 并按物理地址执行 `futex_wake(..., 1)`，随后撤销 TID 与线程槽而不产生 `SIGCHLD` 或可等待僵尸；若为组内最后一个线程（`live_threads == 0`），则转入进程组级退出清理（`stop_process`）。
    - `SYS_EXIT_GROUP (94)`（或致命默认信号/`SIGKILL`/看门狗预算）调用 `stop_process` 一次性清空同进程所有 `Thread` 槽并回收全部次级 `tid`（保留主 `tgid` 给 `Zombie` 供父进程 `wait4`）。
 4. **线程组语义与信号拆分**：

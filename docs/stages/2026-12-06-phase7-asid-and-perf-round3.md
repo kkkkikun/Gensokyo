@@ -14,21 +14,21 @@
 ## 2. 关键设计与实现
 
 ### 2.1 双架构硬件 ASID 页表根切换
-- [mm/user.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/mm/user.rs)：在 `UserAddressSpace` 紧凑增加 `asid: u16` 与 `asid_gen: u16`（零结构体体积膨胀），提供 `mark_tlb_dirty()` 与 ASID 访问器。
-- [arch/riscv64/paging.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/arch/riscv64/paging.rs)：启动探测 `satp[59:44]` 硬件 `ASID_MASK`，提供 `alloc_asid`、`switch_roots_asid`（不附带全局 `sfence.vma`）与 `flush_asid`（`sfence.vma zero, {asid}`）。
-- [arch/loongarch64/paging.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/arch/loongarch64/paging.rs)：启用 LA464 10 位 `CSR.ASID (0x18)`（`1..=1023`，`0` 保留给内核根），`switch_roots_asid` 写 `PGDL`/`PGDH`/`ASID` 不触发 `invtlb 0`，仅在 `tlb_dirty` 时执行 `invtlb 0x4, {asid}, $zero`。
-- [user.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/user.rs) 与 [process.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/process.rs)：`ActiveRoots` 跟踪 `active_asid` 与 generation 回绕；在 `munmap`/`mremap`/`mmap`/`mprotect`/`madvise`/`shmat`/`shmdt` 后标记 `tlb_dirty` 并在陷内/切换点精准按 ASID 刷新。
+- [mm/user.rs](../../kernel/src/mm/user.rs)：在 `UserAddressSpace` 紧凑增加 `asid: u16` 与 `asid_gen: u16`（零结构体体积膨胀），提供 `mark_tlb_dirty()` 与 ASID 访问器。
+- [arch/riscv64/paging.rs](../../kernel/src/arch/riscv64/paging.rs)：启动探测 `satp[59:44]` 硬件 `ASID_MASK`，提供 `alloc_asid`、`switch_roots_asid`（不附带全局 `sfence.vma`）与 `flush_asid`（`sfence.vma zero, {asid}`）。
+- [arch/loongarch64/paging.rs](../../kernel/src/arch/loongarch64/paging.rs)：启用 LA464 10 位 `CSR.ASID (0x18)`（`1..=1023`，`0` 保留给内核根），`switch_roots_asid` 写 `PGDL`/`PGDH`/`ASID` 不触发 `invtlb 0`，仅在 `tlb_dirty` 时执行 `invtlb 0x4, {asid}, $zero`。
+- [user.rs](../../kernel/src/user.rs) 与 [process.rs](../../kernel/src/process.rs)：`ActiveRoots` 跟踪 `active_asid` 与 generation 回绕；在 `munmap`/`mremap`/`mmap`/`mprotect`/`madvise`/`shmat`/`shmdt` 后标记 `tlb_dirty` 并在陷内/切换点精准按 ASID 刷新。
 
 ### 2.2 陷内热路径扩充与内存紧凑化
-- [file.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/file.rs)、[syscall.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/syscall.rs)、[flock.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/flock.rs)：
+- [file.rs](../../kernel/src/file.rs)、[syscall.rs](../../kernel/src/syscall.rs)、[flock.rs](../../kernel/src/flock.rs)：
   - 常规文件 `read`/`write`/`readv`/`writev` 陷内直通扩至 `1 MiB`；管道 `read`/`write` 陷内直通扩至 `64 KiB`（多页写仅限 `count > PIPE_BUF` 维持 `<= PIPE_BUF` 原子性；多页读先预检目标页全部已物化可写避免触发按需扩栈短读）。
   - 新增零堆分配栈路径解析 `fast_abs_path([u8; 256])`，将绝对非 `/proc` 路径的 `newfstatat(79)`、`statx(291)`、简单常规文件 `openat(56)` 及无锁无 watch 常规文件 `close(57)` 接入 `dispatch_fast_io`。
   - 合并 `Files` 中 6 个家族共享 `Rc<RefCell<...>>` 为单个 `Rc<SharedFsState>`，每 `Family` 省下约 20 KiB 根堆以满足 `abi-probe` `< 1.4 MiB` 堆峰值门禁。
-- [arch/riscv64/user.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/arch/riscv64/user.rs) 与 [arch/loongarch64/user.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/arch/loongarch64/user.rs)：将陷阱栈 `TRAP_STACK_SIZE` 从 `16 KiB` 扩至 `32 KiB` 以安全容纳陷内 `ext4_ro` 块查找。
-- [socket_io.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/socket_io.rs)：UDP `free_bufs` 池上限 `8 KiB -> 64 KiB`，消除 `resize(0)` 双写；UDP/TCP `socket_recv` 改为逐页 `try_with_private_write_slice`。
+- [arch/riscv64/user.rs](../../kernel/src/arch/riscv64/user.rs) 与 [arch/loongarch64/user.rs](../../kernel/src/arch/loongarch64/user.rs)：将陷阱栈 `TRAP_STACK_SIZE` 从 `16 KiB` 扩至 `32 KiB` 以安全容纳陷内 `ext4_ro` 块查找。
+- [socket_io.rs](../../kernel/src/socket_io.rs)：UDP `free_bufs` 池上限 `8 KiB -> 64 KiB`，消除 `resize(0)` 双写；UDP/TCP `socket_recv` 改为逐页 `try_with_private_write_slice`。
 
 ### 2.3 调度器单轮融合
-- [process.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/process.rs)：在 `Family` 维护 `zombie_count` 与 `any_child_wait`，按需跳过 `reap_orphans()` 与 `wake_waiters()`；将 `max_prio`、`selected`、`ready_count`、`any_rt_waiters`、`waiter_earliest` 5 轮 `0..thread_high` 扫描融合为单轮扫描。
+- [process.rs](../../kernel/src/process.rs)：在 `Family` 维护 `zombie_count` 与 `any_child_wait`，按需跳过 `reap_orphans()` 与 `wake_waiters()`；将 `max_prio`、`selected`、`ready_count`、`any_rt_waiters`、`waiter_earliest` 5 轮 `0..thread_high` 扫描融合为单轮扫描。
 
 ## 3. 实测验证与性能对比
 

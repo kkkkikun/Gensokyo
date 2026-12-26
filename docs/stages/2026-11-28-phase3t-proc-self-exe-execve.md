@@ -12,9 +12,9 @@ Phase 3q（`run.XnSnneVy`）中，原盘 `libctest_testcode.sh` 在 RV64 musl/gl
 
 ## 设计与实现
 
-- **公共匹配函数**：[exec.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/exec.rs) 新增 `pub fn is_proc_self_exe(canonical: &[u8], pid: u32) -> bool` 与单测 `proc_self_exe_matches_only_self_and_exact_pid`（宿主单测增至 343 项）；[file.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/file.rs) 公开 `Files::canonical` 并复用该函数（移除重复的私有 `parse_u32_ascii`）。
-- **`execve` 解析**：[process.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/process.rs) 新增 `resolve_proc_exe`，在 `resolve_exec_image` 打开目标映像与解析 `#!` 解释器时，将规范化后的 `/proc/self/exe` 与 `/proc/<tgid>/exe` 映射至调用方当前 `process.exec_path`；`AT_EXECFN`（`input.path`）保留调用者字面路径，`process.exec_path` 与 `ProcComm::from_path(&exec_path)` 记录真实映像路径与基名。非自身 PID（如 `/proc/999999/exe`）继续回落 VFS 返回 `-ENOENT`。
-- **双架构原生探针**：[proc-stat.c](file:///w:/home/kikun/Competition/core/Gensokyo/tests/user/proc-stat.c) 新增 `test_exec_proc_self_exe` 与无 `O_CLOEXEC` 哨兵描述符（fd 42）重入检验，覆盖 `/proc/999999/exe` 返回 `-ENOENT`、`/proc/self/exe` 与 `/proc/<pid>/exe` 自我重执行，以及重执行后 `readlinkat("/proc/self/exe")` 仍指向 `/musl/basic/proc_stat_probe`；[proc-stat-probe.sh](file:///w:/home/kikun/Competition/core/Gensokyo/scripts/proc-stat-probe.sh) 校验 `EXEC PROC SELF EXE AND PID EXE OK` 与 `children=39 reaped=40`。
+- **公共匹配函数**：[exec.rs](../../kernel/src/exec.rs) 新增 `pub fn is_proc_self_exe(canonical: &[u8], pid: u32) -> bool` 与单测 `proc_self_exe_matches_only_self_and_exact_pid`（宿主单测增至 343 项）；[file.rs](../../kernel/src/file.rs) 公开 `Files::canonical` 并复用该函数（移除重复的私有 `parse_u32_ascii`）。
+- **`execve` 解析**：[process.rs](../../kernel/src/process.rs) 新增 `resolve_proc_exe`，在 `resolve_exec_image` 打开目标映像与解析 `#!` 解释器时，将规范化后的 `/proc/self/exe` 与 `/proc/<tgid>/exe` 映射至调用方当前 `process.exec_path`；`AT_EXECFN`（`input.path`）保留调用者字面路径，`process.exec_path` 与 `ProcComm::from_path(&exec_path)` 记录真实映像路径与基名。非自身 PID（如 `/proc/999999/exe`）继续回落 VFS 返回 `-ENOENT`。
+- **双架构原生探针**：[proc-stat.c](../../tests/user/proc-stat.c) 新增 `test_exec_proc_self_exe` 与无 `O_CLOEXEC` 哨兵描述符（fd 42）重入检验，覆盖 `/proc/999999/exe` 返回 `-ENOENT`、`/proc/self/exe` 与 `/proc/<pid>/exe` 自我重执行，以及重执行后 `readlinkat("/proc/self/exe")` 仍指向 `/musl/basic/proc_stat_probe`；[proc-stat-probe.sh](../../scripts/proc-stat-probe.sh) 校验 `EXEC PROC SELF EXE AND PID EXE OK` 与 `children=39 reaped=40`。
 
 ## 比赛服务器实测
 

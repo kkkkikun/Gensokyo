@@ -1,5 +1,22 @@
 # 评测环境
 
+## 当前官方评测环境实证（2026-12-26，Run 22 核实）
+
+截至最新官网评测 **Run 22（`74aaec8`，总分 `2815.1168`，功能 `2094/2094` 全满分）**，已通过官方评测平台导出串口日志实证正式评测环境参数，并在本地/远端 128 核容器实现严格同构复现：
+
+| 维度 | 正式评测平台实测参数（Run 22 串口核实） |
+| --- | --- |
+| **容器镜像** | `docker.educg.net/cg/os-contest@sha256:8d501be54f4d8391d53037ef4d0dba7463115d1ea796c8f157d5d07a87af8d58`（Ubuntu 24.04，QEMU `10.0.2`，根目录 [Dockerfile](../Dockerfile) 保持一致） |
+| **Rust 工具链** | `nightly-2025-05-20`（`rustc 1.89.0-nightly (60dabef95 2025-05-19)`），纯整数内核目标 `riscv64imac-unknown-none-elf` 与 `loongarch64-unknown-none-softfloat`，完全离线锁定构建 |
+| **确定性时钟参数** | `-icount shift=1,align=off,sleep=off -rtc base=utc,clock=vm`（`500 MIPS` 确定性指令数时钟，1:1 真实硬件计数器） |
+| **RV64 启动参数** | `qemu-system-riscv64 -machine virt -kernel kernel-rv -m 1G -nographic -smp 1 -bios default` + 主盘 `sdcard-rv.img`（`virtio-mmio-bus.0`）+ 辅助盘 `disk-rv.img`（`virtio-mmio-bus.1`）+ `virtio-net-device`；OpenSBI v1.5.1，内核动态自检启用 `zicboz-64`、`zbb`、`sstc` |
+| **LA64 启动参数** | `qemu-system-loongarch64 -kernel kernel-la -m 1G -nographic -smp 1` + 主盘 `sdcard-la.img`（`virtio-blk-pci`）+ 辅助盘 `disk-la.img`（`virtio-blk-pci`）+ `virtio-net-pci`；内核动态自检启用 256 位 `lasx` |
+| **离线代理校准** | 同镜像 `-icount shift=1` 远端容器验证与官网 4 项公式套件误差在 Run 21 为 `±0.036` 分以内、Run 22 总分预测 `~2814.9` vs 实测 `2815.12`（`+0.22` 分） |
+
+> 以下保留 2026-11-11 至 2026-11-22 初期环境搭建与镜像核对原始记录，供溯源对照。
+
+---
+
 2026-11-22：截图仍指20260510；沿用下述已核对digest。run.e80629b3补RV 2GiB/smp2真实原盘：HART Count2/Boot HART0、66程序、两组各19通过，资源/磁盘完整，见[发布记录](stages/2026-11-22-publication.md)。默认开发仍smp1；QEMU_SMP仅为运行器参数，不宣称内核SMP；本届平台实际参数仍待官网日志确认。当前SSH目标与用户指定Xshell学校服务器会话hostname已只读比对相同，无连接细节入Git。
 
 ## 镜像来源

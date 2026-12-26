@@ -1,5 +1,15 @@
 # 过滤隐藏文件后的离线交付构建
 
+## 当前交付构建状态（2026-12-26，Phase 39）
+
+离线交付构建机制（非隐藏 [config/cargo.toml](../config/cargo.toml) + [scripts/prepare-vendor.py](../scripts/prepare-vendor.py) 原始校验和恢复 + 根目录 [Dockerfile](../Dockerfile)）已稳定支撑全部 39 个阶段的持续迭代与官网评测：
+- 根目录 `make all` 在无网络固定官方镜像容器中一键生成双架构 release 内核（`kernel-rv`、`kernel-la`，开启 `contest` 特性、`opt-level = 3`、`lto = "fat"`、`codegen-units = 1`）以及纯 Python 离线生成的辅助 FAT32 磁盘镜像（`disk.img`、`disk-la.img`）。
+- Phase 39 最终送测版本（`6b426d1` / `74aaec8`）已通过洁净 `make all` 与 24 组双架构只读原盘回归的**逐字节 SHA-256 一致性核验**，并在官网评测 Run 22 中取得 **`2815.1168`**（功能 `2094/2094` 全满分）。
+
+> 以下保留 2026-11-19 至 2026-11-22 隐藏文件过滤修复与首轮独立交付验收的原始历史证据，供溯源对照。
+
+---
+
 最终独立交付运行已验证：run.ab4c57bf的过滤源码/空target离线双ELF、原盘66程序/两组19通过、同默认产物RV/LA无盘启动关机。见[候选阶段](stages/2026-11-22-candidate.md)，不再只用普通工作树运行代替独立产物证明。
 
 2026-11-22最新：线程登记/退出清理已完成。固定pre-20250615原盘（run.33d22ddc）66程序均实际运行，两组各19通过/12失败/1fault；匹配tag原checker接受的19项现unknown0、exit0且资源平衡，不是平台得分。234宿主/双Clippy/用户与线程/进程/恢复/VM回归、源夹具19/32保持；过滤隐藏文件/空缓存离线双ELF构建run.765dfce0通过。LA官方0、LTP未执行；默认协议run.9ed8e4b2也通过（两组/空盘/无盘/双启动）；公开候选文件清单已审阅，尚未暂存或获准提交。见[线程阶段](stages/2026-11-22-thread-exit.md)。

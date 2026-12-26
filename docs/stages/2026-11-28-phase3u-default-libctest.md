@@ -9,12 +9,12 @@ Phase 3r–3t 已先后完成私有匿名 `mremap(216)`、线程定向信号 32�
 ## 设计与实现
 
 - **启动计划上限与配置**：
-  - [boot_plan.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/boot_plan.rs)：`MAX_GROUPS` 由 14 增至 16（组存储已在 Phase 3n 迁至堆 `Vec`，不增加启动栈占用）；同步更新默认计划预算单测（总预算由 `710` 增至 `920`）。
-  - [boot-plan.conf](file:///w:/home/kikun/Competition/core/Gensokyo/config/boot-plan.conf)：新增 `libctest-musl`（90 s，`/musl/busybox sh /musl/libctest_testcode.sh`）与 `libctest-glibc`（120 s，`/glibc/busybox sh /glibc/libctest_testcode.sh`）及组作用域 `/bin`、`/bin/sh` 绑定。
-  - [boot-plan-la.conf](file:///w:/home/kikun/Competition/core/Gensokyo/config/boot-plan-la.conf)：新增 `libctest-musl`（90 s，以同盘 `/glibc/busybox sh` 解释未修改的 `/musl/libctest_testcode.sh`，附 `/bin`、`/bin/sh`、`/usr`、`/usr/lib64` 绑定）与 `libctest-glibc`（120 s，`/glibc/busybox sh /glibc/libctest_testcode.sh` 及同组绑定）。
+  - [boot_plan.rs](../../kernel/src/boot_plan.rs)：`MAX_GROUPS` 由 14 增至 16（组存储已在 Phase 3n 迁至堆 `Vec`，不增加启动栈占用）；同步更新默认计划预算单测（总预算由 `710` 增至 `920`）。
+  - [boot-plan.conf](../../config/boot-plan.conf)：新增 `libctest-musl`（90 s，`/musl/busybox sh /musl/libctest_testcode.sh`）与 `libctest-glibc`（120 s，`/glibc/busybox sh /glibc/libctest_testcode.sh`）及组作用域 `/bin`、`/bin/sh` 绑定。
+  - [boot-plan-la.conf](../../config/boot-plan-la.conf)：新增 `libctest-musl`（90 s，以同盘 `/glibc/busybox sh` 解释未修改的 `/musl/libctest_testcode.sh`，附 `/bin`、`/bin/sh`、`/usr`、`/usr/lib64` 绑定）与 `libctest-glibc`（120 s，`/glibc/busybox sh /glibc/libctest_testcode.sh` 及同组绑定）。
 - **默认入口检查器**：
-  - [check-default-entry.py](file:///w:/home/kikun/Competition/core/Gensokyo/scripts/check-default-entry.py)：将 `libctest-musl`/`libctest-glibc` 加入 `EXPECTED_GROUPS`，新增 `check_libctest_group` 校验解释器路径、`unsupported_calls == [0, 0, 0]`、`exited=0`、END 边界后退出、107 静态 + 110 动态成对用例边界与精确通过数（musl 217/217，glibc 179/217）；本地另以反例验证缺例、少过或错误 shell 路径均被拒绝。
-  - [default-entry-check.sh](file:///w:/home/kikun/Competition/core/Gensokyo/scripts/default-entry-check.sh)：宿主机单架构 QEMU 超时预算由 450 s 放宽至 540 s。
+  - [check-default-entry.py](../../scripts/check-default-entry.py)：将 `libctest-musl`/`libctest-glibc` 加入 `EXPECTED_GROUPS`，新增 `check_libctest_group` 校验解释器路径、`unsupported_calls == [0, 0, 0]`、`exited=0`、END 边界后退出、107 静态 + 110 动态成对用例边界与精确通过数（musl 217/217，glibc 179/217）；本地另以反例验证缺例、少过或错误 shell 路径均被拒绝。
+  - [default-entry-check.sh](../../scripts/default-entry-check.sh)：宿主机单架构 QEMU 超时预算由 450 s 放宽至 540 s。
 
 ## 比赛服务器实测
 

@@ -18,7 +18,7 @@
 ## 修复实现与自构造反例
 
 - **生命周期所有权收口**：将 `user_elf::run_bytes` 改为按值接收 `bytes: Vec<u8>`，在 [user_elf.rs](../../kernel/src/user_elf.rs) 引入 `prepare_image` / `run_image` 与 `PreparedImage`；主 ELF 段映射至 `FramePool` 后立即 `drop(bytes)`，再调用 `read_interpreter`；动态解释器 `image: Vec<u8>` 与 `parsed: Program` 在局部作用域校验重叠并映射后立即释放；全部检查与释放完成后方才打印有效镜像日志、构造初始栈、`drop(program)` 并移交 `PreparedImage` 给 `run_image` 与 `process::run`。对应更新 [disk_elf.rs](../../kernel/src/disk_elf.rs)。
-- **大型 ELF 并发 fork 用户反例**：新增 [elf-lifetime.c](file:///w:/home/kikun/Competition/core/Gensokyo/tests/user/elf-lifetime.c)（编译后 `953896 B` ELF），创建 `pipe2` 同步栅栏并发分叉 `36` 个常驻子进程并回收，在旧借用滞留模型下在 2 MiB 堆内必然失败；同步在 [abi-probe.sh](file:///w:/home/kikun/Competition/core/Gensokyo/scripts/abi-probe.sh) 与 [check-abi-probe.py](file:///w:/home/kikun/Competition/core/Gensokyo/scripts/check-abi-probe.py) 增加硬性门槛（`elf_lifetime` 进入 `Family` 前可用堆 `> 1,900,000`、整轮峰值 `< 1,400,000`、0 次 fork 失败，且明确核对 `abi_compat` 既有故意触发的 `tid-fault=1`）。
+- **大型 ELF 并发 fork 用户反例**：新增 [elf-lifetime.c](../../tests/user/elf-lifetime.c)（编译后 `953896 B` ELF），创建 `pipe2` 同步栅栏并发分叉 `36` 个常驻子进程并回收，在旧借用滞留模型下在 2 MiB 堆内必然失败；同步在 [abi-probe.sh](../../scripts/abi-probe.sh) 与 [check-abi-probe.py](../../scripts/check-abi-probe.py) 增加硬性门槛（`elf_lifetime` 进入 `Family` 前可用堆 `> 1,900,000`、整轮峰值 `< 1,400,000`、0 次 fork 失败，且明确核对 `abi_compat` 既有故意触发的 `tid-fault=1`）。
 - **宿主单元测试补充**：在 `mm::paging`、`mm::user`、`mm::heap` 补齐 `PageError::OutOfMemory` 传播与 `peak_used`/`reset_peak` 断言，保持原有 `266` 项以上测试口径透明。
 
 ## 源码快照、失败留痕与实际验证

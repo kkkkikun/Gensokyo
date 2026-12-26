@@ -1,3 +1,16 @@
+# Gensokyo 比赛内核开发路线与演进总览
+
+## 终态里程碑总结（Phase 0 – Phase 39，2026-12-26）
+
+原定四周路线（11 月下旬至 12 月 27 日）已全部超额完成，并推进至 **Phase 39**：
+- **功能完整性（Phase 0–27）**：先后打通双架构 `basic`（408/408，含第二块 VirtIO FAT32 `mount`/`umount`）、`busybox`（216/216）、`lua`（36/36）、`libctest`（`musl 217/217 × 2 = 434`）、`ltp`（四列 `20,487/0/0`，`1000/1000` 满额）以及 `unixbench`/`iozone`/`lmbench`/`libcbench`/`iperf`/`netperf`/`cyclictest`，实现 **12 套官方基准 × 双架构 × 双 libc = 24 组全覆盖通过**与功能分 **`2094 / 2094` 全满分**。
+- **性能优化冲刺（Phase 14–39）**：完成剖析驱动的确定性 `-icount` 全栈优化（双架构纯汇编 Express 通道、自适应 Lazy FPU、两级惰性虚存、`Ext4PageCache`、`RoVma`/`SharedFileVma`、零拷贝 COW 管道/文件读/环回 TCP&UDP、陷内直切全家桶、RV64 `Zicboz`/`Zbb`/`Sstc` 与 LA64 `LASX`/`lddir`/`ldpte`、硬件 `W=0` 写保护洁净页快照记忆化与纯指令循环卸载）。
+- **最新官网实测（Run 22 `74aaec8`）**：总分 **`2815.1168`**（功能 `2094.00` + 性能 `721.12`，167 支参赛队伍正常计分成绩第 1 名）。完整阶段索引见 [文档资产维护指南](documentation.md)，总报告见 [操作系统设计与分析文档](final-design-report.md)，历次官网实测曲线见 [官网成绩对照](performance-scores.md)。
+
+> 以下保留 2026-11-22 至 2026-11-27 早期阶段推进与初版开发路线历史记录，供过程溯源。
+
+---
+
 2026-11-27 Phase 3l 新增 `scripts/unixbench-probe.sh`（`unixbench-baseline`），在未修改内核的前提下于 RV64/LA64 × `musl`/`glibc` 原盘一次通过 8 类代表性 `UnixBench` 程序共 32/32（`unsupported=0`、帧堆平衡），完成官方 `pre-20250615` 全部 12 套基准的双架构覆盖。[阶段记录](stages/2026-11-27-unixbench.md)
 
 2026-11-27 Phase 3k 补齐 `/dev/random`+`/dev/urandom`、UDP `connect`/`SO_REUSEADDR`/`MSG_PEEK`、`setsockopt`/`getsockopt`/`shutdown` 与捕获 `SIGALRM`，新增 `scripts/net-probe.sh`（`net-baseline`），本地验证 340 项宿主单测、双架构默认/`contest` Clippy、29 项脚本回归及 RV64/LA64 × `musl`/`glibc` 四组 `netperf`（5/5）+ `iperf3`（6/6）共 44/44 全量通关（`unsupported=0`、帧堆平衡）。[阶段记录](stages/2026-11-27-netperf-iperf.md)
@@ -76,7 +89,7 @@
 
 2026-11-24定位向量IO增量：8原preadv/pwritev ELF最终全部主体TPASS/exit0，写侧快照优化后定向门和core6保持，详见[阶段](stages/2026-11-24-positioned-vector-io.md)。basic最新实跑仍沿run.c5e9e64b两组各30/32，本轮不重复；readv/信号与LA用户/PCI仍是后续候选，不能以有限LTP批次推断省赛成绩或全部ABI兼容。
 
-# Gensokyo 比赛内核开发路线（初稿）
+## 早期开发路线初稿（2026-11-19–24 历史快照）
 
 2026-11-24当前未提交阶段：pread64/pwrite64显式位置IO已验收，新增8个原始LTP ELF均主体TPASS/exit0，core6保持；原basic匹配checker两组仍30/32，剩mount/umount，非官网分数。282 host/四Clippy及相关IO/共享/FD/管道回归与双构建通过。HEAD保持前序14提交末端00cb4ef…，本轮未提交；[阶段证据](stages/2026-11-24-positioned-io.md)、[交接](handoff.md)。下方旧状态按历史run解释。
 

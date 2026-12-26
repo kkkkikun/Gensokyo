@@ -4,12 +4,12 @@
 
 ## 问题定位与实现
 
-1. **只读下层文件 `MAP_SHARED` 映射**：`lat_sig prot` 以 `MAP_SHARED` 只读映射下层只读盘上的二进制文件，随后调用 `mprotect(PROT_NONE)` 触发保护故障并由捕获的 `SIGSEGV` 处理器解除保护。此前 [file.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/file.rs) 拒绝所有下层磁盘文件（`Node::Disk`/`Node::Fat`）的 `MAP_SHARED`。因下层镜像只读不可写，现允许 `!permissions.write` 的只读 `MAP_SHARED` 复用只读 `FilePrivate` 映射；可写 `MAP_SHARED` 仍返回 `-EACCES`。
+1. **只读下层文件 `MAP_SHARED` 映射**：`lat_sig prot` 以 `MAP_SHARED` 只读映射下层只读盘上的二进制文件，随后调用 `mprotect(PROT_NONE)` 触发保护故障并由捕获的 `SIGSEGV` 处理器解除保护。此前 [file.rs](../../kernel/src/file.rs) 拒绝所有下层磁盘文件（`Node::Disk`/`Node::Fat`）的 `MAP_SHARED`。因下层镜像只读不可写，现允许 `!permissions.write` 的只读 `MAP_SHARED` 复用只读 `FilePrivate` 映射；可写 `MAP_SHARED` 仍返回 `-EACCES`。
 2. **双架构用户页故障上送与 `SIGSEGV` `si_addr` 编码**：
-   - 在 [signal.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/task/signal.rs) 为 `SignalInfo` 新增 `addr: Option<usize>` 与 `SignalInfo::fault(SIGSEGV, fault_address)`，按 Linux LP64 `siginfo_t` 布局将故障地址写入 `si_addr`（偏移 `16..24`）并填写 `si_code = 2`（`SEGV_ACCERR`）。
-   - 在 [arch/riscv64/trap.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/arch/riscv64/trap.rs)（`code` `12`/`13`/`15`）与 [arch/loongarch64/trap.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/arch/loongarch64/trap.rs)（`code` `1..=7`）将全部用户态页故障统一以 `UserEvent::PageFault` 上送 `Family`。
-   - 在 [process.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/process.rs) 新增 `Thread::deliver_fault_signal`：收到 `UserEvent::PageFault` 时先仅对栈增长候选地址尝试按需扩栈；若非栈增长且非 `file_eof_fault`，在 `SIGSEGV` 未被屏蔽且进程已安装捕获处理器时构建用户信号帧交付 `SIGSEGV`，经 `rt_sigreturn` 恢复原上下文并重执行故障指令；否则维持原有 `UserEnd::Faulted` 终止语义。
-3. **双架构探针与原盘预算**：在 [proc-stat.c](file:///w:/home/kikun/Competition/core/Gensokyo/tests/user/proc-stat.c) 与 [proc-stat-probe.sh](file:///w:/home/kikun/Competition/core/Gensokyo/scripts/proc-stat-probe.sh) 新增 `test_ro_shared_mmap_and_caught_sigsegv`（`RO SHARED MMAP AND CAUGHT SIGSEGV RECOVERY OK`，校验只读下层文件 `MAP_SHARED`、`mprotect(PROT_NONE)` 触发故障、`si_addr` 匹配、`mprotect(PROT_READ)` 后 `rt_sigreturn` 恢复读取）；将 [lmbench-probe.sh](file:///w:/home/kikun/Competition/core/Gensokyo/scripts/lmbench-probe.sh) 单组预算提升至 `240 s`（外层超时 `300 s`）。
+   - 在 [signal.rs](../../kernel/src/task/signal.rs) 为 `SignalInfo` 新增 `addr: Option<usize>` 与 `SignalInfo::fault(SIGSEGV, fault_address)`，按 Linux LP64 `siginfo_t` 布局将故障地址写入 `si_addr`（偏移 `16..24`）并填写 `si_code = 2`（`SEGV_ACCERR`）。
+   - 在 [arch/riscv64/trap.rs](../../kernel/src/arch/riscv64/trap.rs)（`code` `12`/`13`/`15`）与 [arch/loongarch64/trap.rs](../../kernel/src/arch/loongarch64/trap.rs)（`code` `1..=7`）将全部用户态页故障统一以 `UserEvent::PageFault` 上送 `Family`。
+   - 在 [process.rs](../../kernel/src/process.rs) 新增 `Thread::deliver_fault_signal`：收到 `UserEvent::PageFault` 时先仅对栈增长候选地址尝试按需扩栈；若非栈增长且非 `file_eof_fault`，在 `SIGSEGV` 未被屏蔽且进程已安装捕获处理器时构建用户信号帧交付 `SIGSEGV`，经 `rt_sigreturn` 恢复原上下文并重执行故障指令；否则维持原有 `UserEnd::Faulted` 终止语义。
+3. **双架构探针与原盘预算**：在 [proc-stat.c](../../tests/user/proc-stat.c) 与 [proc-stat-probe.sh](../../scripts/proc-stat-probe.sh) 新增 `test_ro_shared_mmap_and_caught_sigsegv`（`RO SHARED MMAP AND CAUGHT SIGSEGV RECOVERY OK`，校验只读下层文件 `MAP_SHARED`、`mprotect(PROT_NONE)` 触发故障、`si_addr` 匹配、`mprotect(PROT_READ)` 后 `rt_sigreturn` 恢复读取）；将 [lmbench-probe.sh](../../scripts/lmbench-probe.sh) 单组预算提升至 `240 s`（外层超时 `300 s`）。
 
 ## 验证证据
 

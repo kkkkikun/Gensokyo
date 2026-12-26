@@ -6,10 +6,10 @@
 
 - **本地 RV64 基线**（`logs/phase3c-cyclic.UJtAlq14/`）：`/musl/cyclictest` 在启动期即因未实现 `sched_getscheduler(120)`、`sched_getparam(121)` 报 `unable to get scheduler parameters` 并 `Exited(1)`（`unsupported=[236, 120, 121]`）。
 - **实现入口**：
-  - [syscall.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/syscall.rs) 与 [process.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/process.rs)：接入 `sched_setparam(118)`、`sched_setscheduler(119)`、`sched_getscheduler(120)`、`sched_getparam(121)`、`sched_setaffinity(122)`、`sched_get_priority_max(125)`、`sched_get_priority_min(126)`、`mlock(228)`、`munlock(229)`、`mlockall(230)`、`munlockall(231)` 及真实按 `sched_priority` 优先的轮转调度。[设计](../design/rt-sched-socketpair.md)
-  - [socket_io.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/socket_io.rs)：接入 `AF_UNIX` `SOCK_STREAM` `socketpair(199)`，复用既有双向流端点、`open_pair_limited` 与回滚路径。
-  - [proc-stat.c](file:///w:/home/kikun/Competition/core/Gensokyo/tests/user/proc-stat.c) 与 [proc-stat-probe.sh](file:///w:/home/kikun/Competition/core/Gensokyo/scripts/proc-stat-probe.sh)：新增 `test_sched_rt_mlock_and_socketpair`（`SCHED RT MLOCK AND UNIX SOCKETPAIR OK`）。
-  - [cyclictest-probe.sh](file:///w:/home/kikun/Competition/core/Gensokyo/scripts/cyclictest-probe.sh) 与 [remote.sh](file:///w:/home/kikun/Competition/core/Gensokyo/scripts/remote.sh)：新增 `cyclictest-baseline` 远端任务，实测官方 `cyclictest_testcode.sh`。
+  - [syscall.rs](../../kernel/src/syscall.rs) 与 [process.rs](../../kernel/src/process.rs)：接入 `sched_setparam(118)`、`sched_setscheduler(119)`、`sched_getscheduler(120)`、`sched_getparam(121)`、`sched_setaffinity(122)`、`sched_get_priority_max(125)`、`sched_get_priority_min(126)`、`mlock(228)`、`munlock(229)`、`mlockall(230)`、`munlockall(231)` 及真实按 `sched_priority` 优先的轮转调度。[设计](../design/rt-sched-socketpair.md)
+  - [socket_io.rs](../../kernel/src/socket_io.rs)：接入 `AF_UNIX` `SOCK_STREAM` `socketpair(199)`，复用既有双向流端点、`open_pair_limited` 与回滚路径。
+  - [proc-stat.c](../../tests/user/proc-stat.c) 与 [proc-stat-probe.sh](../../scripts/proc-stat-probe.sh)：新增 `test_sched_rt_mlock_and_socketpair`（`SCHED RT MLOCK AND UNIX SOCKETPAIR OK`）。
+  - [cyclictest-probe.sh](../../scripts/cyclictest-probe.sh) 与 [remote.sh](../../scripts/remote.sh)：新增 `cyclictest-baseline` 远端任务，实测官方 `cyclictest_testcode.sh`。
 
 ## 已执行验证
 
