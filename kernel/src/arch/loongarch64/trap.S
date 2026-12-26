@@ -39,15 +39,12 @@ loongarch64_trap_entry:
     andi $t1, $t0, 0x800
     bnez $t1, .Luser_full_from_scratch
     # Try pure-assembly express lane when armed.
+    # Budget decrement (`budget_step >= 1` / `pipe_w_cost >= 1`) strictly bounds
+    # every pure-asm return before a full-trap watchdog check; Rust fallbacks
+    # check `watchdog::has_fatal_alarm()` directly.
     la.local $t6, EXPRESS_ASM_CTX
     ld.bu $t1, $t6, {ctx_enabled}
     beqz $t1, .Lexpress_rust_from_scratch
-    # Every 256th express call falls through to full trap for watchdog check.
-    ld.bu $t1, $t6, {ctx_stride}
-    addi.d $t1, $t1, 1
-    andi $t1, $t1, 255
-    st.b $t1, $t6, {ctx_stride}
-    beqz $t1, .Luser_full_from_scratch
     # Enforce per-slice fairness budget before mutating state (`budget > step`).
     ld.d $t1, $t6, {ctx_budget}
     ld.d $t2, $t6, {ctx_budget_step}
@@ -180,30 +177,30 @@ loongarch64_trap_entry:
     ld.bu $t0, $t6, {ctx_mtime_synced}
     beqz $t0, .Lexpress_rust_from_scratch
     beqz $r6, .Lexpress_rust_from_scratch
-    andi $t0, $r6, 127
-    bnez $t0, .Lexpress_rust_from_scratch
     add.d $t4, $t3, $r6
     bltu $t4, $t3, .Lexpress_rust_from_scratch
     blt $t4, $zero, .Lexpress_rust_from_scratch
     ld.d $t5, $t6, {ctx_fsize_limit}
     bltu $t5, $t4, .Lexpress_rust_from_scratch
+    andi $t0, $r6, 127
+    bnez $t0, .Lasm_write_cap_miss
     or $t5, $r5, $t3
     andi $t5, $t5, 7
-    bnez $t5, .Lexpress_rust_from_scratch
+    bnez $t5, .Lasm_write_cap_miss
     bstrpick.d $t5, $r5, 11, 0
     add.d $t7, $t5, $r6
     li.d $t8, 4096
     bltu $t8, $t7, .Lasm_write_check_8k
     bstrpick.d $t7, $t3, 11, 0
     add.d $t0, $t7, $r6
-    bltu $t8, $t0, .Lexpress_rust_from_scratch
+    bltu $t8, $t0, .Lasm_write_cap_miss
     # Validate file_len/file_cap read-only before matching user page slots.
     ld.d $t0, $t6, {ctx_file_len_ptr}
     ld.d $t8, $t0, 0
     bgeu $t8, $t4, 2f
     bne $t3, $t8, .Lexpress_rust_from_scratch
     ld.d $t8, $t6, {ctx_file_cap}
-    bltu $t8, $t4, .Lexpress_rust_from_scratch
+    bltu $t8, $t4, .Lasm_write_cap_miss
 2:
     sub.d $t0, $r5, $t5
     ld.d $t8, $t6, {ctx_user_va_page}
@@ -244,16 +241,16 @@ loongarch64_trap_entry:
     # Pure-asm fast lane for page-aligned 8 KiB writes (`lmbench lmdd bs=8k`)
     # when both user pages hit the 2-slot user page cache (in either order).
     li.d $t0, 8192
-    bne $r6, $t0, .Lexpress_rust_from_scratch
-    bnez $t5, .Lexpress_rust_from_scratch
+    bne $r6, $t0, .Lasm_write_cap_miss
+    bnez $t5, .Lasm_write_cap_miss
     bstrpick.d $t0, $t3, 11, 0
-    bnez $t0, .Lexpress_rust_from_scratch
+    bnez $t0, .Lasm_write_cap_miss
     ld.d $t0, $t6, {ctx_file_len_ptr}
     ld.d $t7, $t0, 0
     bgeu $t7, $t4, 1f
     bne $t3, $t7, .Lexpress_rust_from_scratch
     ld.d $t7, $t6, {ctx_file_cap}
-    bltu $t7, $t4, .Lexpress_rust_from_scratch
+    bltu $t7, $t4, .Lasm_write_cap_miss
 1:
     add.d $t7, $r5, $t8
     ld.d $t0, $t6, {ctx_user_va_page}
@@ -415,6 +412,222 @@ loongarch64_trap_entry:
     b 6b
 8:
     li.d $r4, 8192
+    b .Lasm_express_done
+
+.Lasm_write_cap_miss:
+    # Pure-assembly fast lane for `pos == 0` writes (`lat_fs 1k/4k/10k`) into a
+    # freshly created RAMFS file with pre-promoted `Inline` frames:
+    # - Case A (`page_off + $r6 <= 4096`): single-page 128B-aligned copy from page 0.
+    # - Case B (`page_off + $r6 > 4096`): copies real head page 0 (`c0 = 4096 - page_off`),
+    #   zeroes page 0 tail (`min($r6, 4096) - c0`), and skips file pages 1..2 when
+    #   `[va1, $r5+$r6) ⊆ [dz_va_lo, dz_va_hi)` and `file_zero_mask` proves them zeroed.
+    bnez $t3, .Lexpress_rust_from_scratch
+    ld.d $t0, $t6, {ctx_file_zero_cap}
+    bltu $t0, $r6, .Lexpress_rust_from_scratch
+    andi $t0, $r5, 7
+    bnez $t0, .Lexpress_rust_from_scratch
+    andi $t0, $r6, 127
+    bnez $t0, .Lexpress_rust_from_scratch
+    ld.d $t0, $t6, {ctx_file_len_ptr}
+    ld.d $t5, $t0, 0
+    bnez $t5, .Lexpress_rust_from_scratch
+    bstrpick.d $t5, $r5, 11, 0
+    sub.d $t4, $r5, $t5
+    ld.d $t8, $t6, {ctx_user_va_page}
+    bne $t4, $t8, 1f
+    ld.d $t8, $t6, {ctx_user_pa_rw}
+    b 2f
+1:
+    ld.d $t8, $t6, {ctx_user2_va_page}
+    bne $t4, $t8, .Lexpress_rust_from_scratch
+    ld.d $t8, $t6, {ctx_user2_pa_rw}
+2:
+    add.d $t7, $t5, $r6
+    li.d $t3, 4096
+    bltu $t3, $t7, .Lasm_write_zero_cross
+    st.d $r6, $t0, 0
+    st.d $zero, $t6, {ctx_file_zero_cap}
+    st.b $zero, $t6, {ctx_stat_valid}
+    sub.d $t1, $t1, $t2
+    st.d $t1, $t6, {ctx_budget}
+    li.d $t0, 64
+    bne $r11, $t0, 3f
+    ld.d $t1, $t6, {ctx_desc_offset_ptr}
+    st.d $r6, $t1, 0
+3:
+    ld.d $t1, $t6, {ctx_file_ptrs}
+    ld.d $t4, $t1, 0
+    bstrins.d $t8, $zero, 0, 0
+    add.d $t3, $t8, $t5
+    move $t7, $r6
+    b .Lasm_copy_aligned_128
+
+.Lasm_write_zero_cross:
+    add.d $t7, $t4, $t3
+    ld.d $t3, $t6, {ctx_dz_va_lo}
+    bltu $t7, $t3, .Lexpress_rust_from_scratch
+    add.d $t4, $r5, $r6
+    bltu $t4, $r5, .Lexpress_rust_from_scratch
+    ld.d $t3, $t6, {ctx_dz_va_hi}
+    bltu $t3, $t4, .Lexpress_rust_from_scratch
+    li.d $t3, 4096
+    bgeu $t3, $r6, 4f
+    li.d $t4, 8192
+    li.d $t3, 2
+    bgeu $t4, $r6, 3f
+    li.d $t3, 6
+3:
+    ld.bu $t4, $t6, {ctx_file_zero_mask}
+    and $t4, $t4, $t3
+    bne $t4, $t3, .Lexpress_rust_from_scratch
+4:
+    st.d $r6, $t0, 0
+    st.d $zero, $t6, {ctx_file_zero_cap}
+    st.b $zero, $t6, {ctx_stat_valid}
+    sub.d $t1, $t1, $t2
+    st.d $t1, $t6, {ctx_budget}
+    li.d $t0, 64
+    bne $r11, $t0, 5f
+    ld.d $t1, $t6, {ctx_desc_offset_ptr}
+    st.d $r6, $t1, 0
+5:
+    ld.d $t1, $t6, {ctx_file_ptrs}
+    ld.d $t4, $t1, 0
+    bstrins.d $t8, $zero, 0, 0
+    add.d $t3, $t8, $t5
+    li.d $t0, 4096
+    sub.d $t5, $t0, $t5
+    move $t7, $r6
+    bgeu $t0, $t7, 6f
+    move $t7, $t0
+6:
+    add.d $t8, $t4, $t7
+    add.d $t7, $t4, $t5
+    la.local $t0, LOONGARCH64_LASX_ENABLED
+    ld.bu $t0, $t0, 0
+    beqz $t0, 13f
+    # Boot-probed LASX path: save/restore EUEN ($t0) and $f0 ($t1) iff EUEN != 0,
+    # then copy head page 0 (`$t5` bytes) and zero tail (`$t4..$t8`) at 256 bits.
+    csrrd $t0, 0x2
+    li.d $t1, 7
+    csrwr $t1, 0x2
+    beqz $t0, 20f
+    movfr2gr.d $t1, $f0
+20:
+    srli.d $t6, $t5, 7
+    slli.d $t6, $t6, 7
+    beqz $t6, 22f
+    add.d $t2, $t4, $t6
+21:
+    xvld $xr0, $t3, 0
+    xvst $xr0, $t4, 0
+    xvld $xr0, $t3, 32
+    xvst $xr0, $t4, 32
+    xvld $xr0, $t3, 64
+    xvst $xr0, $t4, 64
+    xvld $xr0, $t3, 96
+    xvst $xr0, $t4, 96
+    addi.d $t3, $t3, 128
+    addi.d $t4, $t4, 128
+    bltu $t4, $t2, 21b
+22:
+    andi $t6, $t5, 96
+    beqz $t6, 24f
+    add.d $t2, $t4, $t6
+23:
+    xvld $xr0, $t3, 0
+    xvst $xr0, $t4, 0
+    addi.d $t3, $t3, 32
+    addi.d $t4, $t4, 32
+    bltu $t4, $t2, 23b
+24:
+    bgeu $t4, $t7, 25f
+    ld.d $t2, $t3, 0
+    st.d $t2, $t4, 0
+    addi.d $t3, $t3, 8
+    addi.d $t4, $t4, 8
+    bltu $t4, $t7, 24b
+25:
+    xvxor.v $xr0, $xr0, $xr0
+    sub.d $t5, $t8, $t4
+    srli.d $t6, $t5, 7
+    slli.d $t6, $t6, 7
+    beqz $t6, 27f
+    add.d $t2, $t4, $t6
+26:
+    xvst $xr0, $t4, 0
+    xvst $xr0, $t4, 32
+    xvst $xr0, $t4, 64
+    xvst $xr0, $t4, 96
+    addi.d $t4, $t4, 128
+    bltu $t4, $t2, 26b
+27:
+    andi $t6, $t5, 96
+    beqz $t6, 29f
+    add.d $t2, $t4, $t6
+28:
+    xvst $xr0, $t4, 0
+    addi.d $t4, $t4, 32
+    bltu $t4, $t2, 28b
+29:
+    bgeu $t4, $t8, 30f
+    st.d $zero, $t4, 0
+    addi.d $t4, $t4, 8
+    bltu $t4, $t8, 29b
+30:
+    beqz $t0, 31f
+    movgr2fr.d $f0, $t1
+31:
+    csrwr $t0, 0x2
+    b 12f
+13:
+    srli.d $t0, $t5, 5
+    slli.d $t0, $t0, 5
+    beqz $t0, 8f
+    add.d $t2, $t4, $t0
+7:
+    ld.d $t0, $t3, 0
+    ld.d $t1, $t3, 8
+    ld.d $t5, $t3, 16
+    ld.d $t6, $t3, 24
+    st.d $t0, $t4, 0
+    st.d $t1, $t4, 8
+    st.d $t5, $t4, 16
+    st.d $t6, $t4, 24
+    addi.d $t3, $t3, 32
+    addi.d $t4, $t4, 32
+    bltu $t4, $t2, 7b
+8:
+    bgeu $t4, $t7, 9f
+    ld.d $t0, $t3, 0
+    st.d $t0, $t4, 0
+    addi.d $t3, $t3, 8
+    addi.d $t4, $t4, 8
+    bltu $t4, $t7, 8b
+9:
+    sub.d $t5, $t8, $t4
+    srli.d $t0, $t5, 6
+    slli.d $t0, $t0, 6
+    beqz $t0, 11f
+    add.d $t2, $t4, $t0
+10:
+    st.d $zero, $t4, 0
+    st.d $zero, $t4, 8
+    st.d $zero, $t4, 16
+    st.d $zero, $t4, 24
+    st.d $zero, $t4, 32
+    st.d $zero, $t4, 40
+    st.d $zero, $t4, 48
+    st.d $zero, $t4, 56
+    addi.d $t4, $t4, 64
+    bltu $t4, $t2, 10b
+11:
+    bgeu $t4, $t8, 12f
+    st.d $zero, $t4, 0
+    addi.d $t4, $t4, 8
+    bltu $t4, $t8, 11b
+12:
+    move $r4, $r6
     b .Lasm_express_done
 
 .Lasm_copy_aligned_128:
@@ -820,15 +1033,33 @@ loongarch64_trap_entry:
     bne $t2, $t0, 1f
     bstrpick.d $t0, $r6, 31, 0
     bnez $t0, 2f
+    move $r4, $r5
     bl loongarch64_express_unlink
-    b .Lexpress_rust_done
+    bnez $r5, .Lexpress_rust_hit
+    b .Lexpress_fs_leaf_miss
 1:
     li.d $t0, 10
     bne $t2, $t0, 3f
+    andi $t0, $r6, 0x40
+    beqz $t0, 2f
+    move $r4, $r5
+    move $r5, $r6
+    move $r6, $r7
     bl loongarch64_express_openat
-    b .Lexpress_rust_done
+    bnez $r5, .Lexpress_rust_hit
+    b .Lexpress_fs_leaf_miss
 3:
     bl loongarch64_express_close
+    bnez $r5, .Lexpress_rust_hit
+.Lexpress_fs_leaf_miss:
+    ld.d $r4, $sp, 4*8
+    ld.d $r5, $sp, 5*8
+    ld.d $r6, $sp, 6*8
+    ld.d $r7, $sp, 7*8
+    ld.d $r8, $sp, 8*8
+    ld.d $r9, $sp, 9*8
+    ld.d $r10, $sp, 11*8
+    bl loongarch64_express_io
     b .Lexpress_rust_done
 2:
     move $r10, $r11
@@ -845,12 +1076,6 @@ loongarch64_trap_entry:
     la.local $t6, EXPRESS_ASM_CTX
     ld.bu $t1, $t6, {ctx_enabled}
     beqz $t1, .Luser_full_from_scratch
-    # Every 256th express call falls through to full trap for watchdog check.
-    ld.bu $t1, $t6, {ctx_stride}
-    addi.d $t1, $t1, 1
-    andi $t1, $t1, 255
-    st.b $t1, $t6, {ctx_stride}
-    beqz $t1, .Luser_full_from_scratch
     ld.d $t1, $t6, {ctx_budget}
     beqz $t1, .Luser_full_from_scratch
     b .Lexpress_rust_from_scratch
@@ -864,11 +1089,6 @@ loongarch64_trap_entry:
     bnez $t1, .Luser_full_from_scratch
     la.local $t6, EXPRESS_ASM_CTX
     ld.bu $t1, $t6, {ctx_enabled}
-    beqz $t1, .Luser_full_from_scratch
-    ld.bu $t1, $t6, {ctx_stride}
-    addi.d $t1, $t1, 1
-    andi $t1, $t1, 255
-    st.b $t1, $t6, {ctx_stride}
     beqz $t1, .Luser_full_from_scratch
     ld.d $t1, $t6, {ctx_budget}
     ld.d $t2, $t6, {ctx_stat_step}
@@ -1046,11 +1266,6 @@ loongarch64_trap_entry:
     la.local $t6, EXPRESS_ASM_CTX
     ld.bu $t1, $t6, {ctx_enabled}
     beqz $t1, .Luser_full_from_scratch
-    ld.bu $t1, $t6, {ctx_stride}
-    addi.d $t1, $t1, 1
-    andi $t1, $t1, 255
-    st.b $t1, $t6, {ctx_stride}
-    beqz $t1, .Luser_full_from_scratch
     ld.d $t1, $t6, {ctx_budget}
     ld.d $t2, $t6, {ctx_stat_step}
     bgeu $t2, $t1, .Luser_full_from_scratch
@@ -1121,11 +1336,6 @@ loongarch64_trap_entry:
     bnez $t1, .Luser_full_from_scratch
     la.local $t6, EXPRESS_ASM_CTX
     ld.bu $t1, $t6, {ctx_enabled}
-    beqz $t1, .Luser_full_from_scratch
-    ld.bu $t1, $t6, {ctx_stride}
-    addi.d $t1, $t1, 1
-    andi $t1, $t1, 255
-    st.b $t1, $t6, {ctx_stride}
     beqz $t1, .Luser_full_from_scratch
     ld.d $t1, $t6, {ctx_budget}
     ld.d $t2, $t6, {ctx_stat_step}
@@ -1228,11 +1438,6 @@ loongarch64_trap_entry:
     bnez $t1, .Luser_full_from_scratch
     la.local $t6, EXPRESS_ASM_CTX
     ld.bu $t1, $t6, {ctx_enabled}
-    beqz $t1, .Luser_full_from_scratch
-    ld.bu $t1, $t6, {ctx_stride}
-    addi.d $t1, $t1, 1
-    andi $t1, $t1, 255
-    st.b $t1, $t6, {ctx_stride}
     beqz $t1, .Luser_full_from_scratch
     ld.d $t1, $t6, {ctx_budget}
     ld.d $t2, $t6, {ctx_heavy_step}
@@ -1338,11 +1543,6 @@ loongarch64_trap_entry:
     la.local $t6, EXPRESS_ASM_CTX
     ld.bu $t1, $t6, {ctx_enabled}
     beqz $t1, .Luser_full_from_scratch
-    ld.bu $t1, $t6, {ctx_stride}
-    addi.d $t1, $t1, 1
-    andi $t1, $t1, 255
-    st.b $t1, $t6, {ctx_stride}
-    beqz $t1, .Luser_full_from_scratch
     ld.d $t1, $t6, {ctx_budget}
     ld.d $t2, $t6, {ctx_heavy_step}
     bgeu $t2, $t1, .Luser_full_from_scratch
@@ -1377,11 +1577,6 @@ loongarch64_trap_entry:
     bnez $t1, .Luser_full_from_scratch
     la.local $t6, EXPRESS_ASM_CTX
     ld.bu $t1, $t6, {ctx_enabled}
-    beqz $t1, .Luser_full_from_scratch
-    ld.bu $t1, $t6, {ctx_stride}
-    addi.d $t1, $t1, 1
-    andi $t1, $t1, 255
-    st.b $t1, $t6, {ctx_stride}
     beqz $t1, .Luser_full_from_scratch
     ld.d $t1, $t6, {ctx_budget}
     ld.d $t2, $t6, {ctx_heavy_step}
@@ -1501,6 +1696,7 @@ loongarch64_trap_entry:
     ld.bu $t1, $t6, {ctx_enabled}
     beqz $t1, .Luser_full_from_scratch
     # Every 256th express call falls through to full trap for watchdog check.
+    # Must not drain `ctx_budget`, because `try_fast_id_syscall` does not refill it.
     ld.bu $t1, $t6, {ctx_stride}
     addi.d $t1, $t1, 1
     andi $t1, $t1, 255
@@ -1522,15 +1718,106 @@ loongarch64_trap_entry:
     b .Lasm_express_done
 
 .Lasm_fd_miss:
-    # Fast-path known `/dev/null` write(64) and `/dev/zero` 1B read(63) in pure
-    # assembly; other known non-RAM fds (pipes, sockets) bypass Rust express
-    # probing so `lmbench`/`netperf`/`iperf` pay zero lookup tax.
+    # Fast-path hot 1..=8 byte empty-pipe writes (`lat_ctx` / `pipe_latency`)
+    # and cached blocking pipe reads (supporting fd >= 64 in `lat_ctx 64/96`),
+    # plus `/dev/null` write(64) and `/dev/zero` 1B read(63).
+    li.d $t0, 64
+    beq $r11, $t0, .Lasm_check_pipe_write
+    li.d $t0, 63
+    beq $r11, $t0, .Lasm_check_pipe_read
     li.d $t0, 64
     bgeu $t3, $t0, .Lexpress_rust_from_scratch
+    b .Lasm_check_non_ram
+.Lasm_check_pipe_read:
+    ld.d $t4, $t6, {ctx_pipe_r_fd}
+    beq $t3, $t4, .Luser_full_from_scratch
     li.d $t0, 64
-    beq $r11, $t0, .Lasm_check_null_write
-    li.d $t0, 63
-    beq $r11, $t0, .Lasm_check_zero_read
+    bgeu $t3, $t0, .Lexpress_rust_from_scratch
+    b .Lasm_check_zero_read
+.Lasm_check_pipe_write:
+    ld.d $t4, $t6, {ctx_pipe_w_fd}
+    bne $t3, $t4, 9f
+    # Matched hot small-pipe write fd: require count in 1..=8, budget > pipe_w_cost,
+    # single-page cached readable user buffer, live readers, empty non-COW ring.
+    beqz $r6, .Lexpress_rust_from_scratch
+    li.d $t0, 8
+    bltu $t0, $r6, .Lexpress_rust_from_scratch
+    ld.d $t4, $t6, {ctx_pipe_w_cost}
+    bgeu $t4, $t1, .Luser_full_from_scratch
+    bstrpick.d $t5, $r5, 11, 0
+    add.d $t7, $t5, $r6
+    li.d $t8, 4096
+    bltu $t8, $t7, .Lexpress_rust_from_scratch
+    sub.d $t0, $r5, $t5
+    ld.d $t8, $t6, {ctx_user_va_page}
+    bne $t0, $t8, 1f
+    ld.d $t8, $t6, {ctx_user_pa_rw}
+    b 2f
+1:
+    ld.d $t8, $t6, {ctx_user2_va_page}
+    bne $t0, $t8, .Lexpress_rust_from_scratch
+    ld.d $t8, $t6, {ctx_user2_pa_rw}
+2:
+    ld.d $t0, $t6, {ctx_pipe_w_readers_ptr}
+    ld.d $t0, $t0, 0
+    beqz $t0, .Lexpress_rust_from_scratch
+    ld.d $t0, $t6, {ctx_pipe_w_cow_ptr}
+    ld.d $t0, $t0, 0
+    bnez $t0, .Lexpress_rust_from_scratch
+    ld.d $t0, $t6, {ctx_pipe_w_len_ptr}
+    ld.d $t7, $t0, 0
+    bnez $t7, .Lexpress_rust_from_scratch
+    # Commit point: copy 1..=8 bytes from `($t8 & !1) + $t5` into `pipe_w_buf`.
+    bstrins.d $t8, $zero, 0, 0
+    add.d $t3, $t8, $t5
+    ld.d $t7, $t6, {ctx_pipe_w_buf}
+    li.d $t5, 4
+    bne $r6, $t5, 3f
+    ld.wu $t5, $t3, 0
+    st.w $t5, $t7, 0
+    b 6f
+3:
+    li.d $t5, 1
+    bne $r6, $t5, 4f
+    ld.bu $t5, $t3, 0
+    st.b $t5, $t7, 0
+    b 6f
+4:
+    move $t5, $r6
+5:
+    ld.bu $t8, $t3, 0
+    st.b $t8, $t7, 0
+    addi.d $t3, $t3, 1
+    addi.d $t7, $t7, 1
+    addi.d $t5, $t5, -1
+    bnez $t5, 5b
+6:
+    ld.d $t7, $t6, {ctx_pipe_w_head_ptr}
+    st.d $zero, $t7, 0
+    st.d $r6, $t0, 0
+    # Swap `read_waiter` with NO_WAITER (0xffff); record wakeup if `< 0x8000`.
+    ld.d $t7, $t6, {ctx_pipe_w_waiter_ptr}
+    ld.hu $t5, $t7, 0
+    li.d $t8, 0xffff
+    st.h $t8, $t7, 0
+    sub.d $t1, $t1, $t4
+    li.d $t8, 0x8000
+    bgeu $t5, $t8, 7f
+    la.local $t7, IO_WAKE_HINT
+    st.h $t5, $t7, 0
+    ld.bu $t5, $t6, {ctx_pipe_w_single_waiter}
+    beqz $t5, 7f
+    li.d $t8, 63
+    bgeu $t8, $t1, 7f
+    move $t1, $t8
+7:
+    st.d $t1, $t6, {ctx_budget}
+    move $r4, $r6
+    b .Lasm_express_done
+9:
+    li.d $t0, 64
+    bgeu $t3, $t0, .Lexpress_rust_from_scratch
+    b .Lasm_check_null_write
 .Lasm_check_non_ram:
     ld.d $t4, $t6, {ctx_non_ram_fd_mask}
     srl.d $t4, $t4, $t3
@@ -1609,6 +1896,7 @@ loongarch64_trap_entry:
     bl loongarch64_express_io
 .Lexpress_rust_done:
     beqz $r5, .Lexpress_fallback
+.Lexpress_rust_hit:
     # Rust express HIT: advance ERA by 4, re-arm SAVE0 from $sp+frame_size,
     # restore caller-saved regs (keeping $r4/$a0 = syscall return value), ertn.
     csrrd $t0, 0x6

@@ -128,44 +128,39 @@ extern "C" fn loongarch64_express_io(
 }
 
 #[no_mangle]
-extern "C" fn loongarch64_express_unlink(a0: usize, a1: usize) -> ExpressReturn {
+extern "C" fn loongarch64_express_unlink(a0: usize) -> ExpressReturn {
     #[cfg(all(
         any(feature = "user-elf", feature = "disk-elf"),
         not(feature = "user-probe")
     ))]
     {
-        crate::process::try_express_unlink(a0, a1)
+        crate::process::try_express_unlink(a0)
     }
     #[cfg(not(all(
         any(feature = "user-elf", feature = "disk-elf"),
         not(feature = "user-probe")
     )))]
     {
-        let _ = (a0, a1);
+        let _ = a0;
         ExpressReturn::FALLBACK
     }
 }
 
 #[no_mangle]
-extern "C" fn loongarch64_express_openat(
-    a0: usize,
-    a1: usize,
-    a2: usize,
-    a3: usize,
-) -> ExpressReturn {
+extern "C" fn loongarch64_express_openat(a0: usize, a1: usize, a2: usize) -> ExpressReturn {
     #[cfg(all(
         any(feature = "user-elf", feature = "disk-elf"),
         not(feature = "user-probe")
     ))]
     {
-        crate::process::try_express_openat(a0, a1, a2, a3)
+        crate::process::try_express_openat(a0, a1, a2)
     }
     #[cfg(not(all(
         any(feature = "user-elf", feature = "disk-elf"),
         not(feature = "user-probe")
     )))]
     {
-        let _ = (a0, a1, a2, a3);
+        let _ = (a0, a1, a2);
         ExpressReturn::FALLBACK
     }
 }
@@ -205,6 +200,9 @@ global_asm!(
     ctx_file_ptrs = const offset_of!(crate::user::ExpressAsmCtx, file_ptrs),
     ctx_file_len_ptr = const offset_of!(crate::user::ExpressAsmCtx, file_len_ptr),
     ctx_file_cap = const offset_of!(crate::user::ExpressAsmCtx, file_cap),
+    ctx_file_zero_cap = const offset_of!(crate::user::ExpressAsmCtx, file_zero_cap),
+    ctx_dz_va_lo = const offset_of!(crate::user::ExpressAsmCtx, dz_va_lo),
+    ctx_dz_va_hi = const offset_of!(crate::user::ExpressAsmCtx, dz_va_hi),
     ctx_user_va_page = const offset_of!(crate::user::ExpressAsmCtx, user_va_page),
     ctx_user_pa_rw = const offset_of!(crate::user::ExpressAsmCtx, user_pa_rw),
     ctx_user2_va_page = const offset_of!(crate::user::ExpressAsmCtx, user2_va_page),
@@ -216,6 +214,16 @@ global_asm!(
     ctx_non_ram_fd_mask = const offset_of!(crate::user::ExpressAsmCtx, non_ram_fd_mask),
     ctx_null_write_fd_mask = const offset_of!(crate::user::ExpressAsmCtx, null_write_fd_mask),
     ctx_zero_read_fd_mask = const offset_of!(crate::user::ExpressAsmCtx, zero_read_fd_mask),
+    ctx_pipe_w_fd = const offset_of!(crate::user::ExpressAsmCtx, pipe_w_fd),
+    ctx_pipe_r_fd = const offset_of!(crate::user::ExpressAsmCtx, pipe_r_fd),
+    ctx_pipe_w_buf = const offset_of!(crate::user::ExpressAsmCtx, pipe_w_buf),
+    ctx_pipe_w_len_ptr = const offset_of!(crate::user::ExpressAsmCtx, pipe_w_len_ptr),
+    ctx_pipe_w_head_ptr = const offset_of!(crate::user::ExpressAsmCtx, pipe_w_head_ptr),
+    ctx_pipe_w_cow_ptr = const offset_of!(crate::user::ExpressAsmCtx, pipe_w_cow_ptr),
+    ctx_pipe_w_readers_ptr = const offset_of!(crate::user::ExpressAsmCtx, pipe_w_readers_ptr),
+    ctx_pipe_w_waiter_ptr = const offset_of!(crate::user::ExpressAsmCtx, pipe_w_waiter_ptr),
+    ctx_pipe_w_cost = const offset_of!(crate::user::ExpressAsmCtx, pipe_w_cost),
+    ctx_pipe_w_single_waiter = const offset_of!(crate::user::ExpressAsmCtx, pipe_w_single_waiter),
     ctx_budget = const offset_of!(crate::user::ExpressAsmCtx, budget),
     ctx_budget_step = const offset_of!(crate::user::ExpressAsmCtx, budget_step),
     ctx_heavy_step = const offset_of!(crate::user::ExpressAsmCtx, heavy_step),
@@ -229,6 +237,7 @@ global_asm!(
     ctx_mtime_synced = const offset_of!(crate::user::ExpressAsmCtx, mtime_synced),
     ctx_stride = const offset_of!(crate::user::ExpressAsmCtx, watchdog_stride),
     ctx_stat_valid = const offset_of!(crate::user::ExpressAsmCtx, stat_valid),
+    ctx_file_zero_mask = const offset_of!(crate::user::ExpressAsmCtx, file_zero_mask),
     ctx_futex_waiter_bloom = const offset_of!(crate::user::ExpressAsmCtx, futex_waiter_bloom),
     ctx_proc_sig_pending_ptr = const offset_of!(crate::user::ExpressAsmCtx, proc_sig_pending_ptr),
     ctx_thread_sig_pending_ptr = const offset_of!(crate::user::ExpressAsmCtx, thread_sig_pending_ptr),
@@ -628,7 +637,7 @@ fn handle_user_trap(frame: &mut TrapFrame) -> usize {
                     return RESUME;
                 }
             }
-            if nr == 220 {
+            if nr == 220 || nr == 435 {
                 let args = [
                     frame.registers[4],
                     frame.registers[5],
@@ -638,14 +647,28 @@ fn handle_user_trap(frame: &mut TrapFrame) -> usize {
                     frame.registers[9],
                 ];
                 // SAFETY: sole hart with CRMD.IE=0 inside user trap.
-                if unsafe {
-                    crate::process::try_in_trap_clone_thread(
-                        &mut frame.registers,
-                        &mut frame.era,
-                        args,
-                        || super::user::save_user_fp_for_clone(),
-                    )
-                } {
+                let handled = if nr == 220 {
+                    unsafe {
+                        crate::process::try_in_trap_clone_thread(
+                            &mut frame.registers,
+                            &mut frame.era,
+                            args,
+                            || super::user::save_user_fp_for_clone(),
+                            |child_ctx| super::user::set_user_fp_source_for_clone(child_ctx),
+                        )
+                    }
+                } else {
+                    unsafe {
+                        crate::process::try_in_trap_clone3_thread(
+                            &mut frame.registers,
+                            &mut frame.era,
+                            args,
+                            || super::user::save_user_fp_for_clone(),
+                            |child_ctx| super::user::set_user_fp_source_for_clone(child_ctx),
+                        )
+                    }
+                };
+                if handled {
                     return RESUME;
                 }
             }

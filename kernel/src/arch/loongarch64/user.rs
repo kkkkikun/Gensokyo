@@ -237,9 +237,19 @@ pub(super) unsafe fn capture_trap_fp_fast() -> crate::signal_frame::TrapFpRef {
     if !user_fp_enabled() {
         let src = unsafe { core::ptr::addr_of!(LOONGARCH64_USER_FP_SOURCE).read_volatile() }
             as *const UserContext;
-        if src.is_null() || unsafe { (*src).fp_enabled == 0 } {
+        if src.is_null() {
             return crate::signal_frame::TrapFpRef::ZERO;
         }
+        let saved = unsafe { &*src };
+        if saved.fp_enabled == 0 {
+            return crate::signal_frame::TrapFpRef::ZERO;
+        }
+        return crate::signal_frame::TrapFpRef {
+            fregisters: &saved.fregisters,
+            fcsr: saved.fcsr,
+            fcc: saved.fcc,
+            active: true,
+        };
     }
     unsafe { capture_trap_fp() }
 }
@@ -391,6 +401,24 @@ pub(super) unsafe fn save_user_fp_for_clone() {
                 core::arch::asm!("li.d $t0, 1", "csrwr $t0, 0x2", out("$t0") _, options(nostack));
             }
         }
+    }
+}
+
+/// Transfer live hardware FP ownership from the parent to a newly spawned
+/// same-process child during a child-runs-first in-trap `clone3` handoff.
+///
+/// # Safety
+/// Sole hart in PLV0 with interrupts disabled inside a PLV3 trap immediately
+/// after [`save_user_fp_for_clone`] saved the parent's FP state and copied it
+/// into `next`. Hardware FP registers already hold the child's exact values.
+#[cfg(all(
+    any(feature = "user-elf", feature = "disk-elf"),
+    not(feature = "user-probe")
+))]
+pub(super) unsafe fn set_user_fp_source_for_clone(next: *const UserContext) {
+    // SAFETY: sole hart with CRMD.IE=0; volatile write synchronizes with `user.S`.
+    unsafe {
+        core::ptr::addr_of_mut!(LOONGARCH64_USER_FP_SOURCE).write_volatile(next as usize);
     }
 }
 

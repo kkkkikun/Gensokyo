@@ -378,29 +378,15 @@ impl SignalFastCache {
     }
 }
 
-/// Fast 64-bit equality comparison for 32 scalar FP registers (`256` bytes),
-/// avoiding `compiler_builtins::memcmp`'s byte-by-byte loop (~1,800 insns).
+/// Fast 256-byte equality comparison for 32 scalar FP registers (`256` bytes),
+/// delegating to `phys::fp_regs_equal_256` (LA64 LASX / branchless RV64).
 ///
 /// # Safety
 /// `a` must be 8-byte aligned and valid for reads of 32 `u64` values.
 #[inline(always)]
 unsafe fn fp_regs_equal(a: *const u64, b: &[u64; 32]) -> bool {
-    let bp = b.as_ptr();
-    let mut i = 0usize;
-    while i < 32 {
-        // SAFETY: `a` and `bp` both point to 32 aligned `u64` entries.
-        unsafe {
-            if *a.add(i) != *bp.add(i)
-                || *a.add(i + 1) != *bp.add(i + 1)
-                || *a.add(i + 2) != *bp.add(i + 2)
-                || *a.add(i + 3) != *bp.add(i + 3)
-            {
-                return false;
-            }
-        }
-        i += 4;
-    }
-    true
+    // SAFETY: `a` and `b` both point to 32 aligned `u64` entries.
+    unsafe { gensokyo::mm::phys::fp_regs_equal_256(a, b.as_ptr()) }
 }
 
 #[inline(always)]
@@ -436,24 +422,16 @@ unsafe fn fill_in_trap_frame(
                 put64_aligned(dst_ptr, MCONTEXT, cur_pc as u64);
                 put64_aligned(dst_ptr, MCONTEXT + 8 * ARG0, saved_arg0 as u64);
             } else {
-                gensokyo::mm::phys::fast_zero_bytes(dst_ptr, MCONTEXT);
+                gensokyo::mm::phys::fill_signal_frame_active_body(
+                    dst_ptr,
+                    regs.as_ptr(),
+                    fp.fregisters.as_ptr(),
+                );
                 info.write_into_zeroed_aligned(dst_ptr);
                 put32_aligned(dst_ptr, STACK_FLAGS, SS_DISABLE);
                 put64_aligned(dst_ptr, SIGMASK, saved_mask);
-                gensokyo::mm::phys::copy_regs_256(
-                    regs.as_ptr(),
-                    dst_ptr.add(MCONTEXT).cast::<usize>(),
-                );
                 put64_aligned(dst_ptr, MCONTEXT, cur_pc as u64);
                 put64_aligned(dst_ptr, MCONTEXT + 8 * ARG0, saved_arg0 as u64);
-                gensokyo::mm::phys::copy_regs_256(
-                    fp.fregisters.as_ptr().cast::<usize>(),
-                    dst_ptr.add(MCONTEXT + 256).cast::<usize>(),
-                );
-                gensokyo::mm::phys::fast_zero_bytes(
-                    dst_ptr.add(MCONTEXT + 512),
-                    FRAME_SIZE - (MCONTEXT + 512),
-                );
                 put32_aligned(dst_ptr, MCONTEXT + 512, fp.fcsr as u32);
             }
         }
@@ -475,32 +453,19 @@ unsafe fn fill_in_trap_frame(
                 put32_aligned(dst_ptr, FPU_HEADER, FPU_MAGIC);
                 put32_aligned(dst_ptr, FPU_HEADER + 4, FPU_SIZE as u32);
             } else {
-                gensokyo::mm::phys::fast_zero_bytes(dst_ptr, MCONTEXT);
+                gensokyo::mm::phys::fill_signal_frame_active_body(
+                    dst_ptr,
+                    regs.as_ptr(),
+                    fp.fregisters.as_ptr(),
+                );
                 info.write_into_zeroed_aligned(dst_ptr);
                 put32_aligned(dst_ptr, STACK_FLAGS, SS_DISABLE);
                 put64_aligned(dst_ptr, SIGMASK, saved_mask);
                 put64_aligned(dst_ptr, MCONTEXT, cur_pc as u64);
-                gensokyo::mm::phys::copy_regs_256(
-                    regs.as_ptr(),
-                    dst_ptr.add(MCONTEXT + 8).cast::<usize>(),
-                );
                 put64_aligned(dst_ptr, MCONTEXT + 8 + 8 * ARG0, saved_arg0 as u64);
-                // Zero padding/header gaps `[MCONTEXT+264..FPU]` (24 B) and `[FPU+256..FRAME_SIZE]` (32 B).
-                gensokyo::mm::phys::fast_zero_bytes(
-                    dst_ptr.add(MCONTEXT + 264),
-                    FPU - (MCONTEXT + 264),
-                );
                 put32_aligned(dst_ptr, SC_FLAGS, 1);
                 put32_aligned(dst_ptr, FPU_HEADER, FPU_MAGIC);
                 put32_aligned(dst_ptr, FPU_HEADER + 4, FPU_SIZE as u32);
-                gensokyo::mm::phys::copy_regs_256(
-                    fp.fregisters.as_ptr().cast::<usize>(),
-                    dst_ptr.add(FPU).cast::<usize>(),
-                );
-                gensokyo::mm::phys::fast_zero_bytes(
-                    dst_ptr.add(FPU + 256),
-                    FRAME_SIZE - (FPU + 256),
-                );
                 put64_aligned(dst_ptr, FPU + 256, fp.fcc as u64);
                 put32_aligned(dst_ptr, FPU + 264, fp.fcsr as u32);
             }
@@ -556,7 +521,9 @@ pub fn enter_in_trap(
     if !cache.check_executable(space, handler) {
         return None;
     }
-    let base = regs[SP_REG].checked_sub(FRAME_SIZE)? & !15;
+    // 64-byte alignment strictly satisfies LP64 16-byte stack ABI alignment and
+    // lets `zero_signal_frame_inactive` issue straight-line 64B `cbo.zero`.
+    let base = regs[SP_REG].checked_sub(FRAME_SIZE)? & !63;
     let (p0, head, p1, tail) = cache.resolve_stack_frame(space, base)?;
     let cur_pc = *pc;
     let saved_arg0 = arg0_return.unwrap_or(regs[ARG0]);

@@ -95,6 +95,9 @@ pub struct ExpressAsmCtx {
     pub file_ptrs: *const *mut u8,
     pub file_len_ptr: *mut usize,
     pub file_cap: usize,
+    pub file_zero_cap: usize,
+    pub dz_va_lo: usize,
+    pub dz_va_hi: usize,
     pub user_va_page: usize,
     pub user_pa_rw: usize,
     pub user2_va_page: usize,
@@ -107,6 +110,20 @@ pub struct ExpressAsmCtx {
     pub null_write_fd_mask: u64,
     pub zero_read_fd_mask: u64,
     pub futex_waiter_bloom: u64,
+    /// Cached hot 1..=8 byte empty-pipe write target (`lat_ctx` 4B &
+    /// `pipe_latency` 1B) handled directly in `trap.S` `.Lasm_pipe_write_small`.
+    pub pipe_w_fd: usize,
+    /// Cached blocking pipe read fd (`lat_ctx` / `pipe_latency`, works for any
+    /// fd including `>= 64`) bypassing Rust express probing directly to
+    /// `.Luser_full_from_scratch` -> `try_in_trap_pipe_switch`.
+    pub pipe_r_fd: usize,
+    pub pipe_w_buf: *mut u8,
+    pub pipe_w_len_ptr: *mut usize,
+    pub pipe_w_head_ptr: *mut usize,
+    pub pipe_w_cow_ptr: *const usize,
+    pub pipe_w_readers_ptr: *const usize,
+    pub pipe_w_waiter_ptr: *mut u16,
+    pub pipe_w_cost: usize,
     pub proc_sig_pending_ptr: *const u64,
     pub thread_sig_pending_ptr: *const u64,
     pub thread_sig_mask_ptr: *mut u64,
@@ -127,6 +144,12 @@ pub struct ExpressAsmCtx {
     /// Bit 1: `STAT_ASM_CTX` path slot valid (`newfstatat`/`statx` absolute path).
     /// Bit 2: `SELECT_ASM_CTX` slot valid (single-set all-regular `pselect6`).
     pub stat_valid: u8,
+    /// Snapshot of `FileData::zero_mask` for a freshly created pre-promoted
+    /// regular RAM file (`file_zero_cap != 0`): bit `p` (`p >= 1`) is 1 iff
+    /// inline page `p` is already proven 100% zeroed.
+    pub file_zero_mask: u8,
+    /// `1` when `single_waiter` is active for `.Lasm_pipe_write_small` fairness.
+    pub pipe_w_single_waiter: u8,
 }
 
 #[allow(dead_code)]
@@ -155,6 +178,9 @@ pub static EXPRESS_ASM_CTX: ExpressAsmCell =
         file_ptrs: core::ptr::null(),
         file_len_ptr: core::ptr::null_mut(),
         file_cap: 0,
+        file_zero_cap: 0,
+        dz_va_lo: 0,
+        dz_va_hi: 0,
         user_va_page: usize::MAX,
         user_pa_rw: 0,
         user2_va_page: usize::MAX,
@@ -167,6 +193,15 @@ pub static EXPRESS_ASM_CTX: ExpressAsmCell =
         null_write_fd_mask: 0,
         zero_read_fd_mask: 0,
         futex_waiter_bloom: 0,
+        pipe_w_fd: EXPRESS_INVALID_FD,
+        pipe_r_fd: EXPRESS_INVALID_FD,
+        pipe_w_buf: core::ptr::null_mut(),
+        pipe_w_len_ptr: core::ptr::null_mut(),
+        pipe_w_head_ptr: core::ptr::null_mut(),
+        pipe_w_cow_ptr: core::ptr::null(),
+        pipe_w_readers_ptr: core::ptr::null(),
+        pipe_w_waiter_ptr: core::ptr::null_mut(),
+        pipe_w_cost: 1,
         proc_sig_pending_ptr: core::ptr::null(),
         thread_sig_pending_ptr: core::ptr::null(),
         thread_sig_mask_ptr: core::ptr::null_mut(),
@@ -184,6 +219,8 @@ pub static EXPRESS_ASM_CTX: ExpressAsmCell =
         mtime_synced: 0,
         watchdog_stride: 0,
         stat_valid: 0,
+        file_zero_mask: 0,
+        pipe_w_single_waiter: 0,
     }));
 
 /// Single-hart cached `struct stat` (128 B) / `struct statx` (256 B) payload
@@ -397,8 +434,13 @@ pub static EXPRESS_NON_IO_LUT: [u8; 296] = {
     lut[135] = 2; // rt_sigprocmask (pure-asm fast lane)
     lut[139] = 8; // rt_sigreturn (direct full-frame fast signal trap)
     lut[169] = 4; // gettimeofday (pure-asm fast lane)
+    lut[198] = 1; // socket (caller-saved express)
+    lut[200] = 1; // bind (caller-saved express)
+    lut[203] = 1; // connect (caller-saved express)
     lut[206] = 1; // sendto
     lut[207] = 1; // recvfrom
+    lut[208] = 1; // setsockopt (caller-saved express)
+    lut[209] = 1; // getsockopt (caller-saved express)
     lut[214] = 1; // brk (caller-saved express)
     lut[215] = 1; // munmap (caller-saved express)
     lut[222] = 1; // mmap (caller-saved express)
@@ -442,7 +484,8 @@ static mut USER_OUTCOME: Option<UserEvent> = None;
 
 /// Destination `UserContext` for the currently running slice; written directly
 /// on non-terminal trap exit so context switches avoid copying 560+ bytes.
-static ACTIVE_CONTEXT_DST: AtomicPtr<crate::arch::user::UserContext> =
+#[no_mangle]
+pub static ACTIVE_CONTEXT_DST: AtomicPtr<crate::arch::user::UserContext> =
     AtomicPtr::new(core::ptr::null_mut());
 
 /// Fallback context slot used only by standalone single-program probes where

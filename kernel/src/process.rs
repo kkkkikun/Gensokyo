@@ -641,6 +641,17 @@ struct FastFileCtx {
     /// && no_specials && (*files).is_root_fs_cred()`. Collapses 6 guards in the
     /// direct `unlinkat`/`openat` express leaves into a single byte check.
     fs_leaf_ok: bool,
+    /// Adaptive 1-bit predictor set after a `pos == 0` write into a freshly
+    /// created empty RAM file and cleared whenever a pre-promoted file is closed
+    /// without being written (`0k_create` pays zero pre-promotion/demotion cost,
+    /// while `1k/4k/10k_create` pre-promotes stashed frames for pure-asm writes).
+    create_write_hint: bool,
+    /// Conservative flag set whenever any non-pipe cache (`cached_fd`, `dz`,
+    /// `udp_cache`, `cached_sock`, `extra_valid_mask`, `cache`, `sig_cache`,
+    /// `user2`/`iov`/`clock`, `null`/`zero` masks, `proc_sig`/`sig_actions`,
+    /// `stat_valid`) may be populated, letting `switch_trap_globals_to_peer`
+    /// skip ~18 invalidation checks in one branch during steady-state pipe rings.
+    non_pipe_caches_dirty: bool,
     /// Per-call budget charge for heavier non-RAM/socket/memory/slow syscalls
     /// under `CALL_QUANTUM_SHARED` (`ready_snapshot in 3..=8`), keeping 64-call
     /// fairness for UDP/pipe/cyclictest while regular RAM-file express I/O uses 1.
@@ -713,6 +724,8 @@ static FAST_FILE_CTX: FastFileCell = FastFileCell(core::cell::UnsafeCell::new(Fa
     no_hooks: false,
     no_specials: false,
     fs_leaf_ok: false,
+    create_write_hint: false,
+    non_pipe_caches_dirty: true,
     shared_heavy_cost: 1,
     rt_deadline: 0,
     futex_waiter_bloom: 0,
@@ -742,6 +755,10 @@ unsafe fn invalidate_express_cached_fd(
     asm.file_ptrs = core::ptr::null();
     asm.file_len_ptr = core::ptr::null_mut();
     asm.file_cap = 0;
+    asm.file_zero_cap = 0;
+    asm.file_zero_mask = 0;
+    asm.pipe_w_fd = crate::user::EXPRESS_INVALID_FD;
+    asm.pipe_r_fd = crate::user::EXPRESS_INVALID_FD;
     asm.mtime_synced = 0;
     ctx.cached_desc = core::ptr::null_mut();
     ctx.cached_ram_node = core::ptr::null();
@@ -759,13 +776,21 @@ unsafe fn invalidate_express_fd_slot(
     fd: usize,
 ) {
     ctx.cache.invalidate_fds();
+    ctx.non_pipe_caches_dirty = true;
     asm.stat_valid = 0;
+    if asm.pipe_w_fd == fd {
+        asm.pipe_w_fd = crate::user::EXPRESS_INVALID_FD;
+    }
+    if asm.pipe_r_fd == fd {
+        asm.pipe_r_fd = crate::user::EXPRESS_INVALID_FD;
+    }
     if asm.cached_fd == fd {
         asm.cached_fd = crate::user::EXPRESS_INVALID_FD;
         asm.desc_offset_ptr = core::ptr::null_mut();
         asm.file_ptrs = core::ptr::null();
         asm.file_len_ptr = core::ptr::null_mut();
         asm.file_cap = 0;
+        asm.file_zero_cap = 0;
         asm.mtime_synced = 0;
         ctx.cached_desc = core::ptr::null_mut();
         ctx.cached_ram_node = core::ptr::null();
@@ -790,7 +815,14 @@ unsafe fn invalidate_express_fd_slot(
 /// Pre-arm `EXPRESS_ASM_CTX` and `FAST_FILE_CTX` directly from an express
 /// regular RAM-file `openat` hit so the immediately following `write`/`read`/
 /// `lseek` hits `asm.cached_fd` on the first call with zero fd-table re-probe.
+///
+/// # Safety / Invariant
+/// `fd` was just allocated from a free descriptor slot; all live-fd caches
+/// (`pipe_w_fd`, `pipe_r_fd`, `cached_sock_fd`, `udp_cache_*`, `null/zero` masks)
+/// are cleared on close/arm and can never match a newly allocated `fd`. Only
+/// `non_ram_fd_mask` can retain a bit from a prior `EBADF` probe on `fd`.
 #[inline(always)]
+#[allow(clippy::too_many_arguments)]
 unsafe fn prearm_express_ram_fd(
     ctx: &mut FastFileCtx,
     asm: &mut crate::user::ExpressAsmCtx,
@@ -798,46 +830,41 @@ unsafe fn prearm_express_ram_fd(
     desc_ptr: *mut gensokyo::fd::Description<crate::file::Target>,
     raw_node: *const gensokyo::fs::ramfs::RawFileNode,
     status_flags: u32,
-    freshly_created: bool,
+    freshly_created: Option<(*const *mut u8, usize, u8)>,
 ) {
     ctx.cache.invalidate_fds();
+    ctx.non_pipe_caches_dirty = true;
     asm.stat_valid = 0;
-    if fd < 64 && (asm.non_ram_fd_mask | asm.null_write_fd_mask | asm.zero_read_fd_mask) != 0 {
-        let clear = !(1u64 << fd);
-        asm.non_ram_fd_mask &= clear;
-        asm.null_write_fd_mask &= clear;
-        asm.zero_read_fd_mask &= clear;
+    if fd < 64 && asm.non_ram_fd_mask != 0 {
+        asm.non_ram_fd_mask &= !(1u64 << fd);
     }
-    if ctx.cached_sock_fd == fd {
-        ctx.cached_sock_fd = crate::user::EXPRESS_INVALID_FD;
-        ctx.cached_sock_desc = core::ptr::null_mut();
-    }
-    let udp_slot = fd & 15;
-    if ((ctx.udp_cache_mask >> udp_slot) & 1) != 0 && usize::from(ctx.udp_cache_fds[udp_slot]) == fd
-    {
-        ctx.udp_cache_mask &= !(1u16 << udp_slot);
-    }
-    let (file_ptrs, file_len_ptr, file_cap, mtime_synced) = if freshly_created {
-        // Newly created 0-byte regular file: `file_cap == 0` forces first
-        // `write` directly into Rust `try_express_io` with `fd == asm.cached_fd`
-        // (zero fd re-probe), while skipping `ptrs_slice`/`mappings` inspection
-        // on `0k` files that close without writing.
-        let len_ptr = unsafe { gensokyo::fs::ramfs::RawFileNode::express_len_ptr(raw_node) };
-        (core::ptr::null(), len_ptr, 0usize, true)
-    } else {
-        unsafe { gensokyo::fs::ramfs::RawFileNode::express_meta(raw_node) }
-    };
+    let (file_ptrs, file_len_ptr, file_cap, file_zero_cap, file_zero_mask, mtime_synced) =
+        if let Some((promoted_ptrs, zero_cap, zero_mask)) = freshly_created {
+            // Newly created 0-byte regular file: `file_cap == 0` forces non-zero
+            // multi-write paths into Rust `try_express_io`, while a non-zero
+            // `file_zero_cap` + `promoted_ptrs` enables pure-assembly
+            // `.Lasm_write_cap_miss` on `lat_fs 1k/4k/10k` with zero Rust calls.
+            let len_ptr = unsafe { gensokyo::fs::ramfs::RawFileNode::express_len_ptr(raw_node) };
+            (promoted_ptrs, len_ptr, 0usize, zero_cap, zero_mask, true)
+        } else {
+            let (ptrs, len_ptr, cap, synced) =
+                unsafe { gensokyo::fs::ramfs::RawFileNode::express_meta(raw_node) };
+            (ptrs, len_ptr, cap, 0usize, 0u8, synced)
+        };
     if file_len_ptr.is_null() {
         unsafe { invalidate_express_cached_fd(ctx, asm) };
         return;
     }
     ctx.cached_desc = desc_ptr;
     ctx.cached_ram_node = raw_node;
+    ctx.non_pipe_caches_dirty = true;
     asm.cached_fd = fd;
     asm.desc_offset_ptr = unsafe { &mut (*desc_ptr).offset as *mut u64 };
     asm.file_ptrs = file_ptrs;
     asm.file_len_ptr = file_len_ptr;
     asm.file_cap = file_cap;
+    asm.file_zero_cap = file_zero_cap;
+    asm.file_zero_mask = file_zero_mask;
     asm.cached_flags = status_flags;
     asm.mtime_synced = u8::from(mtime_synced);
 }
@@ -845,7 +872,10 @@ unsafe fn prearm_express_ram_fd(
 #[inline(always)]
 unsafe fn invalidate_express_fd(ctx: &mut FastFileCtx, asm: &mut crate::user::ExpressAsmCtx) {
     ctx.cache.invalidate_fds();
+    ctx.non_pipe_caches_dirty = true;
     asm.stat_valid = 0;
+    asm.pipe_w_fd = crate::user::EXPRESS_INVALID_FD;
+    asm.pipe_r_fd = crate::user::EXPRESS_INVALID_FD;
     if asm.cached_fd != crate::user::EXPRESS_INVALID_FD
         || asm.non_ram_fd_mask != 0
         || asm.null_write_fd_mask != 0
@@ -861,10 +891,28 @@ unsafe fn invalidate_express_fd(ctx: &mut FastFileCtx, asm: &mut crate::user::Ex
 }
 
 #[inline(always)]
+fn record_express_dz_window(asm: &mut crate::user::ExpressAsmCtx, buf: usize, count: usize) {
+    const PAGE: usize = gensokyo::mm::paging::PAGE_SIZE;
+    let lo = buf & !(PAGE - 1);
+    let hi = buf.saturating_add(count).saturating_add(PAGE - 1) & !(PAGE - 1);
+    if lo < hi {
+        if asm.dz_va_lo < asm.dz_va_hi && lo <= asm.dz_va_hi && hi >= asm.dz_va_lo {
+            asm.dz_va_lo = asm.dz_va_lo.min(lo);
+            asm.dz_va_hi = asm.dz_va_hi.max(hi);
+        } else {
+            asm.dz_va_lo = lo;
+            asm.dz_va_hi = hi;
+        }
+    }
+}
+
+#[inline(always)]
 unsafe fn invalidate_express_user_pages(
     ctx: &mut FastFileCtx,
     asm: &mut crate::user::ExpressAsmCtx,
 ) {
+    asm.dz_va_lo = 0;
+    asm.dz_va_hi = 0;
     asm.user_va_page = usize::MAX;
     asm.user_pa_rw = 0;
     asm.user2_va_page = usize::MAX;
@@ -875,6 +923,57 @@ unsafe fn invalidate_express_user_pages(
     asm.clock_pa_rw = 0;
     asm.stat_valid = 0;
     ctx.extra_valid_mask = 0;
+    ctx.cached_space_tlb_tag = 0;
+}
+
+/// Range-filtered invalidation of cached user-page direct-map entries after
+/// `munmap([lo, hi))` or `mprotect([lo, hi))`, keeping hot stack/libc
+/// translations alive when the modified range does not overlap them.
+#[inline(always)]
+unsafe fn invalidate_express_user_pages_range(
+    ctx: &mut FastFileCtx,
+    asm: &mut crate::user::ExpressAsmCtx,
+    lo: usize,
+    hi: usize,
+) {
+    if lo < asm.dz_va_hi && hi > asm.dz_va_lo {
+        asm.dz_va_lo = 0;
+        asm.dz_va_hi = 0;
+    }
+    if asm.user_va_page >= lo && asm.user_va_page < hi {
+        asm.user_va_page = usize::MAX;
+        asm.user_pa_rw = 0;
+    }
+    if asm.user2_va_page >= lo && asm.user2_va_page < hi {
+        asm.user2_va_page = usize::MAX;
+        asm.user2_pa_rw = 0;
+    }
+    if asm.iov_va_page >= lo && asm.iov_va_page < hi {
+        asm.iov_va_page = usize::MAX;
+        asm.iov_pa = 0;
+    }
+    if asm.clock_va_page >= lo && asm.clock_va_page < hi {
+        asm.clock_va_page = usize::MAX;
+        asm.clock_pa_rw = 0;
+    }
+    asm.stat_valid = 0;
+    let mut mask = ctx.extra_valid_mask;
+    if mask != 0 {
+        if hi.saturating_sub(lo) >= 32 * gensokyo::mm::paging::PAGE_SIZE {
+            ctx.extra_valid_mask = 0;
+        } else {
+            let mut rem = mask;
+            while rem != 0 {
+                let slot = rem.trailing_zeros() as usize;
+                rem &= rem - 1;
+                let va = ctx.extra_va_pages[slot];
+                if va >= lo && va < hi {
+                    mask &= !(1u32 << slot);
+                }
+            }
+            ctx.extra_valid_mask = mask;
+        }
+    }
     ctx.cached_space_tlb_tag = 0;
 }
 
@@ -974,6 +1073,7 @@ impl FastFileGuard {
                 && no_hooks
                 && no_specials
                 && (*files).is_root_fs_cred();
+            ctx.non_pipe_caches_dirty = true;
             ctx.shared_heavy_cost = shared_heavy_cost;
             ctx.rt_deadline = rt_deadline;
             ctx.futex_waiter_bloom = futex_waiter_bloom;
@@ -1000,6 +1100,9 @@ impl FastFileGuard {
             asm.file_ptrs = core::ptr::null();
             asm.file_len_ptr = core::ptr::null_mut();
             asm.file_cap = 0;
+            asm.file_zero_cap = 0;
+            asm.dz_va_lo = 0;
+            asm.dz_va_hi = 0;
             if preserve_user_pages {
                 if sp_hint != 0 {
                     let sp_page = sp_hint & !(gensokyo::mm::paging::PAGE_SIZE - 1);
@@ -1031,6 +1134,10 @@ impl FastFileGuard {
             asm.non_ram_fd_mask = 0;
             asm.null_write_fd_mask = 0;
             asm.zero_read_fd_mask = 0;
+            asm.pipe_w_fd = crate::user::EXPRESS_INVALID_FD;
+            asm.pipe_r_fd = crate::user::EXPRESS_INVALID_FD;
+            asm.pipe_w_cost = if single_waiter { 32 } else { shared_heavy_cost };
+            asm.pipe_w_single_waiter = u8::from(single_waiter);
             asm.proc_sig_pending_ptr = if signals.is_null() {
                 core::ptr::null()
             } else {
@@ -1103,6 +1210,7 @@ impl Drop for FastFileGuard {
             ctx.altstack_flags = 2;
             ctx.single_threaded = false;
             ctx.fs_leaf_ok = false;
+            ctx.create_write_hint = false;
             ctx.shared_heavy_cost = 1;
             // Fast calls cannot rename, unlink, mount or change credentials.
             // Drop any owned node lazily before any slow call or scheduler handoff.
@@ -1131,6 +1239,7 @@ enum ExpressFdKind {
     CachedRam,
     Pipe(*mut gensokyo::fd::Description<crate::file::Target>),
     Udp(*mut gensokyo::fd::Description<crate::file::Target>),
+    StreamSock(*mut gensokyo::fd::Description<crate::file::Target>),
     Other,
 }
 
@@ -1149,12 +1258,15 @@ unsafe fn populate_express_fd_cache(
     };
     let desc = unsafe { &mut *desc_ptr };
     let crate::file::Target::Node { node, .. } = &desc.object else {
-        // Keep pipes and datagram sockets off `non_ram_fd_mask` and return
+        // Keep pipes and loopback sockets off `non_ram_fd_mask` and return
         // `desc_ptr` directly so `try_express_io` avoids a second fd-table lookup.
         match &desc.object {
             crate::file::Target::Pipe(_) => return ExpressFdKind::Pipe(desc_ptr),
-            crate::file::Target::Socket(socket) if socket.borrow().is_datagram() => {
-                return ExpressFdKind::Udp(desc_ptr);
+            crate::file::Target::Socket(socket) => {
+                if socket.borrow().is_datagram() {
+                    return ExpressFdKind::Udp(desc_ptr);
+                }
+                return ExpressFdKind::StreamSock(desc_ptr);
             }
             _ => {}
         }
@@ -1170,10 +1282,12 @@ unsafe fn populate_express_fd_cache(
                 if matches!(dev, gensokyo::fs::vfs::DeviceKind::Null)
                     && (desc.status_flags & 3) != 0
                 {
+                    ctx.non_pipe_caches_dirty = true;
                     asm.null_write_fd_mask |= 1u64 << fd;
                 } else if matches!(dev, gensokyo::fs::vfs::DeviceKind::Zero)
                     && (desc.status_flags & 3) != 1
                 {
+                    ctx.non_pipe_caches_dirty = true;
                     asm.zero_read_fd_mask |= 1u64 << fd;
                 }
             }
@@ -1196,11 +1310,13 @@ unsafe fn populate_express_fd_cache(
     }
     ctx.cached_desc = desc_ptr;
     ctx.cached_ram_node = raw_node;
+    ctx.non_pipe_caches_dirty = true;
     asm.cached_fd = fd;
     asm.desc_offset_ptr = &mut desc.offset as *mut u64;
     asm.file_ptrs = file_ptrs;
     asm.file_len_ptr = file_len_ptr;
     asm.file_cap = file_cap;
+    asm.file_zero_cap = 0;
     asm.cached_flags = desc.status_flags;
     asm.mtime_synced = u8::from(mtime_synced);
     ExpressFdKind::CachedRam
@@ -1213,6 +1329,7 @@ unsafe fn refresh_express_file_meta(ctx: &FastFileCtx, asm: &mut crate::user::Ex
     asm.file_ptrs = file_ptrs;
     asm.file_len_ptr = file_len_ptr;
     asm.file_cap = file_cap;
+    asm.file_zero_cap = 0;
     asm.mtime_synced = u8::from(mtime_synced);
 }
 
@@ -1271,6 +1388,7 @@ unsafe fn resolve_express_read_slow(
 ) -> Option<*const u8> {
     const PAGE: usize = gensokyo::mm::paging::PAGE_SIZE;
     let pa_rw = space.resolve_private_read_page(addr, len)?;
+    ctx.non_pipe_caches_dirty = true;
     let page_va = addr & !(PAGE - 1);
     if asm.user_va_page != usize::MAX && asm.user_va_page != page_va {
         asm.user2_va_page = asm.user_va_page;
@@ -1296,12 +1414,19 @@ unsafe fn resolve_express_write_slow(
     const PAGE: usize = gensokyo::mm::paging::PAGE_SIZE;
     let tag_before = space.tlb_tag();
     let pa_rw = space.resolve_private_write_page(addr, len)?;
+    ctx.non_pipe_caches_dirty = true;
     flush_pending_tlb(space);
     let page_va = addr & !(PAGE - 1);
+    if page_va >= asm.dz_va_lo && page_va < asm.dz_va_hi {
+        asm.dz_va_lo = 0;
+        asm.dz_va_hi = 0;
+    }
     if space.tlb_tag() != tag_before {
         // COW break or demand materialization replaced/populated page frames;
         // drop all other cached user-page translations (including any cached
         // `DEMAND_ZERO_PAGE` entries for fault-around neighbors).
+        asm.dz_va_lo = 0;
+        asm.dz_va_hi = 0;
         if asm.user2_va_page == page_va {
             asm.user2_va_page = usize::MAX;
         }
@@ -1330,6 +1455,7 @@ unsafe fn resolve_express_write_slow(
 
 #[inline(never)]
 unsafe fn resolve_express_iov_slow(
+    ctx: &mut FastFileCtx,
     asm: &mut crate::user::ExpressAsmCtx,
     space: &UserAddressSpace<'_, '_>,
     addr: usize,
@@ -1337,6 +1463,7 @@ unsafe fn resolve_express_iov_slow(
 ) -> Option<*const u8> {
     const PAGE: usize = gensokyo::mm::paging::PAGE_SIZE;
     let pa_rw = space.resolve_private_read_page(addr, len)?;
+    ctx.non_pipe_caches_dirty = true;
     let page_va = addr & !(PAGE - 1);
     let pa_page = pa_rw & !(PAGE - 1);
     asm.iov_va_page = page_va;
@@ -1507,6 +1634,9 @@ unsafe fn express_write_cross_multi(
             Some(p) => p,
             None => unsafe { resolve_express_read_slow(ctx, asm, space, addr, chunk)? },
         };
+        if gensokyo::mm::user::is_demand_zero_ptr(src) {
+            record_express_dz_window(asm, addr, chunk);
+        }
         segs[nsegs] = (src, chunk);
         nsegs += 1;
         off += chunk;
@@ -1564,6 +1694,12 @@ unsafe fn express_write_cross(
                 Some(p) => p,
                 None => unsafe { resolve_express_read_slow(ctx, asm, space, buf + c0, c1)? },
             };
+            if gensokyo::mm::user::is_demand_zero_ptr(s0) {
+                record_express_dz_window(asm, buf, c0);
+            }
+            if gensokyo::mm::user::is_demand_zero_ptr(s1) {
+                record_express_dz_window(asm, buf + c0, c1);
+            }
             if let Some(n) = unsafe {
                 gensokyo::fs::ramfs::RawFileNode::express_write_pair_at0(
                     ctx.cached_ram_node,
@@ -1687,18 +1823,66 @@ unsafe fn express_vec_io(
     let iov_src = if iov_page == asm.iov_va_page {
         (asm.iov_pa + (iov_ptr & (PAGE - 1))) as *const u8
     } else {
-        unsafe { resolve_express_iov_slow(asm, space, iov_ptr, iov_bytes)? }
+        unsafe { resolve_express_iov_slow(ctx, asm, space, iov_ptr, iov_bytes)? }
     };
-    // Streamlined 2-iov musl stdio fast path (`iov[0].len == 0`, single-page `iov[1]`):
-    // serves cross-file-page musl `readv` and growing musl `writev` without iov array loop.
+    // Streamlined 2-iov musl stdio fast paths:
+    // (a) `iov[0].len == 0` with single-page `iov[1]` (cross-file-page readv / growing writev);
+    // (b) `readv` with two non-empty single-page iovs (`musl` `fread` `-r 1k` `1023+1024`
+    //     and `-r 4k` `4095+1024 = 5119`), pre-validating BOTH pages before copying.
     if nvec == 2 && !is_pos {
-        let (len0, base1, len1) = unsafe {
+        let (base0, len0, base1, len1) = unsafe {
             (
+                core::ptr::read_unaligned(iov_src as *const usize),
                 core::ptr::read_unaligned(iov_src.add(8) as *const usize),
                 core::ptr::read_unaligned(iov_src.add(16) as *const usize),
                 core::ptr::read_unaligned(iov_src.add(24) as *const usize),
             )
         };
+        if !is_write
+            && len0 != 0
+            && len1 != 0
+            && len0 <= PAGE
+            && len1 <= PAGE
+            && base0.checked_add(len0).is_some()
+            && base1.checked_add(len1).is_some()
+            && (base0 & (PAGE - 1)) + len0 <= PAGE
+            && (base1 & (PAGE - 1)) + len1 <= PAGE
+        {
+            let total2 = len0 + len1;
+            let end = pos.checked_add(total2 as u64)?;
+            if end > i64::MAX as u64 {
+                return None;
+            }
+            if pos >= unsafe { *asm.file_len_ptr } as u64 {
+                return Some(0);
+            }
+            let d0 = match lookup_cached_write_page(ctx, asm, base0) {
+                Some(p) => p,
+                None => unsafe { resolve_express_write_slow(ctx, asm, space, base0, len0)? },
+            };
+            let d1 = match lookup_cached_write_page(ctx, asm, base1) {
+                Some(p) => p,
+                None => unsafe { resolve_express_write_slow(ctx, asm, space, base1, len1)? },
+            };
+            let raw_node = ctx.cached_ram_node;
+            let g0 = unsafe {
+                gensokyo::fs::ramfs::RawFileNode::express_read_at(raw_node, pos, d0, len0)?
+            };
+            let mut done2 = g0;
+            if g0 == len0 && (pos + g0 as u64) < unsafe { *asm.file_len_ptr } as u64 {
+                let g1 = unsafe {
+                    gensokyo::fs::ramfs::RawFileNode::express_read_at(
+                        raw_node,
+                        pos + g0 as u64,
+                        d1,
+                        len1,
+                    )?
+                };
+                done2 += g1;
+            }
+            unsafe { (*ctx.cached_desc).offset = pos + done2 as u64 };
+            return Some(done2 as i64);
+        }
         if len0 == 0
             && len1 != 0
             && len1 <= PAGE
@@ -1711,6 +1895,7 @@ unsafe fn express_vec_io(
             }
             let raw_node = ctx.cached_ram_node;
             let got = if is_write {
+                asm.file_zero_cap = 0;
                 asm.stat_valid = 0;
                 let src = match lookup_cached_read_page(ctx, asm, base1) {
                     Some(p) => p,
@@ -1782,6 +1967,7 @@ unsafe fn express_vec_io(
     let mut done = 0usize;
     let raw_node = ctx.cached_ram_node;
     if is_write {
+        asm.file_zero_cap = 0;
         asm.stat_valid = 0;
         'w: for &(base, len) in &iovs[..nvec] {
             if len == 0 {
@@ -2087,11 +2273,16 @@ unsafe fn express_write_rust(
         return None;
     }
     let space = unsafe { &*ctx.space };
+    let was_fresh_create = pos == 0 && asm.file_cap == 0;
+    asm.file_zero_cap = 0;
     let got = if (a1 & (PAGE - 1)) + count <= PAGE {
         let src = match lookup_cached_read_page(ctx, asm, a1) {
             Some(p) => p,
             None => unsafe { resolve_express_read_slow(ctx, asm, space, a1, count)? },
         };
+        if gensokyo::mm::user::is_demand_zero_ptr(src) {
+            record_express_dz_window(asm, a1, count);
+        }
         let Some(n) = (unsafe {
             gensokyo::fs::ramfs::RawFileNode::express_write_at(ctx.cached_ram_node, pos, src, count)
         }) else {
@@ -2107,6 +2298,9 @@ unsafe fn express_write_rust(
     } else {
         unsafe { express_write_cross(ctx, asm, space, pos, a1, count)? }
     };
+    if was_fresh_create && got > 0 {
+        ctx.create_write_hint = true;
+    }
     if nr == 64 {
         unsafe { (*ctx.cached_desc).offset = pos + got as u64 };
     }
@@ -2132,6 +2326,7 @@ unsafe fn express_unlink_fast(
 ) -> ExpressResult {
     let files = unsafe { &mut *ctx.files };
     let space = unsafe { &mut *ctx.space };
+    ctx.non_pipe_caches_dirty = true;
     if (a2 as u32) == 0 {
         if let Some(v) = files.try_express_unlinkat_fast(
             space,
@@ -2169,8 +2364,17 @@ unsafe fn express_fs_meta(
     prof_t0: u64,
 ) -> ExpressResult {
     let files = unsafe { &mut *ctx.files };
+    ctx.non_pipe_caches_dirty = true;
     let val = if nr == 57 {
         let fd_i32 = a0 as u32 as i32;
+        if fd_i32 >= 0 && (fd_i32 as usize) == asm.cached_fd && asm.file_zero_cap != 0 {
+            unsafe {
+                gensokyo::fs::ramfs::RawFileNode::demote_unused_zero_inline(ctx.cached_ram_node);
+            }
+            asm.file_zero_cap = 0;
+            asm.file_zero_mask = 0;
+            ctx.create_write_hint = false;
+        }
         let Some(v) =
             files.try_express_close(fd_i32, ctx.locks_empty, ctx.allow_ipc_fast, ctx.no_hooks)
         else {
@@ -2206,7 +2410,7 @@ unsafe fn express_fs_meta(
                         desc_ptr,
                         raw_node,
                         status_flags,
-                        created,
+                        created.then_some((core::ptr::null(), 0usize, 0u8)),
                     );
                 } else if v >= 0 {
                     invalidate_express_fd(ctx, asm);
@@ -2240,7 +2444,39 @@ unsafe fn express_fs_meta(
             return ExpressResult::FALLBACK;
         };
         if v >= 0 {
-            invalidate_express_fd(ctx, asm);
+            let fd_usize = v as usize;
+            let prearmed = (|| -> bool {
+                // SAFETY: sole hart, SIE=0, no active `RefCell` borrow on `OpenFiles`.
+                let Some(desc_ptr) = (unsafe { files.raw_description_ptr(fd_usize) }) else {
+                    return false;
+                };
+                let desc = unsafe { &*desc_ptr };
+                let crate::file::Target::Node {
+                    node: crate::file::Node::Memory(handle),
+                    ..
+                } = &desc.object
+                else {
+                    return false;
+                };
+                let Some(raw_node) = handle.raw_file_node() else {
+                    return false;
+                };
+                unsafe {
+                    prearm_express_ram_fd(
+                        ctx,
+                        asm,
+                        fd_usize,
+                        desc_ptr,
+                        raw_node,
+                        desc.status_flags,
+                        None,
+                    );
+                }
+                true
+            })();
+            if !prearmed {
+                invalidate_express_fd(ctx, asm);
+            }
         } else {
             asm.stat_valid = 0;
         }
@@ -2320,7 +2556,13 @@ unsafe fn express_clock_rust(
             return ExpressResult::FALLBACK;
         };
         flush_pending_tlb(space);
+        if page_va >= asm.dz_va_lo && page_va < asm.dz_va_hi {
+            asm.dz_va_lo = 0;
+            asm.dz_va_hi = 0;
+        }
         if space.tlb_tag() != tag_before {
+            asm.dz_va_lo = 0;
+            asm.dz_va_hi = 0;
             if asm.user_va_page == page_va {
                 asm.user_va_page = usize::MAX;
             }
@@ -2338,6 +2580,7 @@ unsafe fn express_clock_rust(
             }
             asm.stat_valid = 0;
         }
+        ctx.non_pipe_caches_dirty = true;
         asm.clock_va_page = page_va;
         asm.clock_pa_rw = pa_rw;
         ((pa_rw & !(PAGE - 1)) + off) as *mut u8
@@ -2369,6 +2612,7 @@ unsafe fn express_pselect6_rust(
     let files = unsafe { &*ctx.files };
     let space = unsafe { &mut *ctx.space };
     let tag_before = space.tlb_tag();
+    ctx.non_pipe_caches_dirty = true;
     let Some((val, prime)) =
         files.dispatch_fast_pselect6_express(space, [a0, a1, a2, a3, a4, a5], &mut ctx.cache)
     else {
@@ -2775,6 +3019,7 @@ unsafe fn express_sigaction_rust(
         return ExpressResult::FALLBACK;
     };
     if ctx.single_threaded {
+        ctx.non_pipe_caches_dirty = true;
         asm.sig_actions_ptr = sig.actions_ptr();
     }
     if a1 != 0 && (1..=64).contains(&signum) && sig.is_ignored(signum as u8) {
@@ -2829,6 +3074,7 @@ unsafe fn express_stat_rust(
     };
     let files = unsafe { &*ctx.files };
     let fs = unsafe { &mut *ctx.fs };
+    ctx.non_pipe_caches_dirty = true;
     let res = match nr {
         80 => {
             let fd_i32 = a0 as u32 as i32;
@@ -3022,6 +3268,7 @@ unsafe fn express_socket_io(
         if !matches!(unsafe { &(*ptr).object }, crate::file::Target::Socket(_)) {
             return ExpressResult::FALLBACK;
         }
+        ctx.non_pipe_caches_dirty = true;
         ctx.cached_sock_fd = fd;
         ctx.cached_sock_desc = ptr;
         ptr
@@ -3274,6 +3521,239 @@ unsafe fn express_socket_io(
 /// `statx`, `rt_sigaction`, `rt_sigprocmask`, `futex`, `unlinkat`, `openat`,
 /// `close`) out-of-line so `riscv64_express_io`/`loongarch64_express_io` stay
 /// compact.
+/// Caller-saved express handler for `getsockopt(209)` / `setsockopt(208)`
+/// (`netperf TCP_CRR` hot path) using `ctx.cached_sock_fd` and the 2-slot user
+/// page cache (0 page-table walks vs 5 in canonical `socket_io`), falling back
+/// cleanly to `files.express_socket_ctrl` for non-i32 options or error paths.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn express_sockopt_rust(
+    ctx: &mut FastFileCtx,
+    asm: &mut crate::user::ExpressAsmCtx,
+    a0: usize,
+    a1: usize,
+    a2: usize,
+    a3: usize,
+    a4: usize,
+    nr: usize,
+    prof_t0: u64,
+) -> ExpressResult {
+    const PAGE: usize = gensokyo::mm::paging::PAGE_SIZE;
+    let fd_i32 = a0 as u32 as i32;
+    if fd_i32 >= 0 {
+        let fd = fd_i32 as usize;
+        let desc_ptr = if fd == ctx.cached_sock_fd && !ctx.cached_sock_desc.is_null() {
+            Some(ctx.cached_sock_desc)
+        } else {
+            let files = unsafe { &*ctx.files };
+            unsafe { files.raw_description_ptr(fd) }.filter(|&ptr| {
+                if matches!(unsafe { &(*ptr).object }, crate::file::Target::Socket(_)) {
+                    ctx.non_pipe_caches_dirty = true;
+                    ctx.cached_sock_fd = fd;
+                    ctx.cached_sock_desc = ptr;
+                    true
+                } else {
+                    false
+                }
+            })
+        };
+        if let Some(ptr) = desc_ptr {
+            let desc = unsafe { &*ptr };
+            if (desc.status_flags & 0x200000) == 0 {
+                if let crate::file::Target::Socket(socket) = &desc.object {
+                    let level = a1 as u32 as i32;
+                    let opt = a2 as u32 as i32;
+                    if nr == 209 {
+                        if a3 != 0
+                            && a4 != 0
+                            && (a3 & (PAGE - 1)) + 4 <= PAGE
+                            && (a4 & (PAGE - 1)) + 4 <= PAGE
+                        {
+                            let space = unsafe { &mut *ctx.space };
+                            let len_p = match lookup_cached_write_page(ctx, asm, a4) {
+                                Some(p) => Some(p),
+                                None => unsafe {
+                                    resolve_express_write_slow(ctx, asm, space, a4, 4)
+                                },
+                            };
+                            let val_p = match lookup_cached_write_page(ctx, asm, a3) {
+                                Some(p) => Some(p),
+                                None => unsafe {
+                                    resolve_express_write_slow(ctx, asm, space, a3, 4)
+                                },
+                            };
+                            if let (Some(lp), Some(vp)) = (len_p, val_p) {
+                                // SAFETY: `lp` and `vp` validated private-writable 4-byte user RAM.
+                                let raw_len =
+                                    unsafe { core::ptr::read_unaligned(lp as *const i32) };
+                                if raw_len >= 4 {
+                                    if let Some(val) =
+                                        socket.borrow().express_getsockopt_i32(level, opt)
+                                    {
+                                        unsafe {
+                                            core::ptr::write_unaligned(vp as *mut i32, val);
+                                            core::ptr::write_unaligned(lp as *mut u32, 4u32);
+                                        }
+                                        asm.budget =
+                                            asm.budget.saturating_sub(ctx.shared_heavy_cost);
+                                        crate::perf_prof::record_fast_syscall(
+                                            209,
+                                            crate::perf_prof::now().wrapping_sub(prof_t0),
+                                        );
+                                        return ExpressResult::handled(0);
+                                    }
+                                }
+                            }
+                        }
+                    } else if a4 >= 4 && a3 != 0 && (a3 & (PAGE - 1)) + 4 <= PAGE {
+                        let space = unsafe { &*ctx.space };
+                        let val_p = match lookup_cached_read_page(ctx, asm, a3) {
+                            Some(p) => Some(p),
+                            None => unsafe { resolve_express_read_slow(ctx, asm, space, a3, 4) },
+                        };
+                        if let Some(vp) = val_p {
+                            // SAFETY: `vp` validated readable 4-byte user RAM.
+                            let val = unsafe { core::ptr::read_unaligned(vp as *const i32) };
+                            if socket
+                                .borrow_mut()
+                                .express_setsockopt_i32(level, opt, val)
+                                .is_some()
+                            {
+                                asm.budget = asm.budget.saturating_sub(ctx.shared_heavy_cost);
+                                crate::perf_prof::record_fast_syscall(
+                                    208,
+                                    crate::perf_prof::now().wrapping_sub(prof_t0),
+                                );
+                                return ExpressResult::handled(0);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    unsafe { express_socket_ctrl_rust(ctx, asm, a0, a1, a2, a3, a4, 0, nr, prof_t0) }
+}
+
+/// Caller-saved express handler for socket control syscalls (`198` `socket`,
+/// `200` `bind`, `203` `connect`, plus cold fallbacks for `208`/`209`).
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn express_socket_ctrl_rust(
+    ctx: &mut FastFileCtx,
+    asm: &mut crate::user::ExpressAsmCtx,
+    a0: usize,
+    a1: usize,
+    a2: usize,
+    a3: usize,
+    a4: usize,
+    a5: usize,
+    nr: usize,
+    prof_t0: u64,
+) -> ExpressResult {
+    if ctx.rt_deadline != 0 {
+        return ExpressResult::FALLBACK;
+    }
+    let files = unsafe { &mut *ctx.files };
+    let fs = unsafe { &mut *ctx.fs };
+    let pool = unsafe { &*ctx.pool };
+    let space = unsafe { &mut *ctx.space };
+    let tag_before = space.tlb_tag();
+    let req = crate::syscall::FileRequest {
+        number: nr,
+        args: [a0, a1, a2, a3, a4, a5],
+    };
+    let Some(val) = files.express_socket_ctrl(fs, pool, space, req, ctx.nofile, &mut ctx.pre_wait)
+    else {
+        if space.tlb_tag() != tag_before || space.needs_tlb_flush() {
+            unsafe { invalidate_express_user_pages(ctx, asm) };
+            flush_pending_tlb(space);
+        }
+        return ExpressResult::FALLBACK;
+    };
+    if space.tlb_tag() != tag_before || space.needs_tlb_flush() {
+        unsafe { invalidate_express_user_pages(ctx, asm) };
+        flush_pending_tlb(space);
+    }
+    if nr == 198 && val >= 0 {
+        let new_fd = val as usize;
+        unsafe { invalidate_express_fd_slot(ctx, asm, new_fd) };
+        if let Some(ptr) = unsafe { files.raw_description_ptr(new_fd) } {
+            ctx.cached_sock_fd = new_fd;
+            ctx.cached_sock_desc = ptr;
+        }
+    }
+    asm.budget = asm.budget.saturating_sub(ctx.shared_heavy_cost);
+    crate::perf_prof::record_fast_syscall(nr, crate::perf_prof::now().wrapping_sub(prof_t0));
+    ExpressResult::handled(val)
+}
+
+/// Caller-saved express handler for stream-socket `read(63)` / `write(64)`
+/// (`iperf3` TCP hot path) bypassing full 32-GPR traps and `try_fast_file_syscall`.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn express_stream_socket_io(
+    ctx: &mut FastFileCtx,
+    asm: &mut crate::user::ExpressAsmCtx,
+    fd: usize,
+    desc_ptr: *mut gensokyo::fd::Description<crate::file::Target>,
+    a1: usize,
+    a2: usize,
+    nr: usize,
+    prof_t0: u64,
+) -> ExpressResult {
+    if ctx.rt_deadline != 0 {
+        return ExpressResult::FALLBACK;
+    }
+    // If `cached_sock_fd` was primed by `socket(198)`/`setsockopt(208)` for a
+    // datagram socket, promote it into `udp_cache` so `iperf` UDP uses the lean
+    // zero-page-walk `express_udp_io` lane.
+    if let crate::file::Target::Socket(socket) = unsafe { &(*desc_ptr).object } {
+        if socket.borrow().is_datagram() {
+            if fd < usize::from(u16::MAX) {
+                let udp_slot = fd & 15;
+                ctx.udp_cache_fds[udp_slot] = fd as u16;
+                ctx.udp_cache_descs[udp_slot] = desc_ptr;
+                ctx.udp_cache_mask |= 1u16 << udp_slot;
+            }
+            return unsafe { express_udp_io(ctx, asm, desc_ptr, a1, a2, nr, prof_t0) };
+        }
+    }
+    let files = unsafe { &*ctx.files };
+    let space = unsafe { &mut *ctx.space };
+    let tag_before = space.tlb_tag();
+    let res = unsafe {
+        files.express_stream_socket_rw(space, desc_ptr, fd, a1, a2, nr, ctx.current_thread_idx)
+    };
+    if space.tlb_tag() != tag_before || space.needs_tlb_flush() {
+        unsafe { invalidate_express_user_pages(ctx, asm) };
+        flush_pending_tlb(space);
+    }
+    match res {
+        Some(Ok(val)) => {
+            // Stream sockets match `try_fast_file_syscall` accounting (no pipe
+            // `.min(63)` truncation) so `iperf3 -P 5` fills all parallel sockets
+            // in one burst without premature forced yields.
+            let cost = if ctx.single_waiter {
+                8
+            } else {
+                ctx.shared_heavy_cost
+            };
+            asm.budget = asm.budget.saturating_sub(cost);
+            crate::perf_prof::record_fast_syscall(
+                nr,
+                crate::perf_prof::now().wrapping_sub(prof_t0),
+            );
+            ExpressResult::handled(val)
+        }
+        Some(Err(true)) => {
+            ctx.express_pre_wait = true;
+            ExpressResult::FALLBACK
+        }
+        _ => ExpressResult::FALLBACK,
+    }
+}
+
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 unsafe fn express_non_io_rust(
@@ -3293,7 +3773,11 @@ unsafe fn express_non_io_rust(
         35 => unsafe { express_unlink_fast(ctx, asm, a0, a1, a2, a3, prof_t0) },
         113 | 169 => unsafe { express_clock_rust(ctx, asm, a0, a1, nr, prof_t0) },
         72 => unsafe { express_pselect6_rust(ctx, asm, a0, a1, a2, a3, a4, a5, prof_t0) },
+        198 | 200 | 203 => unsafe {
+            express_socket_ctrl_rust(ctx, asm, a0, a1, a2, a3, a4, a5, nr, prof_t0)
+        },
         206 | 207 => unsafe { express_socket_io(ctx, asm, a0, a1, a2, a3, a4, a5, nr, prof_t0) },
+        208 | 209 => unsafe { express_sockopt_rust(ctx, asm, a0, a1, a2, a3, a4, nr, prof_t0) },
         79 | 80 | 291 => unsafe { express_stat_rust(ctx, asm, a0, a1, a2, a3, a4, nr, prof_t0) },
         134 => unsafe { express_sigaction_rust(ctx, asm, a0, a1, a2, a3, prof_t0) },
         135 => unsafe { express_sigprocmask_rust(ctx, asm, a0, a1, a2, a3, prof_t0) },
@@ -3313,15 +3797,151 @@ unsafe fn express_non_io_rust(
             ExpressResult::handled(if ok { 0 } else { -22 })
         }
         214 => unsafe { express_brk_rust(ctx, asm, a0, prof_t0) },
-        215 | 222 | 226 | 233 => {
+        215 => {
+            if ctx.rt_deadline == 0 && !ctx.space.is_null() && asm.budget > 0 {
+                let space = unsafe { &mut *ctx.space };
+                if !space.uses_shadow_tables() {
+                    if let Ok(()) = unsafe { space.unmap_region(a0, a1) } {
+                        let lo = a0 & !(gensokyo::mm::paging::PAGE_SIZE - 1);
+                        let hi = a0.saturating_add(a1.saturating_add(4095) & !4095);
+                        if space.needs_tlb_flush() {
+                            unsafe { invalidate_express_user_pages_range(ctx, asm, lo, hi) };
+                            flush_pending_tlb(space);
+                        }
+                        asm.budget = asm.budget.saturating_sub(ctx.shared_heavy_cost);
+                        crate::perf_prof::record_fast_syscall(
+                            215,
+                            crate::perf_prof::now().wrapping_sub(prof_t0),
+                        );
+                        return ExpressResult::handled(0);
+                    }
+                }
+            }
             let req = crate::syscall::MemoryRequest {
-                number: nr,
+                number: 215,
                 args: [a0, a1, a2, a3, a4, a5],
             };
             match try_fast_memory_syscall(req) {
                 Some(val) => {
                     crate::perf_prof::record_fast_syscall(
-                        nr,
+                        215,
+                        crate::perf_prof::now().wrapping_sub(prof_t0),
+                    );
+                    ExpressResult::handled(val)
+                }
+                None => ExpressResult::FALLBACK,
+            }
+        }
+        222 => {
+            // Fast path for non-fixed `MAP_PRIVATE | MAP_ANONYMOUS` (`flags == 0x22`),
+            // bypassing `files.memory()` and full user-page cache invalidation.
+            if a3 == 0x22
+                && (a2 & !7) == 0
+                && a1 != 0
+                && a1 <= gensokyo::mm::user::MAX_MAP_BYTES
+                && (a5 & 4095) == 0
+                && ctx.rt_deadline == 0
+                && !ctx.space.is_null()
+                && asm.budget > 0
+            {
+                let rounded = a1.checked_add(4095).map(|v| v & !4095);
+                if rounded.and_then(|r| a5.checked_add(r)).is_some() {
+                    let space = unsafe { &mut *ctx.space };
+                    if !space.uses_shadow_tables() {
+                        let permissions = gensokyo::mm::paging::Permissions {
+                            read: a2 & 1 != 0 || a2 & 2 != 0,
+                            write: a2 & 2 != 0,
+                            execute: a2 & 4 != 0,
+                            user: true,
+                            device: false,
+                        };
+                        if let Ok(address) = space.find_mapping(a0, a1) {
+                            // SAFETY: sole hart with SIE=0; fresh non-fixed private anonymous VMA.
+                            if unsafe { space.map_anonymous_private_free(address, a1, permissions) }
+                                .is_ok()
+                            {
+                                if space.needs_tlb_flush() {
+                                    flush_pending_tlb(space);
+                                }
+                                asm.budget = asm.budget.saturating_sub(ctx.shared_heavy_cost);
+                                crate::perf_prof::record_fast_syscall(
+                                    222,
+                                    crate::perf_prof::now().wrapping_sub(prof_t0),
+                                );
+                                return ExpressResult::handled(address as i64);
+                            }
+                        }
+                    }
+                }
+            }
+            let req = crate::syscall::MemoryRequest {
+                number: 222,
+                args: [a0, a1, a2, a3, a4, a5],
+            };
+            match try_fast_memory_syscall(req) {
+                Some(val) => {
+                    crate::perf_prof::record_fast_syscall(
+                        222,
+                        crate::perf_prof::now().wrapping_sub(prof_t0),
+                    );
+                    ExpressResult::handled(val)
+                }
+                None => ExpressResult::FALLBACK,
+            }
+        }
+        233 => {
+            if ctx.rt_deadline == 0 && !ctx.space.is_null() && asm.budget > 0 {
+                let space = unsafe { &mut *ctx.space };
+                if !space.uses_shadow_tables() {
+                    let advice = a2 as u32 as i32;
+                    let res = match advice {
+                        4 => Some(space.madvise_range(a0, a1, true)),
+                        8 => Some(space.madvise_free_range(a0, a1)),
+                        0 | 1 | 2 | 3 | 14 | 15 | 16 | 17 => {
+                            Some(space.madvise_range(a0, a1, false))
+                        }
+                        _ => None,
+                    };
+                    if let Some(Ok(())) = res {
+                        if space.needs_tlb_flush() {
+                            let lo = a0 & !(gensokyo::mm::paging::PAGE_SIZE - 1);
+                            let hi = a0.saturating_add(a1.saturating_add(4095) & !4095);
+                            unsafe { invalidate_express_user_pages_range(ctx, asm, lo, hi) };
+                            flush_pending_tlb(space);
+                        }
+                        asm.budget = asm.budget.saturating_sub(ctx.shared_heavy_cost);
+                        crate::perf_prof::record_fast_syscall(
+                            233,
+                            crate::perf_prof::now().wrapping_sub(prof_t0),
+                        );
+                        return ExpressResult::handled(0);
+                    }
+                }
+            }
+            let req = crate::syscall::MemoryRequest {
+                number: 233,
+                args: [a0, a1, a2, a3, a4, a5],
+            };
+            match try_fast_memory_syscall(req) {
+                Some(val) => {
+                    crate::perf_prof::record_fast_syscall(
+                        233,
+                        crate::perf_prof::now().wrapping_sub(prof_t0),
+                    );
+                    ExpressResult::handled(val)
+                }
+                None => ExpressResult::FALLBACK,
+            }
+        }
+        226 => {
+            let req = crate::syscall::MemoryRequest {
+                number: 226,
+                args: [a0, a1, a2, a3, a4, a5],
+            };
+            match try_fast_memory_syscall(req) {
+                Some(val) => {
+                    crate::perf_prof::record_fast_syscall(
+                        226,
                         crate::perf_prof::now().wrapping_sub(prof_t0),
                     );
                     ExpressResult::handled(val)
@@ -3336,9 +3956,11 @@ unsafe fn express_non_io_rust(
 /// Outlined helper for single-page express pipe `read(63)` / `write(64)` so
 /// `try_express_io` keeps a minimal prologue and register save footprint.
 #[inline(never)]
+#[allow(clippy::too_many_arguments)]
 unsafe fn express_pipe_io(
     ctx: &mut FastFileCtx,
     asm: &mut crate::user::ExpressAsmCtx,
+    fd: usize,
     desc_ptr: *mut gensokyo::fd::Description<crate::file::Target>,
     a1: usize,
     a2: usize,
@@ -3381,12 +4003,49 @@ unsafe fn express_pipe_io(
                             }
                         }
                     } else {
+                        // Larger pipe writes may grow `Ring::bytes` via `ensure_capacity`;
+                        // disarm cached raw buffer pointer first.
+                        asm.pipe_w_fd = crate::user::EXPRESS_INVALID_FD;
                         // SAFETY: `p` is validated readable user RAM of length `a2`.
                         let src = unsafe { core::slice::from_raw_parts(p, a2) };
                         pipe.write(src, true)
                     };
                     match write_res {
                         Ok(n) => {
+                            if a2 <= 8 {
+                                if let Some(ptrs) = pipe.small_write_ptrs() {
+                                    asm.pipe_w_fd = fd;
+                                    asm.pipe_w_buf = ptrs.buf;
+                                    asm.pipe_w_len_ptr = ptrs.len_ptr;
+                                    asm.pipe_w_head_ptr = ptrs.head_ptr;
+                                    asm.pipe_w_cow_ptr = ptrs.cow_ptr;
+                                    asm.pipe_w_readers_ptr = ptrs.readers_ptr;
+                                    asm.pipe_w_waiter_ptr = ptrs.waiter_ptr;
+                                    let dptr = unsafe { *DIRECT_SWITCH_CTX.0.get() };
+                                    if !dptr.is_null() {
+                                        let dctx = unsafe { &*dptr };
+                                        let a_idx = dctx.current_idx;
+                                        let fam = unsafe { &*dctx.family };
+                                        if let Some(at) = fam.threads[a_idx].as_ref() {
+                                            if let Some(ap) = fam.processes[at.proc_idx].as_ref() {
+                                                if let Some(af) = ap.files.as_ref() {
+                                                    let pwc =
+                                                        unsafe { &mut *PIPE_WRITE_CACHE.0.get() };
+                                                    pwc[a_idx & 127] = PipeWriteCacheEntry {
+                                                        family_gen: dctx.family_gen,
+                                                        tid_idx: a_idx as u16,
+                                                        proc_idx: at.proc_idx as u16,
+                                                        incarnation: ap.incarnation,
+                                                        fd_gen: af.fd_gen(),
+                                                        w_fd: fd,
+                                                        w_desc: desc_ptr,
+                                                    };
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                             asm.budget = if ctx.single_waiter
                                 && gensokyo::pipe::peek_pipe_wake_hint().is_some()
                             {
@@ -3480,43 +4139,13 @@ unsafe fn express_pipe_io(
     ExpressResult::FALLBACK
 }
 
-/// Out-of-line slow/miss fallback for `try_express_unlink` so the 99% hot
-/// `lat_fs` `benchmark_rm` hit path stays a zero-call, zero-spill leaf.
-#[inline(never)]
-unsafe extern "C" fn express_unlink_slow(a0: usize, a1: usize) -> ExpressResult {
-    unsafe {
-        let ctx = &mut *FAST_FILE_CTX.0.get();
-        let asm = &mut *crate::user::EXPRESS_ASM_CTX.0.get();
-        let prof_t0 = crate::perf_prof::now();
-        let files = &mut *ctx.files;
-        let space = &mut *ctx.space;
-        if let Some(v) = files.try_express_unlinkat_fast(
-            space,
-            a0 as u32 as i32,
-            a1,
-            ctx.locks_empty,
-            ctx.no_hooks,
-            ctx.no_specials,
-            &mut ctx.cache,
-        ) {
-            asm.stat_valid = 0;
-            asm.budget = asm.budget.saturating_sub(ctx.shared_heavy_cost);
-            crate::perf_prof::record_fast_syscall(
-                35,
-                crate::perf_prof::now().wrapping_sub(prof_t0),
-            );
-            return ExpressResult::handled(v);
-        }
-        express_fs_meta(ctx, asm, a0, a1, 0, 0, 35, prof_t0)
-    }
-}
-
-/// Direct 1-hop caller-saved express leaf for `unlinkat(dirfd, path, 0)`
+/// Direct 1-hop zero-call express leaf for `unlinkat(dirfd, path, 0)`
 /// (`lmbench lat_fs` `benchmark_rm`) invoked directly from `trap.S`
-/// `.Ltry_express_fs_leaf` after `enabled`, `watchdog_stride`, `budget`, and
-/// `flags == 0` checks have already passed in assembly.
+/// `.Ltry_express_fs_leaf`. Returns `FALLBACK` on any miss so `trap.S` reloads
+/// args from `TrapFrame` and dispatches to `express_io` without any non-tail
+/// call or `ra` spill on the 99.9% hit path.
 #[inline(always)]
-pub fn try_express_unlink(a0: usize, a1: usize) -> ExpressResult {
+pub fn try_express_unlink(path_va: usize) -> ExpressResult {
     // SAFETY: sole hart, SIE=0; invoked solely from `trap.S` `.Ltry_express_fs_leaf`
     // after `asm.enabled == 1` has verified `!ctx.files.is_null()`, `ctx.no_hooks`,
     // `ctx.rt_deadline == 0`, and `asm.budget > 0`.
@@ -3530,80 +4159,28 @@ pub fn try_express_unlink(a0: usize, a1: usize) -> ExpressResult {
             let ctx = &mut *FAST_FILE_CTX.0.get();
             let asm = &mut *crate::user::EXPRESS_ASM_CTX.0.get();
             if ctx.fs_leaf_ok {
+                ctx.non_pipe_caches_dirty = true;
                 let files = &*ctx.files;
                 let space = &*ctx.space;
-                if let Some(v) = files.try_express_unlinkat_leaf(space, a1, &ctx.cache) {
+                if let Some(v) = files.try_express_unlinkat_leaf(space, path_va, &ctx.cache) {
                     asm.stat_valid = 0;
                     asm.budget = asm.budget.saturating_sub(ctx.shared_heavy_cost);
                     return ExpressResult::handled(v);
                 }
             }
         }
-        express_unlink_slow(a0, a1)
+        #[cfg(feature = "perf-profile")]
+        let _ = path_va;
+        ExpressResult::FALLBACK
     }
 }
 
-/// Out-of-line slow/miss fallback for `try_express_openat` so the 99% hot
-/// `lat_fs` `benchmark_mk` create path stays a zero-call, zero-spill leaf.
-#[inline(never)]
-unsafe extern "C" fn express_openat_slow(
-    a0: usize,
-    a1: usize,
-    a2: usize,
-    a3: usize,
-) -> ExpressResult {
-    unsafe {
-        let ctx = &mut *FAST_FILE_CTX.0.get();
-        let asm = &mut *crate::user::EXPRESS_ASM_CTX.0.get();
-        let prof_t0 = crate::perf_prof::now();
-        let flags = a2 as u32;
-        if (flags & 0x40) != 0 && ctx.locks_empty && ctx.no_specials {
-            let files = &mut *ctx.files;
-            let pool = &*ctx.pool;
-            let space = &mut *ctx.space;
-            if let Some((v, prearm)) = files.try_express_openat_fast(
-                pool,
-                space,
-                a0 as u32 as i32,
-                a1,
-                flags,
-                a3 as u32,
-                ctx.nofile,
-                &mut ctx.cache,
-            ) {
-                if let Some((desc_ptr, raw_node, status_flags, created)) = prearm {
-                    prearm_express_ram_fd(
-                        ctx,
-                        asm,
-                        v as usize,
-                        desc_ptr,
-                        raw_node,
-                        status_flags,
-                        created,
-                    );
-                } else if v >= 0 {
-                    invalidate_express_fd(ctx, asm);
-                } else {
-                    asm.stat_valid = 0;
-                }
-                asm.budget = asm.budget.saturating_sub(ctx.shared_heavy_cost);
-                crate::perf_prof::record_fast_syscall(
-                    56,
-                    crate::perf_prof::now().wrapping_sub(prof_t0),
-                );
-                return ExpressResult::handled(v);
-            }
-        }
-        express_fs_meta(ctx, asm, a0, a1, a2, a3, 56, prof_t0)
-    }
-}
-
-/// Direct 1-hop caller-saved express leaf for `openat(dirfd, path, flags, mode)`
-/// (`lat_fs` `benchmark_mk` and `Simple open/close`) invoked directly from
-/// `trap.S` `.Ltry_express_fs_leaf`, bypassing `try_express_io` and
-/// `express_non_io_rust`.
+/// Direct 1-hop zero-call express leaf for `openat(dirfd, path, flags, mode)`
+/// (`lat_fs` `benchmark_mk`) invoked directly from `trap.S`
+/// `.Ltry_express_fs_leaf`. Returns `FALLBACK` on any miss so `trap.S` reloads
+/// args from `TrapFrame` and dispatches to `express_io` with minimal spills.
 #[inline(always)]
-pub fn try_express_openat(a0: usize, a1: usize, a2: usize, a3: usize) -> ExpressResult {
+pub fn try_express_openat(path_va: usize, flags: usize, mode: usize) -> ExpressResult {
     // SAFETY: sole hart, SIE=0; invoked solely from `trap.S` `.Ltry_express_fs_leaf`
     // after `asm.enabled == 1` has verified `!ctx.files.is_null()`, `ctx.no_hooks`,
     // `ctx.rt_deadline == 0`, and `asm.budget > 0`.
@@ -3616,72 +4193,54 @@ pub fn try_express_openat(a0: usize, a1: usize, a2: usize, a3: usize) -> Express
         {
             let ctx = &mut *FAST_FILE_CTX.0.get();
             let asm = &mut *crate::user::EXPRESS_ASM_CTX.0.get();
-            if ctx.fs_leaf_ok && (a2 as u32 & 0x40) != 0 {
+            if ctx.fs_leaf_ok && (flags as u32 & 0x40) != 0 {
+                ctx.non_pipe_caches_dirty = true;
                 let files = &mut *ctx.files;
                 let pool = &*ctx.pool;
                 let space = &*ctx.space;
-                if let Some((fd, desc_ptr, raw_node, status_flags)) = files.try_express_openat_leaf(
-                    pool, space, a1, a2 as u32, a3 as u32, ctx.nofile, &ctx.cache,
+                if let Some((
+                    fd,
+                    desc_ptr,
+                    raw_node,
+                    status_flags,
+                    promoted_ptrs,
+                    zero_cap,
+                    zero_mask,
+                )) = files.try_express_openat_leaf(
+                    pool,
+                    space,
+                    path_va,
+                    flags as u32,
+                    mode as u32,
+                    ctx.nofile,
+                    &ctx.cache,
+                    ctx.create_write_hint,
                 ) {
-                    prearm_express_ram_fd(ctx, asm, fd, desc_ptr, raw_node, status_flags, true);
+                    prearm_express_ram_fd(
+                        ctx,
+                        asm,
+                        fd,
+                        desc_ptr,
+                        raw_node,
+                        status_flags,
+                        Some((promoted_ptrs, zero_cap, zero_mask)),
+                    );
                     asm.budget = asm.budget.saturating_sub(ctx.shared_heavy_cost);
                     return ExpressResult::handled(fd as i64);
                 }
             }
         }
-        express_openat_slow(a0, a1, a2, a3)
+        #[cfg(feature = "perf-profile")]
+        let _ = (path_va, flags, mode);
+        ExpressResult::FALLBACK
     }
 }
 
-/// Out-of-line fallback for `try_express_close` when `fd != asm.cached_fd` or
-/// closing drops the last reference to an unlinked/non-pooled RAM file.
-#[inline(never)]
-unsafe extern "C" fn express_close_slow(a0: usize) -> ExpressResult {
-    unsafe {
-        let ctx = &mut *FAST_FILE_CTX.0.get();
-        let asm = &mut *crate::user::EXPRESS_ASM_CTX.0.get();
-        let prof_t0 = crate::perf_prof::now();
-        let files = &mut *ctx.files;
-        let fd_i32 = a0 as u32 as i32;
-        if fd_i32 >= 0 && (fd_i32 as usize) == asm.cached_fd && ctx.locks_empty {
-            let fd = fd_i32 as usize;
-            let Some(v) = files.try_express_close_cached(fd) else {
-                return ExpressResult::FALLBACK;
-            };
-            ctx.cache.invalidate_fds();
-            asm.stat_valid = 0;
-            asm.cached_fd = crate::user::EXPRESS_INVALID_FD;
-            asm.desc_offset_ptr = core::ptr::null_mut();
-            asm.file_ptrs = core::ptr::null();
-            asm.file_len_ptr = core::ptr::null_mut();
-            asm.file_cap = 0;
-            asm.mtime_synced = 0;
-            ctx.cached_desc = core::ptr::null_mut();
-            ctx.cached_ram_node = core::ptr::null();
-            asm.budget = asm.budget.saturating_sub(ctx.shared_heavy_cost);
-            crate::perf_prof::record_fast_syscall(
-                57,
-                crate::perf_prof::now().wrapping_sub(prof_t0),
-            );
-            return ExpressResult::handled(v);
-        }
-        let Some(v) =
-            files.try_express_close(fd_i32, ctx.locks_empty, ctx.allow_ipc_fast, ctx.no_hooks)
-        else {
-            return ExpressResult::FALLBACK;
-        };
-        if v == 0 {
-            invalidate_express_fd_slot(ctx, asm, fd_i32 as usize);
-        }
-        asm.budget = asm.budget.saturating_sub(ctx.shared_heavy_cost);
-        crate::perf_prof::record_fast_syscall(57, crate::perf_prof::now().wrapping_sub(prof_t0));
-        ExpressResult::handled(v)
-    }
-}
-
-/// Direct 1-hop caller-saved express leaf for `close(fd)` (`lat_fs` and
-/// `Simple open/close`) invoked directly from `trap.S` `.Ltry_express_fs_leaf`,
-/// bypassing `try_express_io`, `express_non_io_rust`, and `express_fs_meta`.
+/// Direct 1-hop zero-call express leaf for `close(fd)` (`lat_fs` and
+/// `Simple open/close`) invoked directly from `trap.S` `.Ltry_express_fs_leaf`.
+/// Keeps zero stack frame and zero callee-saved spills on the 99.9% hit path;
+/// returns `FALLBACK` when `fd != cached_fd` or `file_zero_cap != 0` (unused
+/// pre-promoted file closed without write) so `express_io` handles slow paths.
 #[inline(always)]
 pub fn try_express_close(a0: usize) -> ExpressResult {
     // SAFETY: sole hart, SIE=0; invoked solely from `trap.S` `.Ltry_express_fs_leaf`
@@ -3699,25 +4258,21 @@ pub fn try_express_close(a0: usize) -> ExpressResult {
             // Negative `i32` sign-extends to `>= 0xffff_ffff_8000_0000`, which
             // can never equal `asm.cached_fd` (`< MAX_FDS` or `1 << 32`).
             let fd = (a0 as u32 as i32) as usize;
-            if fd == asm.cached_fd && ctx.locks_empty {
+            if fd == asm.cached_fd && ctx.locks_empty && asm.file_zero_cap == 0 {
+                ctx.non_pipe_caches_dirty = true;
                 let files = &mut *ctx.files;
                 if let Some(v) = files.try_express_close_cached_leaf(fd) {
                     ctx.cache.invalidate_fds();
                     asm.stat_valid = 0;
                     asm.cached_fd = crate::user::EXPRESS_INVALID_FD;
-                    asm.desc_offset_ptr = core::ptr::null_mut();
-                    asm.file_ptrs = core::ptr::null();
-                    asm.file_len_ptr = core::ptr::null_mut();
-                    asm.file_cap = 0;
-                    asm.mtime_synced = 0;
-                    ctx.cached_desc = core::ptr::null_mut();
-                    ctx.cached_ram_node = core::ptr::null();
                     asm.budget = asm.budget.saturating_sub(ctx.shared_heavy_cost);
                     return ExpressResult::handled(v);
                 }
             }
         }
-        express_close_slow(a0)
+        #[cfg(feature = "perf-profile")]
+        let _ = a0;
+        ExpressResult::FALLBACK
     }
 }
 
@@ -3763,6 +4318,7 @@ pub fn try_express_io(
             return ExpressResult::FALLBACK;
         }
         if nr.wrapping_sub(62) > 8 {
+            ctx.non_pipe_caches_dirty = true;
             return express_non_io_rust(ctx, asm, a0, a1, a2, a3, a4, a5, nr, prof_t0);
         }
         let fd_i32 = a0 as u32 as i32;
@@ -3770,17 +4326,36 @@ pub fn try_express_io(
             return ExpressResult::FALLBACK;
         }
         let fd = fd_i32 as usize;
+        if fd == asm.pipe_w_fd {
+            // Any fallback out of `.Lasm_pipe_write_small` into Rust disarms
+            // the cached raw pipe ring pointer before `pipe.write` / `writev`
+            // can grow `Ring::bytes`.
+            asm.pipe_w_fd = crate::user::EXPRESS_INVALID_FD;
+        }
         let udp_slot = fd & 15;
         if ((ctx.udp_cache_mask >> udp_slot) & 1) != 0
             && usize::from(ctx.udp_cache_fds[udp_slot]) == fd
         {
             return express_udp_io(ctx, asm, ctx.udp_cache_descs[udp_slot], a1, a2, nr, prof_t0);
         }
+        if fd == ctx.cached_sock_fd && !ctx.cached_sock_desc.is_null() && matches!(nr, 63 | 64) {
+            return express_stream_socket_io(
+                ctx,
+                asm,
+                fd,
+                ctx.cached_sock_desc,
+                a1,
+                a2,
+                nr,
+                prof_t0,
+            );
+        }
         if fd != asm.cached_fd {
             const PAGE: usize = gensokyo::mm::paging::PAGE_SIZE;
             match populate_express_fd_cache(ctx, asm, fd) {
                 ExpressFdKind::CachedRam => {}
                 ExpressFdKind::Udp(desc_ptr) => {
+                    ctx.non_pipe_caches_dirty = true;
                     if fd < usize::from(u16::MAX) {
                         ctx.udp_cache_fds[udp_slot] = fd as u16;
                         ctx.udp_cache_descs[udp_slot] = desc_ptr;
@@ -3788,10 +4363,22 @@ pub fn try_express_io(
                     }
                     return express_udp_io(ctx, asm, desc_ptr, a1, a2, nr, prof_t0);
                 }
+                ExpressFdKind::StreamSock(desc_ptr) => {
+                    ctx.non_pipe_caches_dirty = true;
+                    ctx.cached_sock_fd = fd;
+                    ctx.cached_sock_desc = desc_ptr;
+                    if matches!(nr, 63 | 64) {
+                        return express_stream_socket_io(
+                            ctx, asm, fd, desc_ptr, a1, a2, nr, prof_t0,
+                        );
+                    }
+                    return ExpressResult::FALLBACK;
+                }
                 ExpressFdKind::Pipe(desc_ptr) => {
-                    return express_pipe_io(ctx, asm, desc_ptr, a1, a2, nr, prof_t0);
+                    return express_pipe_io(ctx, asm, fd, desc_ptr, a1, a2, nr, prof_t0);
                 }
                 ExpressFdKind::Other => {
+                    ctx.non_pipe_caches_dirty = true;
                     // Prime user_va_page/user_pa_rw for pure-assembly `/dev/null` write
                     // and `/dev/zero` 1-byte read so subsequent calls hit pure-asm express.
                     if fd < 64 {
@@ -3965,8 +4552,42 @@ impl BulkPipeCache {
     }
 }
 
+static FAMILY_RUN_GEN: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
+
+#[derive(Clone, Copy)]
+struct PipeWriteCacheEntry {
+    family_gen: u64,
+    incarnation: usize,
+    fd_gen: u64,
+    w_fd: usize,
+    w_desc: *mut gensokyo::fd::Description<crate::file::Target>,
+    tid_idx: u16,
+    proc_idx: u16,
+}
+
+impl PipeWriteCacheEntry {
+    const EMPTY: Self = Self {
+        family_gen: 0,
+        incarnation: 0,
+        fd_gen: 0,
+        w_fd: crate::user::EXPRESS_INVALID_FD,
+        w_desc: core::ptr::null_mut(),
+        tid_idx: u16::MAX,
+        proc_idx: u16::MAX,
+    };
+}
+
+struct PipeWriteCacheCell(core::cell::UnsafeCell<[PipeWriteCacheEntry; 128]>);
+// SAFETY: accessed exclusively on the sole hart with SIE=0 / CRMD.IE=0.
+unsafe impl Sync for PipeWriteCacheCell {}
+
+static PIPE_WRITE_CACHE: PipeWriteCacheCell = PipeWriteCacheCell(core::cell::UnsafeCell::new(
+    [PipeWriteCacheEntry::EMPTY; 128],
+));
+
 struct DirectSwitchState {
     family: *mut Family<'static, 'static, 'static, 'static>,
+    family_gen: u64,
     id_cache: *mut [Option<(u32, u32, gensokyo::task::ProcessIdentity)>; 128],
     pipe_read_cache: *mut [(u16, u64, usize, usize); 128],
     bulk_pipe_cache: *mut BulkPipeCache,
@@ -4194,6 +4815,7 @@ unsafe fn try_in_trap_bulk_pipe_switch(
                     usize::MAX,
                     0,
                     b_non_ram,
+                    crate::user::EXPRESS_INVALID_FD,
                     fp_source_slot,
                     park_a_fp,
                 );
@@ -4467,6 +5089,7 @@ unsafe fn try_in_trap_bulk_pipe_switch(
                 usize::MAX,
                 0,
                 b_non_ram,
+                crate::user::EXPRESS_INVALID_FD,
                 fp_source_slot,
                 park_a_fp,
             );
@@ -4617,6 +5240,7 @@ unsafe fn try_in_trap_bulk_pipe_switch(
                 usize::MAX,
                 0,
                 b_non_ram,
+                crate::user::EXPRESS_INVALID_FD,
                 fp_source_slot,
                 park_a_fp,
             );
@@ -4869,6 +5493,7 @@ unsafe fn try_in_trap_bulk_pipe_switch(
             usize::MAX,
             0,
             b_non_ram,
+            crate::user::EXPRESS_INVALID_FD,
             fp_source_slot,
             park_a_fp,
         );
@@ -4904,6 +5529,7 @@ unsafe fn switch_trap_globals_to_peer(
     seed_va_page: usize,
     seed_pa_rw: usize,
     b_non_ram_fd_mask: u64,
+    b_pipe_r_fd: usize,
     fp_source_slot: *mut usize,
     park_a_fp: impl FnOnce(),
 ) {
@@ -4917,6 +5543,8 @@ unsafe fn switch_trap_globals_to_peer(
         b_single_threaded,
         b_nofile,
         b_fsize_limit,
+        b_incarnation,
+        b_fd_gen,
     ) = {
         let bp = family.processes[b_proc_idx].as_mut().expect("b proc");
         let b_space = bp.space.as_mut().expect("b space");
@@ -4925,6 +5553,7 @@ unsafe fn switch_trap_globals_to_peer(
         let b_space_ptr = b_space as *mut UserAddressSpace<'_, '_>;
         let b_files = bp.files.as_mut().expect("b files");
         let b_fsize_limit = b_files.fsize_limit();
+        let b_fd_gen = b_files.fd_gen();
         let b_files_ptr = b_files as *mut crate::file::Files<'_>;
         (
             b_roots,
@@ -4936,6 +5565,8 @@ unsafe fn switch_trap_globals_to_peer(
             bp.live_threads == 1,
             bp.nofile.soft(),
             b_fsize_limit,
+            bp.incarnation,
+            b_fd_gen,
         )
     };
     let id_cache = unsafe { &mut *dctx.id_cache };
@@ -4976,74 +5607,97 @@ unsafe fn switch_trap_globals_to_peer(
         ctx.single_threaded = b_single_threaded;
         ctx.nofile = b_nofile;
         ctx.fs_leaf_ok = false;
+        ctx.create_write_hint = false;
         ctx.pre_wait = None;
         let asm = &mut *crate::user::EXPRESS_ASM_CTX.0.get();
-        if asm.cached_fd != crate::user::EXPRESS_INVALID_FD || !ctx.cached_desc.is_null() {
-            ctx.cached_desc = core::ptr::null_mut();
-            ctx.cached_ram_node = core::ptr::null();
-            asm.cached_fd = crate::user::EXPRESS_INVALID_FD;
-            asm.desc_offset_ptr = core::ptr::null_mut();
-            asm.file_ptrs = core::ptr::null();
-            asm.file_len_ptr = core::ptr::null_mut();
-            asm.file_cap = 0;
-            asm.cached_flags = 0;
-            asm.mtime_synced = 0;
-        }
-        if ctx.udp_cache_mask != 0 {
+        if ctx.non_pipe_caches_dirty {
+            if asm.cached_fd != crate::user::EXPRESS_INVALID_FD {
+                ctx.cached_desc = core::ptr::null_mut();
+                ctx.cached_ram_node = core::ptr::null();
+                asm.cached_fd = crate::user::EXPRESS_INVALID_FD;
+                asm.desc_offset_ptr = core::ptr::null_mut();
+                asm.file_ptrs = core::ptr::null();
+                asm.file_len_ptr = core::ptr::null_mut();
+                asm.file_cap = 0;
+                asm.file_zero_cap = 0;
+                asm.cached_flags = 0;
+                asm.mtime_synced = 0;
+            }
+            asm.dz_va_lo = 0;
+            asm.dz_va_hi = 0;
             ctx.udp_cache_mask = 0;
-        }
-        if ctx.cached_sock_fd != crate::user::EXPRESS_INVALID_FD {
             ctx.cached_sock_fd = crate::user::EXPRESS_INVALID_FD;
             ctx.cached_sock_desc = core::ptr::null_mut();
-        }
-        if ctx.extra_valid_mask != 0 {
             ctx.extra_valid_mask = 0;
             ctx.cached_space_tlb_tag = 0;
-        }
-        ctx.cache.reset();
-        if ctx.sig_cache.is_dirty() {
-            ctx.sig_cache.reset();
+            ctx.cache.reset();
+            if ctx.sig_cache.is_dirty() {
+                ctx.sig_cache.reset();
+            }
+            asm.user2_va_page = usize::MAX;
+            asm.user2_pa_rw = 0;
+            asm.iov_va_page = usize::MAX;
+            asm.iov_pa = 0;
+            asm.clock_va_page = usize::MAX;
+            asm.clock_pa_rw = 0;
+            asm.null_write_fd_mask = 0;
+            asm.zero_read_fd_mask = 0;
+            asm.proc_sig_pending_ptr = core::ptr::null();
+            asm.thread_sig_pending_ptr = core::ptr::null();
+            asm.thread_sig_mask_ptr = core::ptr::null_mut();
+            asm.sig_actions_ptr = core::ptr::null_mut();
+            asm.stat_valid = 0;
+            ctx.non_pipe_caches_dirty = false;
         }
         asm.user_va_page = seed_va_page;
         asm.user_pa_rw = seed_pa_rw;
-        if asm.user2_va_page != usize::MAX {
-            asm.user2_va_page = usize::MAX;
-            asm.user2_pa_rw = 0;
-        }
-        if asm.iov_va_page != usize::MAX {
-            asm.iov_va_page = usize::MAX;
-            asm.iov_pa = 0;
-        }
-        if asm.clock_va_page != usize::MAX {
-            asm.clock_va_page = usize::MAX;
-            asm.clock_pa_rw = 0;
-        }
         if (*b_space_ptr).needs_tlb_flush() {
             flush_pending_tlb(&mut *b_space_ptr);
         }
         asm.non_ram_fd_mask = b_non_ram_fd_mask;
-        if asm.null_write_fd_mask != 0 {
-            asm.null_write_fd_mask = 0;
-        }
-        if asm.zero_read_fd_mask != 0 {
-            asm.zero_read_fd_mask = 0;
-        }
-        if !asm.proc_sig_pending_ptr.is_null() {
-            asm.proc_sig_pending_ptr = core::ptr::null();
-            asm.thread_sig_pending_ptr = core::ptr::null();
-            asm.thread_sig_mask_ptr = core::ptr::null_mut();
-        }
-        if !asm.sig_actions_ptr.is_null() {
-            asm.sig_actions_ptr = core::ptr::null_mut();
+        asm.pipe_r_fd = b_pipe_r_fd;
+        // Re-arm peer's cached 1..=8B pipe write target only for small-pipe
+        // handoffs (`b_pipe_r_fd != EXPRESS_INVALID_FD`), skipping the lookup
+        // completely on socket (`netperf tcp_rr`/`udp_rr`) and bulk-pipe switches.
+        if b_pipe_r_fd != crate::user::EXPRESS_INVALID_FD {
+            let pw = &(*PIPE_WRITE_CACHE.0.get())[b_idx & 127];
+            if pw.tid_idx == b_idx as u16
+                && pw.proc_idx == b_proc_idx as u16
+                && pw.family_gen == dctx.family_gen
+                && pw.incarnation == b_incarnation
+                && pw.fd_gen == b_fd_gen
+            {
+                let w_desc = &*pw.w_desc;
+                if (w_desc.status_flags & 3) != 0 {
+                    if let crate::file::Target::Pipe(pipe) = &w_desc.object {
+                        if let Some(ptrs) = pipe.small_write_ptrs() {
+                            asm.pipe_w_fd = pw.w_fd;
+                            asm.pipe_w_buf = ptrs.buf;
+                            asm.pipe_w_len_ptr = ptrs.len_ptr;
+                            asm.pipe_w_head_ptr = ptrs.head_ptr;
+                            asm.pipe_w_cow_ptr = ptrs.cow_ptr;
+                            asm.pipe_w_readers_ptr = ptrs.readers_ptr;
+                            asm.pipe_w_waiter_ptr = ptrs.waiter_ptr;
+                        } else {
+                            asm.pipe_w_fd = crate::user::EXPRESS_INVALID_FD;
+                        }
+                    } else {
+                        asm.pipe_w_fd = crate::user::EXPRESS_INVALID_FD;
+                    }
+                } else {
+                    asm.pipe_w_fd = crate::user::EXPRESS_INVALID_FD;
+                }
+            } else {
+                asm.pipe_w_fd = crate::user::EXPRESS_INVALID_FD;
+            }
+        } else {
+            asm.pipe_w_fd = crate::user::EXPRESS_INVALID_FD;
         }
         asm.budget = dctx.quantum_limit;
         asm.fsize_limit = b_fsize_limit;
         asm.cached_pid = b_tgid.get();
         asm.cached_ppid = b_ppid;
         asm.cached_tid = b_tid.get();
-        if asm.stat_valid != 0 {
-            asm.stat_valid = 0;
-        }
     }
     family.resumptions = family.resumptions.saturating_add(1);
     dctx.last_futex_woke = None;
@@ -5284,6 +5938,11 @@ pub unsafe fn try_in_trap_pipe_switch(
     } else {
         0
     };
+    let b_pipe_r_fd = if b_req.number == 63 && b_rd_fd >= 0 {
+        b_rd_fd as usize
+    } else {
+        crate::user::EXPRESS_INVALID_FD
+    };
     unsafe {
         switch_trap_globals_to_peer(
             family,
@@ -5299,6 +5958,7 @@ pub unsafe fn try_in_trap_pipe_switch(
             entry.1,
             entry.2 | 1,
             b_non_ram_fd_mask,
+            b_pipe_r_fd,
             fp_source_slot,
             park_a_fp,
         );
@@ -5339,6 +5999,11 @@ pub unsafe fn try_in_trap_futex_switch(
     let dctx = unsafe { &mut *state_ptr };
     if !dctx.allow_futex_switch || dctx.futex_handoffs >= dctx.futex_handoff_limit {
         return false;
+    }
+    if let Some(dl) = dctx.min_timer_deadline {
+        if crate::arch::time::ticks() >= dl {
+            return false;
+        }
     }
     let uaddr = args[0];
     let op_raw = args[1] as u32 as i32;
@@ -5565,18 +6230,26 @@ pub unsafe fn try_in_trap_futex_switch(
     any(feature = "user-elf", feature = "disk-elf"),
     not(feature = "user-probe")
 ))]
-pub unsafe fn try_in_trap_clone_thread(
+/// Attempt an in-trap `clone3(435)` `CLONE_THREAD` spawn (used by `glibc 2.38`
+/// `pthread_create`) without unwinding to `run_family`. Validates the exact
+/// same `clone_args` subset as `syscall::clone3_request`; any unusual flags,
+/// extensions (`size > 88`), or faults fall back cleanly to `run_family`.
+///
+/// # Safety
+/// Sole hart with interrupts disabled inside a user trap while `DirectSwitchGuard`
+/// is armed.
+#[cfg(all(
+    any(feature = "user-elf", feature = "disk-elf"),
+    not(feature = "user-probe")
+))]
+pub unsafe fn try_in_trap_clone3_thread(
     frame_regs: &mut [usize; 32],
     frame_pc: &mut usize,
     args: [usize; 6],
     save_fp: impl FnOnce(),
+    set_fp_source: impl FnOnce(*const UserContext),
 ) -> bool {
     const PAGE: usize = gensokyo::mm::paging::PAGE_SIZE;
-    #[cfg(target_arch = "riscv64")]
-    const ARG0_REG: usize = 10;
-    #[cfg(target_arch = "loongarch64")]
-    const ARG0_REG: usize = 4;
-
     let state_ptr = unsafe { *DIRECT_SWITCH_CTX.0.get() };
     if state_ptr.is_null() {
         return false;
@@ -5584,6 +6257,101 @@ pub unsafe fn try_in_trap_clone_thread(
     let dctx = unsafe { &mut *state_ptr };
     if !dctx.allow_thread_ops || dctx.futex_handoffs >= dctx.futex_handoff_limit {
         return false;
+    }
+    if let Some(dl) = dctx.min_timer_deadline {
+        if crate::arch::time::ticks() >= dl {
+            return false;
+        }
+    }
+    let addr = args[0];
+    let size = args[1];
+    if !(64..=88).contains(&size) || (addr & (PAGE - 1)) + size > PAGE {
+        return false;
+    }
+    let ctx = unsafe { &mut *FAST_FILE_CTX.0.get() };
+    let asm = unsafe { &mut *crate::user::EXPRESS_ASM_CTX.0.get() };
+    if ctx.space.is_null() || asm.budget == 0 {
+        return false;
+    }
+    let space = unsafe { &*ctx.space };
+    let Some(p) = (match lookup_cached_read_page(ctx, asm, addr) {
+        Some(p) => Some(p),
+        None => unsafe { resolve_express_read_slow(ctx, asm, space, addr, size) },
+    }) else {
+        return false;
+    };
+    let mut bytes = [0u8; 88];
+    // SAFETY: `p` is validated readable user RAM of length `size <= 88` inside one page.
+    unsafe { core::ptr::copy_nonoverlapping(p, bytes.as_mut_ptr(), size) };
+    let field = |index: usize| {
+        u64::from_le_bytes(bytes[index * 8..(index + 1) * 8].try_into().unwrap()) as usize
+    };
+    let flags = field(0);
+    let child_tid = field(2);
+    let parent_tid = field(3);
+    let exit_signal = field(4);
+    let stack = field(5);
+    let stack_size = field(6);
+    let tls = field(7);
+    let set_tid = field(8);
+    let set_tid_count = field(9);
+    if (flags & crate::syscall::REQUIRED_THREAD_FLAGS) != crate::syscall::REQUIRED_THREAD_FLAGS
+        || (flags
+            & !(crate::syscall::REQUIRED_THREAD_FLAGS | crate::syscall::OPTIONAL_THREAD_FLAGS))
+            != 0
+        || exit_signal != 0
+        || stack == 0
+        || stack_size == 0
+        || set_tid != 0
+        || set_tid_count != 0
+    {
+        return false;
+    }
+    let Some(stack_top) = stack.checked_add(stack_size) else {
+        return false;
+    };
+    unsafe {
+        in_trap_spawn_thread_commit(
+            dctx,
+            ctx,
+            asm,
+            frame_regs,
+            frame_pc,
+            flags,
+            stack_top,
+            parent_tid,
+            child_tid,
+            tls,
+            true,
+            save_fp,
+            set_fp_source,
+        )
+    }
+}
+
+#[cfg(all(
+    any(feature = "user-elf", feature = "disk-elf"),
+    not(feature = "user-probe")
+))]
+pub unsafe fn try_in_trap_clone_thread(
+    frame_regs: &mut [usize; 32],
+    frame_pc: &mut usize,
+    args: [usize; 6],
+    save_fp: impl FnOnce(),
+    set_fp_source: impl FnOnce(*const UserContext),
+) -> bool {
+    let state_ptr = unsafe { *DIRECT_SWITCH_CTX.0.get() };
+    if state_ptr.is_null() {
+        return false;
+    }
+    let dctx = unsafe { &mut *state_ptr };
+    if !dctx.allow_thread_ops || dctx.futex_handoffs >= dctx.futex_handoff_limit {
+        return false;
+    }
+    if let Some(dl) = dctx.min_timer_deadline {
+        if crate::arch::time::ticks() >= dl {
+            return false;
+        }
     }
     let flags = args[0];
     let stack = args[1];
@@ -5602,6 +6370,70 @@ pub unsafe fn try_in_trap_clone_thread(
     {
         return false;
     }
+    let ctx = unsafe { &mut *FAST_FILE_CTX.0.get() };
+    let asm = unsafe { &mut *crate::user::EXPRESS_ASM_CTX.0.get() };
+    if ctx.space.is_null() || asm.budget == 0 {
+        return false;
+    }
+    // Run the child first for non-CLONE_DETACHED `clone(220)` (`glibc-rv`
+    // `pthread_create`), matching `clone3(435)` (`glibc-la`) so `pthread_join`
+    // avoids `futex` wait/wake and detached loops reuse one warm stack. Keep
+    // parent-first when `CLONE_DETACHED` is set (musl holds `__tl_lock` across
+    // `clone`).
+    let child_first = (flags & crate::syscall::CLONE_DETACHED) == 0;
+    unsafe {
+        in_trap_spawn_thread_commit(
+            dctx,
+            ctx,
+            asm,
+            frame_regs,
+            frame_pc,
+            flags,
+            stack,
+            parent_tid,
+            child_tid,
+            tls,
+            child_first,
+            save_fp,
+            set_fp_source,
+        )
+    }
+}
+
+#[cfg(all(
+    any(feature = "user-elf", feature = "disk-elf"),
+    not(feature = "user-probe")
+))]
+#[allow(clippy::too_many_arguments)]
+unsafe fn in_trap_spawn_thread_commit(
+    dctx: &mut DirectSwitchState,
+    ctx: &mut FastFileCtx,
+    asm: &mut crate::user::ExpressAsmCtx,
+    frame_regs: &mut [usize; 32],
+    frame_pc: &mut usize,
+    flags: usize,
+    stack: usize,
+    parent_tid: usize,
+    child_tid: usize,
+    tls: usize,
+    child_first: bool,
+    save_fp: impl FnOnce(),
+    set_fp_source: impl FnOnce(*const UserContext),
+) -> bool {
+    const PAGE: usize = gensokyo::mm::paging::PAGE_SIZE;
+    #[cfg(target_arch = "riscv64")]
+    const ARG0_REG: usize = 10;
+    #[cfg(target_arch = "riscv64")]
+    const SP_REG: usize = 2;
+    #[cfg(target_arch = "riscv64")]
+    const TP_REG: usize = 4;
+    #[cfg(target_arch = "loongarch64")]
+    const ARG0_REG: usize = 4;
+    #[cfg(target_arch = "loongarch64")]
+    const SP_REG: usize = 3;
+    #[cfg(target_arch = "loongarch64")]
+    const TP_REG: usize = 2;
+
     #[cfg(feature = "disk-suite")]
     if (dctx.futex_handoffs & 31) == 31 {
         if crate::arch::watchdog::expired().is_some() {
@@ -5613,15 +6445,7 @@ pub unsafe fn try_in_trap_clone_thread(
             }
         }
     }
-    let ctx = unsafe { &mut *FAST_FILE_CTX.0.get() };
-    let asm = unsafe { &mut *crate::user::EXPRESS_ASM_CTX.0.get() };
-    if ctx.space.is_null() || asm.budget == 0 {
-        return false;
-    }
     let family = unsafe { &mut *dctx.family };
-    if family.thread_high > 32 {
-        return false;
-    }
     let a_idx = dctx.current_idx;
     let (a_proc_idx, caller_mask, caller_sched) = {
         let Some(at) = family.threads[a_idx].as_ref() else {
@@ -5716,19 +6540,25 @@ pub unsafe fn try_in_trap_clone_thread(
         unsafe { core::ptr::write_unaligned(ptid_dst as *mut u32, tid_u32) };
     }
     save_fp();
+    let resume_pc = frame_pc.wrapping_add(4);
     let mut child_ctx = UserContext::ZERO;
-    // SAFETY: aligned non-overlapping 32-word register arrays.
-    unsafe {
-        gensokyo::mm::phys::copy_regs_256(frame_regs.as_ptr(), child_ctx.registers.as_mut_ptr());
-    }
-    child_ctx.pc = frame_pc.wrapping_add(4);
-    {
+    if child_first {
+        // Park parent into `a_ctx` (returning `tid`) and run the newly spawned
+        // child immediately in `frame_regs` so `glibc` `pthread_create` +
+        // `pthread_join` / detached loops avoid `futex` wait/wake and recycle
+        // one warm thread stack without filling `family.threads`.
         let a_ctx = family.threads[a_idx]
-            .as_ref()
+            .as_mut()
             .expect("clone parent")
             .context
-            .as_ref()
+            .as_mut()
             .expect("clone parent ctx");
+        // SAFETY: aligned non-overlapping 32-word register arrays.
+        unsafe {
+            gensokyo::mm::phys::copy_regs_256(frame_regs.as_ptr(), a_ctx.registers.as_mut_ptr());
+        }
+        a_ctx.registers[ARG0_REG] = tid_u32 as usize;
+        a_ctx.pc = resume_pc;
         child_ctx.fcsr = a_ctx.fcsr;
         #[cfg(target_arch = "loongarch64")]
         {
@@ -5748,11 +6578,47 @@ pub unsafe fn try_in_trap_clone_thread(
                 child_ctx.fp_enabled = 3;
             }
         }
-    }
-    child_ctx.set_return(0);
-    child_ctx.set_stack_pointer(stack);
-    if (flags & crate::syscall::CLONE_SETTLS) != 0 {
-        child_ctx.set_tls(tls);
+    } else {
+        // SAFETY: aligned non-overlapping 32-word register arrays.
+        unsafe {
+            gensokyo::mm::phys::copy_regs_256(
+                frame_regs.as_ptr(),
+                child_ctx.registers.as_mut_ptr(),
+            );
+        }
+        child_ctx.pc = resume_pc;
+        {
+            let a_ctx = family.threads[a_idx]
+                .as_ref()
+                .expect("clone parent")
+                .context
+                .as_ref()
+                .expect("clone parent ctx");
+            child_ctx.fcsr = a_ctx.fcsr;
+            #[cfg(target_arch = "loongarch64")]
+            {
+                child_ctx.fcc = a_ctx.fcc;
+            }
+            child_ctx.fp_enabled = a_ctx.fp_enabled;
+            if a_ctx.fp_enabled != 0 {
+                // SAFETY: aligned non-overlapping 32-word FP register arrays.
+                unsafe {
+                    gensokyo::mm::phys::copy_regs_256(
+                        a_ctx.fregisters.as_ptr().cast(),
+                        child_ctx.fregisters.as_mut_ptr().cast(),
+                    );
+                }
+                #[cfg(target_arch = "riscv64")]
+                {
+                    child_ctx.fp_enabled = 3;
+                }
+            }
+        }
+        child_ctx.set_return(0);
+        child_ctx.set_stack_pointer(stack);
+        if (flags & crate::syscall::CLONE_SETTLS) != 0 {
+            child_ctx.set_tls(tls);
+        }
     }
     let mut thread_state = gensokyo::task::thread::ThreadState::new();
     if (flags & crate::syscall::CLONE_CHILD_CLEARTID) != 0 {
@@ -5779,13 +6645,63 @@ pub unsafe fn try_in_trap_clone_thread(
         .as_mut()
         .expect("live clone proc");
     proc.live_threads += 1;
-    frame_regs[ARG0_REG] = tid_u32 as usize;
-    *frame_pc = frame_pc.wrapping_add(4);
+    *frame_pc = resume_pc;
     ctx.single_threaded = false;
+    asm.sig_actions_ptr = core::ptr::null_mut();
     dctx.allow_futex_switch = true;
     dctx.ready_delta += 1;
     dctx.futex_handoffs += 1;
-    asm.budget = asm.budget.saturating_sub(ctx.shared_heavy_cost);
+    if child_first {
+        frame_regs[ARG0_REG] = 0;
+        frame_regs[SP_REG] = stack;
+        if (flags & crate::syscall::CLONE_SETTLS) != 0 {
+            frame_regs[TP_REG] = tls;
+        }
+        let (b_ctx_ptr, b_thread_signals_ptr, b_thread_state_ptr, b_signal_frames_ptr) = {
+            let bt = family.threads[thread_slot].as_mut().expect("spawned child");
+            let b_ctx = bt.context.as_mut().expect("spawned child ctx");
+            (
+                b_ctx as *mut UserContext,
+                &mut bt.signals as *mut gensokyo::task::signal::ThreadSignals,
+                &mut bt.thread as *mut gensokyo::task::thread::ThreadState,
+                &mut bt.signal_frames as *mut [usize; 4],
+            )
+        };
+        set_fp_source(b_ctx_ptr);
+        let id_cache = unsafe { &mut *dctx.id_cache };
+        let id_slot = &mut id_cache[a_proc_idx & 127];
+        let base_identity = match *id_slot {
+            Some((gen, p, id)) if gen == family.identity_gen && p == tgid.get() => id,
+            _ => {
+                let id = *family
+                    .table
+                    .lookup(tgid)
+                    .expect("reserved clone switched identity");
+                *id_slot = Some((family.identity_gen, tgid.get(), id));
+                id
+            }
+        };
+        gensokyo::task::current::publish(base_identity.with_tid(tid));
+        unsafe {
+            crate::user::set_active_context_dst(b_ctx_ptr);
+            ctx.thread_signals = b_thread_signals_ptr;
+            ctx.thread_state = b_thread_state_ptr;
+            ctx.signal_frames = b_signal_frames_ptr;
+            ctx.current_tid = tid_u32;
+            ctx.current_thread_idx = thread_slot as u16;
+            ctx.altstack_flags = 2;
+            asm.thread_sig_pending_ptr = (*b_thread_signals_ptr).pending_ptr();
+            asm.thread_sig_mask_ptr = (*b_thread_signals_ptr).mask_ptr();
+            asm.cached_tid = tid_u32;
+            asm.budget = dctx.quantum_limit;
+        }
+        family.resumptions = family.resumptions.saturating_add(1);
+        dctx.current_idx = thread_slot;
+        dctx.cursor = a_idx;
+    } else {
+        frame_regs[ARG0_REG] = tid_u32 as usize;
+        asm.budget = asm.budget.saturating_sub(ctx.shared_heavy_cost);
+    }
     #[cfg(feature = "disk-suite")]
     if dctx.slice_deadline.is_none() {
         if let Some(q) = dctx.slice_quantum {
@@ -5826,6 +6742,11 @@ pub unsafe fn try_in_trap_exit_thread(
     let dctx = unsafe { &mut *state_ptr };
     if !dctx.allow_thread_ops || dctx.futex_handoffs >= dctx.futex_handoff_limit {
         return false;
+    }
+    if let Some(dl) = dctx.min_timer_deadline {
+        if crate::arch::time::ticks() >= dl {
+            return false;
+        }
     }
     #[cfg(feature = "disk-suite")]
     if (dctx.futex_handoffs & 31) == 31 {
@@ -6103,6 +7024,9 @@ pub fn try_fast_file_syscall(request: crate::syscall::FileRequest) -> Option<i64
         if ctx.files.is_null() || asm.budget == 0 {
             return None;
         }
+        ctx.non_pipe_caches_dirty = true;
+        asm.pipe_w_fd = crate::user::EXPRESS_INVALID_FD;
+        asm.pipe_r_fd = crate::user::EXPRESS_INVALID_FD;
         let files = &mut *ctx.files;
         let pool = &*ctx.pool;
         let fs = &mut *ctx.fs;
@@ -6119,6 +7043,10 @@ pub fn try_fast_file_syscall(request: crate::syscall::FileRequest) -> Option<i64
             // and reallocate `FileData::ptrs`; drop cached RAM pointers while
             // preserving `non_ram_fd_mask`.
             invalidate_express_cached_fd(ctx, asm);
+        }
+        if asm.dz_va_hi != 0 {
+            asm.dz_va_lo = 0;
+            asm.dz_va_hi = 0;
         }
         let tag_before = space.tlb_tag();
         let value = files.dispatch_fast_io(
@@ -6261,6 +7189,8 @@ pub fn try_fast_page_fault(fault: crate::user::UserFault) -> bool {
             // replaces the frame backing `fault_address` (or a cached
             // `DEMAND_ZERO_PAGE` entry); clear cached user-page translations so
             // express I/O never observes stale frames or stale zero pages.
+            asm.dz_va_lo = 0;
+            asm.dz_va_hi = 0;
             if cow_resolved || space.tlb_tag() != tag_before {
                 invalidate_express_user_pages(ctx, asm);
             }
@@ -6325,6 +7255,7 @@ pub fn try_fast_sigreturn(
             i
         };
         let space = &mut *ctx.space;
+        ctx.non_pipe_caches_dirty = true;
         let Some((restored_pc, restored_mask)) =
             crate::signal_frame::restore_in_trap(space, &mut ctx.sig_cache, sp, live_fp, regs)
         else {
@@ -6429,6 +7360,7 @@ pub fn try_fast_self_signal(
         let saved_mask = thread_sig.mask();
         let info = gensokyo::task::signal::SignalInfo::user_kill(sig_num, ctx.current_tgid);
         let space = &mut *ctx.space;
+        ctx.non_pipe_caches_dirty = true;
         let tag_before = space.tlb_tag();
         let Some(base) = crate::signal_frame::enter_in_trap(
             space,
@@ -6445,6 +7377,9 @@ pub fn try_fast_self_signal(
         };
         if space.tlb_tag() != tag_before {
             invalidate_express_user_pages(ctx, asm);
+        } else if asm.dz_va_hi != 0 {
+            asm.dz_va_lo = 0;
+            asm.dz_va_hi = 0;
         }
         if space.needs_tlb_flush() {
             flush_pending_tlb(space);
@@ -6511,7 +7446,7 @@ pub fn try_fast_mprotect(
             return false;
         }
         if space.tlb_tag() != tag_before || space.needs_tlb_flush() {
-            invalidate_express_user_pages(ctx, asm);
+            invalidate_express_user_pages_range(ctx, asm, addr, addr.saturating_add(len));
             flush_pending_tlb(space);
         }
         if permissions.execute {
@@ -6570,6 +7505,7 @@ pub fn try_fast_fault_signal(
             return false;
         }
         let space = &mut *ctx.space;
+        ctx.non_pipe_caches_dirty = true;
         if space.file_eof_fault(fault.fault_address) {
             return false;
         }
@@ -6608,6 +7544,9 @@ pub fn try_fast_fault_signal(
         };
         if space.tlb_tag() != tag_before {
             invalidate_express_user_pages(ctx, asm);
+        } else if asm.dz_va_hi != 0 {
+            asm.dz_va_lo = 0;
+            asm.dz_va_hi = 0;
         }
         flush_pending_tlb(space);
         *slot = base;
@@ -9343,6 +10282,7 @@ pub fn run<'pool, 'storage>(
     let mut pipe_read_cache: [(u16, u64, usize, usize); 128] =
         [(u16::MAX, u64::MAX, usize::MAX, 0); 128];
     let mut bulk_pipe_cache = BulkPipeCache::new();
+    let family_gen = FAMILY_RUN_GEN.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     let mut cpu_active = false;
     let mut ready_snapshot = 1usize;
     #[cfg(feature = "disk-suite")]
@@ -9369,11 +10309,12 @@ pub fn run<'pool, 'storage>(
     let mut rt_proc_ready = false;
     let mut rt_dl_saved: Option<u64> = None;
     let mut other_fast_turns: u8 = 0;
-    // Non-preemptible kernel-window reservation (~150 us) before an active
-    // SCHED_FIFO/SCHED_RR wakeup so SCHED_OTHER background load (e.g. hackbench)
-    // cannot start an unpreemptible scan/syscall/fault across an imminent RT deadline.
+    // Non-preemptible kernel-window reservation before an active
+    // SCHED_FIFO/SCHED_RR wakeup so SCHED_OTHER background load (e.g. hackbench
+    // glibc fork/exit ~313 us on RV64) cannot start an unpreemptible scan/syscall
+    // across an imminent RT deadline.
     #[cfg(target_arch = "riscv64")]
-    const RT_GUARD_TICKS: u64 = 1_500;
+    const RT_GUARD_TICKS: u64 = 3_500;
     #[cfg(target_arch = "loongarch64")]
     const RT_GUARD_TICKS: u64 = 15_000;
     #[cfg(not(any(target_arch = "riscv64", target_arch = "loongarch64")))]
@@ -10404,6 +11345,7 @@ pub fn run<'pool, 'storage>(
         let can_futex_switch = can_thread_ops && !single_threaded;
         let mut switch_state = DirectSwitchState {
             family: (&mut family as *mut Family<'_, '_, '_, '_>).cast(),
+            family_gen,
             id_cache: &mut id_cache as *mut _,
             pipe_read_cache: &mut pipe_read_cache as *mut _,
             bulk_pipe_cache: &mut bulk_pipe_cache as *mut _,
@@ -10413,7 +11355,7 @@ pub fn run<'pool, 'storage>(
             direct_io_handoffs,
             handoff_limit: 1024,
             futex_handoffs: 0,
-            futex_handoff_limit: 128,
+            futex_handoff_limit: 1024,
             quantum_limit,
             min_timer_deadline: if any_timers { min_timer_deadline } else { None },
             #[cfg(feature = "disk-suite")]
