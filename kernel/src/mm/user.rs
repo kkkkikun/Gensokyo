@@ -4694,7 +4694,7 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
                     && h.pages[idx - 4].address == page_va.wrapping_sub(4 * PAGE_SIZE)
                     && h.pages[idx - 4].mapped
                     && !matches!(h.pages[idx - 4].frame, UserFrame::Reserved);
-                let cap = if prev4 { 32 } else { 4 };
+                let cap = if prev4 { 32 } else { 8 };
                 while heap_limit < cap {
                     let next_va = page_va + heap_limit * PAGE_SIZE;
                     let can_prefault = h.pages.get(idx + heap_limit).is_some_and(|next| {
@@ -4737,7 +4737,7 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
         self.resolve_heap_batch(idx, page_va, perms, heap_limit)
     }
 
-    /// Out-of-line batch demand-zero materializer (`2..=16` pages) for `AnonVma`
+    /// Out-of-line batch demand-zero materializer (`2..=64` pages) for `AnonVma`
     /// sequential fault-around so single-page faults pay zero stack-array setup.
     #[inline(never)]
     fn resolve_anon_vma_batch(
@@ -4748,8 +4748,8 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
         locked: bool,
         limit: usize,
     ) -> Result<bool, UserError> {
-        let mut staged: [core::mem::MaybeUninit<UserPage<'pool, 'storage>>; 16] =
-            [const { core::mem::MaybeUninit::uninit() }; 16];
+        let mut staged: [core::mem::MaybeUninit<UserPage<'pool, 'storage>>; 64] =
+            [const { core::mem::MaybeUninit::uninit() }; 64];
         let mut got = 0usize;
         if cfg!(not(feature = "user-probe")) {
             let pool = self.store.pool;
@@ -4914,7 +4914,7 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
         Ok(true)
     }
 
-    /// Out-of-line batch demand-zero materializer (`2..=32` pages) for `UserHeap`
+    /// Out-of-line batch demand-zero materializer (`2..=64` pages) for `UserHeap`
     /// forward contiguous `Reserved` runs so single-page faults pay zero stack setup.
     #[inline(never)]
     fn resolve_heap_batch(
@@ -4925,8 +4925,8 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
         heap_limit: usize,
     ) -> Result<bool, UserError> {
         const L0_MASK: usize = !((PAGE_SIZE * 512) - 1);
-        let mut hframes: [core::mem::MaybeUninit<OwnedFrames<'pool, 'storage>>; 32] =
-            [const { core::mem::MaybeUninit::uninit() }; 32];
+        let mut hframes: [core::mem::MaybeUninit<OwnedFrames<'pool, 'storage>>; 64] =
+            [const { core::mem::MaybeUninit::uninit() }; 64];
         let mut hgot = 0usize;
         if cfg!(not(feature = "user-probe")) {
             let pool = self.store.pool;

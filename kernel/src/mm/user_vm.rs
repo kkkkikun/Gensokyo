@@ -490,7 +490,9 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
             & !(PAGE_SIZE - 1);
         validate_user_range(address, rounded).map_err(|_| UserError::NotMapped)?;
         let end = address + rounded;
-        self.materialize_aux_vmas_in(address, end)?;
+        if self.aux_vmas.is_some() {
+            self.materialize_aux_vmas_in(address, end)?;
+        }
         let count = rounded / PAGE_SIZE;
         let (hlo, hhi) = self.heap.as_ref().map_or((0, 0), |h| {
             (
@@ -548,10 +550,8 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
                 let mut unmap_hi = 0usize;
                 let mut unmapped_any = false;
                 let pool = self.store.pool;
-                let mut free_batch = [crate::mm::FrameRange {
-                    start: PhysAddr(0),
-                    count: 0,
-                }; 64];
+                let mut free_batch =
+                    [core::mem::MaybeUninit::<crate::mm::FrameRange>::uninit(); 128];
                 let mut free_len = 0usize;
                 let use_shadow = self.use_shadow_tables();
                 let signal_restorer = self.signal_restorer();
@@ -673,11 +673,18 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
                                     removed_resident += 1;
                                 }
                                 if let UserFrame::Private(owned) = page.frame {
-                                    free_batch[free_len] = owned.into_raw_range();
+                                    free_batch[free_len].write(owned.into_raw_range());
                                     free_len += 1;
                                     if free_len == free_batch.len() {
-                                        // SAFETY: PTEs cleared above; every range came from `pool`.
-                                        unsafe { pool.deallocate_ranges(&free_batch[..free_len]) };
+                                        // SAFETY: PTEs cleared above; `free_batch[..free_len]`
+                                        // were just initialized with ranges from `pool`.
+                                        unsafe {
+                                            let slice = core::slice::from_raw_parts(
+                                                free_batch.as_ptr().cast::<crate::mm::FrameRange>(),
+                                                free_len,
+                                            );
+                                            pool.deallocate_ranges(slice);
+                                        }
                                         free_len = 0;
                                     }
                                 }
@@ -722,11 +729,18 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
                                 let old = core::mem::replace(&mut p.frame, UserFrame::Reserved);
                                 removed_resident += 1;
                                 if let UserFrame::Private(owned) = old {
-                                    free_batch[free_len] = owned.into_raw_range();
+                                    free_batch[free_len].write(owned.into_raw_range());
                                     free_len += 1;
                                     if free_len == free_batch.len() {
-                                        // SAFETY: PTEs cleared above; frames from `pool`.
-                                        unsafe { pool.deallocate_ranges(&free_batch[..free_len]) };
+                                        // SAFETY: PTEs cleared above; `free_batch[..free_len]`
+                                        // were just initialized with ranges from `pool`.
+                                        unsafe {
+                                            let slice = core::slice::from_raw_parts(
+                                                free_batch.as_ptr().cast::<crate::mm::FrameRange>(),
+                                                free_len,
+                                            );
+                                            pool.deallocate_ranges(slice);
+                                        }
                                         free_len = 0;
                                     }
                                 }
@@ -742,8 +756,15 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
                     core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::Release);
                 }
                 if free_len != 0 {
-                    // SAFETY: PTEs for these frames were cleared above; every range came from `pool`.
-                    unsafe { pool.deallocate_ranges(&free_batch[..free_len]) };
+                    // SAFETY: PTEs for these frames were cleared above; `free_batch[..free_len]`
+                    // were initialized with ranges from `pool`.
+                    unsafe {
+                        let slice = core::slice::from_raw_parts(
+                            free_batch.as_ptr().cast::<crate::mm::FrameRange>(),
+                            free_len,
+                        );
+                        pool.deallocate_ranges(slice);
+                    }
                 }
                 self.resident_pages -= removed_resident as u32;
                 if unmapped_any {
@@ -2962,21 +2983,26 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
                 h.pages.partition_point(|p| p.address < end),
             )
         });
-        let has_shared = !self.shared_vmas_range_free(address, end);
-        if has_shared
-            && (self.use_shadow_tables()
-                || self
-                    .shared_vmas_ref()
-                    .is_some_and(|s| s.has_partial_overlap(address, end)))
-        {
-            self.materialize_shared_vmas_in(address, end)?;
-        }
-        let has_ro = !self.ro_vmas_range_free(address, end);
-        if has_ro && self.use_shadow_tables() {
-            self.materialize_ro_vmas_in(address, end)?;
-        }
-        let has_shared = !self.shared_vmas_range_free(address, end);
-        let has_ro = !self.ro_vmas_range_free(address, end);
+        let (has_shared, has_ro) = if self.aux_vmas.is_none() {
+            (false, false)
+        } else {
+            let mut hs = !self.shared_vmas_range_free(address, end);
+            if hs
+                && (self.use_shadow_tables()
+                    || self
+                        .shared_vmas_ref()
+                        .is_some_and(|s| s.has_partial_overlap(address, end)))
+            {
+                self.materialize_shared_vmas_in(address, end)?;
+                hs = !self.shared_vmas_range_free(address, end);
+            }
+            let mut hr = !self.ro_vmas_range_free(address, end);
+            if hr && self.use_shadow_tables() {
+                self.materialize_ro_vmas_in(address, end)?;
+                hr = !self.ro_vmas_range_free(address, end);
+            }
+            (hs, hr)
+        };
         let has_anon = !self.anon_vmas.range_free(address, end);
         let has_pages = !self.pages.range_free(address, end);
         if !has_anon && !has_pages && !has_shared && !has_ro && hlo == hhi {
@@ -3103,10 +3129,7 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
                 && hlo == hhi;
             let mut single_chunk_done = false;
             let pool = self.store.pool;
-            let mut free_batch = [crate::mm::FrameRange {
-                start: PhysAddr(0),
-                count: 0,
-            }; 64];
+            let mut free_batch = [core::mem::MaybeUninit::<crate::mm::FrameRange>::uninit(); 128];
             let mut free_len = 0usize;
             let mut removed_resident = 0usize;
             if single_chunk {
@@ -3126,41 +3149,55 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
                         (lo, hi)
                     };
                     if lo < hi {
-                        let mut cleared_bulk = false;
-                        let mut run_va = 0usize;
-                        let mut run_len = 0usize;
-                        for p in &self.pages.as_slice()[ci].pages[lo..hi] {
-                            if p.mapped {
-                                let va = p.address;
-                                if run_len > 0 && va == run_va + run_len * PAGE_SIZE {
-                                    run_len += 1;
-                                } else {
-                                    if run_len > 0 {
-                                        clear_run(
-                                            &mut self.tables,
-                                            &mut self.store,
-                                            run_va,
-                                            run_len,
-                                        )?;
-                                        if run_len > 1 {
-                                            cleared_bulk = true;
+                        let slice = &self.pages.as_slice()[ci].pages[lo..hi];
+                        let first_va = slice[0].address;
+                        let last_va = slice[slice.len() - 1].address;
+                        let dense_span = last_va - first_va == (slice.len() - 1) * PAGE_SIZE;
+                        let all_mapped = dense_span && slice.iter().all(|p| p.mapped);
+                        if all_mapped {
+                            clear_run(&mut self.tables, &mut self.store, first_va, slice.len())?;
+                            if slice.len() > 1 {
+                                core::sync::atomic::compiler_fence(
+                                    core::sync::atomic::Ordering::Release,
+                                );
+                            }
+                        } else {
+                            let mut cleared_bulk = false;
+                            let mut run_va = 0usize;
+                            let mut run_len = 0usize;
+                            for p in slice {
+                                if p.mapped {
+                                    let va = p.address;
+                                    if run_len > 0 && va == run_va + run_len * PAGE_SIZE {
+                                        run_len += 1;
+                                    } else {
+                                        if run_len > 0 {
+                                            clear_run(
+                                                &mut self.tables,
+                                                &mut self.store,
+                                                run_va,
+                                                run_len,
+                                            )?;
+                                            if run_len > 1 {
+                                                cleared_bulk = true;
+                                            }
                                         }
+                                        run_va = va;
+                                        run_len = 1;
                                     }
-                                    run_va = va;
-                                    run_len = 1;
                                 }
                             }
-                        }
-                        if run_len > 0 {
-                            clear_run(&mut self.tables, &mut self.store, run_va, run_len)?;
-                            if run_len > 1 {
-                                cleared_bulk = true;
+                            if run_len > 0 {
+                                clear_run(&mut self.tables, &mut self.store, run_va, run_len)?;
+                                if run_len > 1 {
+                                    cleared_bulk = true;
+                                }
                             }
-                        }
-                        if cleared_bulk {
-                            core::sync::atomic::compiler_fence(
-                                core::sync::atomic::Ordering::Release,
-                            );
+                            if cleared_bulk {
+                                core::sync::atomic::compiler_fence(
+                                    core::sync::atomic::Ordering::Release,
+                                );
+                            }
                         }
                         self.pages.remove_chunk_slice(
                             ci,
@@ -3172,11 +3209,18 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
                                     removed_resident += 1;
                                 }
                                 if let UserFrame::Private(owned) = page.frame {
-                                    free_batch[free_len] = owned.into_raw_range();
+                                    free_batch[free_len].write(owned.into_raw_range());
                                     free_len += 1;
                                     if free_len == free_batch.len() {
-                                        // SAFETY: PTEs cleared above; frames came from `pool`.
-                                        unsafe { pool.deallocate_ranges(&free_batch[..free_len]) };
+                                        // SAFETY: PTEs cleared above; `free_batch[..free_len]`
+                                        // were just initialized with ranges from `pool`.
+                                        unsafe {
+                                            let slice = core::slice::from_raw_parts(
+                                                free_batch.as_ptr().cast::<crate::mm::FrameRange>(),
+                                                free_len,
+                                            );
+                                            pool.deallocate_ranges(slice);
+                                        }
                                         free_len = 0;
                                     }
                                 }
@@ -3205,9 +3249,23 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
                     } else {
                         chunk.pages.partition_point(|p| p.address < end)
                     };
+                    let slice = &chunk.pages[lo..hi];
+                    if slice.is_empty() {
+                        continue;
+                    }
+                    let first_va = slice[0].address;
+                    let last_va = slice[slice.len() - 1].address;
+                    let dense_span = last_va - first_va == (slice.len() - 1) * PAGE_SIZE;
+                    if dense_span && slice.iter().all(|p| p.mapped) {
+                        clear_run(&mut self.tables, &mut self.store, first_va, slice.len())?;
+                        if slice.len() > 1 {
+                            cleared_bulk = true;
+                        }
+                        continue;
+                    }
                     let mut run_va = 0usize;
                     let mut run_len = 0usize;
-                    for p in &chunk.pages[lo..hi] {
+                    for p in slice {
                         if p.mapped {
                             let va = p.address;
                             if run_len > 0 && va == run_va + run_len * PAGE_SIZE {
@@ -3399,11 +3457,18 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
                             removed_resident += 1;
                         }
                         if let UserFrame::Private(owned) = page.frame {
-                            free_batch[free_len] = owned.into_raw_range();
+                            free_batch[free_len].write(owned.into_raw_range());
                             free_len += 1;
                             if free_len == free_batch.len() {
-                                // SAFETY: PTEs cleared above; frames came from `pool`.
-                                unsafe { pool.deallocate_ranges(&free_batch[..free_len]) };
+                                // SAFETY: PTEs cleared above; `free_batch[..free_len]`
+                                // were just initialized with ranges from `pool`.
+                                unsafe {
+                                    let slice = core::slice::from_raw_parts(
+                                        free_batch.as_ptr().cast::<crate::mm::FrameRange>(),
+                                        free_len,
+                                    );
+                                    pool.deallocate_ranges(slice);
+                                }
                                 free_len = 0;
                             }
                         }
@@ -3425,10 +3490,14 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
                                 removed_resident += 1;
                             }
                             if let UserFrame::Private(owned) = page.frame {
-                                free_batch[free_len] = owned.into_raw_range();
+                                free_batch[free_len].write(owned.into_raw_range());
                                 free_len += 1;
                                 if free_len == free_batch.len() {
-                                    pool.deallocate_ranges(&free_batch[..free_len]);
+                                    let slice = core::slice::from_raw_parts(
+                                        free_batch.as_ptr().cast::<crate::mm::FrameRange>(),
+                                        free_len,
+                                    );
+                                    pool.deallocate_ranges(slice);
                                     free_len = 0;
                                 }
                             }
@@ -3454,8 +3523,15 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
                 }
             }
             if free_len != 0 {
-                // SAFETY: PTEs cleared above; frames were owned by `self.store.pool`.
-                unsafe { pool.deallocate_ranges(&free_batch[..free_len]) };
+                // SAFETY: PTEs cleared above; `free_batch[..free_len]` were initialized
+                // with ranges owned by `self.store.pool`.
+                unsafe {
+                    let slice = core::slice::from_raw_parts(
+                        free_batch.as_ptr().cast::<crate::mm::FrameRange>(),
+                        free_len,
+                    );
+                    pool.deallocate_ranges(slice);
+                }
             }
             self.resident_pages -= removed_resident as u32;
             if unmapped_count > 0 {

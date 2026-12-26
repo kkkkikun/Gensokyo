@@ -18,7 +18,8 @@ use core::sync::atomic::{AtomicU8, Ordering};
 /// enabled at boot only after confirming DTB `riscv,cboz-block-size == 64` and
 /// passing a live sentinel self-test.
 #[cfg(target_arch = "riscv64")]
-static RISCV64_CBOZ_64: AtomicBool = AtomicBool::new(false);
+#[no_mangle]
+pub static RISCV64_CBOZ_64: AtomicBool = AtomicBool::new(false);
 
 /// Runtime-discovered LA64 `LASX` (256-bit `xvld`/`xvst`/`xvxor.v`) capability,
 /// enabled at boot only after confirming `cpucfg(2)` advertises `FP | LSX | LASX`
@@ -526,7 +527,60 @@ pub unsafe fn is_zero_256_aligned(src: *const u64) -> bool {
     }
     #[cfg(target_arch = "loongarch64")]
     // SAFETY: caller guarantees 8-byte aligned readable 256-byte buffer.
+    // When `LOONGARCH64_LASX_ENABLED == 1`, ORs all 8 × 32B chunks via
+    // `$xr0`/`$xr1` and extracts lanes via `xvpickve2gr.d` without touching
+    // any `$fcc` register, saving/restoring `$f0`/`$f1` iff `EUEN != 0`.
     unsafe {
+        if LOONGARCH64_LASX_ENABLED.load(Ordering::Relaxed) != 0 {
+            let acc: usize;
+            core::arch::asm!(
+                "csrrd {euen}, 0x2",
+                "li.d {t}, 7",
+                "csrwr {t}, 0x2",
+                "beqz {euen}, 1f",
+                "movfr2gr.d {s0}, $f0",
+                "movfr2gr.d {s1}, $f1",
+                "1:",
+                "xvld $xr0, {s}, 0",
+                "xvld $xr1, {s}, 32",
+                "xvor.v $xr0, $xr0, $xr1",
+                "xvld $xr1, {s}, 64",
+                "xvor.v $xr0, $xr0, $xr1",
+                "xvld $xr1, {s}, 96",
+                "xvor.v $xr0, $xr0, $xr1",
+                "xvld $xr1, {s}, 128",
+                "xvor.v $xr0, $xr0, $xr1",
+                "xvld $xr1, {s}, 160",
+                "xvor.v $xr0, $xr0, $xr1",
+                "xvld $xr1, {s}, 192",
+                "xvor.v $xr0, $xr0, $xr1",
+                "xvld $xr1, {s}, 224",
+                "xvor.v $xr0, $xr0, $xr1",
+                "xvpickve2gr.d {a0}, $xr0, 0",
+                "xvpickve2gr.d {a1}, $xr0, 1",
+                "xvpickve2gr.d {a2}, $xr0, 2",
+                "xvpickve2gr.d {a3}, $xr0, 3",
+                "or {a0}, {a0}, {a1}",
+                "or {a2}, {a2}, {a3}",
+                "or {a0}, {a0}, {a2}",
+                "beqz {euen}, 2f",
+                "movgr2fr.d $f0, {s0}",
+                "movgr2fr.d $f1, {s1}",
+                "2:",
+                "csrwr {euen}, 0x2",
+                s = in(reg) src,
+                a0 = out(reg) acc,
+                a1 = out(reg) _,
+                a2 = out(reg) _,
+                a3 = out(reg) _,
+                t = out(reg) _,
+                euen = out(reg) _,
+                s0 = out(reg) _,
+                s1 = out(reg) _,
+                options(nostack, readonly),
+            );
+            return acc == 0;
+        }
         let acc: usize;
         core::arch::asm!(
             "ld.d {a0}, {s}, 0",
@@ -583,6 +637,82 @@ pub unsafe fn is_zero_256_aligned(src: *const u64) -> bool {
         }
         acc == 0
     }
+}
+
+/// Fast branchless 256-byte (32 × `u64`) equality check for active scalar FP
+/// register snapshots during in-trap `rt_sigreturn`:
+/// - LA64 with boot-probed LASX: 8 × 32B `xvld`/`xvxor.v`/`xvor.v` + lane OR
+///   (zero `$fcc` mutation, saves/restores `$f0..$f2` iff `EUEN != 0`).
+/// - RV64 & scalar LA64: straight-line 4-way XOR/OR accumulator with zero
+///   inner branches.
+///
+/// # Safety
+/// Both `a` and `b` must be 8-byte aligned and valid for reads of 32 `u64` values (256 B).
+#[inline(never)]
+pub unsafe fn fp_regs_equal_256(a: *const u64, b: *const u64) -> bool {
+    #[cfg(target_arch = "loongarch64")]
+    // SAFETY: caller guarantees 8-byte aligned readable 256-byte buffers.
+    unsafe {
+        if LOONGARCH64_LASX_ENABLED.load(Ordering::Relaxed) != 0 {
+            let acc: usize;
+            core::arch::asm!(
+                "csrrd {euen}, 0x2",
+                "li.d {t}, 7",
+                "csrwr {t}, 0x2",
+                "beqz {euen}, 1f",
+                "movfr2gr.d {s0}, $f0",
+                "movfr2gr.d {s1}, $f1",
+                "movfr2gr.d {s2}, $f2",
+                "1:",
+                "xvld $xr0, {a}, 0",   "xvld $xr1, {b}, 0",   "xvxor.v $xr0, $xr0, $xr1",
+                "xvld $xr1, {a}, 32",  "xvld $xr2, {b}, 32",  "xvxor.v $xr1, $xr1, $xr2", "xvor.v $xr0, $xr0, $xr1",
+                "xvld $xr1, {a}, 64",  "xvld $xr2, {b}, 64",  "xvxor.v $xr1, $xr1, $xr2", "xvor.v $xr0, $xr0, $xr1",
+                "xvld $xr1, {a}, 96",  "xvld $xr2, {b}, 96",  "xvxor.v $xr1, $xr1, $xr2", "xvor.v $xr0, $xr0, $xr1",
+                "xvld $xr1, {a}, 128", "xvld $xr2, {b}, 128", "xvxor.v $xr1, $xr1, $xr2", "xvor.v $xr0, $xr0, $xr1",
+                "xvld $xr1, {a}, 160", "xvld $xr2, {b}, 160", "xvxor.v $xr1, $xr1, $xr2", "xvor.v $xr0, $xr0, $xr1",
+                "xvld $xr1, {a}, 192", "xvld $xr2, {b}, 192", "xvxor.v $xr1, $xr1, $xr2", "xvor.v $xr0, $xr0, $xr1",
+                "xvld $xr1, {a}, 224", "xvld $xr2, {b}, 224", "xvxor.v $xr1, $xr1, $xr2", "xvor.v $xr0, $xr0, $xr1",
+                "xvpickve2gr.d {d0}, $xr0, 0",
+                "xvpickve2gr.d {d1}, $xr0, 1",
+                "xvpickve2gr.d {d2}, $xr0, 2",
+                "xvpickve2gr.d {d3}, $xr0, 3",
+                "or {d0}, {d0}, {d1}",
+                "or {d2}, {d2}, {d3}",
+                "or {d0}, {d0}, {d2}",
+                "beqz {euen}, 2f",
+                "movgr2fr.d $f0, {s0}",
+                "movgr2fr.d $f1, {s1}",
+                "movgr2fr.d $f2, {s2}",
+                "2:",
+                "csrwr {euen}, 0x2",
+                a = in(reg) a,
+                b = in(reg) b,
+                d0 = out(reg) acc,
+                d1 = out(reg) _,
+                d2 = out(reg) _,
+                d3 = out(reg) _,
+                t = out(reg) _,
+                euen = out(reg) _,
+                s0 = out(reg) _,
+                s1 = out(reg) _,
+                s2 = out(reg) _,
+                options(nostack, readonly),
+            );
+            return acc == 0;
+        }
+    }
+    let mut acc0 = 0u64;
+    let mut acc1 = 0u64;
+    let mut i = 0usize;
+    while i < 32 {
+        // SAFETY: `a` and `b` each cover 32 aligned `u64` entries.
+        unsafe {
+            acc0 |= (*a.add(i) ^ *b.add(i)) | (*a.add(i + 1) ^ *b.add(i + 1));
+            acc1 |= (*a.add(i + 2) ^ *b.add(i + 2)) | (*a.add(i + 3) ^ *b.add(i + 3));
+        }
+        i += 4;
+    }
+    (acc0 | acc1) == 0
 }
 
 #[cfg(target_arch = "riscv64")]
@@ -680,8 +810,50 @@ unsafe fn zero_aligned8_cboz(mut d: *mut u8, mut rem: usize) {
 pub unsafe fn zero_signal_frame_inactive(dst: *mut u8) {
     #[cfg(target_arch = "riscv64")]
     // SAFETY: caller guarantees 8-byte aligned writable 1088-byte buffer.
+    // When `dst` is 64-byte aligned (normal `enter_in_trap` frames) and
+    // `RISCV64_CBOZ_64` is active, 14 straight-line `cbo.zero` instructions
+    // clear `[0..320)` and `[512..1088)` (bytes `[304..320)` and `[512..560)`
+    // are immediately overwritten by `copy_regs_256` + `cur_pc`).
     unsafe {
         if RISCV64_CBOZ_64.load(Ordering::Relaxed) {
+            if (dst as usize).is_multiple_of(64) {
+                core::arch::asm!(
+                    ".option push",
+                    ".option arch, +zicboz",
+                    "cbo.zero 0({d})",
+                    "addi {p}, {d}, 64",
+                    "cbo.zero 0({p})",
+                    "addi {p}, {d}, 128",
+                    "cbo.zero 0({p})",
+                    "addi {p}, {d}, 192",
+                    "cbo.zero 0({p})",
+                    "addi {p}, {d}, 256",
+                    "cbo.zero 0({p})",
+                    "addi {p}, {d}, 512",
+                    "cbo.zero 0({p})",
+                    "addi {p}, {d}, 576",
+                    "cbo.zero 0({p})",
+                    "addi {p}, {d}, 640",
+                    "cbo.zero 0({p})",
+                    "addi {p}, {d}, 704",
+                    "cbo.zero 0({p})",
+                    "addi {p}, {d}, 768",
+                    "cbo.zero 0({p})",
+                    "addi {p}, {d}, 832",
+                    "cbo.zero 0({p})",
+                    "addi {p}, {d}, 896",
+                    "cbo.zero 0({p})",
+                    "addi {p}, {d}, 960",
+                    "cbo.zero 0({p})",
+                    "addi {p}, {d}, 1024",
+                    "cbo.zero 0({p})",
+                    ".option pop",
+                    d = in(reg) dst,
+                    p = out(reg) _,
+                    options(nostack),
+                );
+                return;
+            }
             zero_aligned8_cboz(dst, 304);
             zero_aligned8_cboz(dst.add(560), 528);
             return;
@@ -770,6 +942,131 @@ pub unsafe fn zero_signal_frame_inactive(dst: *mut u8) {
     // SAFETY: host test fallback zeroes 880 bytes.
     unsafe {
         core::ptr::write_bytes(dst, 0, 880);
+    }
+}
+
+/// Fast active-FP signal-frame gap zeroing + register copy leaf:
+/// - RV64: zeroes `[0..304)` and `[816..1088)` via 9 straight-line `cbo.zero`
+///   and 2 stores when `dst` is 64B-aligned and `RISCV64_CBOZ_64` is active,
+///   then copies GPRs `[304..560)` and FPRs `[560..816)`.
+/// - LA64: under a SINGLE `CSR.EUEN` enable/restore pair when LASX is active,
+///   zeroes `[0..304)`, `[568..592)`, `[848..880)` and copies GPRs `[312..568)`
+///   and FPRs `[592..848)` at 256 bits (eliminating 4 calls & 2 `csrwr` exits).
+///
+/// # Safety
+/// `dst` must be 8-byte aligned and writable for `FRAME_SIZE` bytes (`1088` RV64,
+/// `880` LA64); `regs` and `fp` must be 8-byte aligned readable 256-byte buffers
+/// disjoint from `dst`.
+#[inline(never)]
+pub unsafe fn fill_signal_frame_active_body(dst: *mut u8, regs: *const usize, fp: *const u64) {
+    #[cfg(target_arch = "riscv64")]
+    // SAFETY: caller guarantees aligned disjoint 1088B `dst` and 256B `regs`/`fp`.
+    unsafe {
+        if RISCV64_CBOZ_64.load(Ordering::Relaxed) && (dst as usize).is_multiple_of(64) {
+            core::arch::asm!(
+                ".option push",
+                ".option arch, +zicboz",
+                "cbo.zero 0({d})",
+                "addi {p}, {d}, 64",
+                "cbo.zero 0({p})",
+                "addi {p}, {d}, 128",
+                "cbo.zero 0({p})",
+                "addi {p}, {d}, 192",
+                "cbo.zero 0({p})",
+                "addi {p}, {d}, 256",
+                "cbo.zero 0({p})",
+                "sd zero, 816({d})",
+                "sd zero, 824({d})",
+                "addi {p}, {d}, 832",
+                "cbo.zero 0({p})",
+                "addi {p}, {d}, 896",
+                "cbo.zero 0({p})",
+                "addi {p}, {d}, 960",
+                "cbo.zero 0({p})",
+                "addi {p}, {d}, 1024",
+                "cbo.zero 0({p})",
+                ".option pop",
+                d = in(reg) dst,
+                p = out(reg) _,
+                options(nostack),
+            );
+        } else {
+            fast_zero_bytes(dst, 304);
+            fast_zero_bytes(dst.add(816), 1088 - 816);
+        }
+        copy_regs_256(regs, dst.add(304).cast::<usize>());
+        copy_regs_256(fp.cast::<usize>(), dst.add(560).cast::<usize>());
+    }
+    #[cfg(target_arch = "loongarch64")]
+    // SAFETY: caller guarantees aligned disjoint 880B `dst` and 256B `regs`/`fp`.
+    unsafe {
+        if LOONGARCH64_LASX_ENABLED.load(Ordering::Relaxed) != 0 {
+            core::arch::asm!(
+                "csrrd {euen}, 0x2",
+                "li.d {tmp}, 7",
+                "csrwr {tmp}, 0x2",
+                "beqz {euen}, 1f",
+                "movfr2gr.d {save}, $f0",
+                "1:",
+                "xvxor.v $xr0, $xr0, $xr0",
+                // Zero `[0..304)`: 9 × 32B + 16B
+                "xvst $xr0, {d}, 0",
+                "xvst $xr0, {d}, 32",
+                "xvst $xr0, {d}, 64",
+                "xvst $xr0, {d}, 96",
+                "xvst $xr0, {d}, 128",
+                "xvst $xr0, {d}, 160",
+                "xvst $xr0, {d}, 192",
+                "xvst $xr0, {d}, 224",
+                "xvst $xr0, {d}, 256",
+                "st.d $zero, {d}, 288",
+                "st.d $zero, {d}, 296",
+                // Zero `[568..592)` (24B) and `[848..880)` (32B)
+                "st.d $zero, {d}, 568",
+                "st.d $zero, {d}, 576",
+                "st.d $zero, {d}, 584",
+                "xvst $xr0, {d}, 848",
+                // Copy GPRs `[312..568)`
+                "xvld $xr0, {r}, 0",   "xvst $xr0, {d}, 312",
+                "xvld $xr0, {r}, 32",  "xvst $xr0, {d}, 344",
+                "xvld $xr0, {r}, 64",  "xvst $xr0, {d}, 376",
+                "xvld $xr0, {r}, 96",  "xvst $xr0, {d}, 408",
+                "xvld $xr0, {r}, 128", "xvst $xr0, {d}, 440",
+                "xvld $xr0, {r}, 160", "xvst $xr0, {d}, 472",
+                "xvld $xr0, {r}, 192", "xvst $xr0, {d}, 504",
+                "xvld $xr0, {r}, 224", "xvst $xr0, {d}, 536",
+                // Copy FPRs `[592..848)`
+                "xvld $xr0, {f}, 0",   "xvst $xr0, {d}, 592",
+                "xvld $xr0, {f}, 32",  "xvst $xr0, {d}, 624",
+                "xvld $xr0, {f}, 64",  "xvst $xr0, {d}, 656",
+                "xvld $xr0, {f}, 96",  "xvst $xr0, {d}, 688",
+                "xvld $xr0, {f}, 128", "xvst $xr0, {d}, 720",
+                "xvld $xr0, {f}, 160", "xvst $xr0, {d}, 752",
+                "xvld $xr0, {f}, 192", "xvst $xr0, {d}, 784",
+                "xvld $xr0, {f}, 224", "xvst $xr0, {d}, 816",
+                "beqz {euen}, 2f",
+                "movgr2fr.d $f0, {save}",
+                "2:",
+                "csrwr {euen}, 0x2",
+                d = in(reg) dst,
+                r = in(reg) regs,
+                f = in(reg) fp,
+                euen = out(reg) _,
+                tmp = out(reg) _,
+                save = out(reg) _,
+                options(nostack),
+            );
+            return;
+        }
+        fast_zero_bytes(dst, 304);
+        copy_regs_256(regs, dst.add(312).cast::<usize>());
+        fast_zero_bytes(dst.add(568), 24);
+        copy_regs_256(fp.cast::<usize>(), dst.add(592).cast::<usize>());
+        fast_zero_bytes(dst.add(848), 32);
+    }
+    #[cfg(not(any(target_arch = "riscv64", target_arch = "loongarch64")))]
+    {
+        let _ = (dst, regs, fp);
     }
 }
 

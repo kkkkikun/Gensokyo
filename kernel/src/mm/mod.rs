@@ -153,6 +153,44 @@ impl<'a> FrameAllocator<'a> {
                 (1u64 << valid_bits) - 1
             };
             let mut word = self.bitmap[word_idx];
+            if word == 0 && start_bit == 0 && valid_bits == 64 {
+                let idx_base = word_idx * 64;
+                let take = (want - got).min(64);
+                if idx_base < reg_base_idx || idx_base >= reg_end_idx {
+                    let mut base = 0usize;
+                    for r in regions {
+                        let cnt = (r.end - r.start) >> 12;
+                        if idx_base < base + cnt {
+                            reg_base_idx = base;
+                            reg_end_idx = base + cnt;
+                            reg_start = r.start;
+                            break;
+                        }
+                        base += cnt;
+                    }
+                }
+                if idx_base + take <= reg_end_idx {
+                    self.bitmap[word_idx] = if take == 64 {
+                        u64::MAX
+                    } else {
+                        (1u64 << take) - 1
+                    };
+                    let mut addr = reg_start + ((idx_base - reg_base_idx) << 12);
+                    for slot in &mut out[got..got + take] {
+                        *slot = PhysAddr(addr);
+                        addr += FRAME_SIZE;
+                    }
+                    got += take;
+                    last_index = idx_base + take - 1;
+                    if got < want {
+                        word_idx += 1;
+                        if word_idx == words {
+                            word_idx = 0;
+                        }
+                    }
+                    continue;
+                }
+            }
             let mut free = (!word) & valid_mask & (!0u64 << start_bit);
             if free != 0 {
                 let idx_base = word_idx * 64;
@@ -303,10 +341,19 @@ impl<'a> FrameAllocator<'a> {
         let mut cached_base = 0usize;
         let mut cur_start = regions[0].start;
         let mut cur_end = regions[0].end;
+        let mut pending_word = usize::MAX;
+        let mut pending_mask = 0u64;
         for range in ranges {
             let mut addr = range.start.0;
             for _ in 0..range.count {
                 if (addr & (FRAME_SIZE - 1)) != 0 {
+                    if pending_mask != 0 {
+                        let w = &mut self.bitmap[pending_word];
+                        if (*w & pending_mask) == pending_mask {
+                            *w &= !pending_mask;
+                            freed += pending_mask.count_ones() as usize;
+                        }
+                    }
                     self.allocated -= freed;
                     self.cursor = min_cursor;
                     return Err(FreeError::Unaligned);
@@ -319,24 +366,62 @@ impl<'a> FrameAllocator<'a> {
                     cur_end = regions[ri].end;
                     idx
                 } else {
+                    if pending_mask != 0 {
+                        let w = &mut self.bitmap[pending_word];
+                        if (*w & pending_mask) == pending_mask {
+                            *w &= !pending_mask;
+                            freed += pending_mask.count_ones() as usize;
+                        }
+                    }
                     self.allocated -= freed;
                     self.cursor = min_cursor;
                     return Err(FreeError::Unmanaged);
                 };
-                let mask = 1u64 << (index & 63);
-                let word = &mut self.bitmap[index >> 6];
-                if *word & mask == 0 {
-                    self.allocated -= freed;
-                    self.cursor = min_cursor;
-                    return Err(FreeError::NotAllocated);
+                let widx = index >> 6;
+                let bit = 1u64 << (index & 63);
+                if widx == pending_word {
+                    if (pending_mask & bit) != 0 {
+                        // Duplicate frame within the same batch: flush earlier
+                        // valid bits in this word (if allocated) and report error.
+                        let w = &mut self.bitmap[pending_word];
+                        if (*w & pending_mask) == pending_mask {
+                            *w &= !pending_mask;
+                            freed += pending_mask.count_ones() as usize;
+                        }
+                        self.allocated -= freed;
+                        self.cursor = min_cursor;
+                        return Err(FreeError::NotAllocated);
+                    }
+                    pending_mask |= bit;
+                } else {
+                    if pending_mask != 0 {
+                        let w = &mut self.bitmap[pending_word];
+                        if (*w & pending_mask) != pending_mask {
+                            self.allocated -= freed;
+                            self.cursor = min_cursor;
+                            return Err(FreeError::NotAllocated);
+                        }
+                        *w &= !pending_mask;
+                        freed += pending_mask.count_ones() as usize;
+                    }
+                    pending_word = widx;
+                    pending_mask = bit;
                 }
-                *word &= !mask;
-                freed += 1;
                 if index < min_cursor {
                     min_cursor = index;
                 }
                 addr += FRAME_SIZE;
             }
+        }
+        if pending_mask != 0 {
+            let w = &mut self.bitmap[pending_word];
+            if (*w & pending_mask) != pending_mask {
+                self.allocated -= freed;
+                self.cursor = min_cursor;
+                return Err(FreeError::NotAllocated);
+            }
+            *w &= !pending_mask;
+            freed += pending_mask.count_ones() as usize;
         }
         self.allocated -= freed;
         self.cursor = min_cursor;
@@ -591,5 +676,76 @@ mod tests {
                 Err(FreeError::NotAllocated)
             );
         }
+    }
+
+    #[test]
+    fn allocate_batch_and_deallocate_ranges_word_fast_paths_preserve_exact_bitmap() {
+        let mut usable = Regions::default();
+        // Region 0: 70 frames (crosses a 64-frame word boundary); Region 1: 70 frames.
+        usable
+            .push(Region {
+                start: 0x8020_0000,
+                end: 0x8020_0000 + 70 * FRAME_SIZE,
+            })
+            .unwrap();
+        usable
+            .push(Region {
+                start: 0x9000_0000,
+                end: 0x9000_0000 + 70 * FRAME_SIZE,
+            })
+            .unwrap();
+        let mut storage = [0u64; 4];
+        let mut allocator = FrameAllocator::new(usable, &mut storage).unwrap();
+        assert_eq!(allocator.total_frames(), 140);
+
+        // Allocate 130 frames in one batch: word 0 takes the whole-word fast path,
+        // word 1 crosses Region 0 -> Region 1 and falls back cleanly, word 2 is partial.
+        let mut out = [PhysAddr(0); 130];
+        assert_eq!(allocator.allocate_batch(&mut out), 130);
+        assert_eq!(allocator.free_frames(), 10);
+        for (i, &pa) in out.iter().enumerate() {
+            let expected = if i < 70 {
+                0x8020_0000 + i * FRAME_SIZE
+            } else {
+                0x9000_0000 + (i - 70) * FRAME_SIZE
+            };
+            assert_eq!(pa.0, expected, "mismatch at frame {i}");
+        }
+
+        // Duplicate entry inside the same word must be rejected without leaking count.
+        let dup = [
+            FrameRange {
+                start: out[10],
+                count: 1,
+            },
+            FrameRange {
+                start: out[10],
+                count: 1,
+            },
+        ];
+        // SAFETY: test-owned frames.
+        assert_eq!(
+            unsafe { allocator.deallocate_ranges(&dup) },
+            Err(FreeError::NotAllocated)
+        );
+        // out[10] was freed before the duplicate was rejected.
+        assert_eq!(allocator.free_frames(), 11);
+        assert_eq!(allocator.allocate(), Some(out[10]));
+        assert_eq!(allocator.free_frames(), 10);
+
+        // Release all 130 frames as single-frame ranges (same-word coalescing across words).
+        let ranges: alloc::vec::Vec<FrameRange> = out
+            .iter()
+            .map(|&start| FrameRange { start, count: 1 })
+            .collect();
+        // SAFETY: all 130 frames are exclusively owned here.
+        unsafe { allocator.deallocate_ranges(&ranges).unwrap() };
+        assert_eq!(allocator.free_frames(), 140);
+        assert_eq!(allocator.total_frames() - allocator.free_frames(), 0);
+        // Re-allocating 64 frames must hit the fast path from index 0 again.
+        let mut out64 = [PhysAddr(0); 64];
+        assert_eq!(allocator.allocate_batch(&mut out64), 64);
+        assert_eq!(out64[0], PhysAddr(0x8020_0000));
+        assert_eq!(out64[63], PhysAddr(0x8020_0000 + 63 * FRAME_SIZE));
     }
 }
