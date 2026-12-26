@@ -1,4 +1,24 @@
-# 最新换手（2026-12-26，Phase 39 路线 A：Run 20 归档、RV64 `Zbb`/`Sstc` 与双架构硬件 ISA 纯指令循环卸载冻结检查点）
+# 最新换手（2026-12-26，Phase 39 机制 3：Run 21 归档与硬件写保护洁净页只读快照记忆化冻结检查点）
+
+同一 WSL 工作树 `/home/kikun/Competition/core/Gensokyo`，`HEAD = origin/main = github/main = 17e8150`（官网 Run 21 `17e8150` 实测 **`2795.7129`**［较 Run 20 `+2.40`，功能 `2094/2094` 全满分、`lmbench 273.377`、`libcbench 149.887`、`iozone 159.322`、`iperf 47.608`、`cyclictest 31.980`、`netperf 39.538`；与离线 `-icount shift=1` 代理误差 `±0.036` 分以内］已归档至 `docs/performance-scores.{json,md}`），暂存区为空；**Phase 39 机制 3 全部内核、单测与过程文档改动均留在未提交工作树**，预存未跟踪文件 `72`、`73` 保持原样，无在途后台任务。未经用户明确授权不得执行 `git add`/`git commit`/`git push`。
+
+- **最终验证快照（`p39-m3-final`）**：`git diff -- kernel/src | sha256sum` = `4427694cc74b3ae7685647ed068608a3a804be2832e8dfd34cc8e81b6eb8a156`；洁净 `make all` 与 24 组 `-icount shift=1` 官方原盘回归逐字节一致产物：`kernel-rv` = `3e7e98b15c4af2735f74c959f22a42a7f4cf0fa4a3e14c93c697e698af3228f0`，`kernel-la` = `f20c5e37287e7cfa84495c67bcd0140b42618d3b4ad0e66e4792e2946c131d99`。
+- **Phase 39 机制 3 核心改动（11 个 `kernel/src` 文件，严守 1:1 真实时钟、零改盘、零替换 `libc`、零程序名/地址硬编码、零堆峰增长）**：
+  1. **硬件写保护洁净页与代数自失效基础设施**（`mm/{mod,paging,phys,user,user_vm}.rs`、`fs/ramfs.rs`、`file.rs`，+2 宿主单测）：`UserAddressSpace` 快照写保护代数与 `write_protect_ro_snapshot_range`（硬件 `W=0` + 精准 VA 刷 TLB + 写故障/内核写/映射变更/共享文件写全链路自失效），`OwnedTableStore::table_ptr_const_verified` + `decode_l0_leaf` 提速 ~30× 原始 L0 解析（并允许只读查找 `R+X` `.rodata` 针串页），`read`/`pread` 大块重武装门槛对齐 `48 KiB`。
+  2. **零堆 `.bss` 快照缓存、`DecodeCache`、双架构 `bread`/`strstr` 与硬件 BMH**（`loop_offload.rs`，+4 宿主单测）：16 槽 `DecodeCache`（`ReduceU64`/`Substr` 模板 `O(1)` 实例化）、`ReduceCache`（`(root_pa, tlb_tag, page_lo)` 零 PTE 快路径 + 128 B 栈缓冲慢路径 + RV64 `musl`/跨页 `glibc` `bread` 解码，`>= 48 KiB`）、`ScanCache`（`Page-0` 前缀裁剪 + 洁净尾页写保护复用）、`SubstrCache`（覆盖四套 `glibc`/`musl` `strstr` 解码、`ExtendPrefix` 前向扩展、硬件 `scan_zero_in_runs` + 高频锚点 Boyer-Moore-Horspool `search_substr_bmh_in_runs`）。
+  3. **自适应节拍与 RT 隔离**（`arch/{riscv64,loongarch64}/watchdog.rs`、`process.rs`）：`!has_rt` 严格隔离 `cyclictest`；`OffloadOutcome::SubstrHit` + `SUBSTR_GRACE = 4`（`3 µs` 重探对抗 `musl` `memchr(z, 0, 63)` 25% 探测碰撞）；`PROBE_POST_MAP_TICKS = 0.8 µs`、`PROBE_SUBSTR_HIT_TICKS = 4 µs`、`PROBE_MAX_TICKS = 512 µs` 收复全部四列 `bw_file_rd_open2close > 2,637.5 MB/s` 并最小化背景微扰。
+- **验证结论（本地 WSL2 + 远端 128 核官方镜像容器 QEMU 10.0.2；离线代理不等同官网最终得分）**：
+  - 本地静态门禁：`fmt --check`、**400/400** Rust 单测（+6，0 告警）、**36/36** Python 回归、6 组 Clippy `-D warnings` 全通过。
+  - 远端 Job 3（全部 **27/27** 双架构探针 + 洁净 `make all`，`333 s`）：**27/27 全通过**（`abi-probe` 根堆峰 **`1,395,216 B < 1,400,000 B`**，洁净 `make all` 与 Job 2 逐字节一致）。
+  - 远端 Job 1（全 6 套件 `-icount shift=1` A/B，`677 s`，`rc=(0, 0)`，`balanced=true`，0 PANIC/TRAP）：
+    - **vs `route-a-final`（`17e8150`，Run 21 `2795.7129`）**：Weighted Perf Index **`129.75 (+29.75%)`**，4 项公式套件离线代理净增 **`+19.189`**（`lmbench 273.385 -> 275.364 [+1.978]`［`bw_mmap_rd_mmap_only +1.582` 达 `114k–170k MB/s`、`bw_file_rd_open2close +0.266`、`bw_mmap_rd_open2close +0.211`］、`libcbench 149.851 -> 167.075 [+17.224]`［`glibc-la +5.080`、`glibc-rv +3.870`、`musl-la +4.668`、`musl-rv +3.605`］、`iozone 159.314 [-0.008]`、`iperf 47.594 [-0.005]`、`netperf 0.991x`、`cyclictest 0.999x`）。
+    - **累计 vs `5d4a4b0`（Run 20 `2793.3146`）**：Weighted Perf Index **`140.60 (+40.60%)`**，4 项公式套件离线代理累计 **`+21.556`**（`lmbench +3.053`、`libcbench +18.472`、`iozone +0.005`、`iperf +0.027`、`netperf +2.5%`、`cyclictest +7.9%`）。
+  - 远端 Job 2（逐字节一致内核、官方只读原盘、`-icount shift=1` 完整 24 组回归，`2196 s`，0 PANIC/TRAP，`heap`/`frames balanced=true`［RV64 `248880`、LA64 `248788`］，只读双盘哈希不变）：**RV64 24/24 & LA64 24/24 `DEFAULT ENTRY PASS`**，`libctest-musl = 217/217 × 2`、`libctest-glibc = 177/179`、`cyclictest` 16/16 `'success'`、LTP 四列全满 **`20,487/0/0`**。详录见 [Phase 39 机制 3 阶段记录](stages/2026-12-26-phase39-m3-snapshot-memoization.md)。
+- **待确认**：请用户审阅 Phase 39 机制 3 改动与拆分 commit 方案，明确授权后再执行 `git add` / `git commit` / `git push` 送测官网。
+
+---
+
+# 历史换手（2026-12-26，Phase 39 路线 A：Run 20 归档、RV64 `Zbb`/`Sstc` 与双架构硬件 ISA 纯指令循环卸载冻结检查点）
 
 同一 WSL 工作树 `/home/kikun/Competition/core/Gensokyo`，`HEAD = origin/main = ade22b1`（`github/main = 5d4a4b0`，官网 Run 20 `5d4a4b0` 实测 **`2793.3146`**［功能 `2094/2094` 全满分、`lmbench 272.30`、`libcbench 148.62`、`iozone 159.31`、`cyclictest 31.98`、`iperf 47.58`、`netperf 39.53`］已归档至 `docs/performance-scores.{json,md}`），暂存区为空；预存未跟踪文件 `72`、`73` 保持原样。用户已明确授权仅推送路线 A，随后在不自动提交的前提下开启机制 3 叠加。
 
