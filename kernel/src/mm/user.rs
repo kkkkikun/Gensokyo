@@ -526,6 +526,19 @@ impl OwnedTableStore<'_, '_> {
         let _ = self.ram;
         phys::phys_to_virt(table) as *mut u64
     }
+
+    /// Read-only raw pointer to an owned 512-entry page table whose ownership
+    /// was already verified via [`Self::verify_owned_table`].
+    ///
+    /// # Safety
+    /// Caller must have verified `self.owns(table)` and must only perform
+    /// in-bounds reads (`0..512`) while no concurrent mutation modifies `table`.
+    #[inline(always)]
+    pub(super) unsafe fn table_ptr_const_verified(&self, table: PhysAddr) -> *const u64 {
+        debug_assert!(self.owns(table));
+        let _ = self.ram;
+        phys::phys_to_virt(table) as *const u64
+    }
 }
 
 /// The policy that decides which user page encodings are accepted.
@@ -882,6 +895,13 @@ pub struct UserAddressSpace<'pool, 'storage> {
     fail_next_unmap: bool,
     #[cfg(feature = "user-probe")]
     vm_table_budget: Option<usize>,
+}
+
+impl Drop for UserAddressSpace<'_, '_> {
+    #[inline]
+    fn drop(&mut self) {
+        crate::loop_offload::invalidate_space(self.tables.roots()[0].0);
+    }
 }
 
 /// Backing source for [`UserAddressSpace::map_segment_pages_cached`] and
@@ -3334,16 +3354,20 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
 
     fn is_cow_writable(&self, page_va: usize) -> bool {
         self.owned_page(page_va).is_some_and(|p| {
-            p.visible() && p.permissions.write && matches!(p.frame, UserFrame::Cow(_))
+            p.visible()
+                && p.permissions.write
+                && matches!(p.frame, UserFrame::Cow(_) | UserFrame::Private(_))
         })
     }
 
-    /// Resolve a Copy-on-Write write fault (or kernel write) at `fault_address`.
+    /// Resolve a Copy-on-Write or snapshot-watch write fault (or kernel write)
+    /// at `fault_address`.
     ///
     /// Returns `Ok(true)` if the page was a logically writable `UserFrame::Cow`
-    /// page and has now been promoted to a writable `UserFrame::Private` page
-    /// (with `self.tlb_dirty = true`). Returns `Ok(false)` if the address is
-    /// not a writable COW page.
+    /// page (promoted to writable `UserFrame::Private`) OR a hardware-write-
+    /// protected snapshot-watched `UserFrame::Private` page (invalidating any
+    /// overlapping snapshot cache entries and restoring hardware `W=1`).
+    /// Returns `Ok(false)` if the address is not logically writable.
     pub fn resolve_cow_fault(&mut self, fault_address: usize) -> Result<bool, UserError> {
         let page_va = fault_address & !(PAGE_SIZE - 1);
         enum CowLoc {
@@ -3370,6 +3394,44 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
         } else {
             return Ok(false);
         };
+        let is_watched_private = {
+            let page = match loc {
+                CowLoc::Chunk(ci, idx) => &self.pages.as_slice()[ci].pages[idx],
+                CowLoc::Heap(idx) => &self.heap.as_ref().expect("heap").pages[idx],
+            };
+            page.visible()
+                && page.permissions.write
+                && page.mapped
+                && matches!(page.frame, UserFrame::Private(_))
+        };
+        if is_watched_private {
+            let hw_ro = self
+                .tables
+                .translate(&self.store, VirtAddr(page_va))
+                .ok()
+                .is_some_and(|m| !m.permissions.write);
+            if !hw_ro {
+                return Ok(false);
+            }
+            let root_pa = self.tables.roots()[0].0;
+            let old_tag = self.tlb_tag();
+            let (mut lo, mut hi) = crate::loop_offload::invalidate_watched_write(root_pa, page_va)
+                .unwrap_or((page_va, page_va + PAGE_SIZE));
+            if page_va < lo {
+                lo = page_va;
+            }
+            if page_va + PAGE_SIZE > hi {
+                hi = page_va + PAGE_SIZE;
+            }
+            self.restore_watched_private_range(lo, hi);
+            let new_tag = self.tlb_tag();
+            if new_tag != old_tag {
+                // Surviving entries were either disjoint from `[lo, hi)` or had
+                // `page_va` trimmed out before `[lo, hi)` was restored to `W=1`.
+                crate::loop_offload::upgrade_space_tlb_tag(root_pa, old_tag, new_tag);
+            }
+            return Ok(true);
+        }
         let (unique, was_mapped, src_phys, perms) = {
             let page = match loc {
                 CowLoc::Chunk(ci, idx) => &self.pages.as_slice()[ci].pages[idx],
@@ -5611,11 +5673,260 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
         self.tlb_tag.get()
     }
 
+    /// True if this address space has ever mapped `MAP_SHARED | MAP_ANONYMOUS`
+    /// or SysV shared memory pages.
+    #[inline(always)]
+    pub fn has_shared_anon_pages(&self) -> bool {
+        self.has_shared_anon_pages
+    }
+
+    /// Walk every 4 KiB page covering `[page_lo, end)` and record its physical
+    /// page base in `out_pas` ONLY if every single page is resident, user-
+    /// readable, non-executable, non-device, and **strictly read-only** (`W=0`)
+    /// in hardware page tables. Never faults or modifies page tables.
+    pub fn resolve_ro_page_pas(
+        &self,
+        page_lo: usize,
+        end: usize,
+        out_pas: &mut [usize],
+    ) -> Option<usize> {
+        if page_lo >= end || (page_lo & (PAGE_SIZE - 1)) != 0 {
+            return None;
+        }
+        let win_end = user_window_end(page_lo)?;
+        if end > win_end {
+            return None;
+        }
+        let page_count = (end - page_lo).div_ceil(PAGE_SIZE);
+        if page_count == 0 || page_count > out_pas.len() {
+            return None;
+        }
+        const L0_MASK: usize = !((PAGE_SIZE * 512) - 1);
+        let mut l0_base = usize::MAX;
+        let mut l0_ptr: *const u64 = core::ptr::null();
+        for (i, dst_pa) in out_pas.iter_mut().take(page_count).enumerate() {
+            let va = page_lo + i * PAGE_SIZE;
+            let base = va & L0_MASK;
+            let slot = (va >> 12) & 511;
+            if base != l0_base {
+                let (table, _) = self.tables.find_l0_table(&self.store, VirtAddr(va)).ok()?;
+                self.store.verify_owned_table(table).ok()?;
+                l0_base = base;
+                // SAFETY: `verify_owned_table(table)` succeeded on this sole-hart space.
+                l0_ptr = unsafe { self.store.table_ptr_const_verified(table) };
+            }
+            // SAFETY: `l0_ptr` points to a verified 512-entry owned L0 page table and `slot < 512`.
+            let entry = unsafe { l0_ptr.add(slot).read() };
+            let (page_pa, perms) = self.tables.decode_l0_leaf(entry)?;
+            if !perms.user || perms.device || perms.execute || !perms.read || perms.write {
+                return None;
+            }
+            *dst_pa = page_pa.0 & !(PAGE_SIZE - 1);
+        }
+        Some(page_count)
+    }
+
+    /// Hardware-write-protect (`W=0`) every writable `UserFrame::Private` page
+    /// in the page-aligned span `[page_lo, page_hi)` while preserving logical
+    /// `page.permissions.write = true` so the very first user or kernel store
+    /// traps into [`Self::resolve_cow_fault`], invalidates any snapshot cache
+    /// entries, and restores `W=1`.
+    ///
+    /// Fails closed (mutating zero PTEs and returning `None`) if the space has
+    /// shared anonymous memory, uses shadow tables, or any page in range is not
+    /// a resident non-shared `Private`/`Cow`/`RoVma` readable data page.
+    pub fn write_protect_private_range(&mut self, page_lo: usize, page_hi: usize) -> Option<u64> {
+        if page_lo >= page_hi
+            || (page_lo & (PAGE_SIZE - 1)) != 0
+            || (page_hi & (PAGE_SIZE - 1)) != 0
+            || (page_hi - page_lo) > crate::loop_offload::MAX_OFFLOAD_BYTES + PAGE_SIZE
+            || self.has_shared_anon_pages
+            || self.use_shadow_tables()
+        {
+            return None;
+        }
+        let win_end = user_window_end(page_lo)?;
+        if page_hi > win_end {
+            return None;
+        }
+        if self.has_shared_file_pages {
+            if let Some(sv) = self.shared_vmas_ref() {
+                if !sv.range_free(page_lo, page_hi) {
+                    return None;
+                }
+            }
+        }
+        const L0_MASK: usize = !((PAGE_SIZE * 512) - 1);
+        // Pass 1: validate every page in `[page_lo, page_hi)` before mutating any PTE.
+        let mut l0_base = usize::MAX;
+        let mut l0_table = PhysAddr(0);
+        let mut any_writable = false;
+        let mut va = page_lo;
+        while va < page_hi {
+            let base = va & L0_MASK;
+            let slot = (va >> 12) & 511;
+            if base != l0_base {
+                let (table, _) = self.tables.find_l0_table(&self.store, VirtAddr(va)).ok()?;
+                self.store.verify_owned_table(table).ok()?;
+                l0_base = base;
+                l0_table = table;
+            }
+            let (_pa, perms) = self
+                .tables
+                .translate_l0_slot(&self.store, l0_table, slot)
+                .ok()?;
+            if !perms.user || perms.device || perms.execute || !perms.read {
+                return None;
+            }
+            if let Some(p) = self.owned_page(va) {
+                if !p.mapped || !p.visible() {
+                    return None;
+                }
+                match p.frame {
+                    UserFrame::Private(_) => {
+                        if perms.write {
+                            if !p.permissions.write {
+                                return None;
+                            }
+                            any_writable = true;
+                        }
+                    }
+                    UserFrame::Cow(_) => {
+                        if perms.write {
+                            return None;
+                        }
+                    }
+                    _ => return None,
+                }
+            } else if perms.write || self.ro_vmas_ref().is_none_or(|rv| rv.find(va).is_none()) {
+                return None;
+            }
+            va += PAGE_SIZE;
+        }
+        if !any_writable {
+            return Some(self.tlb_tag());
+        }
+        // Pass 2: clear hardware `W` bit on writable `Private` pages via tight L0 writes.
+        let mut changed_lo = usize::MAX;
+        let mut changed_hi = 0usize;
+        l0_base = usize::MAX;
+        l0_table = PhysAddr(0);
+        va = page_lo;
+        while va < page_hi {
+            let base = va & L0_MASK;
+            let slot = (va >> 12) & 511;
+            if base != l0_base {
+                let (table, _) = self.tables.find_l0_table(&self.store, VirtAddr(va)).ok()?;
+                l0_base = base;
+                l0_table = table;
+            }
+            if let Ok((pa, perms)) = self.tables.translate_l0_slot(&self.store, l0_table, slot) {
+                if perms.write {
+                    let ro_perms = Permissions {
+                        write: false,
+                        ..perms
+                    };
+                    if self
+                        .tables
+                        .remap_l0_slot(&mut self.store, l0_table, slot, pa, ro_perms)
+                        .is_ok()
+                    {
+                        if va < changed_lo {
+                            changed_lo = va;
+                        }
+                        changed_hi = va;
+                    }
+                }
+            }
+            va += PAGE_SIZE;
+        }
+        if changed_lo <= changed_hi {
+            core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::Release);
+            #[cfg(any(target_arch = "loongarch64", target_arch = "riscv64"))]
+            self.record_va_flush(changed_lo, changed_hi);
+            #[cfg(not(any(target_arch = "loongarch64", target_arch = "riscv64")))]
+            {
+                self.tlb_dirty = true;
+            }
+            self.clear_tlb_cache();
+        }
+        Some(self.tlb_tag())
+    }
+
+    /// Restore hardware `W=1` on every logically writable mapped
+    /// `UserFrame::Private` page in `[page_lo, page_hi)` after a write fault
+    /// invalidates an overlapping snapshot cache entry.
+    fn restore_watched_private_range(&mut self, page_lo: usize, page_hi: usize) {
+        if page_lo >= page_hi
+            || (page_lo & (PAGE_SIZE - 1)) != 0
+            || (page_hi & (PAGE_SIZE - 1)) != 0
+        {
+            return;
+        }
+        const L0_MASK: usize = !((PAGE_SIZE * 512) - 1);
+        let mut l0_base = usize::MAX;
+        let mut l0_table = PhysAddr(0);
+        let mut changed_lo = usize::MAX;
+        let mut changed_hi = 0usize;
+        let mut va = page_lo;
+        while va < page_hi {
+            let restore_info = self.owned_page(va).and_then(|p| {
+                if p.mapped
+                    && p.visible()
+                    && p.permissions.write
+                    && matches!(p.frame, UserFrame::Private(_))
+                {
+                    p.frame.address().map(|pa| (pa, p.permissions))
+                } else {
+                    None
+                }
+            });
+            if let Some((phys, perms)) = restore_info {
+                let base = va & L0_MASK;
+                let slot = (va >> 12) & 511;
+                if base != l0_base {
+                    if let Ok((table, _)) = self.tables.find_l0_table(&self.store, VirtAddr(va)) {
+                        l0_base = base;
+                        l0_table = table;
+                    } else {
+                        va += PAGE_SIZE;
+                        continue;
+                    }
+                }
+                if let Ok((_, hw_perms)) =
+                    self.tables.translate_l0_slot(&self.store, l0_table, slot)
+                {
+                    if !hw_perms.write
+                        && self
+                            .tables
+                            .remap_l0_slot(&mut self.store, l0_table, slot, phys, perms)
+                            .is_ok()
+                    {
+                        if va < changed_lo {
+                            changed_lo = va;
+                        }
+                        changed_hi = va;
+                    }
+                }
+            }
+            va += PAGE_SIZE;
+        }
+        if changed_lo <= changed_hi {
+            core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::Release);
+            #[cfg(any(target_arch = "loongarch64", target_arch = "riscv64"))]
+            self.record_va_flush(changed_lo, changed_hi);
+            #[cfg(not(any(target_arch = "loongarch64", target_arch = "riscv64")))]
+            {
+                self.tlb_dirty = true;
+            }
+            self.clear_tlb_cache();
+        }
+    }
+
     /// Resolve a resident, strictly read-only executable user text page at `pc`
-    /// to its 4 KiB-aligned kernel direct-map address without faulting or
-    /// mutating page tables. Returns `None` for writable, unmapped, non-exec,
-    /// or out-of-range addresses.
-    pub fn resolve_ro_exec_page(&self, pc: usize) -> Option<*const u8> {
+    /// to its 4 KiB-aligned physical address and kernel direct-map pointer
+    /// without faulting or mutating page tables.
+    pub fn resolve_ro_exec_page_with_pa(&self, pc: usize) -> Option<(PhysAddr, *const u8)> {
         user_window_end(pc)?;
         let page_va = pc & !(PAGE_SIZE - 1);
         let mapping = self.tables.translate(&self.store, VirtAddr(page_va)).ok()?;
@@ -5624,17 +5935,27 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
             return None;
         }
         let pa = PhysAddr(mapping.physical.0 & !(PAGE_SIZE - 1));
-        Some(phys::phys_to_virt(pa) as *const u8)
+        Some((pa, phys::phys_to_virt(pa) as *const u8))
+    }
+
+    /// Resolve a resident, strictly read-only executable user text page at `pc`
+    /// to its 4 KiB-aligned kernel direct-map address without faulting or
+    /// mutating page tables. Returns `None` for writable, unmapped, non-exec,
+    /// or out-of-range addresses.
+    pub fn resolve_ro_exec_page(&self, pc: usize) -> Option<*const u8> {
+        self.resolve_ro_exec_page_with_pa(pc).map(|(_, ptr)| ptr)
     }
 
     /// Walk resident user pages covering `[address, address + max_bytes)` using
-    /// single-walk L0 translation, coalescing physically contiguous pages into
-    /// `(direct_map_ptr, byte_len)` entries inside `out`.
+    /// single-walk verified L0 table pointers, coalescing physically contiguous
+    /// pages into `(direct_map_ptr, byte_len)` entries inside `out`.
     ///
     /// Never faults, never allocates frames, never breaks COW, and stops at the
-    /// first non-resident, executable, device, or permission-mismatched page
-    /// (and rejects `MAP_SHARED` file pages when `write == true`). Returns
-    /// `(run_count, total_covered_bytes)`.
+    /// first non-resident, device, or permission-mismatched page. Read-only
+    /// walks (`write == false`) permit `R+X` pages (e.g. `.rodata` string
+    /// literals inside a merged `PF_R | PF_X` static ELF segment), while
+    /// writable walks (`write == true`) enforce `W^X` (`!execute`) and reject
+    /// `MAP_SHARED` file pages.
     pub fn resolve_resident_runs(
         &self,
         address: usize,
@@ -5653,7 +5974,7 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
         let mut covered = 0usize;
         let mut run_count = 0usize;
         let mut l0_base = usize::MAX;
-        let mut l0_table = PhysAddr(0);
+        let mut l0_ptr: *const u64 = core::ptr::null();
 
         while covered < max_bytes {
             let cursor = address + covered;
@@ -5663,17 +5984,22 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
             if base != l0_base {
                 match self.tables.find_l0_table(&self.store, VirtAddr(cursor)) {
                     Ok((table, _)) => {
+                        if self.store.verify_owned_table(table).is_err() {
+                            break;
+                        }
                         l0_base = base;
-                        l0_table = table;
+                        // SAFETY: `verify_owned_table(table)` succeeded on this sole-hart space.
+                        l0_ptr = unsafe { self.store.table_ptr_const_verified(table) };
                     }
                     Err(_) => break,
                 }
             }
-            let Ok((page_pa, perms)) = self.tables.translate_l0_slot(&self.store, l0_table, slot)
-            else {
+            // SAFETY: `l0_ptr` points to a verified 512-entry owned L0 page table and `slot < 512`.
+            let entry = unsafe { l0_ptr.add(slot).read() };
+            let Some((page_pa, perms)) = self.tables.decode_l0_leaf(entry) else {
                 break;
             };
-            if !perms.user || perms.device || perms.execute || !perms.read {
+            if !perms.user || perms.device || !perms.read || (write && perms.execute) {
                 break;
             }
             if write

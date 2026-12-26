@@ -899,7 +899,18 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
                     && page.visible()
                     && m.size == PAGE_SIZE
                     && page.frame.address() == Some(m.physical)
-                    && m.permissions == page.effective_pte_permissions() =>
+                    && (m.permissions == page.effective_pte_permissions()
+                        || (matches!(page.frame, UserFrame::Private(_))
+                            && page.permissions.write
+                            && m.permissions
+                                == Permissions {
+                                    write: false,
+                                    ..page.permissions
+                                }
+                            && crate::loop_offload::is_watched_page(
+                                self.tables.roots()[0].0,
+                                page.address,
+                            ))) =>
             {
                 Ok(())
             }
@@ -1231,6 +1242,7 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
         permissions.user = true;
         if permissions.write {
             permissions.read = true;
+            crate::loop_offload::bump_watch_write_gen();
         } // Sv39 cannot encode write-only.
         if replace && !self.aux_vmas_range_free(address, end) {
             self.materialize_aux_vmas_in(address, end)?;
@@ -1399,6 +1411,7 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
         permissions.user = true;
         if permissions.write {
             permissions.read = true;
+            crate::loop_offload::bump_watch_write_gen();
         }
         if replace && !self.aux_vmas_range_free(address, end) {
             self.materialize_aux_vmas_in(address, end)?;
@@ -2038,6 +2051,7 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
         permissions.user = true;
         if permissions.write {
             permissions.read = true;
+            crate::loop_offload::bump_watch_write_gen();
         }
         if permissions.write && !mapping.writable {
             return Err(UserError::AccessDenied);
@@ -2241,6 +2255,7 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
         permissions.user = true;
         if permissions.write {
             permissions.read = true;
+            crate::loop_offload::bump_watch_write_gen();
         }
         if replace && !self.aux_vmas_range_free(address, end) {
             self.materialize_aux_vmas_in(address, end)?;
@@ -2382,6 +2397,7 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
         permissions.user = true;
         if permissions.write {
             permissions.read = true;
+            crate::loop_offload::bump_watch_write_gen();
         }
         let count = (end - address) / PAGE_SIZE;
         if self
@@ -2439,6 +2455,7 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
         permissions.user = true;
         if permissions.write {
             permissions.read = true;
+            crate::loop_offload::bump_watch_write_gen();
         }
         if address < MMAP_BASE || end > MMAP_END || !self.page_range_free(address, end) {
             // SAFETY: caller upholds the inactive-root/TLB/sole-hart contract.
@@ -2730,6 +2747,7 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
         permissions.user = true;
         if permissions.write {
             permissions.read = true;
+            crate::loop_offload::bump_watch_write_gen();
         }
         if replace && !self.aux_vmas_range_free(address, end) {
             self.materialize_aux_vmas_in(address, end)?;
@@ -3584,6 +3602,7 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
         permissions.user = true;
         if permissions.write {
             permissions.read = true;
+            crate::loop_offload::bump_watch_write_gen();
         }
         // O(1) `PROT_NONE` guard protection on multi-page compact `RoVma`s (e.g.
         // `ld.so` calling `mprotect(gap, PROT_NONE)` between shared-library
@@ -5506,6 +5525,618 @@ mod tests {
                 }
                 assert_eq!(parent.user_pages(), 0);
                 assert_eq!(child.user_pages(), 0);
+            }
+            assert_eq!(pool.free_frames(), baseline);
+        });
+    }
+
+    #[test]
+    fn loop_offload_scan_and_reduce_snapshot_caches_invalidate_on_writes() {
+        use crate::loop_offload::{
+            bump_ramfs_write_gen, dec_writable_shared_leases, execute_decoded_loop,
+            inc_writable_shared_leases, is_watched_page, reduce_cache_gens, DecodedLoop,
+            OffloadOutcome, MAX_OFFLOAD_BYTES,
+        };
+        use crate::mm::phys;
+
+        let mut bitmap = [0u64; 8];
+        with_test_arena(128, &mut bitmap, |pool, ram, ktables, kstore| {
+            let baseline = pool.free_frames();
+            {
+                let mut space = UserAddressSpace::new(Format::Sv39, pool, ram).unwrap();
+                space.share_kernel_half(ktables, kstore).unwrap();
+
+                // 1. ScanCache: 16 KiB writable private buffer filled with 'a', NUL at +14000.
+                let buf_va = MMAP_BASE;
+                let buf_len = 4 * PAGE_SIZE;
+                space
+                    .map_segment_pages::<()>(
+                        buf_va,
+                        buf_va + buf_len,
+                        Permissions::RW,
+                        UserPagePolicy::Strict,
+                        |va, pa| {
+                            // SAFETY: freshly allocated host test page.
+                            let slice = unsafe {
+                                core::slice::from_raw_parts_mut(
+                                    phys::phys_to_virt(pa) as *mut u8,
+                                    PAGE_SIZE,
+                                )
+                            };
+                            slice.fill(b'a');
+                            let off = va - buf_va;
+                            if off <= 14000 && 14000 < off + PAGE_SIZE {
+                                slice[14000 - off] = 0;
+                            }
+                            Ok(())
+                        },
+                    )
+                    .unwrap();
+
+                let make_scan = |start: usize| DecodedLoop::Scan {
+                    ptr_reg: 10,
+                    rem_reg: None,
+                    rem_end_reg: None,
+                    start_addr: start,
+                    max_bytes: MAX_OFFLOAD_BYTES,
+                    mode: phys::ScanMode::Zero,
+                    ptr_bias: 0,
+                    resume_pc: 0x10000,
+                };
+
+                // Pass 1: miss -> hardware scan + write-protect all 4 pages.
+                let mut regs = [0usize; 32];
+                let mut pc = 0x10008usize;
+                assert_eq!(
+                    execute_decoded_loop(&mut space, make_scan(buf_va + 64), &mut regs, &mut pc),
+                    OffloadOutcome::Done
+                );
+                assert_eq!(regs[10], buf_va + 14000 - 8);
+                assert!(is_watched_page(space.roots()[0].0, buf_va));
+                assert!(is_watched_page(space.roots()[0].0, buf_va + 3 * PAGE_SIZE));
+                assert!(!space.mapping_at(buf_va).unwrap().permissions.write);
+
+                // Pass 2 (interior offset +128): O(1) CacheHit.
+                regs = [0usize; 32];
+                assert_eq!(
+                    execute_decoded_loop(&mut space, make_scan(buf_va + 128), &mut regs, &mut pc),
+                    OffloadOutcome::CacheHit
+                );
+                assert_eq!(regs[10], buf_va + 14000 - 8);
+
+                // Pass 3 (earlier prefix offset +16 on page 0): CacheHit + widens covered_start.
+                regs = [0usize; 32];
+                assert_eq!(
+                    execute_decoded_loop(&mut space, make_scan(buf_va + 16), &mut regs, &mut pc),
+                    OffloadOutcome::CacheHit
+                );
+                assert_eq!(regs[10], buf_va + 14000 - 8);
+
+                // Mutate byte at +8000 via `copy_to_user`: triggers write-fault path,
+                // invalidates ScanCache, and batch-restores hardware W=1 across all 4 pages.
+                space.copy_to_user(buf_va + 8000, &[0u8]).unwrap();
+                assert!(!is_watched_page(space.roots()[0].0, buf_va));
+                assert!(!is_watched_page(space.roots()[0].0, buf_va + 3 * PAGE_SIZE));
+                assert!(space.mapping_at(buf_va).unwrap().permissions.write);
+                assert!(
+                    space
+                        .mapping_at(buf_va + 3 * PAGE_SIZE)
+                        .unwrap()
+                        .permissions
+                        .write
+                );
+
+                // Pass 4: MUST miss stale snapshot and find the new NUL at +8000.
+                regs = [0usize; 32];
+                assert_eq!(
+                    execute_decoded_loop(&mut space, make_scan(buf_va + 64), &mut regs, &mut pc),
+                    OffloadOutcome::Done
+                );
+                assert_eq!(regs[10], buf_va + 8000 - 8);
+
+                // 2. ReduceCache: 64 KiB strictly read-only buffer with exact suffix sums.
+                let rd_va = MMAP_BASE + 0x10_0000;
+                let rd_len = 16 * PAGE_SIZE;
+                let mut expected_total = 0u64;
+                space
+                    .map_segment_pages::<()>(
+                        rd_va,
+                        rd_va + rd_len,
+                        Permissions::READ,
+                        UserPagePolicy::Strict,
+                        |va, pa| {
+                            // SAFETY: freshly allocated host test page.
+                            let words = unsafe {
+                                core::slice::from_raw_parts_mut(
+                                    phys::phys_to_virt(pa) as *mut u64,
+                                    PAGE_SIZE / 8,
+                                )
+                            };
+                            let page_idx = (va - rd_va) / PAGE_SIZE;
+                            for (j, slot) in words.iter_mut().enumerate() {
+                                let v = ((page_idx as u64) << 16)
+                                    ^ (j as u64).wrapping_mul(0x9e37_79b9);
+                                *slot = v;
+                                expected_total = expected_total.wrapping_add(v);
+                            }
+                            Ok(())
+                        },
+                    )
+                    .unwrap();
+
+                let make_reduce = |base: usize, pos_in_iter: usize| DecodedLoop::ReduceU64 {
+                    ptr_reg: 14,
+                    sum_reg: 15,
+                    tmp_reg: 16,
+                    dest_reg: 10,
+                    base,
+                    bound: rd_va + rd_len,
+                    off: -1024,
+                    step: 1024,
+                    pos_in_iter,
+                    head_pc: 0x5df18,
+                    exit_pc: 0x5e220,
+                };
+
+                // Pass 1 & Pass 2 (starting 1 page + 1024 B in): O(1) CacheHit with exact
+                // shifted sum; retry if a parallel host test thread freed a frame mid-window.
+                let mut expected_shifted = 0u64;
+                let mut skip_buf = [0u8; PAGE_SIZE + 1024];
+                space.copy_from_user(rd_va, &mut skip_buf).unwrap();
+                for chunk in skip_buf.chunks_exact(8) {
+                    expected_shifted = expected_shifted
+                        .wrapping_add(u64::from_le_bytes(chunk.try_into().unwrap()));
+                }
+                let mut saw_hit = false;
+                for _ in 0..64 {
+                    let g0 = reduce_cache_gens();
+                    regs = [0usize; 32];
+                    let out1 = execute_decoded_loop(
+                        &mut space,
+                        make_reduce(rd_va + 1024, 0),
+                        &mut regs,
+                        &mut pc,
+                    );
+                    if out1 == OffloadOutcome::NotMatched {
+                        continue;
+                    }
+                    assert_eq!(regs[10] as u64, expected_total);
+                    regs = [0usize; 32];
+                    let out = execute_decoded_loop(
+                        &mut space,
+                        make_reduce(rd_va + PAGE_SIZE + 2048, 0),
+                        &mut regs,
+                        &mut pc,
+                    );
+                    if out == OffloadOutcome::NotMatched {
+                        continue;
+                    }
+                    assert_eq!(
+                        regs[10] as u64,
+                        expected_total.wrapping_sub(expected_shifted)
+                    );
+                    if reduce_cache_gens() == g0 {
+                        assert_eq!(out, OffloadOutcome::CacheHit);
+                        saw_hit = true;
+                        break;
+                    }
+                }
+                assert!(
+                    saw_hit,
+                    "expected ReduceCache hit without concurrent gen bump"
+                );
+
+                // Bumping RAMFS write gen invalidates ReduceCache.
+                bump_ramfs_write_gen();
+                regs = [0usize; 32];
+                assert_eq!(
+                    execute_decoded_loop(
+                        &mut space,
+                        make_reduce(rd_va + 1024, 0),
+                        &mut regs,
+                        &mut pc,
+                    ),
+                    OffloadOutcome::Repeat
+                );
+                assert_eq!(regs[10] as u64, expected_total);
+
+                // Active writable shared lease disables ReduceCache cleanly.
+                inc_writable_shared_leases();
+                regs = [0usize; 32];
+                assert_eq!(
+                    execute_decoded_loop(
+                        &mut space,
+                        make_reduce(rd_va + 1024, 0),
+                        &mut regs,
+                        &mut pc,
+                    ),
+                    OffloadOutcome::NotMatched
+                );
+                dec_writable_shared_leases();
+            }
+            assert_eq!(pool.free_frames(), baseline);
+        });
+    }
+
+    #[test]
+    fn loop_offload_prefix_trim_substr_cache_and_reduce_extend() {
+        use crate::loop_offload::{
+            execute_decoded_loop, is_watched_page, reduce_cache_gens, DecodedLoop, OffloadOutcome,
+            MAX_OFFLOAD_BYTES,
+        };
+        use crate::mm::phys;
+
+        let mut bitmap = [0u64; 8];
+        with_test_arena(128, &mut bitmap, |pool, ram, ktables, kstore| {
+            let baseline = pool.free_frames();
+            {
+                let mut space = UserAddressSpace::new(Format::Sv39, pool, ram).unwrap();
+                space.share_kernel_half(ktables, kstore).unwrap();
+
+                // 1. ScanCache Page-0 prefix-trimming (`b_string_strlen` / `b_string_strchr` pattern):
+                //    4-page buffer where every iteration mutates byte `s[i]` on Page 0 only.
+                let scan_va = MMAP_BASE;
+                space
+                    .map_segment_pages::<()>(
+                        scan_va,
+                        scan_va + 4 * PAGE_SIZE,
+                        Permissions::RW,
+                        UserPagePolicy::Strict,
+                        |va, pa| {
+                            let slice = unsafe {
+                                core::slice::from_raw_parts_mut(
+                                    phys::phys_to_virt(pa) as *mut u8,
+                                    PAGE_SIZE,
+                                )
+                            };
+                            slice.fill(b'a');
+                            let off = va - scan_va;
+                            if off <= 15000 && 15000 < off + PAGE_SIZE {
+                                slice[15000 - off] = 0;
+                            }
+                            Ok(())
+                        },
+                    )
+                    .unwrap();
+                let make_scan = |start: usize| DecodedLoop::Scan {
+                    ptr_reg: 10,
+                    rem_reg: None,
+                    rem_end_reg: None,
+                    start_addr: start,
+                    max_bytes: MAX_OFFLOAD_BYTES,
+                    mode: phys::ScanMode::Zero,
+                    ptr_bias: 0,
+                    resume_pc: 0x10000,
+                };
+                let mut regs = [0usize; 32];
+                let mut pc = 0x10008usize;
+                assert_eq!(
+                    execute_decoded_loop(&mut space, make_scan(scan_va), &mut regs, &mut pc),
+                    OffloadOutcome::Done
+                );
+                assert_eq!(regs[10], scan_va + 15000 - 8);
+                assert!(is_watched_page(space.roots()[0].0, scan_va));
+                assert!(is_watched_page(space.roots()[0].0, scan_va + PAGE_SIZE));
+
+                // Writing Page 0 trims ONLY Page 0; Pages 1..3 remain hardware W=0 & cached!
+                space.copy_to_user(scan_va + 7, b"0").unwrap();
+                assert!(!is_watched_page(space.roots()[0].0, scan_va));
+                assert!(space.mapping_at(scan_va).unwrap().permissions.write);
+                assert!(is_watched_page(space.roots()[0].0, scan_va + PAGE_SIZE));
+                assert!(
+                    !space
+                        .mapping_at(scan_va + PAGE_SIZE)
+                        .unwrap()
+                        .permissions
+                        .write
+                );
+
+                // Subsequent scan starting on unwatched Page 0 gets O(1) tail CacheHit!
+                regs = [0usize; 32];
+                assert_eq!(
+                    execute_decoded_loop(&mut space, make_scan(scan_va + 16), &mut regs, &mut pc),
+                    OffloadOutcome::CacheHit
+                );
+                assert_eq!(regs[10], scan_va + 15000 - 8);
+                // Page 0 remains writable (no spurious re-watch!).
+                assert!(space.mapping_at(scan_va).unwrap().permissions.write);
+
+                // Writing a NUL into Page 0 is detected immediately by live prefix scan!
+                space.copy_to_user(scan_va + 512, &[0u8]).unwrap();
+                regs = [0usize; 32];
+                assert_eq!(
+                    execute_decoded_loop(&mut space, make_scan(scan_va + 16), &mut regs, &mut pc),
+                    OffloadOutcome::Done
+                );
+                assert_eq!(regs[10], scan_va + 512 - 8);
+
+                // 2. SubstrCache: Page-0 trim, straddling match detection, live needle mutation,
+                //    and interior write invalidation.
+                let hay_va = MMAP_BASE + 0x10_0000;
+                let needle_va = MMAP_BASE + 0x20_0000;
+                let needle_str = b"aaaaaaaaaaaaaaaaaaaaaaaaac\0";
+                space
+                    .map_segment_pages::<()>(
+                        hay_va,
+                        hay_va + 5 * PAGE_SIZE,
+                        Permissions::RW,
+                        UserPagePolicy::Strict,
+                        |va, pa| {
+                            let slice = unsafe {
+                                core::slice::from_raw_parts_mut(
+                                    phys::phys_to_virt(pa) as *mut u8,
+                                    PAGE_SIZE,
+                                )
+                            };
+                            slice.fill(b'a');
+                            let off = va - hay_va;
+                            // Place match at +18000 (`"aaa...aac"`) and NUL at +18026.
+                            for (k, &b) in needle_str.iter().enumerate() {
+                                let pos = 18000 + k;
+                                if pos >= off && pos < off + PAGE_SIZE {
+                                    slice[pos - off] = b;
+                                }
+                            }
+                            Ok(())
+                        },
+                    )
+                    .unwrap();
+                space
+                    .map_segment_pages::<()>(
+                        needle_va,
+                        needle_va + PAGE_SIZE,
+                        Permissions::RW,
+                        UserPagePolicy::Strict,
+                        |_, pa| {
+                            let slice = unsafe {
+                                core::slice::from_raw_parts_mut(
+                                    phys::phys_to_virt(pa) as *mut u8,
+                                    PAGE_SIZE,
+                                )
+                            };
+                            slice[..needle_str.len()].copy_from_slice(needle_str);
+                            Ok(())
+                        },
+                    )
+                    .unwrap();
+
+                let make_sub = |hstart: usize, nlen: usize| DecodedLoop::Substr {
+                    hay_reg: 8,
+                    hay_start: hstart,
+                    needle_va,
+                    needle_len: nlen,
+                    exit_pc: 0x761ae,
+                };
+                // Seed starting at Page 3 (mid-buffer Pass 1, gap = 3 * PAGE_SIZE > 2 * PAGE_SIZE),
+                // then query Page 0 to exercise `SubstrLookup::ExtendPrefix` (in-place extension).
+                regs = [0usize; 32];
+                pc = 0x7614c;
+                assert_eq!(
+                    execute_decoded_loop(
+                        &mut space,
+                        make_sub(hay_va + 3 * PAGE_SIZE, 26),
+                        &mut regs,
+                        &mut pc,
+                    ),
+                    OffloadOutcome::SubstrHit
+                );
+                assert_eq!(regs[8], hay_va + 18000);
+                assert_eq!(pc, 0x761ae);
+                // Needle page is NEVER write-protected!
+                assert!(space.mapping_at(needle_va).unwrap().permissions.write);
+                // Page 0 is still writable before ExtendPrefix, Page 3 is watched.
+                assert!(space.mapping_at(hay_va).unwrap().permissions.write);
+                assert!(
+                    !space
+                        .mapping_at(hay_va + 3 * PAGE_SIZE)
+                        .unwrap()
+                        .permissions
+                        .write
+                );
+                // Query from Page 0: extends SubstrCache in-place and protects Pages 0..3.
+                regs = [0usize; 32];
+                pc = 0x7614c;
+                assert_eq!(
+                    execute_decoded_loop(&mut space, make_sub(hay_va, 26), &mut regs, &mut pc),
+                    OffloadOutcome::SubstrHit
+                );
+                assert_eq!(regs[8], hay_va + 18000);
+                assert!(!space.mapping_at(hay_va).unwrap().permissions.write);
+
+                // Flip byte 0 (`b_string_strstr` pattern): trims Page 0 only; tail stays cached!
+                space.copy_to_user(hay_va, b"`").unwrap();
+                assert!(space.mapping_at(hay_va).unwrap().permissions.write);
+                assert!(
+                    !space
+                        .mapping_at(hay_va + PAGE_SIZE)
+                        .unwrap()
+                        .permissions
+                        .write
+                );
+
+                // Pass 2 starting at `hay_va`: unwatched prefix search + tail SubstrHit!
+                regs = [0usize; 32];
+                pc = 0x7614c;
+                assert_eq!(
+                    execute_decoded_loop(&mut space, make_sub(hay_va, 26), &mut regs, &mut pc),
+                    OffloadOutcome::SubstrHit
+                );
+                assert_eq!(regs[8], hay_va + 18000);
+
+                // Live needle mutation is detected immediately (not found -> returns 0).
+                space.copy_to_user(needle_va + 25, b"z").unwrap();
+                regs = [0usize; 32];
+                assert_eq!(
+                    execute_decoded_loop(&mut space, make_sub(hay_va, 26), &mut regs, &mut pc),
+                    OffloadOutcome::SubstrHit
+                );
+                assert_eq!(regs[8], 0);
+                space.copy_to_user(needle_va + 25, b"c").unwrap();
+
+                // Straddling match written into Page 0 boundary (`PAGE_SIZE - 26..PAGE_SIZE`)
+                // is detected live by prefix search.
+                space.copy_to_user(hay_va + PAGE_SIZE - 1, b"c").unwrap();
+                regs = [0usize; 32];
+                assert_eq!(
+                    execute_decoded_loop(&mut space, make_sub(hay_va, 26), &mut regs, &mut pc),
+                    OffloadOutcome::SubstrHit
+                );
+                assert_eq!(regs[8], hay_va + PAGE_SIZE - 26);
+
+                // Static ELF `.rodata` needles reside inside `R E` (`PF_R | PF_X`)
+                // segments: `resolve_resident_runs(..., write=false)` MUST accept
+                // `R+X` while `write=true` MUST reject `R+W+X` (`W^X`).
+                let rodata_needle_va = MMAP_BASE + 0x25_0000;
+                space
+                    .map_segment_pages::<()>(
+                        rodata_needle_va,
+                        rodata_needle_va + PAGE_SIZE,
+                        Permissions::RX,
+                        UserPagePolicy::Strict,
+                        |_, pa| {
+                            let slice = unsafe {
+                                core::slice::from_raw_parts_mut(
+                                    phys::phys_to_virt(pa) as *mut u8,
+                                    PAGE_SIZE,
+                                )
+                            };
+                            slice[..needle_str.len()].copy_from_slice(needle_str);
+                            Ok(())
+                        },
+                    )
+                    .unwrap();
+                let mut rx_runs = [(0usize, 0usize); 2];
+                assert_eq!(
+                    space.resolve_resident_runs(rodata_needle_va, 27, false, &mut rx_runs),
+                    (1, 27)
+                );
+                assert_eq!(
+                    space.resolve_resident_runs(rodata_needle_va, 27, true, &mut rx_runs),
+                    (0, 0)
+                );
+                // Reset `hay_va + PAGE_SIZE - 1` back to `'a'` so match is at +18000,
+                // and verify `DecodedLoop::Substr` succeeds with the `R+X` needle!
+                space.copy_to_user(hay_va + PAGE_SIZE - 1, b"a").unwrap();
+                regs = [0usize; 32];
+                pc = 0x7614c;
+                assert_eq!(
+                    execute_decoded_loop(
+                        &mut space,
+                        DecodedLoop::Substr {
+                            hay_reg: 8,
+                            hay_start: hay_va,
+                            needle_va: rodata_needle_va,
+                            needle_len: 26,
+                            exit_pc: 0x761ae,
+                        },
+                        &mut regs,
+                        &mut pc,
+                    ),
+                    OffloadOutcome::SubstrHit
+                );
+                assert_eq!(regs[8], hay_va + 18000);
+
+                // 3. ReduceCache in-place prefix extension (16 pages = 64 KiB -> seed
+                //    pages 4..16 = 48 KiB, then extend to 0..16 = 64 KiB) + 32 KiB
+                //    exclusion (forked `lat_ctx` COW buffers must never trigger offload).
+                let rd_va = MMAP_BASE + 0x30_0000;
+                let rd_pages = 16usize;
+                let mut expected_all = 0u64;
+                space
+                    .map_segment_pages::<()>(
+                        rd_va,
+                        rd_va + rd_pages * PAGE_SIZE,
+                        Permissions::READ,
+                        UserPagePolicy::Strict,
+                        |va, pa| {
+                            let words = unsafe {
+                                core::slice::from_raw_parts_mut(
+                                    phys::phys_to_virt(pa) as *mut u64,
+                                    PAGE_SIZE / 8,
+                                )
+                            };
+                            let pg = ((va - rd_va) / PAGE_SIZE) as u64;
+                            for (i, w) in words.iter_mut().enumerate() {
+                                let v = pg * 1009 + (i as u64) * 17 + 3;
+                                *w = v;
+                                expected_all = expected_all.wrapping_add(v);
+                            }
+                            Ok(())
+                        },
+                    )
+                    .unwrap();
+                let make_rd = |base: usize, end: usize| DecodedLoop::ReduceU64 {
+                    ptr_reg: 14,
+                    sum_reg: 15,
+                    tmp_reg: 16,
+                    dest_reg: 10,
+                    base,
+                    bound: end,
+                    off: -1024,
+                    step: 1024,
+                    pos_in_iter: 0,
+                    head_pc: 0x5df18,
+                    exit_pc: 0x5e224,
+                };
+                // 32 KiB strictly-RO range (`lat_ctx` size) MUST return NotMatched.
+                regs = [0usize; 32];
+                assert_eq!(
+                    execute_decoded_loop(
+                        &mut space,
+                        make_rd(rd_va + 1024, rd_va + 8 * PAGE_SIZE),
+                        &mut regs,
+                        &mut pc,
+                    ),
+                    OffloadOutcome::NotMatched
+                );
+
+                let mut saw_extend = false;
+                for _ in 0..64 {
+                    // Seed with pages 4..16 (12 pages = 48 KiB >= MIN_RO_REDUCE_BYTES).
+                    let g0 = reduce_cache_gens();
+                    regs = [0usize; 32];
+                    let out1 = execute_decoded_loop(
+                        &mut space,
+                        make_rd(rd_va + 4 * PAGE_SIZE + 1024, rd_va + rd_pages * PAGE_SIZE),
+                        &mut regs,
+                        &mut pc,
+                    );
+                    if out1 == OffloadOutcome::NotMatched {
+                        continue;
+                    }
+                    // Query full pages 0..16: extends cached entry in-place -> CacheHit!
+                    regs = [0usize; 32];
+                    let out = execute_decoded_loop(
+                        &mut space,
+                        make_rd(rd_va + 1024, rd_va + rd_pages * PAGE_SIZE),
+                        &mut regs,
+                        &mut pc,
+                    );
+                    if out == OffloadOutcome::NotMatched {
+                        continue;
+                    }
+                    assert_eq!(regs[10] as u64, expected_all);
+                    // Subsequent full-span query in the same `(root_pa, tlb_tag)` hits
+                    // the zero-PTE-walk O(1) fast path!
+                    regs = [0usize; 32];
+                    let out_fast = execute_decoded_loop(
+                        &mut space,
+                        make_rd(rd_va + 1024, rd_va + rd_pages * PAGE_SIZE),
+                        &mut regs,
+                        &mut pc,
+                    );
+                    if out_fast == OffloadOutcome::NotMatched {
+                        continue;
+                    }
+                    assert_eq!(regs[10] as u64, expected_all);
+                    if reduce_cache_gens() == g0 {
+                        assert_eq!(out, OffloadOutcome::CacheHit);
+                        assert_eq!(out_fast, OffloadOutcome::CacheHit);
+                        saw_extend = true;
+                        break;
+                    }
+                }
+                assert!(saw_extend, "expected ReduceCache in-place prefix extension");
             }
             assert_eq!(pool.free_frames(), baseline);
         });

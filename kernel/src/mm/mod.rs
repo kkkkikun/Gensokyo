@@ -318,6 +318,7 @@ impl<'a> FrameAllocator<'a> {
         self.bitmap[index / 64] &= !mask;
         self.allocated -= 1;
         self.cursor = self.cursor.min(index);
+        crate::loop_offload::bump_frame_free_gen();
         Ok(())
     }
 
@@ -425,6 +426,9 @@ impl<'a> FrameAllocator<'a> {
         }
         self.allocated -= freed;
         self.cursor = min_cursor;
+        if freed > 0 {
+            crate::loop_offload::bump_frame_free_gen();
+        }
         Ok(())
     }
 

@@ -2885,8 +2885,36 @@ pub unsafe fn sum_u64_fast(src: *const u8, len: usize) -> u64 {
         }
         sum = sum.wrapping_add(vec_sum);
     }
-    // SAFETY: remaining 8-byte words lie strictly inside `src..src + len`.
+    // 16× unrolled scalar reduction (`128 B/iter`) so RV64 cold-pass `ReduceCache`
+    // misses run faster than user `bread` instead of 1-word-per-iter loops.
+    // SAFETY: all loads lie strictly inside `src..src + len` and are 8-byte aligned.
     unsafe {
+        let mut s0 = 0u64;
+        let mut s1 = 0u64;
+        while rem >= 128 {
+            let q = p as *const u64;
+            s0 = s0
+                .wrapping_add(q.read())
+                .wrapping_add(q.add(2).read())
+                .wrapping_add(q.add(4).read())
+                .wrapping_add(q.add(6).read())
+                .wrapping_add(q.add(8).read())
+                .wrapping_add(q.add(10).read())
+                .wrapping_add(q.add(12).read())
+                .wrapping_add(q.add(14).read());
+            s1 = s1
+                .wrapping_add(q.add(1).read())
+                .wrapping_add(q.add(3).read())
+                .wrapping_add(q.add(5).read())
+                .wrapping_add(q.add(7).read())
+                .wrapping_add(q.add(9).read())
+                .wrapping_add(q.add(11).read())
+                .wrapping_add(q.add(13).read())
+                .wrapping_add(q.add(15).read());
+            p += 128;
+            rem -= 128;
+        }
+        sum = sum.wrapping_add(s0).wrapping_add(s1);
         while rem >= 8 {
             sum = sum.wrapping_add((p as *const u64).read());
             p += 8;

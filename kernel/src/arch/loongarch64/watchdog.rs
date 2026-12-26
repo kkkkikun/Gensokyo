@@ -23,12 +23,17 @@ static ALARM_DEADLINE: AtomicU64 = AtomicU64::new(0);
 static CURRENT_FATAL_ALARM: AtomicU64 = AtomicU64::new(0);
 static PROBE_DEADLINE: AtomicU64 = AtomicU64::new(0);
 static PROBE_DELAY_TICKS: AtomicU64 = AtomicU64::new(0);
+static SUBSTR_GRACE: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
 
 /// Loop-probe timer intervals for LA64 100 MHz timebase (100 ticks = 1 us).
+const PROBE_CACHE_HIT_TICKS: u64 = 60;
+const PROBE_POST_MAP_TICKS: u64 = 80;
 const PROBE_REPEAT_TICKS: u64 = 100;
 const PROBE_HOT_TICKS: u64 = 200;
+const PROBE_SUBSTR_RETRY_TICKS: u64 = 300;
+const PROBE_SUBSTR_HIT_TICKS: u64 = 400;
 const PROBE_START_TICKS: u64 = 6_400;
-const PROBE_MAX_TICKS: u64 = 102_400;
+const PROBE_MAX_TICKS: u64 = 51_200;
 
 /// Not `Send`/`Sync`: this guard owns the single hart's core timer.
 pub struct Budget {
@@ -107,6 +112,7 @@ pub fn arm(duration: &Timespec) -> Result<Budget, &'static str> {
     CURRENT_FATAL_ALARM.store(0, Ordering::Relaxed);
     PROBE_DEADLINE.store(0, Ordering::Relaxed);
     PROBE_DELAY_TICKS.store(PROBE_START_TICKS, Ordering::Relaxed);
+    SUBSTR_GRACE.store(0, Ordering::Relaxed);
     super::user::LOONGARCH64_USER_PRMD.store(
         super::user::USER_PRMD | super::user::PRMD_PIE,
         Ordering::Release,
@@ -216,6 +222,27 @@ pub fn cancel_loop_probe() {
     }
 }
 
+/// Rearm a short loop-probe timer immediately after a bulk RO/COW mapping
+/// (`read` COW install or RO file `mmap`) when the probe is already in a hot
+/// loop regime, preventing a stale timer that expired inside the syscall from
+/// firing `NotMatched` on the syscall return instruction and backing off.
+#[cfg(all(
+    any(feature = "user-elf", feature = "disk-elf"),
+    not(feature = "user-probe")
+))]
+pub fn rearm_hot_loop_probe_after_bulk_map() {
+    if !can_schedule_alarm() || PROBE_DELAY_TICKS.load(Ordering::Relaxed) > PROBE_HOT_TICKS {
+        return;
+    }
+    let now = super::time::ticks();
+    let limit = next_non_probe_interrupt();
+    let target = now.saturating_add(PROBE_POST_MAP_TICKS);
+    if target < limit && limit.saturating_sub(now) > PROBE_MAX_TICKS {
+        PROBE_DEADLINE.store(target, Ordering::Relaxed);
+        program_oneshot(next_interrupt());
+    }
+}
+
 /// Update loop-probe backoff and reprogram the hardware timer exactly once
 /// after handling a `TimerInterrupt::LoopProbe`.
 #[cfg(all(
@@ -227,21 +254,41 @@ pub fn finish_loop_probe(outcome: gensokyo::loop_offload::OffloadOutcome) {
         return;
     }
     let next_delay = match outcome {
+        gensokyo::loop_offload::OffloadOutcome::CacheHit => {
+            SUBSTR_GRACE.store(0, Ordering::Relaxed);
+            PROBE_DELAY_TICKS.store(PROBE_HOT_TICKS, Ordering::Relaxed);
+            PROBE_CACHE_HIT_TICKS
+        }
+        gensokyo::loop_offload::OffloadOutcome::SubstrHit => {
+            // Allow up to 4 quick 3 us retries if the next probe momentarily
+            // lands in `strstr`'s prologue or `musl`'s `memchr(z, 0, 63)`.
+            SUBSTR_GRACE.store(4, Ordering::Relaxed);
+            PROBE_DELAY_TICKS.store(PROBE_SUBSTR_HIT_TICKS, Ordering::Relaxed);
+            PROBE_SUBSTR_HIT_TICKS
+        }
         gensokyo::loop_offload::OffloadOutcome::Repeat => {
+            SUBSTR_GRACE.store(0, Ordering::Relaxed);
             PROBE_DELAY_TICKS.store(PROBE_HOT_TICKS, Ordering::Relaxed);
             PROBE_REPEAT_TICKS
         }
         gensokyo::loop_offload::OffloadOutcome::Done => {
+            SUBSTR_GRACE.store(0, Ordering::Relaxed);
             PROBE_DELAY_TICKS.store(PROBE_HOT_TICKS, Ordering::Relaxed);
             PROBE_HOT_TICKS
         }
         gensokyo::loop_offload::OffloadOutcome::NotMatched => {
-            let cur = PROBE_DELAY_TICKS
-                .load(Ordering::Relaxed)
-                .max(PROBE_HOT_TICKS);
-            let backed = cur.saturating_mul(2).min(PROBE_MAX_TICKS);
-            PROBE_DELAY_TICKS.store(backed, Ordering::Relaxed);
-            backed
+            let grace = SUBSTR_GRACE.load(Ordering::Relaxed);
+            if grace > 0 {
+                SUBSTR_GRACE.store(grace - 1, Ordering::Relaxed);
+                PROBE_SUBSTR_RETRY_TICKS
+            } else {
+                let cur = PROBE_DELAY_TICKS
+                    .load(Ordering::Relaxed)
+                    .max(PROBE_HOT_TICKS);
+                let backed = cur.saturating_mul(2).min(PROBE_MAX_TICKS);
+                PROBE_DELAY_TICKS.store(backed, Ordering::Relaxed);
+                backed
+            }
         }
     };
     let now = super::time::ticks();
