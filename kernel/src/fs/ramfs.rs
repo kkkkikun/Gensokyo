@@ -946,10 +946,69 @@ impl SharedFileMapping {
     }
 }
 
+/// 8-byte-aligned inline filename storage (`<= 15` bytes in bytes `0..15`,
+/// length in byte `15` = top byte of `words[1]` on little-endian targets) so
+/// hot `lat_fs` word comparisons load `words[0]` in 1 aligned `ld` instruction
+/// and construction writes 2 `sd` stores with zero unaligned byte loops.
+#[repr(C, align(8))]
+#[derive(Clone, Copy)]
+struct InlineName {
+    words: [u64; 2],
+}
+
+const _: () = assert!(core::mem::size_of::<InlineName>() == 16);
+const _: () = assert!(core::mem::align_of::<InlineName>() == 8);
+const _: () = assert!(cfg!(target_endian = "little"));
+
+impl InlineName {
+    #[inline(always)]
+    const fn from_word_le8(word: u64, n: usize) -> Self {
+        debug_assert!(n <= 8);
+        Self {
+            words: [word, (n as u64) << 56],
+        }
+    }
+
+    #[inline(always)]
+    fn from_slice(name: &[u8]) -> Self {
+        let n = name.len();
+        debug_assert!(n <= 15);
+        let mut out = Self {
+            words: [0, (n as u64) << 56],
+        };
+        let dst = out.words.as_mut_ptr().cast::<u8>();
+        let mut i = 0usize;
+        while i < n {
+            // SAFETY: `i < n <= 15`, `dst` points to 16 writable bytes of `out.words`.
+            unsafe { *dst.add(i) = *name.get_unchecked(i) };
+            i += 1;
+        }
+        out
+    }
+
+    #[inline(always)]
+    const fn len(&self) -> usize {
+        (self.words[1] >> 56) as usize
+    }
+
+    #[inline(always)]
+    const fn first_word(&self) -> u64 {
+        self.words[0]
+    }
+
+    #[inline(always)]
+    fn as_slice(&self) -> &[u8] {
+        let n = self.len();
+        debug_assert!(n <= 15);
+        // SAFETY: `words` is 16 contiguous initialized bytes and `n <= 15`.
+        unsafe { core::slice::from_raw_parts(self.words.as_ptr().cast::<u8>(), n) }
+    }
+}
+
 /// Compact filename storage: names `<= 15` bytes live inline with zero heap
-/// allocation and zero enum size growth (`size_of::<EntryName>() == 24`).
+/// allocation, 8-byte alignment, and zero enum size growth (`size_of == 24`).
 enum EntryName {
-    Inline { buf: [u8; 15], len: u8 },
+    Inline(InlineName),
     Heap(Vec<u8>),
 }
 
@@ -963,16 +1022,8 @@ impl EntryName {
 
     #[inline(always)]
     fn from_slice(name: &[u8]) -> Result<Self> {
-        let n = name.len();
-        if n <= 15 {
-            let mut buf = [0u8; 15];
-            let mut i = 0usize;
-            while i < n {
-                // SAFETY: `i < n <= 15`, `name.len() == n`.
-                unsafe { *buf.get_unchecked_mut(i) = *name.get_unchecked(i) };
-                i += 1;
-            }
-            Ok(Self::Inline { buf, len: n as u8 })
+        if name.len() <= 15 {
+            Ok(Self::Inline(InlineName::from_slice(name)))
         } else {
             Self::from_slice_heap(name)
         }
@@ -981,7 +1032,7 @@ impl EntryName {
     #[inline]
     fn as_slice(&self) -> &[u8] {
         match self {
-            Self::Inline { buf, len } => &buf[..usize::from(*len)],
+            Self::Inline(iname) => iname.as_slice(),
             Self::Heap(v) => v.as_slice(),
         }
     }
@@ -994,15 +1045,16 @@ impl EntryName {
     #[inline(always)]
     fn eq_slice(&self, other: &[u8]) -> bool {
         match self {
-            Self::Inline { buf, len } => {
-                let n = usize::from(*len);
+            Self::Inline(iname) => {
+                let n = iname.len();
                 if n != other.len() {
                     return false;
                 }
+                let src = iname.as_slice();
                 let mut i = 0usize;
                 while i < n {
-                    // SAFETY: `i < n == other.len() <= 15`.
-                    if unsafe { *buf.get_unchecked(i) != *other.get_unchecked(i) } {
+                    // SAFETY: `i < n == src.len() == other.len() <= 15`.
+                    if unsafe { *src.get_unchecked(i) != *other.get_unchecked(i) } {
                         return false;
                     }
                     i += 1;
@@ -1553,7 +1605,30 @@ fn recycle_unlinked_file_slow(quota: &Quota, handle: Handle) {
     if let Some(node) = Rc::get_mut(&mut rc) {
         if let Contents::File(data) = node.contents.get_mut() {
             let cap = data.capacity();
-            if cap != 0 {
+            let stashed_ok = !data.has_cow_pages
+                && !data.has_shared_pages
+                && matches!(quota.source, PageSource::Frames(..))
+                && match &mut data.pages {
+                    FilePages::Empty => true,
+                    FilePages::Inline { len, stashed, .. } => {
+                        let cur = usize::from(*len);
+                        if cur == 0 {
+                            true
+                        } else if quota.total_cached_frames() + cur <= FRAME_CACHE_CAP {
+                            *stashed += *len;
+                            *len = 0;
+                            quota
+                                .bytes
+                                .set(quota.bytes.get().checked_sub(cap).expect("owned RAM bytes"));
+                            quota.stashed_frames.set(quota.stashed_frames.get() + cur);
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    FilePages::Multi { .. } => false,
+                };
+            if !stashed_ok && cap != 0 {
                 data.recycle_all(quota);
                 quota
                     .bytes
@@ -1686,6 +1761,47 @@ impl RawFileNode {
             return core::ptr::null_mut();
         };
         &mut data.length as *mut usize
+    }
+
+    /// Cold rollback for a freshly created regular file whose stashed zero
+    /// frames were pre-promoted on `openat` (`file_zero_cap != 0`) and then
+    /// closed without ever being written (`data.length == 0`): moves the
+    /// unused frames back to `stashed` and refunds `quota.bytes`.
+    ///
+    /// # Safety
+    /// Same sole-hart SIE=0, live regular-file `RawFileNode`, and non-aliased
+    /// `contents` contract as [`Self::express_meta`].
+    #[inline(never)]
+    pub unsafe fn demote_unused_zero_inline(node: *const Self) {
+        if node.is_null() {
+            return;
+        }
+        // SAFETY: sole hart, SIE=0, no active borrow on `contents`.
+        let raw_node = unsafe { &(*node).0 };
+        if raw_node.mappings.get() != 0 {
+            return;
+        }
+        let Contents::File(data) = (unsafe { &mut *raw_node.contents.as_ptr() }) else {
+            return;
+        };
+        if data.length != 0 || data.has_cow_pages || data.has_shared_pages {
+            return;
+        }
+        if let FilePages::Inline { len, stashed, .. } = &mut data.pages {
+            let cur = usize::from(*len);
+            if cur != 0 {
+                *stashed += *len;
+                *len = 0;
+                raw_node
+                    .quota
+                    .bytes
+                    .set(raw_node.quota.bytes.get().wrapping_sub(cur << 12));
+                raw_node
+                    .quota
+                    .stashed_frames
+                    .set(raw_node.quota.stashed_frames.get() + cur);
+            }
+        }
     }
 
     /// Snapshot the direct page-pointer table, mutable length pointer,
@@ -2454,43 +2570,32 @@ impl Handle {
         }
         // SAFETY: `hint < dir.entries.len()`.
         let entry_ref = unsafe { dir.entries.get_unchecked(hint) }.as_ref()?;
-        let EntryName::Inline { buf, len } = &entry_ref.name else {
+        let EntryName::Inline(iname) = &entry_ref.name else {
             return None;
         };
-        let n = usize::from(*len);
+        let n = iname.len();
         if n > 7 {
             return None;
         }
         // Compare all `n` filename bytes plus the trailing NUL byte (`buf[n] == 0`)
-        // in one 64-bit masked XOR. Shift is `(7 - n) * 8` in `0..=48`.
+        // in one 64-bit masked XOR. `iname.first_word()` is a single aligned `ld`.
+        let e = iname.first_word();
         #[cfg(target_arch = "loongarch64")]
-        let (u, e) = unsafe {
-            (
-                (tail_ptr as *const u64).read_unaligned(),
-                (buf.as_ptr() as *const u64).read_unaligned(),
-            )
-        };
+        let u = unsafe { (tail_ptr as *const u64).read_unaligned() };
         #[cfg(not(target_arch = "loongarch64"))]
-        let (u, e) = {
+        let u = {
             let tail_addr = tail_ptr as usize;
             let off = tail_addr & 7;
             let aligned = tail_addr & !7;
             // SAFETY: `tail_rem >= 16` guarantees `aligned..aligned + 16` stays
             // inside the validated 4 KiB user page (`aligned <= page_end - 16`).
             let lo = unsafe { *(aligned as *const u64) };
-            let u = if off + n < 8 {
+            if off + n < 8 {
                 lo >> (off * 8)
             } else {
                 let hi = unsafe { *((aligned + 8) as *const u64) };
                 (lo >> (off * 8)) | (hi << (64 - off * 8))
-            };
-            let bp = buf.as_ptr();
-            let e = if (bp as usize).is_multiple_of(8) {
-                unsafe { *(bp as *const u64) }
-            } else {
-                unsafe { (bp as *const u64).read_unaligned() }
-            };
-            (u, e)
+            }
         };
         if ((u ^ e) << ((7 - n) * 8)) != 0 {
             return None;
@@ -2605,11 +2710,11 @@ impl Handle {
     #[inline(always)]
     pub unsafe fn express_open_create_file_hit_packed(
         &self,
-        name_buf: [u8; 15],
         name_word: u64,
         n: usize,
         mode: u32,
-    ) -> Option<Handle> {
+        promote_zero: bool,
+    ) -> Option<(Handle, *const *mut u8, usize, u8)> {
         if n == 0 || n > 8 || self.0.link_count.get() == 0 {
             return None;
         }
@@ -2649,20 +2754,16 @@ impl Handle {
         }
         let insert_slot = if blen == 0 {
             // Small directory (`< 16` entries, e.g. first 16 files of each `lat_fs`
-            // subdir): verify no duplicate inline in 1 word compare per entry.
+            // subdir): verify no duplicate inline in 1 aligned word compare per entry.
             let mut idx = 0usize;
             while idx < elen {
                 // SAFETY: `idx < elen == dir.entries.len()`.
                 if let Some(entry) = unsafe { dir.entries.get_unchecked(idx) } {
-                    let EntryName::Inline { buf, len } = &entry.name else {
+                    let EntryName::Inline(iname) = &entry.name else {
                         return None;
                     };
-                    if usize::from(*len) == n {
-                        // SAFETY: `buf` is `[u8; 15]` (zero-padded past `*len <= 8`).
-                        let ew = unsafe { (buf.as_ptr() as *const u64).read_unaligned() };
-                        if ew == name_word {
-                            return None;
-                        }
+                    if iname.len() == n && iname.first_word() == name_word {
+                        return None;
                     }
                 }
                 idx += 1;
@@ -2690,15 +2791,11 @@ impl Handle {
                     let idx = (raw - 1) as usize;
                     // SAFETY: every live bucket entry holds `idx + 1` with `idx < entries.len()`.
                     if let Some(entry) = unsafe { dir.entries.get_unchecked(idx) } {
-                        let EntryName::Inline { buf, len } = &entry.name else {
+                        let EntryName::Inline(iname) = &entry.name else {
                             return None;
                         };
-                        if usize::from(*len) == n {
-                            // SAFETY: `buf` is `[u8; 15]` (zero-padded past `*len <= 8`).
-                            let ew = unsafe { (buf.as_ptr() as *const u64).read_unaligned() };
-                            if ew == name_word {
-                                return None;
-                            }
+                        if iname.len() == n && iname.first_word() == name_word {
+                            return None;
                         }
                     }
                 }
@@ -2725,15 +2822,51 @@ impl Handle {
         node.ctime.set(now);
         node.reserved_end.set(0);
         node.pooled.set(false);
+        // When opened writable and the recycled node already carries 1..=3
+        // exclusively owned stashed frames with ample quota headroom,
+        // pre-promote them immediately (clearing `zero_mask` bit 0 since page 0
+        // will be written from live user bytes while preserving bits 1..2 for
+        // `DEMAND_ZERO_PAGE` tail skipping) so pure-assembly `.Lasm_write_cap_miss`
+        // handles `lat_fs 1k/4k/10k` with zero Rust calls.
+        let mut promoted_ptrs: *const *mut u8 = core::ptr::null();
+        let mut zero_cap = 0usize;
+        let mut zero_mask = 0u8;
+        if promote_zero {
+            if let Contents::File(data) = node.contents.get_mut() {
+                if !data.has_cow_pages && !data.has_shared_pages {
+                    if let FilePages::Inline {
+                        len, stashed, ptrs, ..
+                    } = &mut data.pages
+                    {
+                        let st = usize::from(*stashed);
+                        if *len == 0 && st != 0 {
+                            let charge = st << 12;
+                            let q_bytes = quota.bytes.get();
+                            let reserve = quota.limits.data_capacity >> 4;
+                            if charge <= quota.limits.file_bytes
+                                && q_bytes.saturating_add(charge).saturating_add(reserve)
+                                    <= quota.limits.data_capacity
+                            {
+                                *len = *stashed;
+                                *stashed = 0;
+                                data.zero_mask &= !1u8;
+                                quota.bytes.set(q_bytes + charge);
+                                quota.stashed_frames.set(quota.stashed_frames.get() - st);
+                                promoted_ptrs = ptrs.as_ptr().cast::<*mut u8>();
+                                zero_cap = charge;
+                                zero_mask = data.zero_mask;
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let dir_handle = Handle(Rc::clone(&rc));
         let was_empty = dir.live_count == 0;
         // SAFETY: `elen < dir.entries.capacity()` verified above.
         unsafe {
             dir.entries.as_mut_ptr().add(elen).write(Some(Entry {
-                name: EntryName::Inline {
-                    buf: name_buf,
-                    len: n as u8,
-                },
+                name: EntryName::Inline(InlineName::from_word_le8(name_word, n)),
                 node: dir_handle,
                 bucket_slot: insert_slot as u32,
             }));
@@ -2753,7 +2886,7 @@ impl Handle {
         }
         self.0.mtime.set(now);
         self.0.ctime.set(now);
-        Some(Handle(rc))
+        Some((Handle(rc), promoted_ptrs, zero_cap, zero_mask))
     }
 
     /// # Safety
@@ -5379,6 +5512,129 @@ mod tests {
             drop(_lease);
             drop(h4);
             unsafe { dir.express_unlink_file(b"d").unwrap() };
+        }
+        assert_eq!(pool.free_frames(), baseline);
+    }
+
+    #[test]
+    fn express_open_hit_packed_zero_cap_and_demote_preserve_exact_quota_and_data() {
+        use crate::boot::{Region, Regions};
+        use crate::mm::{owned::FramePool, phys::IdentityRam, FrameAllocator};
+        use alloc::vec;
+
+        #[repr(C, align(4096))]
+        #[derive(Clone, Copy)]
+        struct AlignedPage([u8; FRAME_SIZE]);
+
+        const NUM_FRAMES: usize = 64;
+        let backing = vec![AlignedPage([0; FRAME_SIZE]); NUM_FRAMES];
+        let start = backing.as_ptr() as usize;
+        let end = start + NUM_FRAMES * FRAME_SIZE;
+        let mut regions = Regions::default();
+        regions.push(Region { start, end }).unwrap();
+        let mut bitmap = [0u64; 1];
+        let alloc = FrameAllocator::new(regions, &mut bitmap).unwrap();
+        let pool = FramePool::new(alloc);
+        let baseline = pool.free_frames();
+        let pool_static: &'static FramePool<'static> =
+            unsafe { &*core::ptr::from_ref(&pool).cast() };
+        let ram = unsafe { IdentityRam::new() };
+        let source = PageSource::Frames(pool_static, ram);
+        let dz = core::ptr::addr_of!(crate::mm::user::DEMAND_ZERO_PAGE.0) as *const u8;
+        let pattern = [0x5Au8; 4096];
+        {
+            let limits = Limits {
+                nodes: 512,
+                data_capacity: NUM_FRAMES * FRAME_SIZE,
+                file_bytes: 32 * 1024,
+            };
+            let mut fs = RamFs::with_backing(limits, Timestamp::default(), source).unwrap();
+            let root = fs.root();
+            let dir = fs.create(&root, b"zc", Kind::Directory, 0o755).unwrap();
+
+            // Seed a pooled node with 3 zeroed stashed frames (12 KiB).
+            let (seed, _) = unsafe {
+                dir.express_open_create_file(b"s0", true, true, true, 0o644)
+                    .unwrap()
+            };
+            let raw_seed = seed.raw_file_node().unwrap();
+            let dz_segs = [(dz, 4096), (dz, 4096), (dz, 2048)];
+            assert_eq!(
+                unsafe { RawFileNode::express_write_segs(raw_seed, 0, &dz_segs, 10240) },
+                Some(10240)
+            );
+            drop(seed);
+            // Unlinking the sole tail entry truncates `entries.len()` to 0 while
+            // preserving `entries.capacity() >= 1`, matching `lat_fs` clean dirs.
+            unsafe { dir.express_unlink_file(b"s0").unwrap() };
+            assert_eq!(fs.usage().data_capacity, 0);
+
+            // 1. Pre-promote on writable packed create -> returns zero_cap == 12288,
+            //    clears bit 0 of zero_mask while preserving bits 1..2 (`0b110`).
+            let word1 = u64::from_le_bytes(*b"f1\0\0\0\0\0\0");
+            let (h1, ptrs1, zcap1, zmask1) =
+                unsafe { dir.express_open_create_file_hit_packed(word1, 2, 0o644, true) }
+                    .expect("hit packed");
+            assert!(!ptrs1.is_null());
+            assert_eq!(zcap1, 3 * FRAME_SIZE);
+            assert_eq!(zmask1, 0b110);
+            assert_eq!(fs.usage().data_capacity, 3 * FRAME_SIZE);
+            // Simulate pure-asm write filling page 0 and skipping zeroed pages 1..2.
+            let raw1 = h1.raw_file_node().unwrap();
+            unsafe {
+                core::ptr::write_bytes(*ptrs1, 0x3C, 512);
+                core::ptr::write_bytes((*ptrs1).add(512), 0, FRAME_SIZE - 512);
+                *RawFileNode::express_len_ptr(raw1) = 10240;
+            }
+            let mut out = vec![0xFFu8; 10240];
+            assert_eq!(fs.read_at(&h1, 0, &mut out).unwrap(), 10240);
+            assert!(out[..512].iter().all(|&b| b == 0x3C));
+            assert!(out[512..10240].iter().all(|&b| b == 0));
+            drop(h1);
+            unsafe { dir.express_unlink_file(b"f1").unwrap() };
+            assert_eq!(fs.usage().data_capacity, 0);
+
+            // 2. Unused pre-promoted file closed empty -> demote refunds quota immediately.
+            let word2 = u64::from_le_bytes(*b"f2\0\0\0\0\0\0");
+            let (h2, _ptrs2, zcap2, zmask2) =
+                unsafe { dir.express_open_create_file_hit_packed(word2, 2, 0o644, true) }
+                    .expect("hit packed");
+            assert_eq!(zcap2, 3 * FRAME_SIZE);
+            assert_eq!(zmask2, 0b110);
+            assert_eq!(fs.usage().data_capacity, 3 * FRAME_SIZE);
+            let raw2 = h2.raw_file_node().unwrap();
+            unsafe { RawFileNode::demote_unused_zero_inline(raw2) };
+            assert_eq!(fs.usage().data_capacity, 0);
+            drop(h2);
+            unsafe { dir.express_unlink_file(b"f2").unwrap() };
+
+            // 3. Non-zero write onto pre-promoted node must clear zero_mask and store exact bytes.
+            let word3 = u64::from_le_bytes(*b"f3\0\0\0\0\0\0");
+            let (h3, _ptrs3, zcap3, _zmask3) =
+                unsafe { dir.express_open_create_file_hit_packed(word3, 2, 0o644, true) }
+                    .expect("hit packed");
+            assert_eq!(zcap3, 3 * FRAME_SIZE);
+            let raw3 = h3.raw_file_node().unwrap();
+            assert_eq!(
+                unsafe { RawFileNode::express_write_at(raw3, 0, pattern.as_ptr(), 1024) },
+                Some(1024)
+            );
+            let mut out3 = vec![0u8; 1024];
+            assert_eq!(fs.read_at(&h3, 0, &mut out3).unwrap(), 1024);
+            assert!(out3.iter().all(|&b| b == 0x5A));
+            drop(h3);
+            unsafe { dir.express_unlink_file(b"f3").unwrap() };
+
+            // 4. Subsequent create after non-zero write still pre-promotes capacity (for page 0 copy)
+            //    with zero_mask == 0 (so pages 1..2 are never skipped!).
+            let word4 = u64::from_le_bytes(*b"f4\0\0\0\0\0\0");
+            let (h4, _ptrs4, zcap4, zmask4) =
+                unsafe { dir.express_open_create_file_hit_packed(word4, 2, 0o644, true) }
+                    .expect("hit packed");
+            assert_eq!(zcap4, 3 * FRAME_SIZE);
+            assert_eq!(zmask4, 0);
+            drop(h4);
+            unsafe { dir.express_unlink_file(b"f4").unwrap() };
         }
         assert_eq!(pool.free_frames(), baseline);
     }

@@ -204,6 +204,9 @@ pub struct Table<'a, T> {
     /// Lower bound on the lowest unused descriptor index: invariant
     /// `∀ i < free_hint: self.slots[i].is_some()`.
     free_hint: usize,
+    /// Monotonic counter bumped whenever any existing descriptor slot is closed
+    /// or replaced, invalidating cached raw descriptor pointers in O(1).
+    mutation_gen: u64,
 }
 
 impl<'a, T> Table<'a, T> {
@@ -262,7 +265,14 @@ impl<'a, T> Table<'a, T> {
         Ok(Self {
             slots,
             free_hint: 0,
+            mutation_gen: 1,
         })
+    }
+
+    /// Current descriptor-table mutation generation (`>= 1`).
+    #[inline(always)]
+    pub fn mutation_gen(&self) -> u64 {
+        self.mutation_gen
     }
 
     #[cfg(test)]
@@ -297,6 +307,9 @@ impl<'a, T> Table<'a, T> {
         debug_assert!(fd < MAX_FDS && self.slots.capacity() >= MAX_FDS);
         if fd >= self.slots.len() {
             self.grow_slots_cold(fd);
+        }
+        if self.slots[fd].is_some() {
+            self.mutation_gen = self.mutation_gen.wrapping_add(1);
         }
         self.slots[fd] = Some(Descriptor {
             handle,
@@ -553,6 +566,7 @@ impl<'a, T> Table<'a, T> {
     pub fn close(&mut self, fd: usize) -> Result<(), Error> {
         let slot = self.slots.get_mut(fd).ok_or(Error::BadFd)?;
         drop(slot.take().ok_or(Error::BadFd)?);
+        self.mutation_gen = self.mutation_gen.wrapping_add(1);
         if fd < self.free_hint {
             self.free_hint = fd;
         }
@@ -599,6 +613,7 @@ impl<'a, T> Table<'a, T> {
             // SAFETY: `desc_ref.handle` ownership is released directly below;
             // `Option<Descriptor>` carries no other drop glue.
             unsafe { core::ptr::write(slot, None) };
+            self.mutation_gen = self.mutation_gen.wrapping_add(1);
             if fd < self.free_hint {
                 self.free_hint = fd;
             }
@@ -612,6 +627,7 @@ impl<'a, T> Table<'a, T> {
             true
         } else {
             unsafe { core::ptr::write(slot, None) };
+            self.mutation_gen = self.mutation_gen.wrapping_add(1);
             if fd < self.free_hint {
                 self.free_hint = fd;
             }
@@ -634,6 +650,7 @@ impl<'a, T> Table<'a, T> {
         let index = desc_ref.handle.index;
         // SAFETY: `desc_ref.handle` ownership is released directly below.
         unsafe { core::ptr::write(slot, None) };
+        self.mutation_gen = self.mutation_gen.wrapping_add(1);
         if fd < self.free_hint {
             self.free_hint = fd;
         }
@@ -782,6 +799,7 @@ impl<'a, T> Table<'a, T> {
         for (idx, slot) in self.slots.iter_mut().enumerate() {
             if slot.as_ref().is_some_and(|fd| fd.close_on_exec) {
                 *slot = None;
+                self.mutation_gen = self.mutation_gen.wrapping_add(1);
                 if idx < self.free_hint {
                     self.free_hint = idx;
                 }

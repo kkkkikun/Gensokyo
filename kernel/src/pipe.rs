@@ -27,7 +27,8 @@ const NO_WAITER: u16 = u16::MAX;
 /// while preserving O(1) direct scheduler handoff for both pipes and sockets.
 const SOCKET_WAKE_FLAG: u16 = 0x8000;
 const WAITER_IDX_MASK: u16 = 0x7fff;
-static IO_WAKE_HINT: AtomicU16 = AtomicU16::new(NO_WAITER);
+#[no_mangle]
+pub static IO_WAKE_HINT: AtomicU16 = AtomicU16::new(NO_WAITER);
 
 /// Record a thread slot index that was just made potentially runnable by a
 /// pipe I/O completion. Used by the scheduler for O(1) direct handoff and by
@@ -279,6 +280,23 @@ pub struct Endpoint {
     shared: Rc<Shared>,
     readable: bool,
     writable: bool,
+}
+
+/// Raw sole-hart pointers for pure-assembly 1..=8 byte empty-pipe writes
+/// (`lmbench lat_ctx` 4B & `pipe_latency` 1B).
+///
+/// # Safety invariant
+/// Valid only on the sole hart with SIE=0 while the owning `Endpoint` remains
+/// live in `Files::table`, cleared before any `Ring::ensure_capacity` or
+/// `close`/`dup`/slice exit.
+#[derive(Clone, Copy)]
+pub struct SmallPipeWritePtrs {
+    pub buf: *mut u8,
+    pub len_ptr: *mut usize,
+    pub head_ptr: *mut usize,
+    pub cow_ptr: *const usize,
+    pub readers_ptr: *const usize,
+    pub waiter_ptr: *mut u16,
 }
 
 #[derive(Clone)]
@@ -857,6 +875,29 @@ impl Endpoint {
         let w = self.shared.write_waiter.replace(NO_WAITER);
         record_io_wake_hint(w);
         Some(count)
+    }
+
+    /// Return raw pointers for pure-assembly 1..=8 byte empty-pipe writes when
+    /// the pipe ring is already allocated (`>= 8` bytes, 8B-aligned) and this
+    /// endpoint is writable with live readers.
+    #[inline(always)]
+    pub fn small_write_ptrs(&self) -> Option<SmallPipeWritePtrs> {
+        if !self.writable || self.shared.readers.get() == 0 {
+            return None;
+        }
+        // SAFETY: sole hart, SIE=0, no active `RefCell` borrow on `ring`.
+        let ring = unsafe { &mut *self.shared.ring.as_ptr() };
+        if ring.bytes.len() < 8 || !(ring.bytes.as_ptr() as usize).is_multiple_of(8) {
+            return None;
+        }
+        Some(SmallPipeWritePtrs {
+            buf: ring.bytes.as_mut_ptr(),
+            len_ptr: &mut ring.length as *mut usize,
+            head_ptr: &mut ring.head as *mut usize,
+            cow_ptr: &ring.cow_bytes as *const usize,
+            readers_ptr: self.shared.readers.as_ptr() as *const usize,
+            waiter_ptr: self.shared.read_waiter.as_ptr(),
+        })
     }
 
     /// Ultra-fast inline 1..=8 byte write into an already-allocated empty byte

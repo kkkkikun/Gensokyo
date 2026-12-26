@@ -1205,6 +1205,60 @@ impl Socket {
             | (if write { OUT | WRNORM } else { 0 })
             | if hup { HUP } else { 0 }
     }
+
+    /// Zero-walk helper for caller-saved express `getsockopt(209)` returning
+    /// common 4-byte integer options (`netperf TCP_CRR` / `iperf3`).
+    #[inline(always)]
+    pub(crate) fn express_getsockopt_i32(&self, level: i32, opt: i32) -> Option<i32> {
+        match (level, opt) {
+            (1, 2) => Some(i32::from(self.reuse_addr)),
+            (1, 3) => Some(if self.datagram { 2 } else { 1 }),
+            (1, 4) => Some(0),
+            (1, 7) => Some(self.sndbuf as i32),
+            (1, 8) => Some(self.rcvbuf as i32),
+            (1, 9) => Some(i32::from(self.keepalive)),
+            (6, 1) => Some(i32::from(self.tcp_nodelay)),
+            (6, 2) => Some(self.tcp_maxseg as i32),
+            _ => None,
+        }
+    }
+
+    /// Zero-walk helper for caller-saved express `setsockopt(208)` updating
+    /// common 4-byte integer options (`netperf TCP_CRR` / `iperf3`).
+    #[inline(always)]
+    pub(crate) fn express_setsockopt_i32(&mut self, level: i32, opt: i32, val: i32) -> Option<()> {
+        match (level, opt) {
+            (1, 2) => {
+                self.reuse_addr = val != 0;
+                Some(())
+            }
+            (1, 9) => {
+                self.keepalive = val != 0;
+                Some(())
+            }
+            (1, 7 | 32) => {
+                self.sndbuf = (val.max(1024) as u32).saturating_mul(2).min(262_144);
+                Some(())
+            }
+            (1, 8 | 33) => {
+                self.rcvbuf = (val.max(1024) as u32).saturating_mul(2).min(262_144);
+                Some(())
+            }
+            (1, 5 | 10 | 15) => Some(()),
+            (6, 1) => {
+                self.tcp_nodelay = val != 0;
+                Some(())
+            }
+            (6, 2) => {
+                if (536..=65495).contains(&val) {
+                    self.tcp_maxseg = val as u32;
+                }
+                Some(())
+            }
+            (6, 3..=6) | (0, 1 | 2 | 10) => Some(()),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -1602,7 +1656,7 @@ impl<'a> Files<'a> {
                 Ok(fd as i64)
             }
             203 => {
-                if a[2] >= 2 {
+                if socket.borrow().domain == 1 && a[2] >= 2 {
                     let mut fam = [0u8; 2];
                     space.copy_from_user(a[1], &mut fam).map_err(|_| -14)?;
                     if u16::from_le_bytes(fam) == 1 {

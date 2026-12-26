@@ -239,8 +239,10 @@ impl SliceParentDir {
         }
         #[cfg(not(target_arch = "loongarch64"))]
         {
+            let saddr = sptr as usize;
+            let shift_bytes = saddr & 7;
             let mut off = 0usize;
-            if ((sptr as usize) & 7) == 0 {
+            if shift_bytes == 0 {
                 while off + 8 <= plen_slash {
                     // SAFETY: `sptr`/`bptr` are 8-byte aligned; `off + 8 <= plen_slash <= 128 < rem`.
                     let a = unsafe { *(sptr.add(off) as *const u64) };
@@ -259,28 +261,58 @@ impl SliceParentDir {
                     if ((a ^ b) << shift) != 0 {
                         return None;
                     }
-                    off = plen_slash;
                 }
-            }
-            while off < plen_slash {
-                if unsafe { *sptr.add(off) != *bptr.add(off) } {
-                    return None;
+            } else {
+                // Aligned 64-bit shift-merge for unaligned user pointers (87.5% of
+                // `lat_fs` paths) without any byte-by-byte loop or page over-read.
+                let base = (saddr & !7) as *const u8;
+                let s_bits = shift_bytes * 8;
+                let r_bits = 64 - s_bits;
+                // SAFETY: `base` is 8-byte aligned inside the same 4 KiB page as `sptr`.
+                let mut cur = unsafe { *(base as *const u64) };
+                while off + 8 <= plen_slash {
+                    // SAFETY: `saddr + off + 8 <= saddr + plen_slash <= page_end - 2`
+                    // and `shift_bytes >= 1`, so `base + off + 9 <= page_end - 2`;
+                    // both `base + off` and `page_end` are 8-byte aligned, guaranteeing
+                    // `base + off + 16 <= page_end` stays strictly within the page.
+                    let next = unsafe { *(base.add(off + 8) as *const u64) };
+                    let a = (cur >> s_bits) | (next << r_bits);
+                    let b = unsafe { *(bptr.add(off) as *const u64) };
+                    if a != b {
+                        return None;
+                    }
+                    cur = next;
+                    off += 8;
                 }
-                off += 1;
+                let rem_tail = plen_slash - off;
+                if rem_tail != 0 {
+                    let a = if rem_tail <= 8 - shift_bytes {
+                        cur >> s_bits
+                    } else {
+                        // SAFETY: `shift_bytes + rem_tail >= 9`, so
+                        // `base + off + 9 <= saddr + plen_slash <= page_end - 2`,
+                        // guaranteeing `base + off + 16 <= page_end`.
+                        let next = unsafe { *(base.add(off + 8) as *const u64) };
+                        (cur >> s_bits) | (next << r_bits)
+                    };
+                    let b = unsafe { *(bptr.add(off) as *const u64) };
+                    let mask_shift = (8 - rem_tail) * 8;
+                    if ((a ^ b) << mask_shift) != 0 {
+                        return None;
+                    }
+                }
             }
         }
         // SAFETY: `plen_slash + 2 <= rem`.
         Some((unsafe { sptr.add(plen_slash) }, rem - plen_slash))
     }
 
-    /// Fused NUL-scan + slash/dot validation + inline `[u8; 15]` / `u64` pack
-    /// for leaf names of length `1..=8` inside a validated user 4 KiB page.
+    /// Fused NUL-scan + slash/dot validation + `u64` pack for leaf names of
+    /// length `1..=8` inside a validated user 4 KiB page, returning `(word, len)`
+    /// directly in two registers with minimal register pressure.
     #[cfg(not(feature = "perf-profile"))]
     #[inline(always)]
-    unsafe fn scan_pack_clean_leaf_le8(
-        ptr: *const u8,
-        rem: usize,
-    ) -> Option<([u8; 15], u64, usize)> {
+    unsafe fn scan_pack_clean_leaf_le8(ptr: *const u8, rem: usize) -> Option<(u64, usize)> {
         if rem < 2 {
             return None;
         }
@@ -297,10 +329,7 @@ impl SliceParentDir {
                 if (w as u8) == b'.' && (i == 1 || (i == 2 && ((w >> 8) as u8) == b'.')) {
                     return None;
                 }
-                let mut buf = [0u8; 15];
-                // SAFETY: `buf` is 15 bytes >= 8; writing `w` fills `0..8` and leaves `8..15` zeroed.
-                unsafe { (buf.as_mut_ptr() as *mut u64).write_unaligned(w) };
-                return Some((buf, w, i));
+                return Some((w, i));
             }
             if b == b'/' || i == 8 {
                 return None;
@@ -385,18 +414,15 @@ impl SliceParentDir {
                 None => self.ensure_shared_path_cold()?,
             };
             let parent = Rc::clone(parent_rc);
-            let mut buf = [0u8; 15];
+            let mut words = [0u64, (n as u64) << 56];
+            let dst = words.as_mut_ptr().cast::<u8>();
             let mut i = 0usize;
             while i < n {
-                // SAFETY: `i < n <= 15`, `name.len() == n`.
-                unsafe { *buf.get_unchecked_mut(i) = *name.get_unchecked(i) };
+                // SAFETY: `i < n <= 15`, `name.len() == n`, `dst` covers 16 writable bytes.
+                unsafe { *dst.add(i) = *name.get_unchecked(i) };
                 i += 1;
             }
-            return Some(NodePath::Joined {
-                parent,
-                name: buf,
-                len: n as u8,
-            });
+            return Some(NodePath::Joined { parent, words });
         }
         self.make_node_path_slow(name)
     }
@@ -548,8 +574,9 @@ pub enum NodePath {
     },
     Joined {
         parent: Rc<Vec<u8>>,
-        name: [u8; 15],
-        len: u8,
+        /// Little-endian inline leaf name (`<= 15` bytes in `0..15`, length in
+        /// top byte `words[1] >> 56`) so `openat` writes 2 aligned `sd` stores.
+        words: [u64; 2],
     },
 }
 
@@ -589,12 +616,18 @@ impl NodePath {
         }
         if name.len() <= 15 {
             if let Some(parent_rc) = parent {
-                let mut buf = [0u8; 15];
-                buf[..name.len()].copy_from_slice(name);
+                let mut words = [0u64, (name.len() as u64) << 56];
+                // SAFETY: `name.len() <= 15 < 16`, `words` is 16 writable bytes.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        name.as_ptr(),
+                        words.as_mut_ptr().cast::<u8>(),
+                        name.len(),
+                    );
+                }
                 return Some(Self::Joined {
                     parent: Rc::clone(parent_rc),
-                    name: buf,
-                    len: name.len() as u8,
+                    words,
                 });
             }
         }
@@ -606,12 +639,14 @@ impl NodePath {
             Self::Owned(v) => v.clone(),
             Self::Shared(s) => (**s).clone(),
             Self::Inline { bytes, len } => bytes[..usize::from(*len)].to_vec(),
-            Self::Joined { parent, name, len } => {
-                let n = usize::from(*len);
+            Self::Joined { parent, words } => {
+                let n = (words[1] >> 56) as usize;
+                // SAFETY: `n <= 15`, `words` is 16 contiguous initialized bytes.
+                let name = unsafe { core::slice::from_raw_parts(words.as_ptr().cast::<u8>(), n) };
                 let mut out = Vec::with_capacity(parent.len() + 1 + n);
                 out.extend_from_slice(parent);
                 out.push(b'/');
-                out.extend_from_slice(&name[..n]);
+                out.extend_from_slice(name);
                 out
             }
         }
@@ -633,13 +668,15 @@ impl NodePath {
                 out.try_reserve_exact(n).map_err(|_| -12)?;
                 out.extend_from_slice(&bytes[..n]);
             }
-            Self::Joined { parent, name, len } => {
-                let n = usize::from(*len);
+            Self::Joined { parent, words } => {
+                let n = (words[1] >> 56) as usize;
+                // SAFETY: `n <= 15`, `words` is 16 contiguous initialized bytes.
+                let name = unsafe { core::slice::from_raw_parts(words.as_ptr().cast::<u8>(), n) };
                 out.try_reserve_exact(parent.len() + 1 + n)
                     .map_err(|_| -12)?;
                 out.extend_from_slice(parent);
                 out.push(b'/');
-                out.extend_from_slice(&name[..n]);
+                out.extend_from_slice(name);
             }
         }
         Ok(out)
@@ -651,14 +688,16 @@ impl NodePath {
             Self::Owned(v) => f(v),
             Self::Shared(s) => f(s),
             Self::Inline { bytes, len } => f(&bytes[..usize::from(*len)]),
-            Self::Joined { parent, name, len } => {
-                let n = usize::from(*len);
+            Self::Joined { parent, words } => {
+                let n = (words[1] >> 56) as usize;
+                // SAFETY: `n <= 15`, `words` is 16 contiguous initialized bytes.
+                let name = unsafe { core::slice::from_raw_parts(words.as_ptr().cast::<u8>(), n) };
                 let total = parent.len() + 1 + n;
                 if total <= 256 {
                     let mut buf = [0u8; 256];
                     buf[..parent.len()].copy_from_slice(parent);
                     buf[parent.len()] = b'/';
-                    buf[parent.len() + 1..total].copy_from_slice(&name[..n]);
+                    buf[parent.len() + 1..total].copy_from_slice(name);
                     f(&buf[..total])
                 } else {
                     let owned = self.to_vec();
@@ -986,6 +1025,11 @@ impl IovSnapshot {
 }
 
 impl<'a> Files<'a> {
+    #[inline(always)]
+    pub(crate) fn fd_gen(&self) -> u64 {
+        self.table.mutation_gen()
+    }
+
     pub fn set_cred(&mut self, cred: FsCred, fsize_limit: u64) {
         self.cred = cred;
         self.shared.fsize_limit.set(fsize_limit);
@@ -3732,6 +3776,82 @@ impl<'a> Files<'a> {
         }
     }
 
+    /// Caller-saved express stream-socket `read(63)` / `write(64)` (`iperf3`
+    /// TCP hot path), avoiding full 32-GPR traps and `try_fast_file_syscall`.
+    /// Returns `Some(Ok(n))` when handled, `Some(Err(would_block_pre_wait))`
+    /// when a blocking socket must park in `FileWaiting`, or `None` to fall back.
+    ///
+    /// # Safety
+    /// Sole hart with SIE=0; `desc_ptr` points to a live `Description<Target>`
+    /// belonging to this process's open-file table.
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) unsafe fn express_stream_socket_rw(
+        &self,
+        space: &mut UserAddressSpace<'_, '_>,
+        desc_ptr: *mut fd::Description<Target>,
+        fd: usize,
+        buf: usize,
+        count: usize,
+        nr: usize,
+        thread_idx: u16,
+    ) -> Option<Result<i64, bool>> {
+        let desc = unsafe { &*desc_ptr };
+        if desc.status_flags & 0x200000 != 0 {
+            return None;
+        }
+        let Target::Socket(socket) = &desc.object else {
+            return None;
+        };
+        let nonblock = desc.status_flags & 0x800 != 0;
+        let req = crate::syscall::FileRequest {
+            number: nr,
+            args: [fd, buf, count, 0, 0, 0],
+        };
+        let res = if nr == 64 {
+            self.socket_send(space, socket, req)
+        } else {
+            Self::socket_recv(space, socket, req)
+        };
+        match res {
+            Ok(n) => Some(Ok(n)),
+            Err(-11) if !nonblock && (nr == 64 || !socket.borrow().has_timeout()) => {
+                if let Ok(mut sock) = socket.try_borrow_mut() {
+                    if nr == 64 {
+                        sock.set_write_waiter(thread_idx);
+                    } else {
+                        sock.set_read_waiter(thread_idx);
+                    }
+                }
+                Some(Err(true))
+            }
+            Err(-32) if nr == 64 => None,
+            Err(e) => Some(Ok(e)),
+        }
+    }
+
+    /// Caller-saved express socket control syscalls (`198`/`200`/`203`/`208`/`209`)
+    /// bypassing full 32-GPR traps and `try_fast_file_syscall`.
+    #[inline(always)]
+    pub(crate) fn express_socket_ctrl(
+        &mut self,
+        fs: &mut Option<&mut dyn FileSystem>,
+        pool: &'a fd::OpenFiles<Target>,
+        space: &mut UserAddressSpace<'_, '_>,
+        request: crate::syscall::FileRequest,
+        nofile: usize,
+        pre_wait: &mut Option<Option<u64>>,
+    ) -> Option<i64> {
+        match self.socket_io(fs, pool, space, request, nofile) {
+            Some(FileOutcome::Return(val)) => Some(val),
+            Some(FileOutcome::Wait(deadline)) => {
+                *pre_wait = Some(deadline);
+                None
+            }
+            _ => None,
+        }
+    }
+
     /// Ultra-lean in-place express close for a descriptor matching
     /// `EXPRESS_ASM_CTX.cached_fd` (`lat_fs` `benchmark_mk` hot path): drops
     /// only the 8-byte `Handle` (and `parent` `Rc` if `Joined`) in place
@@ -3747,7 +3867,7 @@ impl<'a> Files<'a> {
                 match obj {
                     Target::Node {
                         node: Node::Memory(h),
-                        path: NodePath::Joined { parent, .. },
+                        path: NodePath::Joined { parent, .. } | NodePath::Shared(parent),
                     } => {
                         if h.strong_count() <= 1 || Rc::strong_count(parent) <= 1 {
                             return false;
@@ -3797,16 +3917,6 @@ impl<'a> Files<'a> {
                 .close_cached_hit_with::<CachedRamFastDrop>(descriptor)
         };
         ok.then_some(0)
-    }
-
-    /// Ultra-lean express close for a descriptor that already matched
-    /// `EXPRESS_ASM_CTX.cached_fd` (proven regular RAMFS file, non-`/proc`,
-    /// non-socket/pipe), skipping `raw_description_ptr` and `Target` matching.
-    #[inline(always)]
-    pub(crate) fn try_express_close_cached(&mut self, descriptor: usize) -> Option<i64> {
-        // SAFETY: sole hart, SIE=0, no active `RefCell` borrow on `OpenFiles`.
-        unsafe { self.table.close_raw(descriptor).ok()? };
-        Some(0)
     }
 
     /// Caller-saved express `close(fd)` fast path for non-`/proc` descriptors
@@ -4040,11 +4150,15 @@ impl<'a> Files<'a> {
         mode_arg: u32,
         nofile: usize,
         cache: &SliceCache,
+        promote_hint: bool,
     ) -> Option<(
         usize,
         *mut fd::Description<Target>,
         *const gensokyo::fs::ramfs::RawFileNode,
         u32,
+        *const *mut u8,
+        usize,
+        u8,
     )> {
         const O_CREAT: u32 = 0x40;
         const O_EXCL: u32 = 0x80;
@@ -4086,17 +4200,18 @@ impl<'a> Files<'a> {
         // SAFETY: `cache.path_page` matches `va_page` and live `space.tlb_tag()`;
         // `sptr..sptr + rem` is validated readable user RAM inside one 4 KiB page.
         let (tail_ptr, tail_rem) = unsafe { pd.match_user_prefix_abs(sptr, rem)? };
-        let (name_buf, name_word, n) =
+        let (name_word, n) =
             unsafe { SliceParentDir::scan_pack_clean_leaf_le8(tail_ptr, tail_rem)? };
         // SAFETY: sole hart, SIE=0, no active `RefCell` borrow on `pool.slots`.
         let (fd, pool_idx) = unsafe { self.table.peek_vacant_hit(pool, nofile)? };
         let mode = mode_arg & 0o7777 & !self.umask;
+        let promote_zero = promote_hint && (flags & 3) != 0;
         // SAFETY: sole hart, SIE=0; validated pure-RAMFS directory and packed leaf name.
-        let handle = unsafe {
+        let (handle, promoted_ptrs, zero_cap, zero_mask) = unsafe {
             pd.handle
-                .express_open_create_file_hit_packed(name_buf, name_word, n, mode)?
+                .express_open_create_file_hit_packed(name_word, n, mode, promote_zero)?
         };
-        // SAFETY: `express_open_create_file_hit` always returns a `Kind::File` handle.
+        // SAFETY: `express_open_create_file_hit_packed` always returns a `Kind::File` handle.
         let raw_node = unsafe { handle.raw_file_node().unwrap_unchecked() };
         let status_flags = flags & !(O_CREAT | O_EXCL | O_TRUNC | O_CLOEXEC);
         // SAFETY: sole hart, SIE=0, `(fd, pool_idx)` just validated vacant above.
@@ -4109,15 +4224,22 @@ impl<'a> Files<'a> {
                     node: Node::Memory(handle),
                     path: NodePath::Joined {
                         parent: Rc::clone(parent_rc),
-                        name: name_buf,
-                        len: n as u8,
+                        words: [name_word, (n as u64) << 56],
                     },
                 },
                 status_flags,
                 flags & O_CLOEXEC != 0,
             )
         };
-        Some((fd, desc_ptr, raw_node, status_flags))
+        Some((
+            fd,
+            desc_ptr,
+            raw_node,
+            status_flags,
+            promoted_ptrs,
+            zero_cap,
+            zero_mask,
+        ))
     }
 
     /// Direct zero-copy express `openat(dirfd, path, flags, mode)` when `path`
