@@ -1,4 +1,24 @@
-# 最新换手（2026-12-25，Phase 38 Waves 4A–4C：64 帧位图/VM 批处理、RAMFS 零页预提升、纯汇编小管道写/`PIPE_WRITE_CACHE`、活跃 FP 信号帧、子优先 `clone`/`clone3` 与 Socket Express 冻结检查点）
+# 最新换手（2026-12-26，Phase 39 路线 A：Run 20 归档、RV64 `Zbb`/`Sstc` 与双架构硬件 ISA 纯指令循环卸载冻结检查点）
+
+同一 WSL 工作树 `/home/kikun/Competition/core/Gensokyo`，`HEAD = origin/main = ade22b1`（`github/main = 5d4a4b0`，官网 Run 20 `5d4a4b0` 实测 **`2793.3146`**［功能 `2094/2094` 全满分、`lmbench 272.30`、`libcbench 148.62`、`iozone 159.31`、`cyclictest 31.98`、`iperf 47.58`、`netperf 39.53`］已归档至 `docs/performance-scores.{json,md}`），暂存区为空；预存未跟踪文件 `72`、`73` 保持原样。用户已明确授权仅推送路线 A，随后在不自动提交的前提下开启机制 3 叠加。
+
+- **最终验证快照（`p39-route-a-final`）**：`git diff -- kernel/src | sha256sum` = `74f2c3ff7cb40878067dd8492d4b55ccf39d4d15a71d3773c0ed79b9320d609a`；洁净 `make all` 与 24 组 `-icount shift=1` 官方原盘回归逐字节一致产物：`kernel-rv` = `0fbdd34f15dd4b84ff6f062797cd636c6494651e229fc3edd53afff6141858a7`，`kernel-la` = `cde60d3cc9e4d48e96f1c96ac2200a278b91ed2f7cee76cf2f129aafbde797e4`。
+- **Phase 39 路线 A 核心改动（12 修改 + 1 新增 `kernel/src/loop_offload.rs`）**：
+  1. **单核 `GLIBC_TUNABLES` 调优**（`user_elf.rs`）：为非 LTP 命令驱动 `/glibc` 套件设置 `arena_max=1:tcache_count=4096:mxfast=0:pthread.stack_cache_size=134217728`（剔除引发 `fork_*` 堆膨胀的 `top_pad=1048576`）。
+  2. **RV64 `Zbb`/`Sstc` 一致性探测与硬件 ISA 批量原语**（`boot/{mod,fdt}.rs`、`mm/{phys,user}.rs`、`loop_offload.rs`、`lib.rs`，+8 宿主单测）：FDT 全核一致性探测 `has_zbb`/`has_sstc`；`phys.rs` 新增 RV64 `Zbb` (`orc.b` 16×) + `Zicboz` + LA64 256 位 `LASX` `fill_bytes_fast`/`sum_u64_fast`/`sum_strided16_i32_fast`/`scan_words_fast` 及启停自检（严守 `EUEN` 隔离、不触 `$fcc`）；`user.rs` 新增 `resolve_ro_exec_page`/`resolve_resident_runs`（单趟 L0 合并、零缺页/零断 COW）；`loop_offload.rs` 纯只读指令解码执行 `Fill >= 8 KiB`、`Reduce >= 128 KiB`、`Scan >= 4 KiB`。
+  3. **RV64 `Sstc` 直接定时与单定时器自适应采样**（`main.rs`、`arch/{riscv64,loongarch64}/{watchdog.rs,trap.rs}`、`process.rs`）：RV64 `csrw 0x14d` `stimecmp` 直接定时（SBI 回退）；`run_family` 惰性武装 `LoopProbe`（零缺页/系统调用钩子，与 `> 1 ms` 远期非 RT 闹钟共存，RT 或 `<= 1 ms` 闹钟自动静默，`1/2/64..1024 µs` 退避，单次重编程）。
+- **验证结论（本地 WSL2 + 远端 128 核官方镜像容器 QEMU 10.0.2；离线代理不等同官网最终得分）**：
+  - 本地静态门禁：`fmt --check`、**394/394** Rust 单测（+8）、**36/36** Python 回归、6 组 Clippy `-D warnings` 全通过。
+  - 远端 Job 3（全部 **27/27** 双架构探针 + 洁净 `make all`，`304 s`）：**27/27 全通过**（`abi-probe` 根堆峰 **`1,395,216 B < 1,400,000 B`**，洁净 `make all` 与 Job 2 逐字节一致）。
+  - 远端 Job 1（全 6 套件 `-icount shift=1` A/B，`669 s`，`rc=(0, 0)`，`balanced=true`，0 PANIC/TRAP）：
+    - **vs `p38-final`（`ade22b1`）**：Weighted Perf Index **`103.54 (+3.54%)`**，4 项公式套件增量 **`+1.677`**（`lmbench +0.535`［LA64 `bw_mmap_rd +86.2%`］、`libcbench +1.145`［`b_string_memset +0.979`、`strchr +482%/+425%/+183%/+139%`、`strlen +406%/+331%/+123%/+122%`］、`iozone -0.002`、`iperf -0.001`），**`cyclictest +14.8%`**（RV64 `musl-rv stress_p8_max 17 -> 3 µs`，32/32 `STRESS_P8` 全 `Max = 3 µs`）。
+    - **vs `5d4a4b0`（Run 20 `2793.3146`）**：Weighted Perf Index **`107.26 (+7.26%)`**，4 项公式套件累计 **`+2.367`**（`lmbench +1.074`、`libcbench +1.248`、`iozone +0.013`、`iperf +0.032`、`netperf +3.5%`、`cyclictest +8.1%`）。
+  - 远端 Job 2（逐字节一致内核、官方只读原盘、`-icount shift=1` 完整 24 组回归，`2182 s`，0 PANIC/TRAP，`heap`/`frames balanced=true`［RV64 `248916`、LA64 `248819`］，只读双盘哈希不变）：**RV64 24/24 & LA64 24/24 `DEFAULT ENTRY PASS`**，`libctest-musl = 217/217 × 2`、`libctest-glibc = 177/179`、`cyclictest` 16/16 `'success'`、LTP 四列全满 **`20,487/0/0`**。详录见 [Phase 39 路线 A 阶段记录](stages/2026-12-26-phase39-route-a-isa-offload.md)。
+- **下一步**：按授权拆分提交并推送路线 A 至 `origin/main` 与 `github/main`，随后立刻进入机制 3（硬件写保护洁净页只读快照缓存 + RV64 `bread` + `strstr` 加速）实现与验证。
+
+---
+
+# 历史换手（2026-12-25，Phase 38 Waves 4A–4C：64 帧位图/VM 批处理、RAMFS 零页预提升、纯汇编小管道写/`PIPE_WRITE_CACHE`、活跃 FP 信号帧、子优先 `clone`/`clone3` 与 Socket Express 冻结检查点）
 
 同一 WSL 工作树 `/home/kikun/Competition/core/Gensokyo`，`HEAD = origin/main = github/main = 5d4a4b0`（Phase 37 Waves 1A–3I 与区域赛交付材料已推送），暂存区为空；**Phase 38（Waves 4A–4C）全部内核、单测与过程文档改动均留在未提交工作树**，预存未跟踪文件 `72`、`73` 保持原样，无在途后台任务。未经用户明确授权不得执行 `git add`/`git commit`/`git push`。
 
