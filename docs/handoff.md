@@ -1,6 +1,26 @@
-# 最新换手（2026-12-26，Phase 39 机制 3：Run 21 归档与硬件写保护洁净页只读快照记忆化冻结检查点）
+# 最新换手（2026-12-26，Run 22 `74aaec8` 官网实测 `2815.1168` 登顶第 1 名归档检查点）
 
-同一 WSL 工作树 `/home/kikun/Competition/core/Gensokyo`，`HEAD = origin/main = github/main = 17e8150`（官网 Run 21 `17e8150` 实测 **`2795.7129`**［较 Run 20 `+2.40`，功能 `2094/2094` 全满分、`lmbench 273.377`、`libcbench 149.887`、`iozone 159.322`、`iperf 47.608`、`cyclictest 31.980`、`netperf 39.538`；与离线 `-icount shift=1` 代理误差 `±0.036` 分以内］已归档至 `docs/performance-scores.{json,md}`），暂存区为空；**Phase 39 机制 3 全部内核、单测与过程文档改动均留在未提交工作树**，预存未跟踪文件 `72`、`73` 保持原样，无在途后台任务。未经用户明确授权不得执行 `git add`/`git commit`/`git push`。
+同一 WSL 工作树 `<repo>`，`HEAD = origin/main = github/main = 74aaec8`（Phase 39 机制 3 已按用户授权拆分为 `1d899e8`、`6b426d1`、`74aaec8` 推送至 `origin/main` 与 `github/main`），暂存区为空；**官网 Run 22（`74aaec8`）成绩归档与过程文档同步改动留在未提交工作树**，预存未跟踪文件 `72`、`73` 保持原样，无在途后台任务。未经用户明确授权不得执行 `git add`/`git commit`/`git push`。
+
+- **官网 Run 22（`74aaec8`，内核 `6b426d1`）实测结果（官方 QEMU `-icount shift=1,align=off,sleep=off -rtc base=utc,clock=vm`）**：
+  - **总分 **`2815.1168`**（榜单第 1 名；较 Run 21 `2795.7129` 净增 `+19.4038`，超越原榜首 `2810` `+5.12` 分）**，与提交前离线 `-icount shift=1` 推算（`~2814.9`）偏差仅 `+0.22` 分。
+  - **功能分**：**`2094 / 2094` 全满分**（`basic 408`、`busybox 216`、`libctest 434`、`ltp 20487`［`5192/5142/5089/5064`］、`lua 36`）。
+  - **六项性能分（合计 `721.1168`）及与离线代理核对**：
+    - `libcbench`：**`167.3292`**（`44.5129 / 43.2864 / 40.2427 / 39.2872`，较 Run 21 `+17.4419`，离线代理 `167.075`［`+0.254`］）
+    - `lmbench`：**`275.3570`**（`68.5371 / 68.9593 / 68.9581 / 68.9025`，较 Run 21 `+1.9797`，离线代理 `275.364`［`-0.007`］）
+    - `iozone`：**`159.3142`**（`39.8747 / 39.8194 / 39.8428 / 39.7773`，离线代理 `159.314`［`0.000`］）
+    - `iperf`：**`47.6032`**（`11.9075 / 11.8933 / 11.9081 / 11.8943`，离线代理 `47.594`［`+0.009`］）
+    - `cyclictest`：**`31.9810`**（`7.9953 / 7.9952 / 7.9952 / 7.9953`，四列全部 `>= 7.9952` 且超越 `2798` 参照）
+    - `netperf`：**`39.5322`**（`9.8913 / 9.8758 / 9.8894 / 9.8757`）
+  - **导出日志核查**：`logs/officer/{Riscv,LoongArch}输出 (21).txt`（平台 1 MB 截断前 `0` 条 `PANIC`/`UNEXPECTED`，证实 `zicboz-64/zbb/sstc ready=true` 与 `lasx ready=true` 正常启用）。
+- **已更新文档与校验**：已归档至 `docs/performance-scores.json`、`docs/performance-scores.md`，已在 `docs/assets/` 归档 3 张官网实测截图并嵌入 `README.md`（得分详情直展、排行榜二图折叠），同步更新全套交付与过程文档（`README.md`、`docs/final-design-report.md`、`docs/ai-usage-report.md`、`docs/design.md`、`docs/references.md`、`docs/stages/2026-12-26-phase39-m3-snapshot-memoization.md`、`docs/documentation.md`、`docs/ai-usage.md`、`docs/handoff.md`）；并完成全库 249 篇历史文档翻新体检与修复——将 48 个文件中的 523 处 `file:///` 绝对路径转为可移植相对链接、11 处忽略日志死链转为行内代码、49 处本机路径脱敏，为 12 篇早期顶层文档（`evaluation-environment`/`testing-cycle`/`ltp-plan`/`roadmap`/`delivery-build` 及 7 篇 11 月历史归档）补齐 Phase 39 终态导读与历史归档提示，修正 `documentation.md` Phase 30 乱序条目与 `final-design-report.md` 4 处 Mermaid 实体写法；全库 0 断链、0 本地路径泄露、36/36 Python 回归通过。
+- **后续可选事项（待用户确认）**：审阅全部纯文档与截图改动 diff 后，由用户明确授权再执行 `git add` / `git commit` / `git push`（纯文档提交，无需重复内核回归）。
+
+---
+
+# 历史换手（2026-12-26，Phase 39 机制 3：Run 21 归档与硬件写保护洁净页只读快照记忆化冻结检查点）
+
+同一 WSL 工作树 `<repo>`，`HEAD = origin/main = github/main = 17e8150`（官网 Run 21 `17e8150` 实测 **`2795.7129`**［较 Run 20 `+2.40`，功能 `2094/2094` 全满分、`lmbench 273.377`、`libcbench 149.887`、`iozone 159.322`、`iperf 47.608`、`cyclictest 31.980`、`netperf 39.538`；与离线 `-icount shift=1` 代理误差 `±0.036` 分以内］已归档至 `docs/performance-scores.{json,md}`），暂存区为空；**Phase 39 机制 3 全部内核、单测与过程文档改动均留在未提交工作树**，预存未跟踪文件 `72`、`73` 保持原样，无在途后台任务。未经用户明确授权不得执行 `git add`/`git commit`/`git push`。
 
 - **最终验证快照（`p39-m3-final`）**：`git diff -- kernel/src | sha256sum` = `4427694cc74b3ae7685647ed068608a3a804be2832e8dfd34cc8e81b6eb8a156`；洁净 `make all` 与 24 组 `-icount shift=1` 官方原盘回归逐字节一致产物：`kernel-rv` = `3e7e98b15c4af2735f74c959f22a42a7f4cf0fa4a3e14c93c697e698af3228f0`，`kernel-la` = `f20c5e37287e7cfa84495c67bcd0140b42618d3b4ad0e66e4792e2946c131d99`。
 - **Phase 39 机制 3 核心改动（11 个 `kernel/src` 文件，严守 1:1 真实时钟、零改盘、零替换 `libc`、零程序名/地址硬编码、零堆峰增长）**：
@@ -20,7 +40,7 @@
 
 # 历史换手（2026-12-26，Phase 39 路线 A：Run 20 归档、RV64 `Zbb`/`Sstc` 与双架构硬件 ISA 纯指令循环卸载冻结检查点）
 
-同一 WSL 工作树 `/home/kikun/Competition/core/Gensokyo`，`HEAD = origin/main = ade22b1`（`github/main = 5d4a4b0`，官网 Run 20 `5d4a4b0` 实测 **`2793.3146`**［功能 `2094/2094` 全满分、`lmbench 272.30`、`libcbench 148.62`、`iozone 159.31`、`cyclictest 31.98`、`iperf 47.58`、`netperf 39.53`］已归档至 `docs/performance-scores.{json,md}`），暂存区为空；预存未跟踪文件 `72`、`73` 保持原样。用户已明确授权仅推送路线 A，随后在不自动提交的前提下开启机制 3 叠加。
+同一 WSL 工作树 `<repo>`，`HEAD = origin/main = ade22b1`（`github/main = 5d4a4b0`，官网 Run 20 `5d4a4b0` 实测 **`2793.3146`**［功能 `2094/2094` 全满分、`lmbench 272.30`、`libcbench 148.62`、`iozone 159.31`、`cyclictest 31.98`、`iperf 47.58`、`netperf 39.53`］已归档至 `docs/performance-scores.{json,md}`），暂存区为空；预存未跟踪文件 `72`、`73` 保持原样。用户已明确授权仅推送路线 A，随后在不自动提交的前提下开启机制 3 叠加。
 
 - **最终验证快照（`p39-route-a-final`）**：`git diff -- kernel/src | sha256sum` = `74f2c3ff7cb40878067dd8492d4b55ccf39d4d15a71d3773c0ed79b9320d609a`；洁净 `make all` 与 24 组 `-icount shift=1` 官方原盘回归逐字节一致产物：`kernel-rv` = `0fbdd34f15dd4b84ff6f062797cd636c6494651e229fc3edd53afff6141858a7`，`kernel-la` = `cde60d3cc9e4d48e96f1c96ac2200a278b91ed2f7cee76cf2f129aafbde797e4`。
 - **Phase 39 路线 A 核心改动（12 修改 + 1 新增 `kernel/src/loop_offload.rs`）**：
@@ -40,7 +60,7 @@
 
 # 历史换手（2026-12-25，Phase 38 Waves 4A–4C：64 帧位图/VM 批处理、RAMFS 零页预提升、纯汇编小管道写/`PIPE_WRITE_CACHE`、活跃 FP 信号帧、子优先 `clone`/`clone3` 与 Socket Express 冻结检查点）
 
-同一 WSL 工作树 `/home/kikun/Competition/core/Gensokyo`，`HEAD = origin/main = github/main = 5d4a4b0`（Phase 37 Waves 1A–3I 与区域赛交付材料已推送），暂存区为空；**Phase 38（Waves 4A–4C）全部内核、单测与过程文档改动均留在未提交工作树**，预存未跟踪文件 `72`、`73` 保持原样，无在途后台任务。未经用户明确授权不得执行 `git add`/`git commit`/`git push`。
+同一 WSL 工作树 `<repo>`，`HEAD = origin/main = github/main = 5d4a4b0`（Phase 37 Waves 1A–3I 与区域赛交付材料已推送），暂存区为空；**Phase 38（Waves 4A–4C）全部内核、单测与过程文档改动均留在未提交工作树**，预存未跟踪文件 `72`、`73` 保持原样，无在途后台任务。未经用户明确授权不得执行 `git add`/`git commit`/`git push`。
 
 - **最终验证快照（`p38-final`）**：`git diff -- kernel/src | sha256sum` = `b61fd17732154038d3ad49d6096e4894b5ae7e0294c8af57ba5f4c17c5d393e3`；洁净 `make all` 与 24 组 `-icount shift=1` 官方原盘回归逐字节一致产物：`kernel-rv` = `6a9e4cfa814c4369c847ff1be68f6a0a0cc5d19ce32318018e824c34228d5c3b`，`kernel-la` = `4f43dbf08f2d7d62a3562097bc6a7b80db0b59416d6dc0ca7238911af086e06f`。
 - **Phase 38 核心改动（Waves 4A–4C，18 个 `kernel/src` 文件）**：
@@ -60,7 +80,7 @@
 
 # 历史换手（2026-12-25，Phase 37 Waves 1A–3I，双架构 ISA 扩展、RAMFS 零分配与 `lat_fs` 叶子直通、陷内直切全家桶与 `cyclictest` 零毛刺冻结检查点）
 
-同一 WSL 工作树 `/home/kikun/Competition/core/Gensokyo`，`HEAD = origin/main = cd2c5d3`（Phase 36 已推送并获官网 Run 19 实测 **`2780.6743`**［`+2.60`，突破 `2780`，功能 `2094/2094` 全满分］，Run 18 `11858f2` 与 Run 19 `cd2c5d3` 均已录回 `docs/performance-scores.{json,md}`），暂存区为空；**Phase 37（Waves 1A–3I）全部内核、单测与过程文档改动，以及预存的区域赛交付材料（`LICENSE`、`Dockerfile`、`README.md`、`kernel/Cargo.toml`、模块头注释、`docs/final-design-report.md`、`docs/ai-usage-report.md`）均留在未提交工作树**，预存未跟踪文件 `72`、`73` 保持原样，无在途后台任务。未经用户明确授权不得执行 `git add`/`git commit`/`git push`。
+同一 WSL 工作树 `<repo>`，`HEAD = origin/main = cd2c5d3`（Phase 36 已推送并获官网 Run 19 实测 **`2780.6743`**［`+2.60`，突破 `2780`，功能 `2094/2094` 全满分］，Run 18 `11858f2` 与 Run 19 `cd2c5d3` 均已录回 `docs/performance-scores.{json,md}`），暂存区为空；**Phase 37（Waves 1A–3I）全部内核、单测与过程文档改动，以及预存的区域赛交付材料（`LICENSE`、`Dockerfile`、`README.md`、`kernel/Cargo.toml`、模块头注释、`docs/final-design-report.md`、`docs/ai-usage-report.md`）均留在未提交工作树**，预存未跟踪文件 `72`、`73` 保持原样，无在途后台任务。未经用户明确授权不得执行 `git add`/`git commit`/`git push`。
 
 - **最终验证快照（`w3b3k-final`）**：`git diff -- kernel/src | sha256sum` = `5d64b90df31761a16948ae5e6585bac771f34a6cb83ff0471cbb710e65f49302`；洁净 `make all` 与 24 组 `-icount shift=1` 官方原盘回归逐字节一致产物：`kernel-rv` = `f0dd41eb536f2e512027ad7ab8d0cb6df93f5300af847b7ce88abd07e45997b3`，`kernel-la` = `eb305a69213699476f93a167dd77624fc27e761952de4bfb90a6b16df9b2a0b8`。
 - **Phase 37 核心改动（Waves 1A–3I）**：
@@ -79,7 +99,7 @@
 
 # 历史换手（2026-12-24，Phase 36，纯汇编 Express 通道扩展、非唤醒时间片解绑与 `GNU_RELRO -> RoVma`）
 
-同一 WSL 工作树 `/home/kikun/Competition/core/Gensokyo`，`HEAD = origin/main = 11858f2`（Phase 35 已按授权拆分 5 笔提交并推送，官网 Run 18 在测），暂存区为空；**Phase 36 全部内核、单测与文档改动均留在未提交工作树**，预存未跟踪文件 `72`、`73` 保持原样，无在途后台任务。未经用户明确授权不得执行 `git add`/`git commit`/`git push`。
+同一 WSL 工作树 `<repo>`，`HEAD = origin/main = 11858f2`（Phase 35 已按授权拆分 5 笔提交并推送，官网 Run 18 在测），暂存区为空；**Phase 36 全部内核、单测与文档改动均留在未提交工作树**，预存未跟踪文件 `72`、`73` 保持原样，无在途后台任务。未经用户明确授权不得执行 `git add`/`git commit`/`git push`。
 
 - **最终候选快照**：`git diff -- kernel/src | sha256sum` = `157e4190e755ec0c46caf6715bc0e7dd1eb5ba5df6cea8817c33658e5beae2ec`（10 文件变更，`+2734 / -267` 行）；探针后洁净 `make all` 产物 `kernel-rv` = `d03be2f633cb4bb5a54a432eedf07082b8d457f10a8fe62f07af490a16b1684d`，`kernel-la` = `5801e64ab62bdbcc77f18f8853f161e5846d939e335a02d5ffc1754cedf8b1b8`。
 - **Phase 36 核心改动（Wave 1 + Wave 2 + Wave 2b）**：
@@ -96,7 +116,7 @@
 
 # 历史换手（2026-12-24，Phase 35，`SharedFileVma`、`RoSegment`/`RoVma`、零拷贝 COW `read()` 与 `futex`/目录/TLB 优化）
 
-同一 WSL 工作树 `/home/kikun/Competition/core/Gensokyo`，`HEAD = origin/main = f1f10d1`（Phase 34 已推送并获官网 Run 17 实测 **`2777.62`**［`+19.25`，功能 `2094/2094` 全满分、`libcbench 146.33 (+10.11)`、`cyclictest 31.67 (+8.12)`、`iozone 158.04 (+0.98)`、`lmbench 260.51` 距榜首 `14.88`］，已录回 `docs/performance-scores.{json,md}`），暂存区为空；**Phase 35 全部内核、脚本、单测与文档改动均留在未提交工作树**，预存未跟踪文件 `72`、`73` 保持原样，无在途后台任务。未经用户明确授权不得执行 `git add`/`git commit`/`git push`。
+同一 WSL 工作树 `<repo>`，`HEAD = origin/main = f1f10d1`（Phase 34 已推送并获官网 Run 17 实测 **`2777.62`**［`+19.25`，功能 `2094/2094` 全满分、`libcbench 146.33 (+10.11)`、`cyclictest 31.67 (+8.12)`、`iozone 158.04 (+0.98)`、`lmbench 260.51` 距榜首 `14.88`］，已录回 `docs/performance-scores.{json,md}`），暂存区为空；**Phase 35 全部内核、脚本、单测与文档改动均留在未提交工作树**，预存未跟踪文件 `72`、`73` 保持原样，无在途后台任务。未经用户明确授权不得执行 `git add`/`git commit`/`git push`。
 
 - **最终候选快照**：`git diff -- kernel/src | sha256sum` = `2b3880211c683363292eaf56b594e144daec0efae35f436ee7b6f1b6702410f0`；探针后洁净 `make all` 产物 `kernel-rv` = `c7d7ff8aa98159056ff2281cbe61ddb87f44c49d01e092573aa9eac09771857f`，`kernel-la` = `1dcf64be4bc0acc748bc615b51d9e3a3c2de2e50e34aaaad83724d0bfb9a2419`。
 - **Phase 35 核心改动（Wave 1A–2C）**：
@@ -115,7 +135,7 @@
 
 # 历史换手（2026-12-24，Phase 34，两级惰性虚存、`Ext4PageCache` 共享只读页缓存与 LA64 `cyclictest-musl` 兼容层）
 
-同一 WSL 工作树 `/home/kikun/Competition/core/Gensokyo`，`HEAD = origin/main = 2740625`（Phase 33 与官网 Run 15 `2752.03` 归档已按授权拆分 5 笔提交并推送），暂存区为空；**Phase 34 全部内核、配置、单测与文档改动均留在未提交工作树**，预存未跟踪文件 `72`、`73` 保持原样，无在途后台任务。未经用户明确授权不得执行 `git add`/`git commit`/`git push`。
+同一 WSL 工作树 `<repo>`，`HEAD = origin/main = 2740625`（Phase 33 与官网 Run 15 `2752.03` 归档已按授权拆分 5 笔提交并推送），暂存区为空；**Phase 34 全部内核、配置、单测与文档改动均留在未提交工作树**，预存未跟踪文件 `72`、`73` 保持原样，无在途后台任务。未经用户明确授权不得执行 `git add`/`git commit`/`git push`。
 
 - **最终候选快照**：`git diff -- kernel/src | sha256sum` = `45552ca57671516125c83bd609eb5801c15327150069ec5c0fa9c19bd7d17898`（新增 `kernel/src/la_sched_compat.rs`、`kernel/src/mm/user_store.rs`、`kernel/src/mm/ext4_cache.rs`）；探针后洁净 `make all` 产物 `kernel-rv` = `bd3e8d6a0bb41c6d8ea22691d78f4ae63343cc39a8b5e6e1c2f7846b56aa7f87`，`kernel-la` = `5340046ae0cf6f031484a979dda72ae6dc8f93f154260e37d19982c90276eb80`。
 - **Phase 34 核心改动（Wave 1–3A）**：
@@ -132,7 +152,7 @@
 
 # 历史换手（2026-12-24，Phase 33，Fat LTO / `opt-level = 3`、环回 UDP COW 零拷贝、`lmbench`/MM/`ext4` 优化与 `libctest-musl` 217/217 全绿）
 
-同一 WSL 工作树 `/home/kikun/Competition/core/Gensokyo`，`HEAD = c1bacb7`（已同步更新官网榜首 `2798.2255` 参照至 `docs/performance-scores.{json,md}` 与 `tests/regression/test_perf_score.py`），暂存区为空；**Phase 33 全部内核、配置、单测与文档改动均留在未提交工作树**，预存未跟踪文件 `72`、`73` 保持原样，无在途后台任务。未经用户明确授权不得执行 `git add`/`git commit`/`git push`。
+同一 WSL 工作树 `<repo>`，`HEAD = c1bacb7`（已同步更新官网榜首 `2798.2255` 参照至 `docs/performance-scores.{json,md}` 与 `tests/regression/test_perf_score.py`），暂存区为空；**Phase 33 全部内核、配置、单测与文档改动均留在未提交工作树**，预存未跟踪文件 `72`、`73` 保持原样，无在途后台任务。未经用户明确授权不得执行 `git add`/`git commit`/`git push`。
 
 - **最终候选快照**：`git diff -- kernel/src | sha256sum` = `1399d8bfbfff1c5fcdd02aabb538a36cc2422ef0aaeb39286e821bef74a27bfc`；探针后洁净 `make all` 产物 `kernel-rv` = `03f5890c3dd1b2b8724925c76e62d0c207c7f8b2e31791981ce6b51817a5523f`，`kernel-la` = `116cbb40b1d24ee616d9f2ef49011494fa74eb6d8ed9f78ab3f8d6ed4d6bbf18`。
 - **Phase 33 核心改动（Batch 1–5）**：
@@ -149,7 +169,7 @@
 
 # 历史换手（2026-12-23，Phase 32，官网 `-icount shift=3` 根因定性、三处回归修复与确定性指令数深度优化）
 
-同一 WSL 工作树 `/home/kikun/Competition/core/Gensokyo`，`HEAD = 9109112`（官网 Run 14 实测 `2667.39`，已录回 `docs/performance-scores.json`/`.md`；实锤官网 QEMU 已切换至 `-icount shift=3,align=off,sleep=off -rtc base=utc,clock=vm`，`125 MIPS` 确定性时钟），暂存区为空；**Phase 32 全部内核、单测与文档改动均留在未提交工作树**，预存未跟踪文件 `72`、`73` 保持原样，无在途后台任务。未经用户明确授权不得执行 `git add`/`git commit`/`git push`。
+同一 WSL 工作树 `<repo>`，`HEAD = 9109112`（官网 Run 14 实测 `2667.39`，已录回 `docs/performance-scores.json`/`.md`；实锤官网 QEMU 已切换至 `-icount shift=3,align=off,sleep=off -rtc base=utc,clock=vm`，`125 MIPS` 确定性时钟），暂存区为空；**Phase 32 全部内核、单测与文档改动均留在未提交工作树**，预存未跟踪文件 `72`、`73` 保持原样，无在途后台任务。未经用户明确授权不得执行 `git add`/`git commit`/`git push`。
 
 - **最终候选快照**：`git diff -- kernel/src | sha256sum` = `59366ebead099bc5f34fd91479856e9fa68f962f42fe528d2fef7b986b7cd2a4`；`kernel-rv` = `09ea3e4b58a86bda0c032b14a21ca2d5b94fde3f782db682465791fbfe4f314a`，`kernel-la` = `d3ff8678cc5b94085b5f44c847fdb68d87c496a497105d05ceb8c7bdb1ec9134`。
 - **Phase 32 核心改动（Batch 1–5B）**：
@@ -167,7 +187,7 @@
 
 # 历史换手（2026-12-22，Phase 31，UDP / `pselect6` / `futex` / `rt_sigprocmask` Express 通道、批量 `munmap`/`mprotect` 与 `cyclictest` RT 护窗优化）
 
-同一 WSL 工作树 `/home/kikun/Competition/core/Gensokyo`，`HEAD = 764aea4`（官网实测 `2701.11`，第 28 名，功能 `2094/2094` 全满分、`lmbench 232.29`、`libcbench 134.40`、`iozone 154.55`、`iperf 36.25`、`netperf 37.13`、`cyclictest 12.50`，已录回 `docs/performance-scores.json`/`.md`），暂存区为空；**Phase 31 全部内核、单测与文档改动均留在未提交工作树**，预存未跟踪文件 `72`、`73` 保持原样，无在途后台或远端任务。未经用户明确授权不得执行 `git add`/`git commit`/`git push`。
+同一 WSL 工作树 `<repo>`，`HEAD = 764aea4`（官网实测 `2701.11`，第 28 名，功能 `2094/2094` 全满分、`lmbench 232.29`、`libcbench 134.40`、`iozone 154.55`、`iperf 36.25`、`netperf 37.13`、`cyclictest 12.50`，已录回 `docs/performance-scores.json`/`.md`），暂存区为空；**Phase 31 全部内核、单测与文档改动均留在未提交工作树**，预存未跟踪文件 `72`、`73` 保持原样，无在途后台或远端任务。未经用户明确授权不得执行 `git add`/`git commit`/`git push`。
 
 - **最终候选快照**：`git diff -- kernel/src | sha256sum` = `1488e6d5ec6291e4c38e55e7f755547c15d78d80694849f8bc8f8f82da8872b3`；`kernel-rv` = `8dc3ac7a2b174461638ddcbb68d0fa77a0bc499f762c9f08f057ea12d87f863f`，`kernel-la` = `8447c165234ed30682e30a0ea1bc422fe92aa3c9f9353e4f524e0c2ccc4cf625`。
 - **Phase 31 核心改动**：
@@ -184,7 +204,7 @@
 
 # 历史换手（2026-12-16，Phase 30，`lmbench` `lat_fs` 配额异常根治与 `lat_ctx`/`Pipe latency`/`lat_fs`/LA64 `fork` 专项冲刺全绿）
 
-同一 WSL 工作树 `/home/kikun/Competition/core/Gensokyo`，`HEAD = fc040f1`（官网实测 `2662.63`，功能 `2094/2094` 全满分、`cyclictest = 17.92` 新高、`lmbench` 三列健康 `+11.95` 但 `musl-rv` 异常跌至 `28.80`，已录回 `docs/performance-scores.json`/`.md`），暂存区为空；**Phase 30 全部内核、测试与文档改动均留在未提交工作树**，预存未跟踪文件 `72`、`73` 保持原样，无在途后台或远端任务。未经用户明确授权不得执行 `git add`/`git commit`/`git push`。
+同一 WSL 工作树 `<repo>`，`HEAD = fc040f1`（官网实测 `2662.63`，功能 `2094/2094` 全满分、`cyclictest = 17.92` 新高、`lmbench` 三列健康 `+11.95` 但 `musl-rv` 异常跌至 `28.80`，已录回 `docs/performance-scores.json`/`.md`），暂存区为空；**Phase 30 全部内核、测试与文档改动均留在未提交工作树**，预存未跟踪文件 `72`、`73` 保持原样，无在途后台或远端任务。未经用户明确授权不得执行 `git add`/`git commit`/`git push`。
 
 - **最终候选快照**：`git diff -- kernel/src | sha256sum` = `20229e277f03b8f4df65225505164faccbaa050f761fd7344b731fe7cfee7187`；全量 24 组双架构验收快照 `run.d1RPrHdi`（`logs/default-entry.IO9Y0USY`，源码归档 `3552ef62d7954f0bbf2e6453cfeb77dac29c814e3d1e18433e2d89745d6d1c33`，`kernel-rv` `5b26e238eabd...`，`kernel-la` `b2f2dc9a580a...`，复用固定只读双盘 `run.FXpNzNAV`）。
 - **Phase 30 核心改动**：
@@ -201,7 +221,7 @@
 
 # 历史换手（2026-12-16，Phase 29，`lmbench` 上下文切换 / 文件系统 / 信号 / `execve` 与 `cyclictest` 实时路径优化全绿）
 
-同一 WSL 工作树 `/home/kikun/Competition/core/Gensokyo`，`HEAD = 8f44ca8`（官网实测 `2668.48`，功能 `2094/2094` 全满分，已录回 `docs/performance-scores.json`/`.md` 并更新榜首 `lmbench = 253.81`），暂存区为空；**Phase 29 全部内核、测试与文档改动均留在未提交工作树**，预存未跟踪文件 `72`、`73` 保持原样，无在途后台或远端任务。未经用户明确授权不得执行 `git add`/`git commit`/`git push`。
+同一 WSL 工作树 `<repo>`，`HEAD = 8f44ca8`（官网实测 `2668.48`，功能 `2094/2094` 全满分，已录回 `docs/performance-scores.json`/`.md` 并更新榜首 `lmbench = 253.81`），暂存区为空；**Phase 29 全部内核、测试与文档改动均留在未提交工作树**，预存未跟踪文件 `72`、`73` 保持原样，无在途后台或远端任务。未经用户明确授权不得执行 `git add`/`git commit`/`git push`。
 
 - **最终候选快照**：`git diff -- kernel/src | sha256sum` = `94168aa86e08056301770b92722d5a86737a51e5e2cbece9ad6b3558b8239f8a`；全量 24 组双架构验收快照 `run.uJ7y02Cz`（`logs/default-entry.TAaWksDJ`，源码归档 `e72859111dc9fcea046218d19dfdb72b69cd54343e89e56574b7e9ca9bb480b1`，`kernel-rv` `41f3f5b25f81...`，`kernel-la` `36fed0c3abb1...`，复用固定只读双盘 `run.FXpNzNAV`）。
 - **Phase 29 核心改动**：
@@ -220,7 +240,7 @@
 
 # 历史换手（2026-12-15，Phase 27 + Phase 28，LTP 余量扩容与官网 `d8b430b` 三项回退根治全绿）
 
-同一 WSL 工作树 `/home/kikun/Competition/core/Gensokyo`，`HEAD = d8b430b`（官网实测 `2613.18`，已录回 `docs/performance-scores.json`/`.md`），暂存区为空；**Phase 27（LTP 满分余量扩容）与 Phase 28（官网三项回退修复）全部改动均留在未提交工作树**，预存未跟踪文件 `72`、`73` 保持原样，无在途后台或远端任务。未经用户明确授权不得执行 `git add`/`git commit`/`git push`。
+同一 WSL 工作树 `<repo>`，`HEAD = d8b430b`（官网实测 `2613.18`，已录回 `docs/performance-scores.json`/`.md`），暂存区为空；**Phase 27（LTP 满分余量扩容）与 Phase 28（官网三项回退修复）全部改动均留在未提交工作树**，预存未跟踪文件 `72`、`73` 保持原样，无在途后台或远端任务。未经用户明确授权不得执行 `git add`/`git commit`/`git push`。
 
 - **最终候选快照**：`git diff -- kernel/src | sha256sum` = `79828481b4c8d18b6437d1ab97f2a0fdc530db2f4713a29bd91aa54d305ab369`；全量 24 组双架构验收快照 `run.FXqJIsDX`（`logs/default-entry.jqKOi6IB`，复用固定只读双盘 `run.FXpNzNAV`）。
 - **Phase 28 核心修复**：
@@ -237,7 +257,7 @@
 
 # 历史换手（2026-12-15，Phase 27，LTP 满分余量扩容与全量 24 组验收通过）
 
-同一 WSL 工作树 `/home/kikun/Competition/core/Gensokyo`，`HEAD = d8b430b`（Phase 19–26 已推送至 `origin/main`），暂存区为空；**Phase 27 全部冷路径 ABI、启动计划、校验脚本与文档改动均留在未提交工作树**，预存未跟踪文件 `72`、`73` 保持原样，无在途后台或远端任务。未经用户明确授权不得执行 `git add`/`git commit`/`git push`。
+同一 WSL 工作树 `<repo>`，`HEAD = d8b430b`（Phase 19–26 已推送至 `origin/main`），暂存区为空；**Phase 27 全部冷路径 ABI、启动计划、校验脚本与文档改动均留在未提交工作树**，预存未跟踪文件 `72`、`73` 保持原样，无在途后台或远端任务。未经用户明确授权不得执行 `git add`/`git commit`/`git push`。
 
 - **候选快照**：最终全量回归远端快照 `run.z9XsjKUo`（源码归档 `18e3a354143e76cc2aebc8f88722df0984cba62605de633610306d26c723136f`、`kernel-rv` `70672a8629b0...`、`kernel-la` `26c11f3c675e...`，复用固定只读双盘 `run.FXpNzNAV`）。
 - **核心改动（零性能热路径侵入）**：为 `ltp-musl`/`ltp-glibc` 补充 `/bin/cp` 绑定；冷路径新增 `SYS_EXECVEAT (281)` 与 `execve` 非 root `X_OK`/`ETXTBSY` 校验、补齐 `PR_CAPBSET_DROP`/`PR_SET_SECUREBITS`、`FsCred` `cap_dac_read_search`/`cap_net_bind_service`、`open_by_handle_at` 能力/空句柄/陈旧 `mount_fd`/符号链接校验、`xattr` `user.*` 特殊文件 `ENODATA`/`EPERM` 区分、`unlinkat`/`renameat2` `S_ISVTX` 粘滞位校验、`epoll_ctl` 环路与 4 层深度限制、`.builtin_trusted_keys` 保留前缀、`SCHED_FIFO` `sched_rr_get_interval` 零时间片、`/proc/self` `pidfd_pid` 及 `/proc`/`/dev` 独立 `mount_id`；将 23 项四列全绿新版 `Summary:` 用例纳入 `ltp-musl`（`762 -> 785`）与 `ltp-glibc`，另将 2 项 glibc 独享全绿用例纳入 `ltp-glibc`（`776 -> 801`），同步更新 `scripts/check-default-entry.py` 并新增 2 项宿主单测。
@@ -250,7 +270,7 @@
 
 # 历史换手（2026-12-14，Phase 26，lmbench 专项突破与全量 24 组验收通过）
 
-同一 WSL 工作树 `/home/kikun/Competition/core/Gensokyo`，`HEAD = 7789382`（最后一次官网实测 `2662.88`、`lmbench 198.67`），暂存区为空；**Phase 19–26 全部内核、测试与文档改动均留在未提交工作树**，预存未跟踪文件 `72`、`73` 保持原样，无在途后台任务。未经用户明确授权不得执行 `git add`/`git commit`/`git push`。
+同一 WSL 工作树 `<repo>`，`HEAD = 7789382`（最后一次官网实测 `2662.88`、`lmbench 198.67`），暂存区为空；**Phase 19–26 全部内核、测试与文档改动均留在未提交工作树**，预存未跟踪文件 `72`、`73` 保持原样，无在途后台任务。未经用户明确授权不得执行 `git add`/`git commit`/`git push`。
 
 - **候选快照**：`git diff -- kernel/src | sha256sum` = `a486743db717122eb5f61ab7ae5b9996d7a61ad0a6cc388b771bcaaa9136591d`；最终全量回归远端快照 `run.Bxke2qmf`（源码归档 `d4c114cbcd77e1bd8e54aaa2f05b4ede95cf4a209438ba10bc9e694f0944b061`、`kernel-rv` `f650f66482cb...`、`kernel-la` `d659cfadd3fd...`）。
 - **核心改动**：双架构 `trap.S` 纯汇编 `getpid`/`getppid`/`gettid`（不扣预算 + 256 步长看门狗）与 `/dev/null` 写、`/dev/zero` 1 字节读；全量活跃 FP 支持的零 unwind 陷内信号（`TrapFpSnapshot` + `capture_trap_fp` 恢复 `FS`/`EUEN` + `#[inline(never)]` 助手 + `kill(self, 0)` + 单页 `mprotect(226)` 陷内直通 + RV64 `flush_va`）；非对齐匹配偏移零拷贝 COW 管道（`cow_lead`/`cow_pages`/`cow_tail`）；`NodePath::Shared` 无分配 `openat` + RAMFS `O_CREAT`/`unlinkat` 快路径（切片前同步 `FsCred`、`stamp_owner`、只读与容量回滚守卫）；`phys.rs` `.balign 512`/`.balign 256` 与 `riscv64_trap_entry` `.balign 4096` 消除 QEMU TCG 4 KiB 跨页拆 TB；修复 `user-probe` `PageFault` 诊断行与 `TaskTable` 空闲 14 KiB 堆归还。
@@ -309,7 +329,7 @@
 
 # 最新换手（2026-12-03，第三阶段作业控制信号、`inotify`/跨进程内存/调度 ABI 与默认 LTP 572 例）
 
-同一 WSL 工作树 `/home/kikun/Competition/core/Gensokyo`，`HEAD = 25c54d3`（第二阶段已推送并完成官网实测：**`2339.21`**，LTP `11,530`，全套件无回退），暂存区为空，第三阶段全部内核、启动计划、校验脚本与文档改动均留在未提交工作树，无在途任务；预存 `72`、`73`、`vendor/` 与只读原盘保留。
+同一 WSL 工作树 `<repo>`，`HEAD = 25c54d3`（第二阶段已推送并完成官网实测：**`2339.21`**，LTP `11,530`，全套件无回退），暂存区为空，第三阶段全部内核、启动计划、校验脚本与文档改动均留在未提交工作树，无在途任务；预存 `72`、`73`、`vendor/` 与只读原盘保留。
 
 - **实现**：新增 16 个 Linux 系统调用与子系统语义——作业控制信号（`SIGSTOP`/`SIGTSTP`/`SIGTTIN`/`SIGTTOU`/`SIGCONT`）与 `WUNTRACED`/`WCONTINUED`、`child_subreaper` 孤儿收养、`rt_sigqueueinfo`、`pidfd_getfd` 权限校验；新增 `kernel/src/inotify.rs`（`inotify_init1`/`add_watch`/`rm_watch` + 宿主单测）；`memfd` `write`/`mmap` 写封存、OFD `flock`、`epoll` `EPOLLET`/`EPOLLONESHOT`、`getdents64` 已删目录 `-ENOENT`、`mqueue` DAC 与 `mq_timed*` `-ETIMEDOUT`、`/proc` 扩展；`AF_UNIX` `SOCK_DGRAM` 与 Socket 错误码修正、SysV SHM DAC 与 `SHM_LOCK`/`SHM_UNLOCK`；`mlock2`/`getcpu`/`close_range`/`readahead`/`sync_file_range`/`ioprio_*`/`sched_*attr`/`kcmp`/`process_vm_readv`/`writev` 及调度/凭证边界修正；两波筛查（`run.OzpIBxTR`/`run.nrJVxwsQ`）将默认 LTP 由 528 例扩至 **572 例/组**。
 - **验证**：本地 `cargo fmt --check`、`make check`（**352/352** 单测 + 双架构默认 Clippy `-D warnings`）、双架构 `contest` Clippy (`-D warnings`)、**29/29** Python 回归与 `make all` 全通过；服务器串行验收（只读 `run.OUXVQt2c`，1 GiB 单核，<=16 宿主逻辑 CPU）全退出 `0`：
@@ -321,7 +341,7 @@
 
 # 最新换手（2026-12-03，第二阶段 Linux/POSIX ABI 扩充与默认 LTP 528 例）
 
-同一 WSL 工作树 `/home/kikun/Competition/core/Gensokyo`，`HEAD = 66b735e`（第一阶段 `df35f83`/`0f8d2b1`/`66b735e` 已按授权推送至 `origin/main`），暂存区为空，第二阶段全部内核、启动计划、校验脚本、探针与文档改动均留在未提交工作树，无在途任务；预存 `72`、`73`、`vendor/` 与只读原盘保留。
+同一 WSL 工作树 `<repo>`，`HEAD = 66b735e`（第一阶段 `df35f83`/`0f8d2b1`/`66b735e` 已按授权推送至 `origin/main`），暂存区为空，第二阶段全部内核、启动计划、校验脚本、探针与文档改动均留在未提交工作树，无在途任务；预存 `72`、`73`、`vendor/` 与只读原盘保留。
 
 - **实现**：新增 33 个 Linux 系统调用与子系统语义——全信号捕获（`1..=64`）/`WCOREDUMP`/`RLIMIT_CORE`/能力集（`capget`/`capset`/`PR_*_KEEPCAPS`）；动态 `F_SETPIPE_SZ`、`F_ADD/GET_SEALS`、`S_ISGID`、`splice`/`tee`/`vmsplice`/`copy_file_range`、`memfd_create`、`openat2`、12 项 `xattr` 及 `fcntl` 语义修正；惰性装箱 `PosixTimers`（`timer_create`..`timer_delete`）与 `clock_settime`；`pidfd_open`/`pidfd_send_signal`/`pidfd_getfd`/`waitid(P_PIDFD)`、`signalfd4`、POSIX `mqueue`（`kernel/src/mqueue.rs`）、`syslog` DAC 与 `/proc/<pid>/status` 扩展；经四波原盘筛查（`run.bvCulgZg`/`run.vHXOWyD5`/`run.q1JPHZEQ`/`run.zKcQkHc2`）将默认 LTP 由 460 例扩至 **528 例/组**（`config/boot-plan*.conf` + `scripts/check-default-entry.py`）。
 - **验证**：本地 `cargo fmt --all --check`、`make check`（**351/351** 单测 + 双架构默认 Clippy `-D warnings`）、双架构 `contest` Clippy (`-D warnings`)、**29/29** Python 回归与 `make all` 全通过；服务器验收（复用只读 `run.OUXVQt2c`，1 GiB 单核，<=16 宿主逻辑 CPU，串行）全退出 `0`：
@@ -333,7 +353,7 @@
 
 # 最新换手（2026-12-02，双架构 COW `fork` 与 I/O/管道/环回网络/调度热路径优化）
 
-同一 WSL 工作树 `/home/kikun/Competition/core/Gensokyo`，`HEAD = e03915b`（已按授权推送并完成官网实测：LTP 四列 `2556/2556/2538/2554 = 10204`，总分约 `2287`，Basic `408` 满分），暂存区为空，本阶段全部内核、探针与文档改动均留在未提交工作树，无在途任务；预存 `72`、`73`、`vendor/` 与只读原盘保留。
+同一 WSL 工作树 `<repo>`，`HEAD = e03915b`（已按授权推送并完成官网实测：LTP 四列 `2556/2556/2538/2554 = 10204`，总分约 `2287`，Basic `408` 满分），暂存区为空，本阶段全部内核、探针与文档改动均留在未提交工作树，无在途任务；预存 `72`、`73`、`vendor/` 与只读原盘保留。
 
 - **实现**：双架构写时复制（COW）`fork`（`UserFrame::Cow`、`fork_cow`、`resolve_cow_fault`、唯一持有者零拷贝原地提升、`ActiveRoots` `tlb_dirty` 延迟刷新及全内核 `copy_to_user(&mut self)` 静态约束）；单页零拷贝文件读写（`try_with_private_read/write_slice`）与基于当前 `sp` 的内核 `copy_to_user` 按需扩栈；64 KiB 惰性增长管道零栈缓冲直传（`pipe.rs` + `file.rs`）；256 KiB / 128 队列环回 Socket 批量收发（`socket_io.rs`）；`run_family` `FileWaiting` O(1) 就绪预检（含 `SO_RCVTIMEO` 到期唤醒）；同步更新 `tests/user/pipe.c` 与 `tests/user/proc-stat.c` 管道容量探针断言。
 - **验证**：本地 `make check`（349/349 单测 + fmt + 双架构默认 Clippy `-D warnings`）、双架构 `contest` Clippy (`-D warnings`)、29/29 Python 回归与 `make all` 全通过；同一未提交源码四步串行服务器验收全退出 `0`（`kernel-rv` `31d7651a...`、`kernel-la` `7d8a449c...`）：
@@ -347,7 +367,7 @@
 
 # 最新换手（2026-12-01，POSIX/Linux ABI 基座夯实与默认 LTP 460 例）
 
-同一 WSL 工作树 `/home/kikun/Competition/core/Gensokyo`，`HEAD = 713b40b`（已按授权推送，官网实测 `1937.23`，Basic 408 满分），暂存区为空，本阶段全部内核、启动计划、校验脚本与文档改动均留在未提交工作树，无在途任务；预存 `72`、`73`、`vendor/` 与只读原盘保留。
+同一 WSL 工作树 `<repo>`，`HEAD = 713b40b`（已按授权推送，官网实测 `1937.23`，Basic 408 满分），暂存区为空，本阶段全部内核、启动计划、校验脚本与文档改动均留在未提交工作树，无在途任务；预存 `72`、`73`、`vendor/` 与只读原盘保留。
 
 - **阶段 1 结论**：反汇编只读官方盘证实 LA64 musl `cyclictest` 0 分源于 `/musl/lib/libc.so` 的 `sched_getparam`/`sched_getscheduler` 直接返回 `-38 (-ENOSYS)`，非内核缺陷。
 - **阶段 2–3 实现**：补齐凭证（16 个 syscall + `/etc/passwd`/`group` 预置与 `96 MiB + 8 KiB` RAMFS 帧配额）、`eventfd2`/`epoll_*`/`timerfd_*`/`flock`/`mincore`/`sigaltstack`/`faccessat2`/`fchmodat2`、SysV `msg*`/`sem*`、POSIX/OFD 字节区间记录锁、`rt_sigsuspend`/`rt_sigpending`、VFS `symlinkat`/`linkat`/`mknodat`（40 层 `ELOOP`、命名 FIFO 与 UNIX DAC 权限/归属标记）、全量默认致命信号、`ITIMER_VIRTUAL`/`PROF`、`MEMBARRIER_CMD_GLOBAL`、`SCHED_DEADLINE`、`default_timerslack_ns` 与 `personality`；默认 LTP 由 178 例扩至 **460 例**（`config/boot-plan*.conf` + `scripts/check-default-entry.py`）。
@@ -362,7 +382,7 @@
 
 # 最新换手（2026-12-01，可选第二块 VirtIO FAT32 辅助盘）
 
-同一 WSL 工作树 `/home/kikun/Competition/core/Gensokyo`，`HEAD = 999b045`（已按授权本地提交 `aa47e7d`、`999b045`，未推送），暂存区为空，本阶段第二块 VirtIO 辅助盘与 `disk.img`/`disk-la.img` 改动留在未提交工作树，无在途任务；预存 `72`、`73`、`vendor/` 与只读原盘保留。
+同一 WSL 工作树 `<repo>`，`HEAD = 999b045`（已按授权本地提交 `aa47e7d`、`999b045`，未推送），暂存区为空，本阶段第二块 VirtIO 辅助盘与 `disk.img`/`disk-la.img` 改动留在未提交工作树，无在途任务；预存 `72`、`73`、`vendor/` 与只读原盘保留。
 
 - **实现**：双架构 VirtIO 块驱动支持 1–2 块设备（RV64 按 MMIO 地址去重认领、LA64 PCI 顺序分配不重叠 BAR）；`SectorDevice::new_with_aux` 顺序无关地按 ext4 魔数 / MBR `0x83` 识别根盘，并在根盘无 MBR 分区 2 时通过 `PartitionDisk` 将辅助盘的真实 FAT32 卷映射到 `/dev/vda2`；`make all` 调用纯 Python 离线脚本 `scripts/make-aux-fat32.py` 生成 33 MiB 稀疏 `disk.img` 与 `disk-la.img`。
 - **验证**：本地 `make check`（343 单测 + fmt + 双架构默认 Clippy）、双架构 `contest` Clippy 与 `make all` 全通过；服务器 `run.7IWrpgXv`（`aux-disk-check run.OUXVQt2c`，退出码 0，产物 `kernel-rv` `4713b417...`、`kernel-la` `ec78384c...`、`disk*.img` `b5f8c5d7...`）证实 RV64 与 LA64 在官方只读双盘下 `basic-musl`/`basic-glibc` 的 `mount` 与 `umount` 均返回 0、帧与堆平衡、原盘未改，且单盘 `vfat-mount-probe.sh` 与 `contest-boot.sh` 零回归。[阶段记录](stages/2026-12-01-aux-fat32-disk.md)
@@ -372,7 +392,7 @@
 
 # 最新换手（2026-11-30，lmbench ActiveRoots 优化、1200s 预算与默认 LTP 178 例）
 
-同一 WSL 工作树 `/home/kikun/Competition/core/Gensokyo`，`HEAD = 95112513fa8dea94e5847bcdfda70b708ff6cf5d`，暂存区为空，本轮（178 例 LTP + `lmbench` `ActiveRoots` 优化与 1200 s 预算）全部代码、配置与文档改动均留在未提交工作树，无在途任务；预存 `72`、`73`、`vendor/` 与只读原盘保留。
+同一 WSL 工作树 `<repo>`，`HEAD = 95112513fa8dea94e5847bcdfda70b708ff6cf5d`，暂存区为空，本轮（178 例 LTP + `lmbench` `ActiveRoots` 优化与 1200 s 预算）全部代码、配置与文档改动均留在未提交工作树，无在途任务；预存 `72`、`73`、`vendor/` 与只读原盘保留。
 
 - **根因与实现**：定位 `lmbench` 900 s 超时波动源于 QEMU TCG 宿主抖动触发 `init_timing()` 0.25% 校验回退至 `1,000,000 µs`。在保持原盘自动校准不变的前提下，引入 `ActiveRoots` 消除同进程 `UserEvent` 系统调用的冗余页表切换与 TLB 刷新（并在 `finish_process`/`drop`/`execve`/`Memory`/`PageFault` 恢复 `kernel_roots`），补齐 `signal_frame::enter` 首次映射信号跳板页的 `paging::flush()`（修复首轮 `run.xynGOdBU` 捕获的 LA64 `tgkill01` `SIGSEGV`），修复空路径 `*at` 误触 `refresh_proc`，并将 `lmbench` 预算扩至 `1200 s`（`MAX_BUDGET_SECONDS=1200`）。
 - **验证**：本地 343 单测、双架构默认/`contest` Clippy、29 项 Python 回归与 `make all` 全通过；服务器同一源码串行三连验收全退出 0，三轮默认内核逐字节一致（`kernel-rv` `35b4d07e...`、`kernel-la` `6041afd6...`）：
@@ -384,7 +404,7 @@
 
 # 最新换手（2026-11-30，官网复盘与默认 LTP 178 例）
 
-Codex 与 Antigravity 接续使用同一个 WSL 工作树 `/home/kikun/Competition/core/Gensokyo`。当前 `HEAD = 95112513fa8dea94e5847bcdfda70b708ff6cf5d`，暂存区为空，本轮配置、检查器与文档改动均未提交，无在途任务。保留预存的 `72`、`73`、`vendor/`、只读原盘和全部通过及失败证据。工作树、产物及证据的 SHA-256 锚点为 `logs/handoff-2026-11-30-default-ltp-178.json`。
+Codex 与 Antigravity 接续使用同一个 WSL 工作树 `<repo>`。当前 `HEAD = 95112513fa8dea94e5847bcdfda70b708ff6cf5d`，暂存区为空，本轮配置、检查器与文档改动均未提交，无在途任务。保留预存的 `72`、`73`、`vendor/`、只读原盘和全部通过及失败证据。工作树、产物及证据的 SHA-256 锚点为 `logs/handoff-2026-11-30-default-ltp-178.json`。
 
 - **官网实测基准**：用户提供的 164 例版实测总分为 `1852.4730241862144`。两架构各为 glibc 731、musl 729。官网两份导出串口分别接近 1 MiB，尾部不完整。计分复核与优先级见[官网复盘](stages/2026-11-29-official-eval-next.md)。
 - **服务器基线与筛选**：比赛镜像、只读原盘、1 GiB 单核。原 164 例的完整基线为 RV64 `run.GT73Zp7G`（2394 秒）、LA64 `run.LHpUHP9S`（2784 秒）。冻结基线的独立小批筛出 14 例，最终小批 `run.mgwjTNBa` 达成四列各增至少 100 个 `Summary: passed`。[完整基线](stages/2026-11-29-dual-default-baseline.md) · [候选筛选及失败明细](stages/2026-11-29-ltp-candidate-screen.md)
@@ -394,7 +414,7 @@ Codex 与 Antigravity 接续使用同一个 WSL 工作树 `/home/kikun/Competiti
 ## 给下一接手代理的接续提示词
 
 ```text
-请在同一 WSL 工作树 /home/kikun/Competition/core/Gensokyo 接手。先读 AGENTS.md、docs/handoff.md 顶部检查点、其中链接的阶段记录和 logs/handoff-2026-11-30-default-ltp-178.json。核对 HEAD 95112513fa8dea94e5847bcdfda70b708ff6cf5d、空暂存区、工作树 diff、未跟踪文件及受测产物。保留未提交改动、72/73、vendor/、只读原盘和完整证据，避免重新 clone、reset、stash 或 clean。后续按用户实际指令推进，Git 暂存、提交、推送及官网操作各自需要明确授权。
+请在同一 WSL 工作树 <repo> 接手。先读 AGENTS.md、docs/handoff.md 顶部检查点、其中链接的阶段记录和 logs/handoff-2026-11-30-default-ltp-178.json。核对 HEAD 95112513fa8dea94e5847bcdfda70b708ff6cf5d、空暂存区、工作树 diff、未跟踪文件及受测产物。保留未提交改动、72/73、vendor/、只读原盘和完整证据，避免重新 clone、reset、stash 或 clean。后续按用户实际指令推进，Git 暂存、提交、推送及官网操作各自需要明确授权。
 
 首要待办是审阅当前 178 例改动，并在用户授权后用已验证的默认计划复评，核对四列 LTP 实测得分。若用户要求继续定位，按官网复盘记录独立检查 Basic 的 mount/umount 缺口、LA64 musl cyclictest 零分和 lmbench 超时，保留既有失败。后续服务器回归沿用既有 WSL 入口和只读资产 run.OUXVQt2c，比赛来宾保持 1 GiB 单核；按项目的服务器协作约定在最多 16 个宿主逻辑 CPU 内串行，取回完整串口、耗时、哈希及退出和回收证据。保持阶段记录和交接锚点同步。
 ```
@@ -540,7 +560,7 @@ Phase 3f–3p 依现有功能和证据边界整理为下列本地提交。拆分
 
 # 最新换手（2026-11-27，Phase 3n）
 
-同一工作树为 Windows `w:/home/kikun/Competition/core/Gensokyo`、WSL `/home/kikun/Competition/core/Gensokyo`。HEAD 为 `a9d6fca7eab16dab85959db8bef7224141c91aa8`，暂存区为空，Phase 3f–3n 未提交，保留预存未跟踪文件 `72`、`73`、`vendor/` 和原盘。无在途远端或本地任务。最终工作树、内核及日志指纹见 `logs/handoff-2026-11-27-phase3n.json`。
+同一工作树为 Windows `w:<repo>`、WSL `<repo>`。HEAD 为 `a9d6fca7eab16dab85959db8bef7224141c91aa8`，暂存区为空，Phase 3f–3n 未提交，保留预存未跟踪文件 `72`、`73`、`vendor/` 和原盘。无在途远端或本地任务。最终工作树、内核及日志指纹见 `logs/handoff-2026-11-27-phase3n.json`。
 
 - 默认双架构各 12 组。四个 LTP 组各 131 TPASS，Netperf 20/20，iperf 24/24，iperf 原盘脚本残留后台进程在组 END 后按 45 秒预算回收，保留外层 timed-out 状态。Basic 离线检查各 30/32，保留 mount/umount 缺口。
 - 为解决 LA64 的启动栈保护页回归，将计划组存储改为一次有界、可失败的堆分配。保留 64 KiB 栈和保护页，LA64 同一夹具的失败和通过串口均留存。
@@ -695,7 +715,7 @@ Phase 3c 同一冻结归档 `5232f7adb8e1600633c7ccf585abb71064bd6c5f69ed943e9a7
 
 工作树基线 `ed1c7eb16057967f302cfce5d902a2b8b5c18416`（已按用户授权将 Phase 1–3a 整理为 4 笔本地里程碑提交：`20e9f1f`、`cf50fda`、`1165d94`、`ed1c7eb`，未 `git push`），暂存区为空，当前无在途远端或后台任务。
 
-Phase 3b 未提交改动实现了 `Family` 作用域 SysV 共享内存（[shm.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/shm.rs)、`shmget(194)`/`shmctl(195)`/`shmat(196)`/`shmdt(197)`、`UserAddressSpace::map_shared_frames`）与 `sync(81)`，并在 [iozone-probe.sh](file:///w:/home/kikun/Competition/core/Gensokyo/scripts/iozone-probe.sh) 补齐 LA64 `glibc` `/usr/lib64` 绑定。同一冻结归档 `4e0f7ccc52cb2884f87fd98515bf77cfc7655d98dd5f5e0298e009ccd1e94cf6` 串行一次全过三轮远端验收（三轮默认产物逐字节一致：`kernel-rv` `24ab67b8...`、`kernel-la` `fac27c19...`）：
+Phase 3b 未提交改动实现了 `Family` 作用域 SysV 共享内存（[shm.rs](../kernel/src/shm.rs)、`shmget(194)`/`shmctl(195)`/`shmat(196)`/`shmdt(197)`、`UserAddressSpace::map_shared_frames`）与 `sync(81)`，并在 [iozone-probe.sh](../scripts/iozone-probe.sh) 补齐 LA64 `glibc` `/usr/lib64` 绑定。同一冻结归档 `4e0f7ccc52cb2884f87fd98515bf77cfc7655d98dd5f5e0298e009ccd1e94cf6` 串行一次全过三轮远端验收（三轮默认产物逐字节一致：`kernel-rv` `24ab67b8...`、`kernel-la` `fac27c19...`）：
 - `run.tz6sCZzr`（`pthread-check`）：`Status: 0`，338 项宿主单测、双架构 `SYSV SHM SYNC FORK STAT RMID AND REAP OK` 及全部核心探针通过。
 - `run.DwN40SJa`（`iozone-baseline run.OUXVQt2c`）：`Status: 0`，RV64/LA64 × `musl`/`glibc` 四组共 8 条命令全部 `exited=0`、`unsupported=0`（输出完整 `4096 1` 行与 4 进程吞吐数据），原盘只读哈希一致、帧与根堆均 `balanced=true`。
 - `run.ackrfICY`（`default-entry-check run.OUXVQt2c`）：`Status: 0`，双架构各 8 组默认入口与资源回收全部通过。
@@ -706,7 +726,7 @@ Phase 3b 未提交改动实现了 `Family` 作用域 SysV 共享内存（[shm.rs
 
 # 最新换手（2026-11-27，Phase 3a）
 
-工作树基线 `67a6aff41c8e77cb961b40c731bbc1d44df5802f`，暂存区为空，当前无在途远端或后台任务。本阶段改动为 [overlay.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/fs/overlay.rs)（`PageSource::Frames` 启动期 RAMFS 扩至 `8 MiB` 总量 / `4 MiB` 单文件，`PageSource::Heap` 保持原默认配额）、[proc-stat.c](file:///w:/home/kikun/Competition/core/Gensokyo/tests/user/proc-stat.c)、[proc-stat-probe.sh](file:///w:/home/kikun/Competition/core/Gensokyo/scripts/proc-stat-probe.sh)、[iozone-probe.sh](file:///w:/home/kikun/Competition/core/Gensokyo/scripts/iozone-probe.sh) 与 [remote.sh](file:///w:/home/kikun/Competition/core/Gensokyo/scripts/remote.sh)。
+工作树基线 `67a6aff41c8e77cb961b40c731bbc1d44df5802f`，暂存区为空，当前无在途远端或后台任务。本阶段改动为 [overlay.rs](../kernel/src/fs/overlay.rs)（`PageSource::Frames` 启动期 RAMFS 扩至 `8 MiB` 总量 / `4 MiB` 单文件，`PageSource::Heap` 保持原默认配额）、[proc-stat.c](../tests/user/proc-stat.c)、[proc-stat-probe.sh](../scripts/proc-stat-probe.sh)、[iozone-probe.sh](../scripts/iozone-probe.sh) 与 [remote.sh](../scripts/remote.sh)。
 
 同一冻结未提交归档 `278cdfd40db6203821fdf908acd039628b30deeb8e13ec1ed3c325428869523d` 串行通过三轮远端验收（三轮默认产物逐字节一致：`kernel-rv` `13034f2e...`、`kernel-la` `0bfa3487...`）：
 - `run.h53mg719`（`pthread-check`）：`Status: 0`，337 项宿主单测、双架构 `BOOT RAMFS FOUR MIB AND AGGREGATE QUOTA OK` 及核心探针通过。
@@ -783,23 +803,23 @@ Codex 接手后修订 `scripts/libctest-probe.sh`，由 BusyBox `sh` 分别解�
 
 # 接续开发换手（2026-11-26，Phase 2c 时间片抢占、`SYS_MADVISE (233)` 与 `libctest` 首轮基线完成）
 
-工作树仍为 `w:/home/kikun/Competition/core/Gensokyo` / WSL `/home/kikun/Competition/core/Gensokyo`，基线 `HEAD = 67a6aff41c8e77cb961b40c731bbc1d44df5802f`，暂存区为空，预存 `72`、`73`、`vendor/`（`Restored vendor inputs: 0`）与只读原盘资产保留，无在途后台任务。未经用户逐范围授权，不执行暂存、提交、推送或官网操作。
+工作树仍为 `w:<repo>` / WSL `<repo>`，基线 `HEAD = 67a6aff41c8e77cb961b40c731bbc1d44df5802f`，暂存区为空，预存 `72`、`73`、`vendor/`（`Restored vendor inputs: 0`）与只读原盘资产保留，无在途后台任务。未经用户逐范围授权，不执行暂存、提交、推送或官网操作。
 
 - **本轮完成（Phase 2c：双架构时间片抢占调度、`SYS_MADVISE (233)`、超时诊断与 `libctest` 探针）**：
-  - 在 [process.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/process.rs) 实现 `disk-suite` `10 ms` 多就绪线程抢占调度与 `ClockSleeping`/`FutexWaiting`/`Polling` 截止点提前唤醒（保持 `current_fatal` 仅限 `ITIMER_REAL` 与单核非抢占内核不变），并添加 `#[cfg(all(feature = "disk-suite", feature = "syscall-audit-detail"))]` 超时线程状态打印 `report_timeout_threads`。
-  - 在 [syscall.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/syscall.rs)、[mm/user.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/mm/user.rs)、[mm/user_vm.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/mm/user_vm.rs) 与 [file.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/file.rs) 实现 `SYS_MADVISE (233)`（含 `UserPage::anonymous` 与 `MADV_DONTNEED` 私密匿名页清零），扩展 [tests/user/pthread_clone.c](file:///w:/home/kikun/Competition/core/Gensokyo/tests/user/pthread_clone.c) 覆盖 `madvise` 与纯用户态无 `sched_yield` 抢占切换，并新增 [scripts/libctest-probe.sh](file:///w:/home/kikun/Competition/core/Gensokyo/scripts/libctest-probe.sh) 接入 `scripts/remote.sh`。
+  - 在 [process.rs](../kernel/src/process.rs) 实现 `disk-suite` `10 ms` 多就绪线程抢占调度与 `ClockSleeping`/`FutexWaiting`/`Polling` 截止点提前唤醒（保持 `current_fatal` 仅限 `ITIMER_REAL` 与单核非抢占内核不变），并添加 `#[cfg(all(feature = "disk-suite", feature = "syscall-audit-detail"))]` 超时线程状态打印 `report_timeout_threads`。
+  - 在 [syscall.rs](../kernel/src/syscall.rs)、[mm/user.rs](../kernel/src/mm/user.rs)、[mm/user_vm.rs](../kernel/src/mm/user_vm.rs) 与 [file.rs](../kernel/src/file.rs) 实现 `SYS_MADVISE (233)`（含 `UserPage::anonymous` 与 `MADV_DONTNEED` 私密匿名页清零），扩展 [tests/user/pthread_clone.c](../tests/user/pthread_clone.c) 覆盖 `madvise` 与纯用户态无 `sched_yield` 抢占切换，并新增 [scripts/libctest-probe.sh](../scripts/libctest-probe.sh) 接入 `scripts/remote.sh`。
   - 同一冻结归档 `5ae3a9f71df7204aa2c18c77da26c188623790111498658bc87fa1dc75f974f1` 零失败五连通过：**`run.pfYoNPbA`**（`pthread-check`、`327` 宿主单测 + 全核心探针）、**`run.1Fv8anN3`**（`contest-check`）、**`run.SSfxBlAY`**（`default-entry-check run.OUXVQt2c` 8 组零回归、86/86 ELF 帧与 `8 MiB` 根堆平衡）、**`run.ETWWRKsn`**（`libcbench-baseline run.OUXVQt2c`：双架构 `/musl/libc-bench` **27 项全过 `Exited(0)` 且 `unsupported syscalls count=0`**；`/glibc/libc-bench` 输出前 6 项且 `unsupported=0`，新诊断捕获 `tid=10/11` 停在 `mmap` 返回点 RV64 `pc=0x38bfe` / LA64 `pc=0x120039fb8`）与 **`run.UmP6KdaS`**（`libctest-baseline run.OUXVQt2c`：因 `/musl/run-static.sh` 与 `/musl/run-dynamic.sh` 缺少 `#!` 且临时计划未绑定 `/bin/sh -> /musl/busybox` 而报 `not found` / `Exec format error`，帧与根堆平衡）。五轮默认 `kernel-rv`（`4ba43dd5...`）与 `kernel-la`（`eb995053...`）逐字节一致；本地 `tests/regression` 29 项通过，远端大镜像残留 0。详见 [preemption-madvise.md](design/preemption-madvise.md)、[2026-11-26-preemption-libctest.md](stages/2026-11-26-preemption-libctest.md) 与 `logs/handoff-2026-11-26-preemption-libctest.json`。
 - **下一步（Phase 2d 或提交审阅）**：
-  - Phase 2d 优先：(1) 在 [scripts/libctest-probe.sh](file:///w:/home/kikun/Competition/core/Gensokyo/scripts/libctest-probe.sh) 补全 `/bin/sh -> /musl/busybox` 绑定实测 `libctest` 静态+动态全集 `Pass!`/`FAIL`；(2) 基于 `tid=10/11 pc=0x38bfe` 定位 glibc `arena.c` (`new_heap`/`aligned_heap_area`) `64 MiB`/`128 MiB` 虚拟内存保留问题以打通 `/glibc/libc-bench`；或经用户审阅后按功能边界拆分授权提交。
+  - Phase 2d 优先：(1) 在 [scripts/libctest-probe.sh](../scripts/libctest-probe.sh) 补全 `/bin/sh -> /musl/busybox` 绑定实测 `libctest` 静态+动态全集 `Pass!`/`FAIL`；(2) 基于 `tid=10/11 pc=0x38bfe` 定位 glibc `arena.c` (`new_heap`/`aligned_heap_area`) `64 MiB`/`128 MiB` 虚拟内存保留问题以打通 `/glibc/libc-bench`；或经用户审阅后按功能边界拆分授权提交。
 
 ---
 
 # 接续开发换手（2026-11-26，Phase 2b 可扩展虚存/按需栈/`smaps`/`readlinkat` 与双架构 `musl libc-bench` 通关）
 
-工作树仍为 `w:/home/kikun/Competition/core/Gensokyo` / WSL `/home/kikun/Competition/core/Gensokyo`，基线 `HEAD = 67a6aff41c8e77cb961b40c731bbc1d44df5802f`，暂存区为空，预存 `72`、`73`、`vendor/`（`Restored vendor inputs: 0`）与只读原盘资产保留，无在途后台任务。未经用户逐范围授权，不执行暂存、提交、推送或官网操作。
+工作树仍为 `w:<repo>` / WSL `<repo>`，基线 `HEAD = 67a6aff41c8e77cb961b40c731bbc1d44df5802f`，暂存区为空，预存 `72`、`73`、`vendor/`（`Restored vendor inputs: 0`）与只读原盘资产保留，无在途后台任务。未经用户逐范围授权，不执行暂存、提交、推送或官网操作。
 
 - **本轮完成（Phase 2b：可扩展用户虚存、按需用户栈、`/proc/self/smaps` 与 `SYS_READLINKAT (78)`）**：
-  - 将 `disk-suite` 内核堆扩至 `8 MiB`（`heap-probe`/宿主单测维持 `2 MiB`），用户 `brk`/`mmap` 上限扩至 `64 MiB`（`MAX_VM_PAGES = 49152`），将 `UserHeap`/`UserVm` 改为惰性预约、`O(log P)` 有序分页、`mmap_cursor` 间隙查找与就地页表更新/回滚（仅 `user-probe` `vm_table_budget` 保留影子检查）；接通双架构 `[STACK_GROW_LOW, USER_VA_END)`（`8 MiB`）`UserEvent::PageFault` 按需栈增长，实现 `SYS_READLINKAT (78)`（`/proc/self`、`/proc/self/exe`、`/proc/<pid>/exe`）与 `/proc/self/smaps` 映射统计，并在 [tests/user/pthread_clone.c](file:///w:/home/kikun/Competition/core/Gensokyo/tests/user/pthread_clone.c) 及双架构 `user_probe.S` 完成对齐与新单测。
+  - 将 `disk-suite` 内核堆扩至 `8 MiB`（`heap-probe`/宿主单测维持 `2 MiB`），用户 `brk`/`mmap` 上限扩至 `64 MiB`（`MAX_VM_PAGES = 49152`），将 `UserHeap`/`UserVm` 改为惰性预约、`O(log P)` 有序分页、`mmap_cursor` 间隙查找与就地页表更新/回滚（仅 `user-probe` `vm_table_budget` 保留影子检查）；接通双架构 `[STACK_GROW_LOW, USER_VA_END)`（`8 MiB`）`UserEvent::PageFault` 按需栈增长，实现 `SYS_READLINKAT (78)`（`/proc/self`、`/proc/self/exe`、`/proc/<pid>/exe`）与 `/proc/self/smaps` 映射统计，并在 [tests/user/pthread_clone.c](../tests/user/pthread_clone.c) 及双架构 `user_probe.S` 完成对齐与新单测。
   - 保留 4 轮中间失败后，完成 **`run.ItP85ggA`**（`pthread-check`、`326` 宿主单测 + 全核心探针，仅改 `user_probe.S` 前）与 **`run.LY5hYhwh`**（`vm-probe`），并在最终归档 `c84237cbb8b7c7c891058900bea4fcbbe975ace9871d66f44115f01db490bbac` 串行全过 **`run.8QPx2jRU`**（`la-user-check`）、**`run.Rsckwm0R`**（`contest-check`）、**`run.UOrNMtOO`**（`default-entry-check run.OUXVQt2c`：8 组零回归、86/86 ELF 帧与 `8 MiB` 根堆平衡、`busybox-glibc` 消除 `78`）及 **`run.Dp9AHSkB`**（`libcbench-baseline run.OUXVQt2c`：双架构 `/musl/libc-bench` **27 项全过 `exited=0`**，双架构 `/glibc/libc-bench` **`unsupported=0`** 并跑通前 6 项 `b_malloc_*` 后于 `180 s` 超时）。六轮默认 `kernel-rv`（`7337d467...`）与 `kernel-la`（`e8889172...`）逐字节一致；本地 `tests/regression` 29 项通过，远端大镜像残留 0。详见 [vm-scaling.md](design/vm-scaling.md)、[2026-11-26-vm-libcbench.md](stages/2026-11-26-vm-libcbench.md) 与 `logs/handoff-2026-11-26-vm-libcbench.json`。
 - **下一步（Phase 2c / 3 或提交审阅）**：
   - 用户审阅后可按功能边界拆分提交 `67a6aff` 之上的 Phase 1b / RAMFS / BusyBox 兼容 / 默认入口 / Phase 2a / Phase 2b 增量；或继续进入 Phase 2c/3：接入周期时间片抢占调度 / `futex` 竞争协同打破 `glibc/libc-bench` 在多线程压力处的 `180 s` 超时、补齐可选 `madvise(233)` 常用提示，并实盘摸底动态 `libctest`（`runtest.exe` + `entry-dynamic.exe`）与扩展 `Summary: passed` LTP。
@@ -808,11 +828,11 @@ Codex 接手后修订 `scripts/libctest-probe.sh`，由 BusyBox `sh` 分别解�
 
 # 接续开发换手（2026-11-26，Phase 2a 线程拆分与 `libc-bench` 基线完成）
 
-工作树仍为 `w:/home/kikun/Competition/core/Gensokyo` / WSL `/home/kikun/Competition/core/Gensokyo`，基线 `HEAD = 67a6aff41c8e77cb961b40c731bbc1d44df5802f`，暂存区为空，预存 `72`、`73`、`vendor/`（`Restored vendor inputs: 0`）与只读原盘资产保留，无在途后台任务。未经用户逐范围授权，不执行暂存、提交、推送或官网操作。
+工作树仍为 `w:<repo>` / WSL `<repo>`，基线 `HEAD = 67a6aff41c8e77cb961b40c731bbc1d44df5802f`，暂存区为空，预存 `72`、`73`、`vendor/`（`Restored vendor inputs: 0`）与只读原盘资产保留，无在途后台任务。未经用户逐范围授权，不执行暂存、提交、推送或官网操作。
 
 - **本轮完成（Phase 2a：显式 `Process` / `Thread` 拆分与 `CLONE_THREAD` 基础）**：
   - 将 `Family` 拆分为 `processes`（64 槽，持有地址空间、FD 表、`SignalState` 动作及共享未决、`rusage`）与 `threads`（128 槽，持有 `tid`、`UserContext`、`ThreadSignals`、`ThreadState` 与 `own_cpu`），完成双架构 `UserContext::set_tls`（RV64 `x4` / LA64 `$r2`）、`clone`/`clone3` `CLONE_THREAD | CLONE_SETTLS`、`SYS_GETTID=178`、`SYS_TKILL=130`/`SYS_TGKILL=131`、次级线程 `SYS_EXIT` 唤醒 `robust_list`/`clear_tid`、`SYS_EXIT_GROUP` 全组回收及 `execve` 兄弟清理与信号掩码保留；修正多线 `rt_sigaction(SIG_IGN)` 清除各线程未决信号与 `kill` 全线程阻塞判断。
-  - 新增双架构探针 [pthread_clone.c](file:///w:/home/kikun/Competition/core/Gensokyo/tests/user/pthread_clone.c)、[pthread-probe.sh](file:///w:/home/kikun/Competition/core/Gensokyo/scripts/pthread-probe.sh) 与 [libcbench-probe.sh](file:///w:/home/kikun/Competition/core/Gensokyo/scripts/libcbench-probe.sh)（接入 `scripts/remote.sh` `pthread-check` / `libcbench-baseline`）。
+  - 新增双架构探针 [pthread_clone.c](../tests/user/pthread_clone.c)、[pthread-probe.sh](../scripts/pthread-probe.sh) 与 [libcbench-probe.sh](../scripts/libcbench-probe.sh)（接入 `scripts/remote.sh` `pthread-check` / `libcbench-baseline`）。
   - 保留 11 轮中间失败后，同一冻结归档 `8cbcd100c87cfc156d7f8827cf61fc61a314fd5a474906da84ca5c2ee0947488` 串行全过 **`run.I74QQ0dk`**（`pthread-check`：`322` 宿主单测、双架构 Clippy、`pthread-probe` RV64/LA64 及 `thread`/`proc-stat`/`wait-rusage`/`exec`/`abi`/`msync` 全探针）、**`run.ZoWtBDOW`**（`contest-check`）、**`run.lt5BzIIf`**（`default-entry-check run.OUXVQt2c`：双架构 8 组全过、Basic 各 `30/32`、LTP 各 `8/8` `113 passed`、BusyBox 四组 `53/53`、Lua 四组 `9/9`、86/86 帧与根堆 `balanced=true`）及 **`run.ziTEJ5Wn`**（`libcbench-baseline run.OUXVQt2c`：双架构 `musl` 均通过 5 项 `b_malloc_*` 后于 `180 s` 超时，`glibc` 均记录 `unsupported=[78]` `readlinkat` 及高额 `refused heap requests` 后超时，全过程帧与堆回收平衡）。默认 `kernel-rv`（`e7ae8f09...`）与 `kernel-la`（`58e253d1...`）跨四轮一致；本地 `tests/regression` 29 项通过，远端大镜像残留 0。详见 [threads.md](design/threads.md)、[2026-11-26-threads.md](stages/2026-11-26-threads.md) 与 `logs/handoff-2026-11-26-threads.json`。
 - **下一步（Phase 2b / 提交审阅）**：
   - 用户审阅后可按功能边界拆分提交 `67a6aff` 之上的 Phase 1b / RAMFS / BusyBox 兼容 / 默认入口 / Phase 2a 增量；或继续进入 Phase 2b：排查并缓解 `2 MiB` 固定堆元数据上限（`refused heap requests: 548..950`）、补齐 `readlinkat(78)`、推进多线程协作/时间片调度使 `libc-bench` 与动态 `libctest` (`runtest.exe` + `entry-dynamic.exe`) 持续推进。
@@ -821,11 +841,11 @@ Codex 接手后修订 `scripts/libctest-probe.sh`，由 BusyBox `sh` 分别解�
 
 # 接续开发换手（2026-11-26，默认 BusyBox/Lua 入口已验证收口）
 
-工作树仍为 `w:/home/kikun/Competition/core/Gensokyo` / WSL `/home/kikun/Competition/core/Gensokyo`，基线 `HEAD = 67a6aff41c8e77cb961b40c731bbc1d44df5802f`，暂存区为空，预存 `72`、`73`、`vendor/`（`Restored vendor inputs: 0`）与只读原盘资产保留，无在途后台任务。未经用户逐范围授权，不执行暂存、提交、推送或官网操作。
+工作树仍为 `w:<repo>` / WSL `<repo>`，基线 `HEAD = 67a6aff41c8e77cb961b40c731bbc1d44df5802f`，暂存区为空，预存 `72`、`73`、`vendor/`（`Restored vendor inputs: 0`）与只读原盘资产保留，无在途后台任务。未经用户逐范围授权，不执行暂存、提交、推送或官网操作。
 
 - **本轮完成（Antigravity 接手 Codex 中断工作树）**：
-  - 修复 [boot_plan.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/boot_plan.rs) 截断语法与 `rustfmt` 格式，完成 `SYS_SYSINFO (179)`（[sysinfo.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/sysinfo.rs) + [process.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/process.rs)）、`Family::refresh_proc` `/proc/meminfo` 实时刷新、[console.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/console.rs) `kernel: ` / `console::protocol` 日志隔离与双架构默认 8 组 [boot-plan.conf](file:///w:/home/kikun/Competition/core/Gensokyo/config/boot-plan.conf) / [boot-plan-la.conf](file:///w:/home/kikun/Competition/core/Gensokyo/config/boot-plan-la.conf)。
-  - 新增 [check-default-entry.py](file:///w:/home/kikun/Competition/core/Gensokyo/scripts/check-default-entry.py) 与 [default-entry-check.sh](file:///w:/home/kikun/Competition/core/Gensokyo/scripts/default-entry-check.sh)（接入 `scripts/remote.sh default-entry-check`），留存 `run.79Y2uWtj`/`run.Jjd9V3W6` 中间失败后，串行通过 `run.RFIgoKBe`（`msync-check`、`882d0e74...`：`fmt`、318 宿主、双架构 Clippy、`SYSINFO ABI AND FRAME ACCOUNTING OK`、`shared-probe`）、`run.2LvJUUjp`（`contest-check`、`882d0e74...`：`contest-boot.sh` 最小/空/无盘兼容）与 `run.IupYd0hi`（`default-entry-check run.OUXVQt2c`、`d26073f1...`：仅更新校验脚本）。
+  - 修复 [boot_plan.rs](../kernel/src/boot_plan.rs) 截断语法与 `rustfmt` 格式，完成 `SYS_SYSINFO (179)`（[sysinfo.rs](../kernel/src/sysinfo.rs) + [process.rs](../kernel/src/process.rs)）、`Family::refresh_proc` `/proc/meminfo` 实时刷新、[console.rs](../kernel/src/console.rs) `kernel: ` / `console::protocol` 日志隔离与双架构默认 8 组 [boot-plan.conf](../config/boot-plan.conf) / [boot-plan-la.conf](../config/boot-plan-la.conf)。
+  - 新增 [check-default-entry.py](../scripts/check-default-entry.py) 与 [default-entry-check.sh](../scripts/default-entry-check.sh)（接入 `scripts/remote.sh default-entry-check`），留存 `run.79Y2uWtj`/`run.Jjd9V3W6` 中间失败后，串行通过 `run.RFIgoKBe`（`msync-check`、`882d0e74...`：`fmt`、318 宿主、双架构 Clippy、`SYSINFO ABI AND FRAME ACCOUNTING OK`、`shared-probe`）、`run.2LvJUUjp`（`contest-check`、`882d0e74...`：`contest-boot.sh` 最小/空/无盘兼容）与 `run.IupYd0hi`（`default-entry-check run.OUXVQt2c`、`d26073f1...`：仅更新校验脚本）。
   - `run.IupYd0hi` 双架构默认产物 `kernel-rv`（`75665417...`）与 `kernel-la`（`00d7f771...`）跨四轮逐字节一致；只读官方原盘单次引导完成 8 组：`basic` 各 30/32（仅单盘缺 `/dev/vda2` 的 `mount`/`umount`），`ltp` 各 8/8 `113 passed` `unsupported = [0, 0, 0]`，`busybox` 四组 53/53（真实 `free`、`df`、`hwclock`、`which ls`、`dmesg` 均对账），`lua` 四组 9/9（`lua-musl` `unsupported = [0, 0, 0]`），86/86 ELF 帧守恒，根命名空间帧与堆全回收。详见 [默认 BusyBox/Lua 阶段记录](stages/2026-11-26-default-busybox-lua.md) 与 `logs/handoff-2026-11-26-default-busybox-lua.json`。
 - **下一步建议**：向用户报告本阶段验证与完整未提交范围（含 `67a6aff` 之上的 Phase 1b、RAMFS 帧后端、BusyBox 兼容与本次默认入口 + `free` 修复），由用户决定按功能边界拆分提交 / 推送或进入 Phase 2（线程模型 / `libcbench` / `libctest` / 扩展 `LTP`）。
 
@@ -833,7 +853,7 @@ Codex 接手后修订 `scripts/libctest-probe.sh`，由 BusyBox `sh` 分别解�
 
 # 接续开发换手（2026-11-26，默认 BusyBox/Lua 入口）
 
-工作树仍为 `w:/home/kikun/Competition/core/Gensokyo` / WSL `/home/kikun/Competition/core/Gensokyo`，基线 HEAD `67a6aff41c8e77cb961b40c731bbc1d44df5802f`。开始本轮时已核对上一轮交接 JSON 中的工作树状态和文件 SHA-256。暂存区为空，预存 `72`、`73`、`vendor/` 和只读原盘保持。未经用户逐范围授权，不执行暂存、提交、推送或官网操作。
+工作树仍为 `w:<repo>` / WSL `<repo>`，基线 HEAD `67a6aff41c8e77cb961b40c731bbc1d44df5802f`。开始本轮时已核对上一轮交接 JSON 中的工作树状态和文件 SHA-256。暂存区为空，预存 `72`、`73`、`vendor/` 和只读原盘保持。未经用户逐范围授权，不执行暂存、提交、推送或官网操作。
 
 - 已验收的 RAMFS 帧后端在 `run.XP1lsSe3`，官方原盘专用计划的最终矩阵在 `run.wdQm3pvG`，四组各 BusyBox 53/53 和 Lua 9/9。证据索引在 `logs/handoff-2026-11-26-ramfs-busybox.json`。开始本轮时无在途任务。[RAMFS 阶段](stages/2026-11-26-ramfs-frames.md) [原盘阶段](stages/2026-11-26-busybox-compat.md)
 - 先核对 `free` 数值来源与 glibc BusyBox 的原始 179 号调用，做可对账的内存修复。再在 `config/boot-plan*.conf` 加入真实 BusyBox/Lua 入口，保留 Basic/LTP 次序和原路径，避免 glibc/musl 的 applet/解释器绑定跨组串用。
@@ -867,7 +887,7 @@ HEAD 为 `67a6aff41c8e77cb961b40c731bbc1d44df5802f`，即用户授权的 Phase 1
 本工作区基线 `HEAD = 4711bb3ad955d564aefa0e2b1e7e58f7d46a2898`（包含已授权本地提交的 Phase 0 三笔 commit：`90e034e`、`6d1f80a`、`4711bb3`，未 `git push`），暂存区为空，无在途后台任务。当前改动为 Phase 1a 未提交增量，详情见 [2026-11-26 流式主 ELF 阶段记录](stages/2026-11-26-streaming-elf.md)，最新交接锚点 `logs/handoff-2026-11-26-phase1a.json`。
 
 - **官方盘 `busybox`/`lua` 盘点**：`sdcard-rv.img`/`sdcard-la.img` 上的 8 个 `busybox`/`lua` 均为静态 `ET_EXEC`、ext4 `Level 0/0` extent，文件大小 `476 KB`–`5.89 MB`（`la/glibc/busybox` `PT_LOAD` 达 `814` 页），被旧 `1 MiB` 整文件堆缓冲与 `256/288` 页上限阻塞。
-- **Phase 1a 代码与测试增量**：在 [user_elf.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/user_elf.rs)、[disk_elf.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/disk_elf.rs)、[process.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/process.rs) 实现主 ELF `ImageSource::File` + 可复用 `4 KiB` 暂存页流式映射（取消整文件 `Vec<u8>` 分配），`MAX_STREAMED_PROGRAM_BYTES = 16 MiB`、双架构 `MAX_STARTUP_PAGES = 2048`；升级 [la-high-user-probe.sh](file:///w:/home/kikun/Competition/core/Gensokyo/scripts/la-high-user-probe.sh) 至 `2048`/`2049` 页并在 [exec-probe.sh](file:///w:/home/kikun/Competition/core/Gensokyo/scripts/exec-probe.sh) 验证 `1.25 MiB` `/exec_target` 流式 `execve`。
+- **Phase 1a 代码与测试增量**：在 [user_elf.rs](../kernel/src/user_elf.rs)、[disk_elf.rs](../kernel/src/disk_elf.rs)、[process.rs](../kernel/src/process.rs) 实现主 ELF `ImageSource::File` + 可复用 `4 KiB` 暂存页流式映射（取消整文件 `Vec<u8>` 分配），`MAX_STREAMED_PROGRAM_BYTES = 16 MiB`、双架构 `MAX_STARTUP_PAGES = 2048`；升级 [la-high-user-probe.sh](../scripts/la-high-user-probe.sh) 至 `2048`/`2049` 页并在 [exec-probe.sh](../scripts/exec-probe.sh) 验证 `1.25 MiB` `/exec_target` 流式 `execve`。
 - **同冻结快照串行验证（源码归档 `ae3db6c8576851d9dc2b4982485029d0e340b912e47f7128a7df8280e11ae983`、`Restored vendor inputs: 0`；保留先导 Clippy 失败 `run.E5Qfn2xY`）**：
   - `run.M4b3UWve`（`la-ltp-startup-check`，`Status: 0`）：`310` 宿主、`fmt`、Clippy、`la-high-user-probe`（`2048` 页 + `fork` 通过、`2049` 页与 `4G` 冲突拒绝）、`la-user-probe`（含 `user-elf` initrd）、`abi-probe`（`elf_lifetime` 953 KB `before-family-free=2069424`）与 `make all` 全通过。
   - `run.bVtQAjeZ`（`exec-check`，`Status: 0`）：`exec-probe`（`1.25 MiB` `execve`）、`nofile`、`abi`、`job`、`fp` 与 `make all` 全通过。
@@ -878,7 +898,7 @@ HEAD 为 `67a6aff41c8e77cb961b40c731bbc1d44df5802f`，即用户授权的 Phase 1
 ## 给下一接手代理的接续提示词
 
 ```text
-请在同一个工作树（Windows: w:\home\kikun\Competition\core\Gensokyo，WSL: /home/kikun/Competition/core/Gensokyo）接手。
+请在同一个工作树（`<repo>`）接手。
 
 先阅读 AGENTS.md、docs/handoff.md、docs/roadmap.md、docs/stages/2026-11-26-official-eval.md、docs/stages/2026-11-26-streaming-elf.md 与 logs/handoff-2026-11-26-phase1a.json，并核对当前 HEAD（4711bb3ad955d564aefa0e2b1e7e58f7d46a2898，已包含 Phase 0 的 3 笔本地提交 90e034e / 6d1f80a / 4711bb3，尚未 git push）、空暂存区、工作树 diff 与预存未跟踪文件 72 / 73。保留现有未提交工作树、vendor/ 与全部只读测试盘资产；禁止重新 clone、reset、stash 或 clean；未经用户明确逐范围授权，不执行 git add、commit、push 或官网提交。当前无在途后台任务。
 
@@ -900,7 +920,7 @@ HEAD 为 `67a6aff41c8e77cb961b40c731bbc1d44df5802f`，即用户授权的 Phase 1
 本工作区基线 `HEAD = c7b28fc7732666efb68df95b751bc5dc794d9cf3`，暂存区为空，无在途后台任务。当前改动为 Phase 0 未提交增量，已形成后续 Phase 1–4 总体路线（见 [roadmap.md](roadmap.md) 与 [2026-11-26 官网评测阶段记录](stages/2026-11-26-official-eval.md)），最新交接锚点 `logs/handoff-2026-11-26-phase0.json`。
 
 - **`c7b28fc` 首轮官网实测基线**：总分 `448.410007155637`，四组 `(riscv64/loongarch64 × musl/glibc)` `basic = 92`（离线精确核对 `30/32`、`92/97` 断言；仅缺 `/dev/vda2` 的 `mount`/`umount` 失败）、`ltp = 113`（`6` 个新 API 测例 `Summary: passed` 合计 `113`，`2` 个无 `Summary:` 旧 API `exit01`/`fdatasync01` 未计入，实际 `32/32` 全 `exited=0`）。LA64 全 82 次运行 `unsupported=0`；RV64 12 次新 API LTP 观测 `unsupported=2 first=103 last=103`（`setitimer`）。
-- **Phase 0 代码与测试增量**：在 [arch/riscv64/{watchdog,trap,time}.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/arch/riscv64/watchdog.rs) 接入单次 `ITIMER_REAL` 与 SBI `TIME` 闹钟复用，`main.rs`/`syscall.rs`/`process.rs` 放开 RV64 `102`/`103`；扩展 [la64-itimer.c](file:///w:/home/kikun/Competition/core/Gensokyo/tests/user/la64-itimer.c) 与 [la-itimer-probe.sh](file:///w:/home/kikun/Competition/core/Gensokyo/scripts/la-itimer-probe.sh) 覆盖双架构；保留 `run.0YjDqlWT` 失败记录并将 [check-disk-suite.py](file:///w:/home/kikun/Competition/core/Gensokyo/scripts/check-disk-suite.py) 第 48 行对齐前序协作 `SYS_NANOSLEEP` 超时语义。
+- **Phase 0 代码与测试增量**：在 [arch/riscv64/{watchdog,trap,time}.rs](../kernel/src/arch/riscv64/watchdog.rs) 接入单次 `ITIMER_REAL` 与 SBI `TIME` 闹钟复用，`main.rs`/`syscall.rs`/`process.rs` 放开 RV64 `102`/`103`；扩展 [la64-itimer.c](../tests/user/la64-itimer.c) 与 [la-itimer-probe.sh](../scripts/la-itimer-probe.sh) 覆盖双架构；保留 `run.0YjDqlWT` 失败记录并将 [check-disk-suite.py](../scripts/check-disk-suite.py) 第 48 行对齐前序协作 `SYS_NANOSLEEP` 超时语义。
 - **同冻结快照串行验证（源码归档 `eabce8821f62b8f7a9992387161065180227d337e5c3553971e258e315e1f94f`、`Restored vendor inputs: 0`）**：`run.Vlzlv44J`（`watchdog-check`）、`run.b6bnupdM`（`proc-stat-check`）与 `run.LfG4FYZR`（`la-itimer-check`，覆盖双架构 `itimer` 5 场景、`la-fp-probe` 及 `contest,syscall-audit-detail`）均以 `Status: 0` 通过，`310` 宿主单测、29 项 Python regression 与多组 Clippy 通过，恢复默认产物 `kernel-rv`（`1221a3b146df045c0b0e1fa9417f822d010a9f658ce228d808c117e7a8556da9`）与 `kernel-la`（`e5a8562fb6f82fbcadc272488bb654005d1c3ecb7b9b957478936541870393f6`）跨三轮逐字节一致。
 - **下一步**：按批准路线进入 **Phase 1（11/28–12/04）**，先只读盘点官方盘中 `busybox` 测试脚本、`lua` ELF 与动态依赖、以及当前 `2 MiB` 固定堆/`RAMFS` 帧后端重构需求，再推进 `busybox`/`lua` 与后续 `CLONE_THREAD`、COW `fork` 及更多 `Summary: passed` LTP 用例。仍严守未经明确授权不 `git add`/`commit`/`push`。
 
@@ -1014,10 +1034,10 @@ HEAD 为 `67a6aff41c8e77cb961b40c731bbc1d44df5802f`，即用户授权的 Phase 1
 
 # 最新状态（2026-11-25，LA 原 `futex-core` 小批：`MAP_SHARED | MAP_ANONYMOUS` 与共享匿名 `futex`）
 
-挑选原 LA 发布盘未依赖 `pthread_create` 且未在并发阶段提前耗尽固定 `2 MiB` 堆的 `futex_wait01`/`futex_wait02`/`futex_wait_bitset01`/`futex_wake01`（`musl`/`glibc`）固定为 `futex-core` 小批（每项 `15 s`）。基线 `run.mTLs7jTV` 实证 `futex_wait01`/`futex_wait_bitset01`/`futex_wake01` 两套 libc 已全 `exited=0`（`24 TPASS`），而 `musl`/`glibc` `futex_wait02` 均因 `mmap(..., 33 /* MAP_SHARED | MAP_ANONYMOUS */, -1, 0)` 返回 `-95 EOPNOTSUPP` 报 `Exited(2)` `TBROK`。现已在 RV64/LA64 共用内核 [mm/user.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/mm/user.rs)、[mm/user_vm.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/mm/user_vm.rs) 与 [file.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/file.rs) 实现基于 `FramePool` + `Rc<OwnedFrames>` 的 `MemoryBacking::SharedAnonymous` 与 `UserFrame::SharedAnon`，支持 `fork()` 零拷贝共享物理页、`PROT_NONE`/`mprotect`/`msync` 与最后释放回收，并在不改 `futex_key` 的前提下打通共享匿名页上的跨进程 `futex(98)` 唤醒；新增 `user_vm.rs` 两项宿主单测、更新 [vm.c](file:///w:/home/kikun/Competition/core/Gensokyo/tests/user/vm.c)（`0x23 == -95` 与 `0x21` 往返），并扩展 [proc-stat.c](file:///w:/home/kikun/Competition/core/Gensokyo/tests/user/proc-stat.c) 双架构正反例与 [proc-stat-probe.sh](file:///w:/home/kikun/Competition/core/Gensokyo/scripts/proc-stat-probe.sh) 断言。留存 `run.dsihui2j`/`run.neTiXJPD` 两份中间失败快照后，同一冻结源码归档（`6b51e92aaf60d2e666518396c14082aaba993da27f59ffd87ae3b315c2ce6df5`）串行完成八轮验收：
+挑选原 LA 发布盘未依赖 `pthread_create` 且未在并发阶段提前耗尽固定 `2 MiB` 堆的 `futex_wait01`/`futex_wait02`/`futex_wait_bitset01`/`futex_wake01`（`musl`/`glibc`）固定为 `futex-core` 小批（每项 `15 s`）。基线 `run.mTLs7jTV` 实证 `futex_wait01`/`futex_wait_bitset01`/`futex_wake01` 两套 libc 已全 `exited=0`（`24 TPASS`），而 `musl`/`glibc` `futex_wait02` 均因 `mmap(..., 33 /* MAP_SHARED | MAP_ANONYMOUS */, -1, 0)` 返回 `-95 EOPNOTSUPP` 报 `Exited(2)` `TBROK`。现已在 RV64/LA64 共用内核 [mm/user.rs](../kernel/src/mm/user.rs)、[mm/user_vm.rs](../kernel/src/mm/user_vm.rs) 与 [file.rs](../kernel/src/file.rs) 实现基于 `FramePool` + `Rc<OwnedFrames>` 的 `MemoryBacking::SharedAnonymous` 与 `UserFrame::SharedAnon`，支持 `fork()` 零拷贝共享物理页、`PROT_NONE`/`mprotect`/`msync` 与最后释放回收，并在不改 `futex_key` 的前提下打通共享匿名页上的跨进程 `futex(98)` 唤醒；新增 `user_vm.rs` 两项宿主单测、更新 [vm.c](../tests/user/vm.c)（`0x23 == -95` 与 `0x21` 往返），并扩展 [proc-stat.c](../tests/user/proc-stat.c) 双架构正反例与 [proc-stat-probe.sh](../scripts/proc-stat-probe.sh) 断言。留存 `run.dsihui2j`/`run.neTiXJPD` 两份中间失败快照后，同一冻结源码归档（`6b51e92aaf60d2e666518396c14082aaba993da27f59ffd87ae3b315c2ce6df5`）串行完成八轮验收：
 
 - `run.zyMULZlj` 最终双架构定向（`proc-stat-check`）：`cargo fmt --check`、`304 passed; 0 failed` 宿主单测、4 组 Clippy `-D warnings`、RV64/LA64 `proc-stat`（`SHARED ANON MMAP FORK MPROTECT AND FUTEX OK`、`children=29 reaped=30`、`unsupported=0`）、`wait-rusage`/`exec`/`abi` 与默认双构建通过。
-- `run.Igl2uQgF` 同快照 RV64 `vm-probe`：更新后 [vm.c](file:///w:/home/kikun/Competition/core/Gensokyo/tests/user/vm.c) `exited=0`、`children=8 reaped=9`、帧/堆完全平衡。
+- `run.Igl2uQgF` 同快照 RV64 `vm-probe`：更新后 [vm.c](../tests/user/vm.c) `exited=0`、`children=8 reaped=9`、帧/堆完全平衡。
 - `run.EAjVZvdU` 同快照 `ltp-la-futex-core`（`15 s`）：`futex_wait01`/`futex_wait02`/`futex_wait_bitset01`/`futex_wake01` ×2 共 `8` 项全部 `exited=0`，合计 `26 TPASS`、`0 TFAIL`、`0 TBROK`、`0 TCONF`、0 超时、全部 8 项 `unsupported = 0` 且资源平衡。
 - `run.9dXBLxEx` 同快照 `ltp-la-pipe-sig`（`15 s`）：`pipe02`/`08`/`11` ×2 全 `exited=0`，`pipe13` ×2 通过前三轮后在 `100` 子进程触达 `2 MiB` 堆 `vm-metadata=1` `ENOMEM`；共 `150 TPASS`、`2 TBROK`、`unsupported=0`。
 - `run.yMNith6M` 同快照 `ltp-la-pipe-io`（`15 s`）：`pipe03`/`09`/`12` ×2 全 `exited=0`、共 `18 TPASS`、`unsupported=0`。
@@ -1030,7 +1050,7 @@ HEAD 为 `67a6aff41c8e77cb961b40c731bbc1d44df5802f`，即用户授权的 Phase 1
 ## 给 Codex 的接续提示词
 
 ```text
-请在同一个 WSL 工作树 /home/kikun/Competition/core/Gensokyo 接手。
+请在同一个 WSL 工作树 <repo> 接手。
 
 先阅读 AGENTS.md、docs/handoff.md、docs/design/shared-anon-futex.md、docs/stages/2026-11-25-futex-core.md 和 logs/handoff-2026-11-25-futex-core.json，并核对实际 HEAD（00cb4ef21366f6438074d85607ccadb671dd72e5）、git status --short、空暂存区、工作树 diff 与服务器证据。保留现有未提交工作树、vendor、只读原始测例和全部失败/基线日志快照；不要重新 clone、reset、stash 或 clean。未经具体范围授权，不暂存、不 commit、不 push、不提交平台。当前无在途任务。
 
@@ -1045,7 +1065,7 @@ HEAD 为 `67a6aff41c8e77cb961b40c731bbc1d44df5802f`，即用户授权的 Phase 1
 
 # 最新状态（2026-11-25，LA 原 pipe-sig 小批：`futex` 与捕获 `SIGPIPE`）
 
-挑选原 LA 发布盘未依赖 `/dev/` 或 `mkfifo` 的 `pipe02`/`pipe08`/`pipe11`/`pipe13`（`musl`/`glibc`）固定为 `pipe-sig` 小批（每项 `15 s`）。基线 `run.6io3hMlz` 实证 `pipe02` 与 `pipe13` 因 `SYS_futex = 98` 返回 `ENOSYS` 在 `tst_checkpoint_wait` 报 `TBROK`，`pipe08` 因捕获 `SIGPIPE` 返回 `-95 EOPNOTSUPP` 报 `TFAIL`（`pipe11` 已 `140 TPASS`）。现已在 RV64/LA64 共用内核实现 [futex.rs](file:///w:/home/kikun/Competition/core/Gensokyo/kernel/src/futex.rs)（`WAIT`/`WAKE`/`WAIT_BITSET`/`WAKE_BITSET`、`PRIVATE`/`CLOCK_REALTIME`、精确物理键、FIFO 与 `EINTR`）与 `CAUGHT_SIGNALS = [SIGINT, SIGPIPE]` 信号帧投递，扩充 [proc-stat.c](file:///w:/home/kikun/Competition/core/Gensokyo/tests/user/proc-stat.c) 双架构正反例并更新 [abi-compat.c](file:///w:/home/kikun/Competition/core/Gensokyo/tests/user/abi-compat.c)（未实现捕获检查迁往 `SIGTERM`）。留存 `run.uu9TdWqF`/`run.poCu0w5s`/`run.GFe0ywPk` 三份中间调试快照后，同一冻结快照（`948a27129d7773f0d50c2f35ed55c9969e2af54ea6fc10444ae001fc2fb5c8fd`）串行完成六轮验证：
+挑选原 LA 发布盘未依赖 `/dev/` 或 `mkfifo` 的 `pipe02`/`pipe08`/`pipe11`/`pipe13`（`musl`/`glibc`）固定为 `pipe-sig` 小批（每项 `15 s`）。基线 `run.6io3hMlz` 实证 `pipe02` 与 `pipe13` 因 `SYS_futex = 98` 返回 `ENOSYS` 在 `tst_checkpoint_wait` 报 `TBROK`，`pipe08` 因捕获 `SIGPIPE` 返回 `-95 EOPNOTSUPP` 报 `TFAIL`（`pipe11` 已 `140 TPASS`）。现已在 RV64/LA64 共用内核实现 [futex.rs](../kernel/src/futex.rs)（`WAIT`/`WAKE`/`WAIT_BITSET`/`WAKE_BITSET`、`PRIVATE`/`CLOCK_REALTIME`、精确物理键、FIFO 与 `EINTR`）与 `CAUGHT_SIGNALS = [SIGINT, SIGPIPE]` 信号帧投递，扩充 [proc-stat.c](../tests/user/proc-stat.c) 双架构正反例并更新 [abi-compat.c](../tests/user/abi-compat.c)（未实现捕获检查迁往 `SIGTERM`）。留存 `run.uu9TdWqF`/`run.poCu0w5s`/`run.GFe0ywPk` 三份中间调试快照后，同一冻结快照（`948a27129d7773f0d50c2f35ed55c9969e2af54ea6fc10444ae001fc2fb5c8fd`）串行完成六轮验证：
 
 - `run.EQd0dtX4` 最终双架构定向（`proc-stat-check`）：`cargo fmt --check`、`302 passed; 0 failed` 宿主单测、4 组 Clippy `-D warnings`、RV64/LA64 `proc-stat`（`CAUGHT SIGPIPE ... OK` 与 `FUTEX ... OK`，`children=27 reaped=28`，`unsupported=0`）、`wait-rusage`/`exec`/`abi` 与默认双构建通过。
 - `run.EqvDs9FP` 最终同快照 `ltp-la-pipe-sig`（`15 s`）：`pipe02`/`08`/`11` ×2 六项全 `exited=0`；`musl`/`glibc` `pipe13` 在 `2`/`10`/`27` 子进程三轮全部 `TPASS` 后，第 4 轮 `Creating 100 child processes` 触达既有固定 `2 MiB` 堆 `vm-metadata=1`（先于 `MAX_LIVE_PROCESSES = 64`）报 `Exited(2)` `TBROK: fork() failed: ENOMEM (12)`。合计 `150 TPASS`、`0 TFAIL`、`2 TBROK`、`0 TCONF`，全部 8 项 `unsupported = 0` 且资源平衡。
@@ -1059,7 +1079,7 @@ HEAD 为 `67a6aff41c8e77cb961b40c731bbc1d44df5802f`，即用户授权的 Phase 1
 ## 给 Codex 的接续提示词
 
 ```text
-请在同一个 WSL 工作树 /home/kikun/Competition/core/Gensokyo 接手。
+请在同一个 WSL 工作树 <repo> 接手。
 
 先阅读 AGENTS.md、docs/handoff.md、docs/design/futex-sigpipe.md、docs/stages/2026-11-25-pipe-sig.md 和 logs/handoff-2026-11-25-pipe-sig.json，并核对实际 HEAD（00cb4ef21366f6438074d85607ccadb671dd72e5）、git status --short、空暂存区、工作树 diff 与服务器证据。保留现有未提交工作树、vendor、只读原始测例和全部失败/基线日志快照；不要重新 clone、reset、stash 或 clean。未经具体范围授权，不暂存、不 commit、不 push、不提交平台。当前无在途任务。
 
@@ -1089,7 +1109,7 @@ HEAD 为 `67a6aff41c8e77cb961b40c731bbc1d44df5802f`，即用户授权的 Phase 1
 ## 给 Codex 的接续提示词
 
 ```text
-请在同一个 WSL 工作树 /home/kikun/Competition/core/Gensokyo 接手。
+请在同一个 WSL 工作树 <repo> 接手。
 
 先阅读 AGENTS.md、docs/handoff.md、docs/design/pipe-io.md、docs/stages/2026-11-25-pipe-io.md 和 logs/handoff-2026-11-25-pipe-io.json，并核对实际 HEAD（00cb4ef21366f6438074d85607ccadb671dd72e5）、git status --short、空暂存区、工作树 diff 与服务器证据。保留现有未提交工作树、vendor、只读原始测例和全部失败日志快照；不要重新 clone、reset、stash 或 clean。未经具体范围授权，不暂存、不 commit、不 push、不提交平台。当前无在途任务。
 
@@ -1118,7 +1138,7 @@ HEAD 为 `67a6aff41c8e77cb961b40c731bbc1d44df5802f`，即用户授权的 Phase 1
 ## 给 Codex 的接续提示词
 
 ```text
-请在同一个 WSL 工作树 /home/kikun/Competition/core/Gensokyo 接手。
+请在同一个 WSL 工作树 <repo> 接手。
 
 先阅读 AGENTS.md、docs/handoff.md、docs/design/pipe-pselect.md、docs/stages/2026-11-25-la-pselect.md 和 logs/handoff-2026-11-25-la-pselect.json，并核对实际 HEAD（00cb4ef21366f6438074d85607ccadb671dd72e5）、git status --short、空暂存区、工作树 diff 与服务器证据。保留现有未提交工作树、vendor、只读原始测例和全部失败日志快照；不要重新 clone、reset、stash 或 clean。未经具体范围授权，不暂存、不 commit、不 push、不提交平台。当前无在途任务。
 
@@ -1440,7 +1460,7 @@ Codex已核对旧锚点100文件SHA全吻合及六run的task.status和默认产�
 ## 给 Codex 的接续提示词
 
 ```text
-在同一个工作目录 /home/kikun/Competition/core/Gensokyo 接手继续 Gensokyo 项目。
+在同一个工作目录 <repo> 接手继续 Gensokyo 项目。
 
 先阅读 AGENTS.md、docs/handoff.md、docs/design/la64-stage3.md 和 docs/stages/2026-11-24-la64-stage3.md，并核对 HEAD（00cb4ef21366f6438074d85607ccadb671dd72e5）、git status -s、暂存区为空（STAGED=''）、以及 logs/handoff-2026-11-24-la64-stage3.json。完整保留全部既有未提交修改与失败日志快照，不 reset/stash/clean，不修改 vendor/ 与既有只读测例输入；未经用户明确授权，不暂存、commit、push 或提交平台。当前没有仍在运行的本地或远程任务。
 

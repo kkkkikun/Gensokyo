@@ -1,7 +1,7 @@
 # Gensokyo 项目 AI 工具使用说明
 
 > 本说明依据《2026 年全国大学生计算机系统能力大赛操作系统设计赛中西部与华南区域赛技术方案》第 3.1.1(2) 节要求撰写，如实披露本项目开发全周期中使用的 AI 工具名称与版本、具体使用目的和环节、主要提示词与交互方式，以及人机协同边界与防幻觉验证闭环。  
-> 按开发日期与阶段顺序留存的完整原始流水账见 [docs/ai-usage.md](ai-usage.md)（共 555 行，覆盖全部 36 个开发阶段）。
+> 按开发日期与阶段顺序留存的完整原始流水账见 [docs/ai-usage.md](ai-usage.md)（超过 565 行，覆盖全部 **39 个开发阶段**）。
 
 ---
 
@@ -11,7 +11,7 @@
 
 | AI 工具名称 | 底层模型 / 版本标识 | 主要参与阶段 | 核心承担角色 |
 | --- | --- | --- | --- |
-| **Google Antigravity** | Antigravity Agentic IDE（搭载 Gemini 系列推理/编程模型，含 Gemini 2.5 / Gemini 3 代模型配置） | Phase 0 – Phase 36（贯穿全周期主力） | 架构实现与双架构（RV64/LA64）扩展、198 个 Linux LP64 系统调用与子系统编码、只读原盘反汇编根因定位、Phase 14–36 剖析驱动性能优化、自动化回归与文档撰写 |
+| **Google Antigravity** | Antigravity Agentic IDE（搭载 Gemini 系列推理/编程模型，含 Gemini 2.5 / Gemini 3 代模型配置） | Phase 0 – Phase 39（贯穿全周期主力） | 架构实现与双架构（RV64/LA64）扩展、198 个 Linux LP64 系统调用与子系统编码、只读原盘反汇编根因定位、Phase 14–39 剖析驱动性能优化与硬件写保护洁净页快照机制设计、自动化回归与文档撰写 |
 | **OpenAI Codex** | Codex CLI / Coding Agent（搭载 OpenAI GPT-5 / Codex 系列推理模型） | 早期启动与文件系统阶段、11 月底提交整理及 Phase 19–25 | 早期核心模块实现（进程/FD/共享 VM/Overlay）、与 Antigravity 交叉代码复审与缺陷修正、LTP 候选自动化筛查、早期 13 笔功能提交拆分解包与官网成绩基线对照 |
 
 > **边界说明**：构建与测试所依赖的开源工具链（`rustc nightly-2025-05-20`、GNU Binutils / GCC 交叉工具链、QEMU 9.2.1 / 10.0.2、Docker 比赛镜像）属于标准开发基础设施，不归入 AI 代码贡献；同样，开发者自身在需求拆解、架构取舍、合规红线裁定、官网提交与最终代码把关中的工作与 AI 辅助范围在文档中严格区分，不将 AI 生成或验证的内容虚报为开发者脱离工具独立完成，也不为评分伪造开发过程。
@@ -27,9 +27,9 @@
 | **1. 硬件规范与 Linux ABI 核对** | 快速交叉核对 RISC-V 特权规范、LoongArch 参考手册、Devicetree/PCIe/VirtIO 1.2 及 Linux v6.12 UAPI 常量与结构体布局 | 核对 198 个 LP64 系统调用号、`stat`/`statx`/`sigaction`/`ucontext_t`/`shmid64_ds`/`clone_args` 内存布局与错误码优先级；所有内核代码均为独立 Rust/汇编实现，**严禁复制 Linux GPL 源码** |
 | **2. 双架构底层与核心子系统实现** | 在明确模块边界与不变量的前提下，编写架构无关算法库及 RV64/LA64 双架构底层实现 | 协助完成物理帧池 RAII、Sv39/LA48 页表、LA64 2 MiB MTLB 与软件 STLB 重填、两级惰性虚存（`AnonVmas` + `PageChunks` + `RoVma`/`SharedFileVma`）、`Ext4PageCache`、`Process`/`Thread` 拆分、COW `fork`、环回 TCP/UDP 与分层 VFS |
 | **3. 只读原盘反汇编与复杂 Bug 定位** | 对官方只读评测盘中的异常测例与内核崩溃现场进行证据驱动的根因分析 | 通过 `objdump`/串口日志独立定位并根治了数十项深层故障（如 LA64 `musl` `sched_*` `-ENOSYS` 存根、LA64 `fflush_exit` 跨区 8 KiB STLB 伙伴槽负表项、Fat LTO 启动栈溢与 FP 静态量折叠、`lmbench` `<mkfile>` 击穿 256 节点上限、`lat_select` `writefds` 高位位图、`phys.rs` `.balign 512` 121 条 NOP 滑梯等） |
-| **4. 剖析驱动的性能优化（Phase 14–36）** | 结合 `perf-profile` 热点数据与 `-icount` 确定性指令数模型，设计并迭代热路径优化 | 实现双架构纯汇编 Express 通道、自适应 Lazy FPU、零拷贝 COW 环回 TCP/UDP/管道/文件读、陷内管道直切与实时护窗；所有优化必须通过同机 A/B 与 24 组双架构原盘回归，**负向实验一律留痕并彻底回退** |
-| **5. 自动化测试与安全探针建设** | 构造覆盖边界条件与负向场景的单元测试和独立用户态 C 探针，防止优化破坏正确性 | 编写并维护 **379 项 Rust 宿主算法单测**、**36 项 Python 脚本回归**、**20+ 项独立用户态安全探针**（含 `abi-probe` `< 1.4 MiB` 根堆峰值红线与 `pipe-probe` 64 调用公平性）及 `check-default-entry.py` 双架构 24 组严格校验器 |
-| **6. 工程文档、代码注释与合规审计** | 同步维护设计文档、排障记录、提交说明与代码注释，避免赛末突击补写 | 同步沉淀 75 篇模块设计、36 篇阶段实证、[调试日志](debug-log.md)、[参考来源](references.md) 与最终总报告，并完成全库 114 个源文件的模块头注释补齐与过时注释清理 |
+| **4. 剖析驱动的性能优化（Phase 14–39）** | 结合 `perf-profile` 热点数据与 `-icount` 确定性指令数模型，设计并迭代热路径优化 | 实现双架构纯汇编 Express 通道、自适应 Lazy FPU、零拷贝 COW 环回 TCP/UDP/管道/文件读、陷内直切全家桶、RV64 `Zicboz`/`Zbb`/`Sstc` 与 LA64 `LASX`/`lddir`/`ldpte`、纯指令循环卸载及硬件 `W=0` 写保护洁净页快照记忆化；所有优化必须通过官方镜像 `-icount shift=1` A/B 与 24 组双架构原盘回归（Run 22 官网实测 `2815.12` 与离线代理误差仅 `+0.22` 分），**负向实验一律留痕并彻底回退** |
+| **5. 自动化测试与安全探针建设** | 构造覆盖边界条件与负向场景的单元测试和独立用户态 C 探针，防止优化破坏正确性 | 编写并维护 **400 项 Rust 宿主算法单测**、**36 项 Python 脚本回归**、**27 项双架构独立安全/FP/FCC/异常/分页探针**（含 `abi-probe` `< 1.4 MiB` 根堆峰值红线［实测 `1,395,216 B`］与双架构 `pipe-probe` 64 调用公平性）及 `check-default-entry.py` 双架构 24 组严格校验器 |
+| **6. 工程文档、代码注释与合规审计** | 同步维护设计文档、排障记录、提交说明与代码注释，避免赛末突击补写 | 同步沉淀 75 篇模块设计、150 篇（覆盖 **39 个阶段**）阶段实证、[调试日志](debug-log.md)、[参考来源](references.md) 与最终总报告，并完成全库 **115 个源文件**（约 11.95 万行代码、10,469 行有效注释）的规范维护与过时注释清理 |
 
 ---
 
@@ -46,7 +46,7 @@
 
 ### 3.2 多会话 / 多工具接力与交叉审阅工作流
 
-由于项目跨越 36 个大阶段，且在不同阶段交替使用 Antigravity 与 Codex，项目引入了标准化的交接文档 [docs/handoff.md](handoff.md) 与阶段索引 [docs/documentation.md](documentation.md)：
+由于项目跨越 **39 个大阶段**，且在不同阶段交替使用 Antigravity 与 Codex，项目引入了标准化的交接文档 [docs/handoff.md](handoff.md) 与阶段索引 [docs/documentation.md](documentation.md)：
 - 每次阶段收尾均记录确切的 `HEAD`、`git diff -- kernel/src | sha256sum`、产物 `kernel-rv`/`kernel-la` SHA-256、门禁结果与遗留风险；
 - 新会话或另一 AI 工具接手时，遵循 **“先复审前序源码与验证证据、修正潜伏缺陷，再开展增量开发”** 的流程（例如 2026-11-23 Codex 接手复审 Antigravity 的信号实现，定位并修复了被屏蔽 `SIGPIPE` 的 pending/解除屏蔽语义；2026-11-24 交叉复审发现 LA64 Stage 3 遗漏独立条件码 `FCC0..7` 并立即补齐）。
 
@@ -124,6 +124,7 @@
 | **3. LA64 `CSR.SAVE1..3` 与双页汇编负向回退（Phase 31 / 34）** | 尝试用 `CSR.SAVE1..3` 替代内存暂存槽及编写 590 行双页汇编 `trap.S` | 2 轮 ABBA 实测前者使 `Pipe latency` 反降 `-3.4%~-4.2%`，后者对 `iozone` 收益为 `0.00%` | 坚决放弃并 `git checkout` 彻底清理，杜绝为了“看起来更高级”保留无收益或负收益复杂汇编 |
 | **4. Fat LTO 与汇编共享静态量缺陷（Phase 33）** | 开启 `lto = "fat"` 后未预见 LLVM 对 `global_asm!` 写入的 FP 标志做常量折叠 | 双架构实盘运行暴露启动栈溢与 LA64 `strtod_simple` 失败 | 补齐 `#[inline(never)]` 与 `#[used]`/`read_volatile`/`write_volatile`，形成可复用的 LTO 安全守卫规范 |
 | **5. `pipe-probe` 公平性与 `lat_ctx` 冲突（Phase 36）** | 解绑非唤醒预算后初版触发 `pipe-probe` 公平性失败，二次修复无条件 `.min(63)` 又误伤 `lat_ctx` 自管道 `ovr` | 本地 `pipe-probe.sh` 与双架构 24 组官方只读原盘严格校验连续拦截 | 最终精准收紧为 `single_waiter && peek_io_wake_hint().is_some()`，双门禁同时全绿通过 |
+| **6. 直达信号陷阱漏跳与硬件快照节拍/锚点收敛（Phase 37 & 39）** | Phase 37 `.Lsupervisor_stack` 漏跳 `.Lcall_handler`；Phase 39 `top_pad=1048576` 引发 `fork_*` 退化、单字节锚点 `strstr` 伪回溯、`0.4 µs` 过早探针及无 `!has_rt` 致 `glibc-rv cyclictest` 涨至 `5 µs` | 27 项双架构探针 `paging-unmapped` 与远端 `-icount shift=1` 全 6 套件 A/B 逐波拦截 | 补齐 `.Lcall_handler` 跳转；剔除 `top_pad`；引入硬件 `scan_zero` + Boyer-Moore-Horspool、`!has_rt` 隔离、`SUBSTR_GRACE=4` 与 `0.8 µs`/`4 µs`/`512 µs` 节拍，最终推动官网 Run 22 达 `2815.12` |
 
 ---
 
