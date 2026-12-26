@@ -660,6 +660,9 @@ struct FastFileCtx {
     /// fast/express syscalls of `SCHED_OTHER` threads so RT wakeups are never
     /// delayed past their deadline while avoiding 1-call scheduler thrashing.
     rt_deadline: u64,
+    /// True when the active slice is non-realtime (`current_prio == 0`) with
+    /// no active RT waiters, allowing bounded user-loop hardware-ISA probes.
+    allow_loop_probe: bool,
     /// Conservative 64-bit bloom mask of currently parked `FutexWaiting` keys;
     /// a zero bit for `uaddr` proves no thread waits on `uaddr` so `FUTEX_WAKE`
     /// returns `0` inline in the express trap lane.
@@ -728,6 +731,7 @@ static FAST_FILE_CTX: FastFileCell = FastFileCell(core::cell::UnsafeCell::new(Fa
     non_pipe_caches_dirty: true,
     shared_heavy_cost: 1,
     rt_deadline: 0,
+    allow_loop_probe: false,
     futex_waiter_bloom: 0,
     pre_wait: None,
     cache: crate::file::SliceCache::new(),
@@ -1021,6 +1025,7 @@ impl FastFileGuard {
         no_specials: bool,
         shared_heavy_cost: usize,
         rt_deadline: u64,
+        allow_loop_probe: bool,
         futex_waiter_bloom: u64,
         sp_hint: usize,
     ) -> Self {
@@ -1076,6 +1081,7 @@ impl FastFileGuard {
             ctx.non_pipe_caches_dirty = true;
             ctx.shared_heavy_cost = shared_heavy_cost;
             ctx.rt_deadline = rt_deadline;
+            ctx.allow_loop_probe = allow_loop_probe;
             ctx.futex_waiter_bloom = futex_waiter_bloom;
             ctx.pre_wait = None;
             ctx.cached_desc = core::ptr::null_mut();
@@ -7203,6 +7209,27 @@ pub fn try_fast_page_fault(fault: crate::user::UserFault) -> bool {
     }
 }
 
+/// Attempt pure hardware-ISA user-loop semantic offloading during a bounded
+/// `TimerInterrupt::LoopProbe` trap while user mode is paused (`SIE=0`/`CRMD.IE=0`).
+/// Never faults, never mutates page tables, and refuses whenever RT waiters or
+/// RT priority are active.
+#[cfg(all(feature = "disk-suite", not(feature = "user-probe")))]
+pub fn try_in_trap_loop_offload(
+    regs: &mut [usize; 32],
+    pc: &mut usize,
+) -> gensokyo::loop_offload::OffloadOutcome {
+    // SAFETY: sole hart with interrupts disabled; `ctx.space` is non-null only
+    // while `FastFileGuard` is live on `run_family`'s suspended stack frame.
+    unsafe {
+        let ctx = &*FAST_FILE_CTX.0.get();
+        if !ctx.allow_loop_probe || ctx.rt_deadline != 0 || ctx.space.is_null() {
+            return gensokyo::loop_offload::OffloadOutcome::NotMatched;
+        }
+        let space = &*ctx.space;
+        gensokyo::loop_offload::try_offload_user_loop(space, regs, pc)
+    }
+}
+
 /// Zero-unwind in-trap `rt_sigreturn(139)` for single-threaded slices when
 /// scalar FP state in `ucontext` matches `live_fp`. Restores `regs`, `pc`,
 /// and signal mask directly in the trap frame when no newly unblocked pending
@@ -11401,10 +11428,17 @@ pub fn run<'pool, 'storage>(
                     no_specials,
                     shared_heavy_cost,
                     slice_rt_deadline,
+                    !any_rt_waiters && current_prio == 0 && slice_rt_deadline == 0,
                     family.futex_waiter_bloom,
                     sp_hint,
                 )
             };
+            #[cfg(all(feature = "disk-suite", not(feature = "user-probe")))]
+            if any_rt_waiters || current_prio != 0 || slice_rt_deadline != 0 {
+                crate::arch::watchdog::cancel_loop_probe();
+            } else {
+                crate::arch::watchdog::ensure_loop_probe_armed();
+            }
             let _switch_guard = if can_direct_switch || can_thread_ops {
                 Some(unsafe { DirectSwitchGuard::arm(&mut switch_state as *mut _) })
             } else {

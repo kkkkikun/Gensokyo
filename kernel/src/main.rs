@@ -166,10 +166,18 @@ extern "C" fn rust_main(arg0: usize, arg1: usize, arg2: usize) -> ! {
     let mut boot_info = unsafe { arch::boot::discover([arg0, arg1, arg2]) }
         .expect("firmware memory discovery failed");
     #[cfg(target_arch = "riscv64")]
-    println!(
-        "Gensokyo: riscv64 zicboz-64 ready={}",
-        gensokyo::mm::phys::init_riscv64_cboz(boot_info.cboz_block_size)
-    );
+    {
+        #[cfg(feature = "disk-suite")]
+        let sstc_ready = arch::watchdog::init_sstc(boot_info.has_sstc);
+        #[cfg(not(feature = "disk-suite"))]
+        let sstc_ready = boot_info.has_sstc;
+        println!(
+            "Gensokyo: riscv64 zicboz-64 ready={} zbb ready={} sstc ready={}",
+            gensokyo::mm::phys::init_riscv64_cboz(boot_info.cboz_block_size),
+            gensokyo::mm::phys::init_riscv64_zbb(boot_info.has_zbb),
+            sstc_ready
+        );
+    }
     #[cfg(target_arch = "loongarch64")]
     println!(
         "Gensokyo: loongarch64 lasx ready={}",
