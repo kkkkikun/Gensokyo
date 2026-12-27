@@ -734,26 +734,12 @@ impl FileData {
 
 // One guard per mmap operation, cloned without allocation for pages/fork.
 // Keeping the inode alive also keeps its quota and canonical data charged.
-struct MappingLease {
-    handle: Handle,
-    writable: bool,
-}
-impl MappingLease {
-    fn new(handle: Handle, writable: bool) -> Self {
-        if writable {
-            crate::loop_offload::inc_writable_shared_leases();
-        }
-        Self { handle, writable }
-    }
-}
+struct MappingLease(Handle);
 impl Drop for MappingLease {
     fn drop(&mut self) {
-        if self.writable {
-            crate::loop_offload::dec_writable_shared_leases();
-        }
-        self.handle.0.mappings.set(
-            self.handle
-                .0
+        self.0 .0.mappings.set(
+            self.0
+                 .0
                 .mappings
                 .get()
                 .checked_sub(1)
@@ -825,7 +811,7 @@ impl SharedFileMapping {
         if idx >= self.visible_pages {
             return None;
         }
-        let contents = self.lease.handle.0.contents.borrow();
+        let contents = self.lease.0 .0.contents.borrow();
         let Contents::File(data) = &*contents else {
             return None;
         };
@@ -852,7 +838,7 @@ impl SharedFileMapping {
             return 0;
         }
         let count = (self.visible_pages - start).min(out.len());
-        let contents = self.lease.handle.0.contents.borrow();
+        let contents = self.lease.0 .0.contents.borrow();
         let Contents::File(data) = &*contents else {
             return 0;
         };
@@ -884,7 +870,7 @@ impl SharedFileMapping {
             return 0;
         }
         let count = (self.visible_pages - start).min(max_count);
-        let contents = self.lease.handle.0.contents.borrow();
+        let contents = self.lease.0 .0.contents.borrow();
         let Contents::File(data) = &*contents else {
             return 0;
         };
@@ -905,11 +891,11 @@ impl SharedFileMapping {
                 writable: self.writable,
             });
         }
-        let mut contents = self.lease.handle.0.contents.try_borrow_mut().ok()?;
+        let mut contents = self.lease.0 .0.contents.try_borrow_mut().ok()?;
         let Contents::File(data) = &mut *contents else {
             return None;
         };
-        data.promote_shared_range(self.lease.handle.0.quota.source, idx, idx + 1)
+        data.promote_shared_range(self.lease.0 .0.quota.source, idx, idx + 1)
             .ok()?;
         let page = match data.backing_slice().get(idx)? {
             FilePageBacking::Shared(rc) => Some(Rc::clone(rc)),
@@ -933,8 +919,8 @@ impl SharedFileMapping {
             .ok_or(Error::Overflow)?;
         let mut contents = self
             .lease
-            .handle
             .0
+             .0
             .contents
             .try_borrow_mut()
             .map_err(|_| Error::Busy)?;
@@ -943,7 +929,7 @@ impl SharedFileMapping {
         };
         let promote_lo = start.min(self.visible_pages);
         let promote_hi = self.visible_pages.min(start.saturating_add(count));
-        data.promote_shared_range(self.lease.handle.0.quota.source, promote_lo, promote_hi)?;
+        data.promote_shared_range(self.lease.0 .0.quota.source, promote_lo, promote_hi)?;
         let visible = &data.backing_slice()[..self.visible_pages];
         for i in 0..count {
             let page = visible.get(start + i).map(|b| match b {
@@ -2027,9 +2013,6 @@ impl RawFileNode {
         let Contents::File(data) = contents else {
             return None;
         };
-        if raw_node.mappings.get() != 0 || data.has_cow_pages || data.has_shared_pages {
-            crate::loop_offload::bump_ramfs_write_gen();
-        }
         let old_len = data.length;
         if end > old_len {
             if raw_node.mappings.get() != 0 || start > old_len {
@@ -2135,9 +2118,6 @@ impl RawFileNode {
         let Contents::File(data) = contents else {
             return None;
         };
-        if raw_node.mappings.get() != 0 || data.has_cow_pages || data.has_shared_pages {
-            crate::loop_offload::bump_ramfs_write_gen();
-        }
         let old_len = data.length;
         if end > old_len {
             if raw_node.mappings.get() != 0 || start > old_len {
@@ -3127,7 +3107,6 @@ impl Handle {
             data.break_cow_range(self.0.quota.source, start >> 12, ((end - 1) >> 12) + 1)
                 .ok()?;
         }
-        crate::loop_offload::bump_ramfs_write_gen();
         data.zero_mask = 0;
         let page_off = start & (FRAME_SIZE - 1);
         if page_off + input.len() <= FRAME_SIZE {
@@ -3191,8 +3170,7 @@ impl Handle {
                 .checked_add(1)
                 .ok_or(Error::Overflow)?,
         );
-        let lease =
-            Rc::try_new(MappingLease::new(self.clone(), writable)).map_err(|_| Error::NoMemory)?;
+        let lease = Rc::try_new(MappingLease(self.clone())).map_err(|_| Error::NoMemory)?;
         // A reserved page wholly past EOF still faults on access.
         let visible = &data.backing_slice()[..visible_pages];
         for index in 0..count {
@@ -3247,8 +3225,7 @@ impl Handle {
                 .checked_add(1)
                 .ok_or(Error::Overflow)?,
         );
-        let lease =
-            Rc::try_new(MappingLease::new(self.clone(), writable)).map_err(|_| Error::NoMemory)?;
+        let lease = Rc::try_new(MappingLease(self.clone())).map_err(|_| Error::NoMemory)?;
         Ok(SharedFileMapping {
             lease,
             first_page,
@@ -4159,7 +4136,6 @@ impl RamFs {
         if data.has_cow_pages {
             data.break_cow_range(self.quota.source, start >> 12, ((end - 1) >> 12) + 1)?;
         }
-        crate::loop_offload::bump_ramfs_write_gen();
         data.zero_mask = 0;
         data.write(start, input);
         node.0.mtime.set(self.quota.now.get());
@@ -4195,7 +4171,6 @@ impl RamFs {
         if data.has_cow_pages {
             data.break_cow_range(self.quota.source, start >> 12, ((end - 1) >> 12) + 1)?;
         }
-        crate::loop_offload::bump_ramfs_write_gen();
         data.zero_mask = 0;
         let mut done = 0usize;
         while done < count {
@@ -4243,7 +4218,6 @@ impl RamFs {
         let length = usize::try_from(length).map_err(|_| Error::TooLarge)?;
         let shrinking = length < data.len();
         self.resize(data, length, &node.0)?;
-        crate::loop_offload::bump_ramfs_write_gen();
         if shrinking {
             node.0
                 .reserved_end

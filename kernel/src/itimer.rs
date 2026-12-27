@@ -1,4 +1,4 @@
-//! Single-shot `ITIMER_REAL` in the `disk-suite` process family (`riscv64` and
+//! One-shot and periodic `ITIMER_REAL` in the `disk-suite` process family (`riscv64` and
 //! `loongarch64`). This state owns a logical deadline only; the process family
 //! multiplexes the hardware timer.
 

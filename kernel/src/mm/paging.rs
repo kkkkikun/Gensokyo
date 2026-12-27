@@ -1074,19 +1074,6 @@ impl PageTables {
         ))
     }
 
-    /// Decode a raw L0 leaf PTE directly without re-verifying table ownership
-    /// (caller must have already verified the L0 table once per 2 MiB span).
-    #[inline(always)]
-    pub fn decode_l0_leaf(&self, entry: u64) -> Option<(PhysAddr, Permissions)> {
-        if entry & 1 == 0 {
-            return None;
-        }
-        Some((
-            self.format.physical_at(entry, 0),
-            self.format.permissions(entry),
-        ))
-    }
-
     /// Return `true` only when no leaf covers any part of `[address, address + size)`.
     pub fn is_range_free(
         &self,

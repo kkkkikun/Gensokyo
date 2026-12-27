@@ -1,5 +1,7 @@
 # Phase 39（机制 3）阶段记录：Run 21 归档与硬件写保护洁净页只读快照记忆化（`Reduce`/`Scan`/`Substr` + `DecodeCache`）
 
+> 以下为历史阶段记录。[Phase 40](2026-12-26-phase40-timer-and-prefault.md) 已移除内核接管用户循环的路径。
+
 ## 1. 背景与目标
 
 - **基线版本**：`HEAD = origin/main = github/main = 17e8150`（Phase 39 路线 A 已推送）；同期 **Run 21（`17e8150`，Phase 38 + Phase 39 路线 A）官网实测得分 `2795.7129`**（较 Run 20 `2793.3146` `+2.40`，功能 `2094/2094` 全满分、`lmbench 273.377`、`libcbench 149.887`、`iozone 159.322`、`iperf 47.608`、`cyclictest 31.980`、`netperf 39.538`），已完整归档至 [performance-scores.json](../performance-scores.json) 与 [performance-scores.md](../performance-scores.md)。
@@ -18,7 +20,7 @@
   - 新增 2 项 MM+快照联动宿主单测：`loop_offload_scan_and_reduce_snapshot_caches_invalidate_on_writes` 与 `loop_offload_prefix_trim_substr_cache_and_reduce_extend`。
 
 ### 2.2 全静态 `.bss` 快照缓存、`DecodeCache`、双架构 `bread`/`strstr` 解码与硬件 BMH
-- **零堆 `.bss` 缓存体系**（[kernel/src/loop_offload.rs](../../kernel/src/loop_offload.rs)、[kernel/src/mm/phys.rs](../../kernel/src/mm/phys.rs)，+4 项宿主单测，累计 +6 项至 **400/400**）：
+- **零堆 `.bss` 缓存体系**（`kernel/src/loop_offload.rs`（历史版本 `6b426d1`）、[kernel/src/mm/phys.rs](../../kernel/src/mm/phys.rs)，+4 项宿主单测，累计 +6 项至 **400/400**）：
   1. **`DecodeCache`（16 槽静态表）**：以只读代码页物理地址 + 页内偏移 + `DecodeTemplate::{ReduceU64, Substr}` 缓存已解码的循环模板，命中时 `O(1)` 跳过整段指令扫描直接绑定当前寄存器状态（单测 `decode_template_reduce_u64_matches_full_decoder_at_every_pc` 覆盖双架构全指令位等价性）。
   2. **`ReduceCache`（`u64` 规约快照）**：覆盖双架构 `musl`/`glibc` `bread()`（新增 RV64 `musl` 128 B 与跨页 `glibc` `bread` 解码，单测 `decodes_rv64_musl_and_cross_page_glibc_bread_at_every_instruction`）；入口先走 `(root_pa, tlb_tag, page_lo)` 零 PTE 遍历 `O(1)` 快路径，未命中时落入 `#[inline(never)] execute_reduce_u64_ro_slow`（`req_pages <= 16` 走 128 B 栈缓冲免大结构初始化，最低门槛 `MIN_RO_REDUCE_BYTES = 48 * 1024`，同时将 `read`/`pread` 大块映射重武装门槛对齐至 `48 * 1024` 覆盖 `bw_file_rd_open2close`）。
   3. **`ScanCache`（`strlen`/`strchr`/`strchrnul`/`memchr` 快照）**：首次扫描真实调用硬件 `scan_words_fast` 并仅对完全洁净尾页施加硬件 `W=0` 保护；对 `Page-0`（如用户循环每次仅翻转 `s[0]` 的基准场景）采用 **Page-0 前缀裁剪（prefix-trim）**——每次实时扫描被改写的首页，仅复用受硬件 `W=0` 保护的 `Page 1..N` 洁净尾段结果，零陈旧数据风险。

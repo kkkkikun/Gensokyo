@@ -660,9 +660,6 @@ struct FastFileCtx {
     /// fast/express syscalls of `SCHED_OTHER` threads so RT wakeups are never
     /// delayed past their deadline while avoiding 1-call scheduler thrashing.
     rt_deadline: u64,
-    /// True when the active slice is non-realtime (`current_prio == 0`) with
-    /// no active RT waiters, allowing bounded user-loop hardware-ISA probes.
-    allow_loop_probe: bool,
     /// Conservative 64-bit bloom mask of currently parked `FutexWaiting` keys;
     /// a zero bit for `uaddr` proves no thread waits on `uaddr` so `FUTEX_WAKE`
     /// returns `0` inline in the express trap lane.
@@ -731,7 +728,6 @@ static FAST_FILE_CTX: FastFileCell = FastFileCell(core::cell::UnsafeCell::new(Fa
     non_pipe_caches_dirty: true,
     shared_heavy_cost: 1,
     rt_deadline: 0,
-    allow_loop_probe: false,
     futex_waiter_bloom: 0,
     pre_wait: None,
     cache: crate::file::SliceCache::new(),
@@ -1025,7 +1021,6 @@ impl FastFileGuard {
         no_specials: bool,
         shared_heavy_cost: usize,
         rt_deadline: u64,
-        allow_loop_probe: bool,
         futex_waiter_bloom: u64,
         sp_hint: usize,
     ) -> Self {
@@ -1081,7 +1076,6 @@ impl FastFileGuard {
             ctx.non_pipe_caches_dirty = true;
             ctx.shared_heavy_cost = shared_heavy_cost;
             ctx.rt_deadline = rt_deadline;
-            ctx.allow_loop_probe = allow_loop_probe;
             ctx.futex_waiter_bloom = futex_waiter_bloom;
             ctx.pre_wait = None;
             ctx.cached_desc = core::ptr::null_mut();
@@ -1525,10 +1519,6 @@ unsafe fn express_read_cross_multi(
                 asm.mtime_synced = 0;
                 invalidate_express_user_pages(ctx, asm);
                 flush_pending_tlb(space);
-                #[cfg(all(feature = "disk-suite", not(feature = "user-probe")))]
-                if ctx.allow_loop_probe && ctx.rt_deadline == 0 && avail >= 48 * 1024 {
-                    crate::arch::watchdog::rearm_hot_loop_probe_after_bulk_map();
-                }
                 return Some(avail);
             }
         }
@@ -7075,14 +7065,6 @@ pub fn try_fast_file_syscall(request: crate::syscall::FileRequest) -> Option<i64
         if space.tlb_tag() != tag_before {
             invalidate_express_user_pages(ctx, asm);
             invalidate_express_cached_fd(ctx, asm);
-            #[cfg(all(feature = "disk-suite", not(feature = "user-probe")))]
-            if ctx.allow_loop_probe
-                && ctx.rt_deadline == 0
-                && matches!(request.number, 63 | 67)
-                && value >= 48 * 1024
-            {
-                crate::arch::watchdog::rearm_hot_loop_probe_after_bulk_map();
-            }
         }
         if crate::file::take_udp_yield_hint() {
             asm.budget = 0;
@@ -7143,17 +7125,6 @@ pub fn try_fast_memory_syscall(request: crate::syscall::MemoryRequest) -> Option
         if space.tlb_tag() != tag_before || space.needs_tlb_flush() {
             invalidate_express_user_pages(ctx, asm);
             flush_pending_tlb(space);
-        }
-        #[cfg(all(feature = "disk-suite", not(feature = "user-probe")))]
-        if ctx.allow_loop_probe
-            && ctx.rt_deadline == 0
-            && request.number == 222
-            && value >= 0
-            && request.args[1] >= 64 * 1024
-            && (request.args[2] & 2) == 0
-            && (request.args[4] as i32) >= 0
-        {
-            crate::arch::watchdog::rearm_hot_loop_probe_after_bulk_map();
         }
         asm.budget = asm.budget.saturating_sub(ctx.shared_heavy_cost);
         Some(value)
@@ -7229,34 +7200,6 @@ pub fn try_fast_page_fault(fault: crate::user::UserFault) -> bool {
         } else {
             false
         }
-    }
-}
-
-/// Attempt hardware-ISA user-loop semantic offloading (and hardware-write-
-/// protected clean-page snapshot memoization) during a bounded
-/// `TimerInterrupt::LoopProbe` trap while user mode is paused (`SIE=0`/`CRMD.IE=0`).
-/// Never faults and refuses whenever RT waiters or RT priority are active.
-#[cfg(all(feature = "disk-suite", not(feature = "user-probe")))]
-pub fn try_in_trap_loop_offload(
-    regs: &mut [usize; 32],
-    pc: &mut usize,
-) -> gensokyo::loop_offload::OffloadOutcome {
-    // SAFETY: sole hart with interrupts disabled; `ctx.space` is non-null only
-    // while `FastFileGuard` is live on `run_family`'s suspended stack frame.
-    unsafe {
-        let ctx = &mut *FAST_FILE_CTX.0.get();
-        if !ctx.allow_loop_probe || ctx.rt_deadline != 0 || ctx.space.is_null() {
-            return gensokyo::loop_offload::OffloadOutcome::NotMatched;
-        }
-        let space = &mut *ctx.space;
-        let tag_before = space.tlb_tag();
-        let outcome = gensokyo::loop_offload::try_offload_user_loop(space, regs, pc);
-        if space.tlb_tag() != tag_before {
-            let asm = &mut *crate::user::EXPRESS_ASM_CTX.0.get();
-            invalidate_express_user_pages(ctx, asm);
-            flush_pending_tlb(space);
-        }
-        outcome
     }
 }
 
@@ -11041,6 +10984,12 @@ pub fn run<'pool, 'storage>(
                 // Single fused pass over active threads for priority selection,
                 // runnable count, RT waiter detection, and earliest wake deadline.
                 let bound = family.thread_high;
+                // A fatal signal delivered after reap_orphans can retire the
+                // last thread while its zombie still holds a process slot.
+                // Re-enter the reap pass before computing a circular index.
+                if bound == 0 {
+                    continue;
+                }
                 let start = cursor % bound;
                 let mut best_prio = i32::MIN;
                 let mut selected: Option<usize> = None;
@@ -11458,17 +11407,10 @@ pub fn run<'pool, 'storage>(
                     no_specials,
                     shared_heavy_cost,
                     slice_rt_deadline,
-                    !has_rt && current_prio == 0 && slice_rt_deadline == 0,
                     family.futex_waiter_bloom,
                     sp_hint,
                 )
             };
-            #[cfg(all(feature = "disk-suite", not(feature = "user-probe")))]
-            if has_rt || current_prio != 0 || slice_rt_deadline != 0 {
-                crate::arch::watchdog::cancel_loop_probe();
-            } else {
-                crate::arch::watchdog::ensure_loop_probe_armed();
-            }
             let _switch_guard = if can_direct_switch || can_thread_ops {
                 Some(unsafe { DirectSwitchGuard::arm(&mut switch_state as *mut _) })
             } else {

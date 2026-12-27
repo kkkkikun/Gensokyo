@@ -11490,10 +11490,9 @@ fn fast_read_regular_multipage(
     count: usize,
 ) -> Option<usize> {
     user_buf.checked_add(count)?;
-    // Zero-copy COW read for page-aligned 16–64 KiB RAMFS reads on newly opened
-    // descriptors (e.g. first `read()` after `open()` in `lmbench bw_file_rd
-    // open2close`): avoids breaking COW on `buf`, avoiding both the 64 KiB copy
-    // and the 16-frame alloc/free churn that would otherwise bump `FRAME_FREE_GEN`.
+    // Aligned full-page reads can share RAMFS frames until either side
+    // writes. Bound the stack array to 16 frames and amortize mapping costs
+    // over at least four pages. Other sizes use the ordinary copy path.
     if (16384..=65536).contains(&count)
         && ((pos as usize) & (PAGE_SIZE - 1)) == 0
         && (user_buf & (PAGE_SIZE - 1)) == 0

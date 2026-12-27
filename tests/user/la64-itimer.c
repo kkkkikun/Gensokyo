@@ -1,4 +1,4 @@
-/* Dual-arch (riscv64 / loongarch64) one-shot ITIMER_REAL probe. */
+/* Dual-arch (riscv64 / loongarch64) ITIMER_REAL control and delivery probe. */
 static long call(long number, long x0, long x1, long x2, long x3)
 {
 #if defined(__riscv)
@@ -76,10 +76,18 @@ static void sleep_us(long usec)
     require(call(101, (long)timespec, 0, 0, 0) == 0, "nanosleep");
 }
 
-static void unexpected_handler(void)
+#if MODE == 4
+static volatile int delivered;
+#endif
+
+static void alarm_handler(long signo)
 {
-    out("ITIMER FAIL called caught handler\n");
+#if MODE == 4
+    delivered = (int)signo;
+#else
+    (void)signo;
     end(99);
+#endif
 }
 
 static void action(long handler)
@@ -96,9 +104,12 @@ __attribute__((noreturn)) void _start(void)
     const struct itimerval long_delay = {{0, 0}, {2, 0}};
     const struct itimerval bad_value = {{0, 0}, {0, 1000000}};
     const struct itimerval periodic = {{1, 0}, {1, 0}};
-    action((long)unexpected_handler);
+    action((long)alarm_handler);
     require(get(&old) == 0 && !active(old), "initially disarmed");
-    require(set(&bad_value, 0) == -22 && set(&periodic, 0) == -95, "invalid and unsupported");
+    require(set(&bad_value, 0) == -22, "invalid microseconds");
+    require(set(&periodic, 0) == 0 && get(&old) == 0 && active(old)
+            && old.interval.sec == 1 && old.interval.usec == 0, "periodic readback");
+    require(set(0, &old) == 0 && active(old) && old.interval.sec == 1, "periodic disarm");
     require(set((void *)1, 0) == -14 && get(&old) == 0 && !active(old), "bad input");
     require(set(&long_delay, (void *)1) == -14 && get(&old) == 0 && active(old), "old copyout after commit");
     long child = call(220, 17, 0, 0, 0);
@@ -138,12 +149,15 @@ __attribute__((noreturn)) void _start(void)
     out("ITIMER BLOCKED PENDING\n");
     call(135, 1, (long)&mask, 0, 8);
 #elif MODE == 4
-    action((long)unexpected_handler);
+    action((long)alarm_handler);
     require(set(&short_delay, 0) == 0, "arm caught alarm");
-    sleep_us(60000);
+    out("ITIMER CAUGHT ARMED\n");
+    /* The only way out is a real signal followed by rt_sigreturn. */
+    while (!delivered) asm volatile("" ::: "memory");
+    require(delivered == 14, "handler signal number");
     require(get(&old) == 0 && !active(old), "caught alarm expired");
-    out("ITIMER CAUGHT PENDING\n");
-    action(0);
+    out("ITIMER CAUGHT DELIVERED\n");
+    end(0);
 #endif
     require(0, "default alarm should terminate");
     end(99);

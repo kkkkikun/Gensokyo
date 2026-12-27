@@ -58,7 +58,7 @@ expected = {
     "spin": ("ITIMER SPIN ARMED", "Signaled(14)"),
     "sleep": ("ITIMER SLEEP ARMED", "Signaled(14)"),
     "blocked": ("ITIMER BLOCKED PENDING", "Signaled(14)"),
-    "caught": ("ITIMER CAUGHT PENDING", "Signaled(14)"),
+    "caught": ("ITIMER CAUGHT DELIVERED", "exited=0"),
 }
 for name, (marker, terminal) in expected.items():
     path = f"/musl/basic/timer_{name}"
@@ -75,7 +75,7 @@ else:
     assert text.count("watchdog disarmed: ecfg-after=0") == 5
     assert "watchdog interrupt: code=0/ti" not in text
 assert "watchdog trap stack:" not in text
-print(f"PASS ({arch}): real timer arm/disarm, copyout, fork lifetime, real interrupt, pending/default SIGALRM")
+print(f"PASS ({arch}): real timer arm/disarm, copyout, fork lifetime, real interrupt, blocked/default and caught SIGALRM")
 PY
 done
 echo "DUAL ITIMER PROBE OK ($directory)"

@@ -547,20 +547,6 @@ fn handle_user_trap(frame: &mut TrapFrame) -> usize {
                 crate::user::record_yield();
                 TERMINATE
             }
-            super::watchdog::TimerInterrupt::LoopProbe => {
-                #[cfg(all(
-                    any(feature = "user-elf", feature = "disk-elf"),
-                    not(feature = "user-probe")
-                ))]
-                {
-                    let outcome = crate::process::try_in_trap_loop_offload(
-                        &mut frame.registers,
-                        &mut frame.era,
-                    );
-                    super::watchdog::finish_loop_probe(outcome);
-                }
-                RESUME
-            }
             super::watchdog::TimerInterrupt::Continue => RESUME,
         };
     }

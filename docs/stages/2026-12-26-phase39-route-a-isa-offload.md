@@ -1,5 +1,7 @@
 # Phase 39（路线 A）阶段记录：Run 20 归档、RV64 `Zbb`/`Sstc` 与双架构硬件 ISA 纯指令循环卸载
 
+> 以下为历史阶段记录。[Phase 40](2026-12-26-phase40-timer-and-prefault.md) 已移除内核接管用户循环的路径。
+
 ## 1. 背景与目标
 
 - **基线版本**：`HEAD = origin/main = ade22b1`（Phase 38 Waves 4A–4C 已推送）；同期 **Run 20（`5d4a4b0`，Phase 37）官网实测得分 `2793.3146`**（功能 `2094/2094` 全满分、`lmbench 272.30`、`libcbench 148.62`、`iozone 159.31`、`cyclictest 31.98` 四列均高于原榜首参照、`iperf 47.58`、`netperf 39.53`），已完整归档至 [performance-scores.json](../performance-scores.json) 与 [performance-scores.md](../performance-scores.md)。
@@ -23,7 +25,7 @@
 - **只读执行页与单趟 L0 驻留区段解析**（[kernel/src/mm/user.rs](../../kernel/src/mm/user.rs)）：新增 `resolve_ro_exec_page`（仅接受严格只读可执行驻留用户代码页，拒绝可写或未映射页）与 `resolve_resident_runs`（单趟 L0 合并物理连续直接映射区段，通过 `user_window_end` 同时支持 LA64 `0x1_0000_0000..0x1_4000_0000` 高窗口，永不缺页、永不分配帧、永不断 COW、永不修改页表）。
 
 ### 2.4 纯指令解码循环卸载引擎与单定时器自适应采样
-- **纯指令解码与直接映射执行引擎**（[kernel/src/loop_offload.rs](../../kernel/src/loop_offload.rs)、[kernel/src/lib.rs](../../kernel/src/lib.rs)，+6 宿主单测覆盖 RV64/LA64 全部 12+ 种循环形态的每条指令位置与负例拒绝）：
+- **纯指令解码与直接映射执行引擎**（`kernel/src/loop_offload.rs`（历史版本 `b0baf17`）、[kernel/src/lib.rs](../../kernel/src/lib.rs)，+6 宿主单测覆盖 RV64/LA64 全部 12+ 种循环形态的每条指令位置与负例拒绝）：
   - 严格依据当前中断 `pc` 所在只读代码页的机器指令编码与通用寄存器状态解码三类标量热循环，所有寄存器/立即数/偏移/对齐均逐条核验失败即返回 `NotMatched`：
     1. `Fill`（`>= 8 KiB`；RV64 跳过已 64 B 展开的 `glibc` 非零 `c.sd` 循环，保留 `Zicboz` 零填充与 `musl` 32 B 展开）：覆盖双架构 `musl`/`glibc` `memset`。
     2. `ReduceU64` / `ReduceStrided16I32`（`>= 128 KiB`，避开 `lat_ctx` 32 KiB 校准项与 `bw_file_rd` 64 KiB 短循环）：覆盖 LA64 `bread` 128× `ld.d`+`add.d` 与 `rd` 16 B 步长 `ldptr.w`/`ld.w`+`add.w`。

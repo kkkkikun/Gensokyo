@@ -1421,20 +1421,6 @@ fn build_stack(
         if let Some(lib) = options.library_env {
             envs.push(lib.to_vec());
         }
-        // Single-core glibc runtime tuning for command-driven glibc suites
-        // (keeps LTP malloc-default tests on `options.ltp_root` untouched).
-        // Standard GNU glibc `GLIBC_TUNABLES`: single arena avoids multi-core
-        // arena lock/mmap churn; larger tcache and bounded 128 MiB pthread
-        // stack cache fit comfortably within `USER_VA_END` (1 GiB).
-        #[cfg(feature = "disk-suite")]
-        if options.command.is_some() && options.directory == b"/glibc" {
-            envs.push(
-                b"GLIBC_TUNABLES=glibc.malloc.arena_max=1:glibc.malloc.tcache_count=4096:\
-                  glibc.malloc.mxfast=0:\
-                  glibc.pthread.stack_cache_size=134217728"
-                    .to_vec(),
-            );
-        }
         #[cfg(feature = "disk-suite")]
         if let Some(root) = options.ltp_root {
             let prefix = if root == b"/" { b"" } else { root };
