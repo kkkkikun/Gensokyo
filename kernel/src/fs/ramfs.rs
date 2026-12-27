@@ -1455,7 +1455,12 @@ impl DirContents {
 
     #[inline(never)]
     fn clear_empty(&mut self) {
-        self.entries.clear();
+        debug_assert_eq!(self.live_count, 0);
+        debug_assert!(self.entries.iter().all(Option::is_none));
+        // SAFETY: remove_at_slot took the last Entry before calling us. All
+        // slots are now None, so shortening this exclusively borrowed Vec
+        // skips no destructors. Future pushes initialize each slot anew.
+        unsafe { self.entries.set_len(0) };
         self.first_free = usize::MAX;
         self.tombstones = 0;
         self.unlink_hint = 0;
@@ -2526,27 +2531,15 @@ impl Handle {
         Rc::strong_count(&self.0)
     }
 
-    /// Zero-call leaf unlink for the hot FIFO sequential deletion path
-    /// (`lat_fs` `benchmark_rm`): handles `unlink_hint` hits with `Inline`
-    /// entry names, `live_count > 1`, and pooled in-place recycling without
-    /// emitting any non-tail function calls or callee-saved register spills.
-    ///
-    /// Returns `None` without mutating any state whenever any precondition
-    /// misses so the caller can tail-call the general path.
+    /// Unlink a short leaf only when its full name and terminating NUL
+    /// match the next cached entry. A miss leaves every entry untouched.
+    /// Recycling requires a unique, unmapped regular file with no weak
+    /// observers. Open or linked files must use the ordinary unlink path.
     ///
     /// # Safety
-    /// Same sole-hart SIE=0, non-aliased `contents`, validated writable
-    /// Zero-call leaf sequential `unlink` matching the raw NUL-terminated user
-    /// path tail directly against `dir.entries[dir.unlink_hint]` in a single
-    /// 64-bit word comparison (skipping `scan_clean_leaf` and byte-by-byte
-    /// loops because the existing directory entry is already validated
-    /// non-empty, slash-free, and not `.`/`..`).
-    ///
-    /// # Safety
-    /// Sole hart with SIE=0, no active `RefCell` borrow on `self.0.contents`,
-    /// `self` is a validated writable pure-RAMFS directory, and
-    /// `tail_ptr..tail_ptr + tail_rem` lies within a single validated readable
-    /// user 4 KiB page.
+    /// Sole hart with SIE=0 and no active borrow of the directory contents.
+    /// The caller has validated a writable RAMFS parent and a readable user
+    /// range of `tail_rem` bytes at `tail_ptr` inside one mapped 4 KiB page.
     #[inline(always)]
     pub unsafe fn express_unlink_file_hit_tail(
         &self,
@@ -2667,8 +2660,8 @@ impl Handle {
         let now = quota.now.get();
         // SAFETY: `Rc::strong_count == 1 && Rc::weak_count == 0` verified above on sole hart.
         let node = unsafe { Rc::get_mut(&mut rc).unwrap_unchecked() };
-        node.link_count.set(node.link_count.get().saturating_sub(1));
-        node.ctime.set(now);
+        // Private pooled nodes have no observers. All acquisition paths
+        // reset link count and ctime before the node becomes reachable.
         if let Contents::File(data) = node.contents.get_mut() {
             if cur_pages != 0 {
                 if let FilePages::Inline { len, stashed, .. } = &mut data.pages {
@@ -5015,6 +5008,36 @@ mod tests {
     }
 
     #[test]
+    fn empty_index_reuses_slots_without_retaining_old_nodes() {
+        let mut fs = RamFs::new(
+            Limits {
+                nodes: 65,
+                ..Limits::default()
+            },
+            Timestamp::default(),
+        )
+        .unwrap();
+        let root = fs.root();
+        let names: Vec<_> = (0..64)
+            .map(|i| alloc::format!("long-name-that-requires-heap-storage-{i}"))
+            .collect();
+        for _ in 0..3 {
+            for name in &names {
+                fs.create(&root, name.as_bytes(), Kind::File, 0o600)
+                    .unwrap();
+            }
+            // Leave holes on both sides of the final live entry.
+            for i in (0..64).step_by(2).chain((1..64).rev().step_by(2)) {
+                fs.remove(&root, names[i].as_bytes(), Kind::File).unwrap();
+            }
+            assert_eq!(
+                fs.lookup(&root, names[1].as_bytes()).err(),
+                Some(Error::NotFound)
+            );
+        }
+    }
+
+    #[test]
     fn dir_hash_index_handles_growth_deletions_renames_and_open_create() {
         use alloc::format;
         let mut fs = RamFs::new(
@@ -5327,6 +5350,37 @@ mod tests {
                 assert_eq!(pool.free_frames() + fs.retained_frames(), baseline);
                 assert!(fs.retained_frames() > 0);
             }
+            // A live handle blocks recycling. After it closes, the private
+            // pooled node can be reused only with fresh identity and timestamps.
+            let old = fs.create(&dir, b"old", Kind::File, 0o600).unwrap();
+            let old_ino = fs.metadata(&old).unwrap().inode;
+            fs.write_at(&old, 0, b"private").unwrap();
+            let other = fs.create(&dir, b"other", Kind::File, 0o600).unwrap();
+            let mut path = AlignedPage([0; FRAME_SIZE]);
+            path.0[9..12].copy_from_slice(b"old");
+            let tail = &path.0[9..];
+            // SAFETY: exclusive test mount and directory, no outstanding borrow.
+            // Both aligned loads stay inside the initialized 4 KiB page.
+            let unlink = || unsafe { dir.express_unlink_file_hit_tail(tail.as_ptr(), tail.len()) };
+            assert_eq!(unlink(), None);
+            drop(old);
+            let now = Timestamp {
+                seconds: 37,
+                nanoseconds: 5,
+            };
+            fs.set_time(now).unwrap();
+            assert_eq!(unlink(), Some(()));
+            assert_eq!(fs.metadata(&dir).unwrap().mtime, now);
+            assert_eq!(fs.lookup(&dir, b"old").err(), Some(Error::NotFound));
+            let fresh = fs.create(&dir, b"fresh", Kind::File, 0o644).unwrap();
+            let meta = fs.metadata(&fresh).unwrap();
+            assert_ne!(meta.inode, old_ino);
+            assert_eq!(meta.links, 1);
+            assert_eq!(meta.ctime, now);
+            assert_eq!(meta.size, 0);
+            drop((fresh, other));
+            fs.remove(&dir, b"other", Kind::File).unwrap();
+            fs.remove(&dir, b"fresh", Kind::File).unwrap();
             // Verify 3-page Inline -> 5-page Multi -> truncate -> Inline roundtrip.
             let (h, _) = unsafe {
                 dir.express_open_create_file(b"grow", true, false, true, 0o644)

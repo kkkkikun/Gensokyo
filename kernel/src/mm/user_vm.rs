@@ -4582,6 +4582,37 @@ mod tests {
     }
 
     #[test]
+    fn exec_capture_stops_at_page_end_and_handles_split_arguments() {
+        use crate::exec::{Input, Memory};
+        let mut bitmap = [0u64; 1];
+        with_test_arena(32, &mut bitmap, |pool, ram, ktables, kstore| {
+            let mut space = UserAddressSpace::new(Format::Sv39, pool, ram).unwrap();
+            space.share_kernel_half(ktables, kstore).unwrap();
+            let edge = MMAP_BASE + PAGE_SIZE;
+            space.map_user_page(MMAP_BASE, Permissions::RW).unwrap();
+            space.copy_to_user(edge - 3, b"/x\0").unwrap();
+            assert_eq!(
+                space.single_page_string(edge - 3, 3),
+                Some(Ok(b"/x".to_vec()))
+            );
+            assert_eq!(space.single_page_string(edge - 3, 2), None);
+            let saved = Input::capture(&space, edge - 3, 0, 0).unwrap();
+            space.copy_to_user(edge - 1, b"y").unwrap();
+            assert_eq!(saved.path, b"/x");
+            assert!(matches!(Input::capture(&space, edge - 3, 0, 0), Err(-14)));
+            space.map_user_page(edge, Permissions::RW).unwrap();
+            space.copy_to_user(edge, b"z\0").unwrap();
+            space
+                .copy_to_user(MMAP_BASE, &((edge - 3) as u64).to_le_bytes())
+                .unwrap();
+            let input = Input::capture(&space, edge - 3, MMAP_BASE, MMAP_BASE).unwrap();
+            assert_eq!(input.path, b"/xyz");
+            assert_eq!(input.argv[0], input.path);
+            assert_eq!(input.env[0], input.path);
+        });
+    }
+
+    #[test]
     fn anonymous_batch_zeroes_fragmented_partial_allocation_only() {
         use crate::mm::phys;
         let mut bitmap = [0u64; 1];
@@ -4710,6 +4741,150 @@ mod tests {
                 assert_eq!(sample, [0xdd; 16]);
             }
             assert_eq!(pool.free_frames(), baseline);
+        });
+    }
+
+    #[test]
+    fn fault_index_verifies_slots_after_heap_holes() {
+        let mut bitmap = [0u64; 1];
+        with_test_arena(32, &mut bitmap, |pool, ram, _, _| {
+            let mut space = UserAddressSpace::new(Format::Sv39, pool, ram).unwrap();
+            let base = MMAP_BASE;
+            let end = base + 5 * PAGE_SIZE;
+            space.set_heap(base, end).unwrap();
+            space.set_break(end).unwrap();
+            assert_eq!(
+                space
+                    .heap
+                    .as_ref()
+                    .unwrap()
+                    .fault_index(base + 2 * PAGE_SIZE),
+                Some(2)
+            );
+            // SAFETY: host-only inactive tables, exclusive access to the arena.
+            unsafe { space.unmap_region(base + PAGE_SIZE, PAGE_SIZE).unwrap() };
+            let heap = space.heap.as_ref().unwrap();
+            assert_eq!(heap.fault_index(base - PAGE_SIZE), None);
+            assert_eq!(heap.fault_index(base), Some(0));
+            assert_eq!(heap.fault_index(base + PAGE_SIZE), None);
+            assert_eq!(heap.fault_index(base + 2 * PAGE_SIZE), Some(1));
+            assert_eq!(heap.fault_index(end - PAGE_SIZE), Some(3));
+            assert_eq!(heap.fault_index(end), None);
+        });
+    }
+
+    #[test]
+    fn large_heap_reserves_metadata_without_publishing_extra_pages() {
+        let mut bitmap = [0u64; 1];
+        with_test_arena(32, &mut bitmap, |pool, ram, _, _| {
+            let baseline = pool.free_frames();
+            let mut space = UserAddressSpace::new(Format::Sv39, pool, ram).unwrap();
+            let base = MMAP_BASE;
+            let end = base + 2048 * PAGE_SIZE;
+            space.set_heap(base, end + 32 * PAGE_SIZE).unwrap();
+            let free = pool.free_frames();
+            let heap = space.heap.as_mut().unwrap();
+            heap.reserve_growth(2048).unwrap();
+            assert!(heap.pages.capacity() >= 2080);
+            assert!(heap.pages.is_empty());
+            assert_eq!(heap.fault_index(base), None);
+            assert_eq!(space.break_address(), Some(base));
+            assert_eq!(pool.free_frames(), free);
+            // Host tests materialize every page eagerly. The small arena
+            // cannot back 2048 pages, so set_break must still roll back.
+            assert!(matches!(
+                space.set_break(end).unwrap(),
+                HeapChange::RolledBack { .. }
+            ));
+            assert_eq!(space.break_address(), Some(base));
+            assert!(space.heap.as_ref().unwrap().pages.is_empty());
+            // SAFETY: the host root has never been activated.
+            unsafe { space.release_retired() };
+            // Empty intermediate tables remain owned until root teardown.
+            assert_eq!(pool.free_frames() + space.store.pages.len(), baseline);
+            drop(space);
+            assert_eq!(pool.free_frames(), baseline);
+        });
+    }
+
+    #[test]
+    fn partial_unmap_across_metadata_chunks_keeps_neighbor_frames() {
+        let mut bitmap = [0u64; 1];
+        with_test_arena(32, &mut bitmap, |pool, ram, _, _| {
+            let mut space = UserAddressSpace::new(Format::Sv39, pool, ram).unwrap();
+            let start = MMAP_BASE + CHUNK_SIZE - 2 * PAGE_SIZE;
+            assert_eq!(space.find_mapping(start, 4 * PAGE_SIZE), Ok(start));
+            // SAFETY: find_mapping verified this exact free span on the
+            // inactive, private root. No mapping has changed since then.
+            unsafe {
+                space
+                    .map_anonymous_private_free(start, 4 * PAGE_SIZE, Permissions::RW)
+                    .unwrap();
+            }
+            for i in [3, 0, 2, 1] {
+                let va = start + i * PAGE_SIZE;
+                space.copy_to_user(va, &[i as u8 + 1]).unwrap();
+            }
+            // SAFETY: sole owner, no active translations or outstanding slices.
+            unsafe {
+                space
+                    .unmap_region(start + PAGE_SIZE, 2 * PAGE_SIZE)
+                    .unwrap()
+            };
+            for i in 0..4 {
+                let va = start + i * PAGE_SIZE;
+                if i == 1 || i == 2 {
+                    assert!(space.mapping_at(va).is_none());
+                    assert!(space.owned_page(va).is_none());
+                } else {
+                    let mut byte = [0];
+                    space.copy_from_user(va, &mut byte).unwrap();
+                    assert_eq!(byte, [i as u8 + 1]);
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn cached_leaf_checks_collisions_and_changes_table_only_at_l0_boundary() {
+        let mut bitmap = [0u64; 1];
+        with_test_arena(32, &mut bitmap, |pool, ram, _, _| {
+            let frame = pool.allocate().unwrap();
+            let mut space = UserAddressSpace::new(Format::Sv39, pool, ram).unwrap();
+            // Inactive host root only. The physical frame outlives every PTE.
+            let pa = frame.address();
+            let rw = Permissions {
+                user: true,
+                ..Permissions::RW
+            };
+            let first = MMAP_BASE;
+            let last = first + L0_SPAN - PAGE_SIZE;
+            let table = space.install_fault_page(first, pa, rw).unwrap();
+            assert_eq!(usize::from(space.store.last_l0.0), first / L0_SPAN);
+            assert_eq!(
+                space.install_fault_page(first, pa, rw),
+                Err(PageError::AlreadyMapped)
+            );
+            // Each metadata boundary must reach a distinct slot in this table.
+            for offset in (CHUNK_SIZE..L0_SPAN).step_by(CHUNK_SIZE) {
+                assert_eq!(space.install_fault_page(first + offset, pa, rw), Ok(table));
+            }
+            assert_eq!(space.install_fault_page(last, pa, rw), Ok(table));
+            space
+                .tables
+                .unmap(&mut space.store, VirtAddr(first))
+                .unwrap();
+            assert_eq!(space.install_fault_page(first, pa, rw), Ok(table));
+            let next = space.install_fault_page(last + PAGE_SIZE, pa, rw).unwrap();
+            assert_ne!(table, next);
+            assert_eq!(
+                space.install_fault_page(first, pa, rw),
+                Err(PageError::AlreadyMapped)
+            );
+            assert_eq!(
+                space.install_fault_page(last + PAGE_SIZE, pa, rw),
+                Err(PageError::AlreadyMapped)
+            );
         });
     }
 
@@ -4987,6 +5162,26 @@ mod tests {
                     Ok(true)
                 );
                 assert!(!sender.take_tlb_dirty());
+
+                // A partial receive can cross a metadata boundary while more
+                // frames remain queued. Only the requested prefix is writable.
+                let dst = MMAP_BASE + CHUNK_SIZE - PAGE_SIZE;
+                // SAFETY: private inactive root, disjoint range, and all
+                // borrowed frames use this arena and drop before it.
+                unsafe {
+                    receiver
+                        .map_region(dst, 2 * PAGE_SIZE, Permissions::RW, false, |_, _| {
+                            Ok(MemoryBacking::Anonymous)
+                        })
+                        .unwrap();
+                    assert_eq!(receiver.try_install_cow_pages(dst, &queue, 2), Ok(true));
+                }
+                let mut prefix = [0u8; 2 * PAGE_SIZE];
+                receiver.copy_from_user(dst, &mut prefix).unwrap();
+                assert_eq!(prefix, payload[..2 * PAGE_SIZE]);
+                assert!(receiver.mapping_at(dst + 2 * PAGE_SIZE).is_none());
+                assert_eq!(queue.len(), 4);
+                assert!(receiver.take_tlb_dirty());
 
                 // Install into receiver (first time maps & dirties TLB).
                 assert_eq!(

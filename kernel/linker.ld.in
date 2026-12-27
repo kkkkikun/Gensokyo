@@ -42,10 +42,12 @@ SECTIONS {
         boot_stack_guard = .;
         . += 4096;
     } :data
-    /* Excluded from BSS clearing: Rust is already using this stack. */
+    /* Rust runs the process dispatcher here. Inlined filesystem walks
+       and nested supervisor traps must fit above the guard page. Keep
+       the active stack out of the BSS zeroing range. */
     .boot_stack ALIGN(4096) (NOLOAD) : {
         boot_stack_bottom = .;
-        . += 64K;
+        . += 256K;
         boot_stack_top = .;
     } :data
     kernel_end = .;

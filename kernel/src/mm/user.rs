@@ -107,6 +107,10 @@ use store::{
 mod vm;
 pub use vm::{MemoryBacking, MAX_MAP_BYTES, MMAP_BASE};
 
+// Sv39 and the LA64 page walker both use 512 leaf entries per table.
+// Several software metadata chunks can share a single table.
+const L0_SPAN: usize = 512 * PAGE_SIZE;
+
 /// Lowest user virtual address.
 ///
 /// Page zero stays unmapped on purpose: a null dereference must fault instead
@@ -276,6 +280,10 @@ struct OwnedTableStore<'pool, 'storage> {
     /// been shared into this space; permits read-only traversal of kernel
     /// table frames in `pool` while `write` still strictly requires `owns()`.
     borrowed_kernel: bool,
+    // (2 MiB L0 span, index into pages). Table frames are append-only,
+    // even after unmap. Shadow root replacement also replaces this store.
+    // The invalid tag cannot alias a valid hit, including the high LA window.
+    last_l0: (u16, u16),
     #[cfg(feature = "user-probe")]
     allocation_budget: Option<usize>,
 }
@@ -306,6 +314,7 @@ impl<'pool, 'storage> OwnedTableStore<'pool, 'storage> {
             #[cfg(not(any(target_arch = "riscv64", target_arch = "loongarch64")))]
             recent_owned: core::cell::Cell::new([usize::MAX; 4]),
             borrowed_kernel: false,
+            last_l0: (u16::MAX, 0),
             #[cfg(feature = "user-probe")]
             allocation_budget: None,
         }
@@ -669,10 +678,44 @@ pub struct UserHeap<'pool, 'storage> {
 }
 
 impl<'pool, 'storage> UserHeap<'pool, 'storage> {
+    // A dense brk range is indexed directly. After munmap, records beyond a
+    // hole shift to the left. Only an exact address match proves a hit.
+    #[inline]
+    fn fault_index(&self, va: usize) -> Option<usize> {
+        if va < self.start || va >= self.limit {
+            return None;
+        }
+        let idx = (va - self.start) / PAGE_SIZE;
+        if self.pages.get(idx).is_some_and(|p| p.address == va) {
+            Some(idx)
+        } else {
+            self.pages.binary_search_by_key(&va, |p| p.address).ok()
+        }
+    }
+
+    /// Reserve records for validated growth without changing the break.
+    fn reserve_growth(&mut self, needed: usize) -> Result<(), UserError> {
+        // Repeated growth of a large brk region can copy the entire
+        // sorted vector at each capacity change. At 8 MiB of pages,
+        // try to reserve metadata through this heap's bounded limit.
+        // No frames or mappings are created by reserving capacity.
+        // If that larger request fails, only the actual growth below
+        // is required. Holes do not count towards the vector length.
+        const LARGE_HEAP_PAGES: usize = 8 * 1024 * 1024 / PAGE_SIZE;
+        let len = self.pages.len();
+        if len + needed >= LARGE_HEAP_PAGES && len + needed > self.pages.capacity() {
+            let max_pages = (self.limit - self.start).div_ceil(PAGE_SIZE);
+            let _ = self.pages.try_reserve_exact(max_pages.saturating_sub(len));
+        }
+        self.pages
+            .try_reserve(needed)
+            .map_err(|_| UserError::OutOfMemory)
+    }
+
     /// Create a heap that starts at `start` and ends before `limit`.
     ///
-    /// The room for the pages is reserved here, so that the growth path of the
-    /// heap never has to grow a vector on behalf of a user program.
+    /// Only the address bounds are fixed here. Metadata is reserved by
+    /// set_break before publishing the corresponding increase in size.
     fn new(start: usize, limit: usize) -> Result<Self, UserError> {
         if start % PAGE_SIZE != 0 {
             return Err(UserError::OutOfRange);
@@ -806,7 +849,7 @@ fn soft_tlb_insert(tag: u64, page_va: usize, pa_word: usize) {
 pub struct UserAddressSpace<'pool, 'storage> {
     tables: PageTables,
     store: OwnedTableStore<'pool, 'storage>,
-    /// 2 MiB L0-aligned chunks holding materialized or non-anonymous pages
+    /// 256 KiB metadata chunks holding materialized or non-anonymous pages
     /// (never `UserFrame::Reserved`).
     pages: PageChunks<'pool, 'storage>,
     /// Sorted, non-overlapping, coalesced intervals backing private anonymous
@@ -1613,7 +1656,7 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
                         self.store
                             .verify_owned_table(l0_table)
                             .map_err(UserError::Page)?;
-                        // SAFETY: single 2 MiB chunk == one L0 table; verified owned.
+                        // SAFETY: every chunk fits one verified, owned L0 table.
                         let l0_ptr = unsafe { self.store.table_ptr_verified(l0_table) };
                         let slot = (address >> 12) & 511;
                         let mut changed_lo = usize::MAX;
@@ -1923,7 +1966,10 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
         let mut added_resident = 0usize;
         // Pass 1: install unmapped pages first (may allocate L0 page tables without
         // dropping any already-mapped active frame).
-        for (i, incoming) in pages.iter().enumerate() {
+        // Only the first count destinations were validated. A stream may
+        // have more frames queued for later receives. Keep both passes
+        // inside the same prefix, including across metadata chunks.
+        for (i, incoming) in pages.iter().take(count).enumerate() {
             let va = address + i * PAGE_SIZE;
             // SAFETY: caller guarantees `incoming` belongs to `self`'s `FramePool`
             // and outlives `self`; layout of `Rc<OwnedFrames>` is lifetime-invariant.
@@ -1982,7 +2028,7 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
             }
         }
         // Pass 2: remap already-mapped pages with zero pool allocations.
-        for (i, incoming) in pages.iter().enumerate() {
+        for (i, incoming) in pages.iter().take(count).enumerate() {
             let va = address + i * PAGE_SIZE;
             // SAFETY: as above.
             let typed: &Rc<OwnedFrames<'pool, 'storage>> =
@@ -3350,23 +3396,20 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
             Chunk(usize, usize),
             Heap(usize),
         }
-        let loc = if let Some((ci, idx)) = self
-            .pages
-            .chunk_index(page_va & CHUNK_MASK)
-            .ok()
-            .and_then(|ci| {
-                self.pages.as_slice()[ci]
-                    .find_index(page_va)
-                    .ok()
-                    .map(|idx| (ci, idx))
-            }) {
-            CowLoc::Chunk(ci, idx)
-        } else if let Some(idx) = self
-            .heap
-            .as_ref()
-            .and_then(|h| h.pages.binary_search_by_key(&page_va, |p| p.address).ok())
-        {
+        let loc = if let Some(idx) = self.heap.as_ref().and_then(|h| h.fault_index(page_va)) {
             CowLoc::Heap(idx)
+        } else if let Some((ci, idx)) =
+            self.pages
+                .chunk_index(page_va & CHUNK_MASK)
+                .ok()
+                .and_then(|ci| {
+                    self.pages.as_slice()[ci]
+                        .find_index(page_va)
+                        .ok()
+                        .map(|idx| (ci, idx))
+                })
+        {
+            CowLoc::Chunk(ci, idx)
         } else {
             return Ok(false);
         };
@@ -3622,7 +3665,7 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
             let last = page_ceil(address);
             let needed = (last - first) / PAGE_SIZE;
             if let Some(heap) = self.heap.as_mut() {
-                if heap.pages.try_reserve(needed).is_err() {
+                if heap.reserve_growth(needed).is_err() {
                     return Ok(HeapChange::RolledBack {
                         break_address: current,
                         error: UserError::OutOfMemory,
@@ -4021,7 +4064,7 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
 
     /// Eagerly install hardware PTEs for a contiguous window `[-back_pages, +fwd_pages]`
     /// of lazily-unmapped (`!mapped && visible()`) forked pages around `center_va`
-    /// within the same 2 MiB chunk (or heap).
+    /// within the same metadata chunk (or heap).
     /// Returns the inclusive `(lo, hi)` VA range of newly mapped pages, if any.
     pub fn premap_lazy_window(
         &mut self,
@@ -4226,10 +4269,47 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
         mapped_range
     }
 
+    /// Install one aligned user page during a fault on the sole hart.
+    /// Cache only the last table we can identify without a linear search.
+    /// Hits still check ownership, leaf permissions and an empty PTE. A miss
+    /// or a failed walk never publishes an unverified table index.
+    #[inline]
+    fn install_fault_page(
+        &mut self,
+        va: usize,
+        phys: PhysAddr,
+        perms: Permissions,
+    ) -> Result<PhysAddr, PageError> {
+        debug_assert!(va.is_multiple_of(PAGE_SIZE));
+        let key = va / L0_SPAN;
+        let (tag, idx) = self.store.last_l0;
+        if key == usize::from(tag) && tag != u16::MAX {
+            let table = self.store.pages[usize::from(idx)].address();
+            let slot = (va % L0_SPAN) / PAGE_SIZE;
+            self.tables
+                .map_l0_slot(&mut self.store, table, slot, phys, perms)?;
+            return Ok(table);
+        }
+        let table = self
+            .tables
+            .map_page_l0(&mut self.store, VirtAddr(va), phys, perms)?;
+        if key < usize::from(u16::MAX)
+            && self.store.pages.len() <= usize::from(u16::MAX)
+            && self
+                .store
+                .pages
+                .last()
+                .is_some_and(|p| p.address() == table)
+        {
+            self.store.last_l0 = (key as u16, (self.store.pages.len() - 1) as u16);
+        }
+        Ok(table)
+    }
+
     /// Resolve a demand-zero or lazy-fork page fault at `address`.
     ///
     /// Uses a verified L0 page-table cursor (`encode_l0_leaf` + `write_slot_verified`)
-    /// and stack-staged insertion into the 2 MiB `PageChunk` so sequential demand
+    /// and stack-staged insertion into the 256 KiB `PageChunk` so sequential demand
     /// faults perform zero intermediate `Vec` allocations and zero `owns()` scans.
     pub fn resolve_demand_fault(
         &mut self,
@@ -4239,6 +4319,11 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
         exec: bool,
     ) -> Result<bool, UserError> {
         let page_va = address & !(PAGE_SIZE - 1);
+        // Heap records and page chunks are disjoint. An address inside the
+        // heap window alone is not a hit: holes can have other mappings.
+        if let Some(idx) = self.heap.as_ref().and_then(|h| h.fault_index(page_va)) {
+            return self.resolve_heap_fault(idx, page_va, read, write, exec);
+        }
         // 1. Check materialized pages in `self.pages` (lazy-forked `!mapped` page).
         if let Some(page) = self.pages.get(page_va) {
             if (!page.permissions.read && !page.permissions.write && !page.permissions.execute)
@@ -4339,8 +4424,7 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
             if limit == 1 {
                 let owned = self.allocate_user_frame()?;
                 let phys = owned.address();
-                self.tables
-                    .map_page_l0(&mut self.store, VirtAddr(page_va), phys, perms)
+                self.install_fault_page(page_va, phys, perms)
                     .map_err(UserError::Page)?;
                 let page = UserPage {
                     address: page_va,
@@ -4616,14 +4700,18 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
             return Ok(true);
         }
 
-        // 3. Check `self.heap` (`brk`) pages (lazy-forked or `Reserved`).
-        let Some(idx) = self
-            .heap
-            .as_ref()
-            .and_then(|h| h.pages.binary_search_by_key(&page_va, |p| p.address).ok())
-        else {
-            return Ok(false);
-        };
+        Ok(false)
+    }
+
+    // The caller verified that pages[idx] describes this exact VA.
+    fn resolve_heap_fault(
+        &mut self,
+        idx: usize,
+        page_va: usize,
+        read: bool,
+        write: bool,
+        exec: bool,
+    ) -> Result<bool, UserError> {
         let (lazy_existing, perms) = {
             let page = &self.heap.as_ref().expect("heap").pages[idx];
             if (!page.permissions.read && !page.permissions.write && !page.permissions.execute)
@@ -4676,7 +4764,7 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
             return Ok(true);
         }
         // Require 2 consecutive prior materialized pages (`prev1 && prev2`)
-        // before prefaulting 4 pages on `self.heap` (`brk`) so adjacent-block
+        // before prefaulting 8 pages on `self.heap` (`brk`) so adjacent-block
         // boundary touches stay at 1 page; sustained sequential scans ramp to 32.
         let mut heap_limit = 1usize;
         if let Some(h) = self.heap.as_ref() {
@@ -4715,8 +4803,7 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
         if heap_limit == 1 {
             let owned = self.allocate_user_frame()?;
             let phys = owned.address();
-            self.tables
-                .map_page_l0(&mut self.store, VirtAddr(page_va), phys, perms)
+            self.install_fault_page(page_va, phys, perms)
                 .map_err(UserError::Page)?;
             {
                 let hpage = &mut self.heap.as_mut().expect("heap").pages[idx];
@@ -4947,15 +5034,29 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
         if cfg!(not(feature = "user-probe")) {
             let pool = self.store.pool;
             let ram = self.store.ram;
+            let mut base = PhysAddr(0);
+            let mut bytes = 0;
             pool.allocate_batch(heap_limit, |frame| {
-                // SAFETY: newly allocated exclusive RAM frame; zeroed before user map.
-                unsafe { phys::zero_identity(ram, frame.address(), PAGE_SIZE) };
+                let addr = frame.address();
+                if bytes != 0 && base.0 + bytes != addr.0 {
+                    // SAFETY: every page of this exact consecutive span is held
+                    // exclusively by staged handles, with no user PTE installed.
+                    unsafe { phys::zero_identity(ram, base, bytes) };
+                    bytes = 0;
+                }
+                if bytes == 0 {
+                    base = addr;
+                }
+                bytes += PAGE_SIZE;
                 hframes[hgot].write(frame);
                 hgot += 1;
             });
             if hgot == 0 {
                 return Err(UserError::NoFrames);
             }
+            // SAFETY: hgot > 0 leaves a nonempty final run of adjacent,
+            // exclusively held RAM frames. No PTE is installed until below.
+            unsafe { phys::zero_identity(ram, base, bytes) };
         } else {
             let first = self.allocate_user_frame()?;
             hframes[0].write(first);

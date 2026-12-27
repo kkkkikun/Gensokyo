@@ -4,11 +4,10 @@
 //!    anonymous mappings (`MAP_PRIVATE | MAP_ANONYMOUS`) outside `self.heap`.
 //!    An entire 64 MiB `PROT_NONE` glibc arena or 128 KiB pthread stack occupies
 //!    one 32-byte record with zero per-page allocation until touched.
-//! 2. [`PageChunks`]: sorted 2 MiB (`CHUNK_SIZE = 512 * PAGE_SIZE`, L0-aligned)
-//!    chunks holding only materialized or non-anonymous [`UserPage`] records
-//!    (never `UserFrame::Reserved`). Every insert/remove shifts at most one 2 MiB
-//!    chunk (`<= 512` entries) — or drops an entire chunk in O(1) — eliminating
-//!    `O(N^2)` megabyte `memmove`s on `mmap`/`munmap` in `libcbench`.
+//! 2. [`PageChunks`]: sorted 256 KiB chunks holding materialized or
+//!    non-anonymous [`UserPage`] records. A single insert shifts at most
+//!    63 existing page records in its chunk. Whole chunks can be detached
+//!    without moving individual records across chunk boundaries.
 //!
 //! # Invariants
 //! - `AnonVmas` intervals are page-aligned, non-empty (`start < end`), sorted,
@@ -25,10 +24,13 @@ use super::{Permissions, PhysAddr, UserError, UserFrame, UserPage, PAGE_SIZE};
 use crate::mm::ext4_cache::RoSegment;
 use alloc::{rc::Rc, vec::Vec};
 
-pub(super) const CHUNK_SHIFT: usize = 21; // 2 MiB == 512 * 4 KiB (one L0 table)
+// A metadata chunk must fit entirely inside one hardware leaf table.
+// The base is naturally aligned, so a power-of-two divisor is sufficient.
+const CHUNK_SHIFT: usize = 18;
 pub(super) const CHUNK_SIZE: usize = 1 << CHUNK_SHIFT;
 pub(super) const CHUNK_MASK: usize = !(CHUNK_SIZE - 1);
 pub(super) const PAGES_PER_CHUNK: usize = CHUNK_SIZE / PAGE_SIZE;
+const _: () = assert!(CHUNK_SIZE >= PAGE_SIZE && super::L0_SPAN.is_multiple_of(CHUNK_SIZE));
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct AnonVma {
@@ -959,6 +961,16 @@ impl<'pool, 'storage> PageChunk<'pool, 'storage> {
         if self.pages.len() == PAGES_PER_CHUNK {
             return Ok((page_va >> 12) & (PAGES_PER_CHUNK - 1));
         }
+        // The next forward fault usually follows the last resident page.
+        // Preserve the sorted insertion point for holes and replacements.
+        if let Some(last) = self.pages.last() {
+            if last.address < page_va {
+                return Err(self.pages.len());
+            }
+            if last.address == page_va {
+                return Ok(self.pages.len() - 1);
+            }
+        }
         self.pages.binary_search_by_key(&page_va, |p| p.address)
     }
 
@@ -1079,7 +1091,7 @@ impl<'pool, 'storage> PageChunks<'pool, 'storage> {
     }
 
     /// If any stored page overlaps `[cursor, end)`, return the exclusive end of
-    /// the first conflicting run (jumping a full 2 MiB chunk in one step).
+    /// the first conflicting run (jumping a full 256 KiB chunk in one step).
     pub fn next_overlap_end(&self, cursor: usize, end: usize) -> Option<usize> {
         if cursor >= end || self.chunks.is_empty() {
             return None;
@@ -1286,7 +1298,7 @@ impl<'pool, 'storage> PageChunks<'pool, 'storage> {
         match self.chunk_index(base) {
             Ok(ci) => {
                 let chunk = &mut self.chunks[ci];
-                let idx = chunk.pages.partition_point(|p| p.address < va);
+                let idx = chunk.find_index(va).unwrap_or_else(|i| i);
                 if chunk.pages.get(idx).is_some_and(|p| p.address == va) {
                     let old_non_anon = !chunk.pages[idx].anonymous;
                     let new_non_anon = !page.anonymous;
@@ -1522,7 +1534,7 @@ impl<'pool, 'storage> PageChunks<'pool, 'storage> {
         unsafe { fresh.set_len(0) };
     }
 
-    /// Insert sorted disjoint `fresh` pages across one or more 2 MiB chunks.
+    /// Insert sorted disjoint `fresh` pages across one or more 256 KiB chunks.
     pub fn insert_sorted_pages(
         &mut self,
         fresh: Vec<UserPage<'pool, 'storage>>,
@@ -1593,8 +1605,8 @@ impl<'pool, 'storage> PageChunks<'pool, 'storage> {
         }
     }
 
-    /// Remove all stored pages in `[start, end)`, dropping whole 2 MiB chunks
-    /// in O(1) and shifting at most 512 entries on partial chunk edges.
+    /// Remove all stored pages in `[start, end)`, dropping whole 256 KiB chunks
+    /// in O(1) and shifting at most 64 entries on partial chunk edges.
     pub fn remove_range(
         &mut self,
         start: usize,
@@ -1615,7 +1627,7 @@ impl<'pool, 'storage> PageChunks<'pool, 'storage> {
                 break;
             }
             if start <= chunk_base && end >= chunk_base + CHUNK_SIZE {
-                // Whole 2 MiB chunk removal: zero `UserPage` memmove!
+                // Whole 256 KiB chunk removal: zero `UserPage` memmove!
                 let mut pages = core::mem::take(&mut self.chunks[ci].pages);
                 for p in pages.drain(..) {
                     if !p.anonymous {

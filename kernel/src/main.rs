@@ -128,7 +128,7 @@ extern "C" fn rust_main(arg0: usize, arg1: usize, arg2: usize) -> ! {
 
     assert_eq!(
         boot_stack_top_addr.checked_sub(boot_stack_bottom_addr),
-        Some(64 * 1024),
+        Some(256 * 1024),
         "invalid boot stack size"
     );
     assert!(kernel_start_addr <= bss_start_addr);

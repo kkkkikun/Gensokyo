@@ -49,10 +49,33 @@ pub fn script_header(header: &[u8], complete: bool) -> Result<Option<Script<'_>>
 }
 pub trait Memory {
     fn read(&self, address: usize, bytes: &mut [u8]) -> bool;
+
+    /// Try to capture a terminated string within one readable page. A miss
+    /// leaves the byte reader responsible for fault and length precedence.
+    fn single_page_string(&self, _address: usize, _cap: usize) -> Option<Result<Vec<u8>, i64>> {
+        None
+    }
 }
 impl Memory for crate::mm::user::UserAddressSpace<'_, '_> {
     fn read(&self, a: usize, b: &mut [u8]) -> bool {
         self.copy_from_user(a, b).is_ok()
+    }
+
+    fn single_page_string(&self, address: usize, cap: usize) -> Option<Result<Vec<u8>, i64>> {
+        use crate::mm::paging::PAGE_SIZE;
+        let len = cap.min(PAGE_SIZE - address % PAGE_SIZE);
+        // The old address space is frozen. Only the owned prefix escapes
+        // this borrow. A shared file, split string or translation miss falls
+        // back without probing the page following a terminator.
+        self.try_with_private_read_slice(address, len, |bytes| {
+            bytes
+                .iter()
+                .position(|&b| b == 0)
+                .map(|n| copy_bytes(&bytes[..n]))
+        })
+        .ok()
+        .flatten()
+        .flatten()
     }
 }
 pub struct Input {
@@ -99,6 +122,9 @@ pub fn is_proc_self_exe(canonical: &[u8], pid: u32) -> bool {
 }
 
 fn string(m: &impl Memory, a: usize, cap: usize, full: i64) -> Result<Vec<u8>, i64> {
+    if let Some(result) = m.single_page_string(a, cap) {
+        return result;
+    }
     let mut s = Vec::new();
     for i in 0..cap {
         let mut b = [0];

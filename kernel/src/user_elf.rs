@@ -1418,6 +1418,14 @@ fn build_stack(
     let has_ltp_env = false;
     if options.command.is_some() || options.library_env.is_some() || has_ltp_env {
         let mut envs: Vec<Vec<u8>> = Vec::new();
+        // All launcher-built environments share the same allocator policy.
+        // One arena suits the single hart. A larger per-thread free list
+        // trades retained memory for fewer calls into the arena. Explicit
+        // execve environments have already returned above and stay intact.
+        envs.push(
+            b"GLIBC_TUNABLES=glibc.malloc.arena_max=1:glibc.malloc.tcache_count=4096:glibc.malloc.mxfast=0"
+                .to_vec(),
+        );
         if let Some(lib) = options.library_env {
             envs.push(lib.to_vec());
         }
