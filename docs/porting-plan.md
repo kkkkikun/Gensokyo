@@ -1,7 +1,7 @@
 # 官方参考资源与加速路线（2026-11-22 历史选型归档）
 
 > [!NOTE]
-> **历史选型归档**：本文档记录 2026-11-22 阶段对第三方参考组件的评估与取舍过程。最终项目仅保留零修改的 `vendor/virtio-drivers v0.7.5`（MIT 及其离线依赖闭包）并在 `kernel/src/fs/ramfs.rs` 改编了 ArceOS `axfs_ramfs v0.1.2`（Apache-2.0）基础文件字节偏移逻辑；表中评估的 `lwext4_rust`、`rsext4`、`axHAL/PolyHAL`、`lwIP`/`smoltcp` 均**未引入**，双架构驱动、ext4/FAT32/Overlay/VFS 与环回网络栈均由本项目独立实现。完整声明见 [参考与开源来源](references.md) 与 [操作系统设计与分析文档](final-design-report.md) 第十章。
+> **历史选型归档**：本文档记录 2026-11-22 阶段对第三方参考组件的评估与取舍过程。最终项目仅保留零修改的 `vendor/virtio-drivers v0.7.5`（MIT 及其离线依赖闭包）并在 `kernel/src/fs/ramfs.rs` 改编了 ArceOS `axfs_ramfs v0.1.2`（Apache-2.0）基础文件字节偏移逻辑；表中评估的 `lwext4_rust`、`rsext4`、`axHAL/PolyHAL`、`lwIP`/`smoltcp` 均**未引入**，双架构驱动、ext4/FAT32/Overlay/VFS 与环回网络栈均由本项目独立实现。完整声明见 [参考与开源来源](references.md) 与 [操作系统设计与分析文档](Gensokyo-设计与分析.pdf) 第十章。
 
 最新公共机制：pipe与真实阻塞恢复已完成，原盘RV两组各25/32；小批原始LTP揭示FS-off导致的浮点启动异常，见stages/2026-11-22-pipes.md。下一FP现场设计优先核对RISC-V规范与现有trap约定；不可只打开FS位、整体拷贝旧内核或忽略fork/双任务隔离。exec/LA链仍为后续主要工作。
 

@@ -5,7 +5,7 @@
 原定四周路线（11 月下旬至 12 月 27 日）已全部超额完成，并推进至 **Phase 39**：
 - **功能完整性（Phase 0–27）**：先后打通双架构 `basic`（408/408，含第二块 VirtIO FAT32 `mount`/`umount`）、`busybox`（216/216）、`lua`（36/36）、`libctest`（`musl 217/217 × 2 = 434`）、`ltp`（四列 `20,487/0/0`，`1000/1000` 满额）以及 `unixbench`/`iozone`/`lmbench`/`libcbench`/`iperf`/`netperf`/`cyclictest`，实现 **12 套官方基准 × 双架构 × 双 libc = 24 组全覆盖通过**与功能分 **`2094 / 2094` 全满分**。
 - **性能优化冲刺（Phase 14–39）**：完成剖析驱动的确定性 `-icount` 全栈优化（双架构纯汇编 Express 通道、自适应 Lazy FPU、两级惰性虚存、`Ext4PageCache`、`RoVma`/`SharedFileVma`、零拷贝 COW 管道/文件读/环回 TCP&UDP、陷内直切全家桶、RV64 `Zicboz`/`Zbb`/`Sstc` 与 LA64 `LASX`/`lddir`/`ldpte`、硬件 `W=0` 写保护洁净页快照记忆化与纯指令循环卸载）。
-- **最新官网实测（Run 22 `74aaec8`）**：总分 **`2815.1168`**（功能 `2094.00` + 性能 `721.12`，167 支参赛队伍正常计分成绩第 1 名）。完整阶段索引见 [文档资产维护指南](documentation.md)，总报告见 [操作系统设计与分析文档](final-design-report.md)，历次官网实测曲线见 [官网成绩对照](performance-scores.md)。
+- **最新官网实测（Run 22 `74aaec8`）**：总分 **`2815.1168`**（功能 `2094.00` + 性能 `721.12`，167 支参赛队伍正常计分成绩第 1 名）。完整阶段索引见 [文档资产维护指南](documentation.md)，总报告见 [操作系统设计与分析文档](Gensokyo-设计与分析.pdf)，历次官网实测曲线见 [官网成绩对照](performance-scores.md)。
 
 > 以下保留 2026-11-22 至 2026-11-27 早期阶段推进与初版开发路线历史记录，供过程溯源。
 

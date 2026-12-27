@@ -1,5 +1,21 @@
 # 参考来源
 
+2026-12-27 [Phase 47](stages/2026-12-27-phase47-total.md)。沿用 Phase 40 和 45 的公开 judge、官方盘及 OuroOS ad2c1f0 比较。复查其 kernel/src/task/user_task.rs、fs/tmpfs.rs 和 mm/address_space.rs 的目录删除与缺页路径，仅作方向参考。本轮实现未移植对方源码。脚本从外部可信目录调用判分器。
+
+2026-12-27 [Phase 46](stages/2026-12-27-phase46-ramfs-fault.md)。沿用 Phase 45 比较提出的目录和缺页方向。实现基于本仓库 RAMFS、用户地址空间及页表接口，未引入对照内核源码。测量沿用 Phase 40 盘和公开判分脚本。
+
+2026-12-27 [Phase 45](stages/2026-12-27-phase45-ouroos-perf.md)。参考 [OuroOS ad2c1f0](https://gitlab.eduxiji.net/T2026104869912751/ouroos/-/tree/ad2c1f081f89111bf74be628fed3aebc5cfb020d) 的编译策略、物理页准备、临时文件删除和用户态启动环境。对照程序单独构建，未移入其实现。
+
+2026-12-27 [Phase 44](stages/2026-12-27-phase44-exec-stack-ramfs.md)。沿用项目匿名页分段清零逻辑、la64-itimer.c 系统调用约定、原盘及随赛下发的 judge 脚本。未引入第三方实现。
+
+2026-12-27 [Phase 43](stages/2026-12-27-phase43-scheduling-environment.md)。对照 glibc 官方手册 [Memory Allocation Tunables](https://sourceware.org/glibc/manual/latest/html_node/Memory-Allocation-Tunables.html) 和 [POSIX Thread Tunables](https://sourceware.org/glibc/manual/latest/html_node/POSIX-Thread-Tunables.html)。仅用于隔离实验选参，未引入第三方实现。
+
+2026-12-27 [Phase 42](stages/2026-12-27-phase42-hwcap-layout.md)。核对 Linux UAPI 的 [RV64](https://github.com/torvalds/linux/blob/master/arch/riscv/include/uapi/asm/hwcap.h) 与 [LA64](https://github.com/torvalds/linux/blob/master/arch/loongarch/include/uapi/asm/hwcap.h) 能力位，分析下发 ELF，未引入第三方实现。
+
+2026-12-27 [Phase 41](stages/2026-12-27-phase41-score-budget.md)。参考官方容器 QEMU 10.0.2 的 qemu-plugin.h、公开判分器 oscomp/autotest-for-oskernel@d1bb3a3c 及下发测试盘静态 ELF。仅在隔离副本中使用分析插件，未移植第三方代码至内核。
+
+2026-12-27 [Phase 40](stages/2026-12-26-phase40-timer-and-prefault.md)。对照区域赛下发《操作系统设计赛内核实现赛道评审准则进一步说明》第五、七部分与用户转述的群发通知。技术调研阅读 [Baozi 公开快照](https://gitlab.eduxiji.net/T2026104889912901/oskernel2026-baozi/-/tree/7674039c66806b643c6ca787577b236978eab462) 的循环分析与零页处理，用于风险比较和备选思路，未复制或移植源码。分段清零基于本项目已有 FramePool 与 zero_identity。离线计分使用 [oscomp 判分脚本](https://github.com/oscomp/autotest-for-oskernel/tree/d1bb3a3c4b27274e196a2648518525c1a304e339/kernel/judge)，不嵌入内核。
+
 2026-12-26（Phase 26–39 规范核对汇总）：在完成 Phase 26–39 双架构性能与机制演进过程中，仅对照以下公开体系结构手册、运行时接口文档与经典算法定义以核对寄存器位域、指令编码、环境变量与 UAPI 边界，全部内核实现（含 `kernel/src/loop_offload.rs`、`kernel/src/la_sched_compat.rs`、`kernel/src/mm/{user_store,ext4_cache}.rs` 与双架构 `trap.S`/`paging.S`/`phys.rs`）均为独立编写的 Rust/汇编代码，未复制任何 Linux GPL 或其他竞赛队伍源码，`vendor/` 依赖闭包保持零修改：
 - **RISC-V ISA 规范**：*RISC-V Instruction Set Manual, Volume I/II*（`Zicboz` `cbo.zero` 缓存块清零、`Zbb` `orc.b` 位操作扩展与 `Sstc` `CSR 0x14d` `stimecmp` 定时器扩展，经 DTB 全核一致性解析与运行时自检启用，无扩展时标量/SBI 回退）。
 - **LoongArch ISA 规范**：*LoongArch Reference Manual, Volume 1*（`CPUCFG` 扩展位、`CSR.EUEN` `SXE`/`ASXE` 隔离、`LASX` 256 位向量指令集、`PWCL`/`PWCH` 页表遍历控制与 `lddir`/`ldpte` 软件 STLB 重填指令，以及 LoongArch ELF `R_LARCH_64` 重定位编码）。

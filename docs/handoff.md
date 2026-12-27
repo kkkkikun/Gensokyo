@@ -1,4 +1,52 @@
-# 最新换手（2026-12-26，Run 22 `74aaec8` 官网实测 `2815.1168` 登顶第 1 名归档检查点）
+# 最新换手（2026-12-27，Phase 47，总分优先）
+
+## 验收快照
+
+**保留 47d，尚未送测或提交。** 默认完整盘 full47d 两端各 24 组、1672 次 ELF 执行和资源回收通过。五套功能原始判分与 full46b 逐字节相同。六套性能 700.18185 → 700.86301（+0.68116），按功能 2094 估计总分 2794.86301。独立 perf47d 为 700.79825。probe47d 的 27 项探针和干净构建摘要、stack47d、timer47d 均通过。394 项 Rust、38 项 Python、六组 Clippy 通过。
+
+- 收益主要来自 libcbench +0.64575。lmbench +0.04620。iperf −0.01264，LA64 musl 并行 TCP 由 81305.6 降到 47616.0 Mbit/s。启动根命名空间可用内存 RV64、LA64 分别少约 2.07、2.37 MiB。双架构并行构建约 114 秒，原来 44 秒。该时间受宿主负载影响。
+- 距 2798 约 3.137 分，距 2802 约 7.137 分。同样的临时写层下 p47-rw 对 ref45-rw 的两套差距从 3.884 缩至 3.056。文件创建删除还差约 1.353 分，前六项内存分配约 0.738 分。优先量化 RAMFS 陷入、短名核对和节点回收成本，在跨块短接收保持正确的前提下研究 TCP 重映射批处理。保留现有 47d 作为同机对照。
+
+## 先读这里
+
+- 用户当前目标是追到 OuroOS 约 2798，再争取至少 2802。可以接受性能子项回退，仍需保持功能、合规和结果可复核。详见 [Phase 47](stages/2026-12-27-phase47-total.md)。
+- 当前 HEAD 为 `f163a2d`。**只构建 HEAD 会带回已撤销的用户循环卸载。** Phase 40 的 29 个文件已暂存，包含移除 loop_offload、定时中断修正和匿名页清零等。暂存差异 `git diff --cached | sha256sum` 为 `1bddd9e57fa5ae0ec0110d7a264d6f1042cbb0fca6202137fea7513881be476d`。后续工作在未暂存区及新文件中。不要重置、覆盖、统一暂存或直接用 git archive HEAD 送测。用户保留提交权。未经单独授权不提交、不推送。保留原有未跟踪的 72、73，不纳入交付。
+- 旧 Run 22 的 2815.1168 仅作历史归档。依据用户转述的组委会通知和[自查](stages/2026-12-26-phase40-timer-and-prefault.md)，禁止在用户中断上推算循环结果、写用户数据并跨越指令，禁止识别测例改变工作量、伪造时间或预测未发生的系统调用。保留用户确认的 LA64 cyclictest-musl 调度函数转发和 libctest-musl 原清单逐项执行兼容处理。当前判断没有组委会单独背书。
+- [Phase 41](stages/2026-12-27-phase41-score-budget.md) 的 2802.57 是极乐观推算。[Phase 45](stages/2026-12-27-phase45-ouroos-perf.md) 的 OuroOS 对照固定在 oscomp/perf-eval 的 ad2c1f0，2798 来自用户，未获对应官网分项。两套同盘比较用独立临时写层。不要将参考内核单项差值直接累加为本项目可兑现分数。
+- Phase 44 引入未暂存的 exec、RAMFS、堆批量清零、scripts/exec-stack-probe.sh 和 tests/user/exec-stack.c。[Phase 46](stages/2026-12-27-phase46-ramfs-fault.md) 有两版。46b 是本轮起点，第一版总分更高且存在 RV64 唤醒延迟代价。阶段文档 41 到 47 和本轮新脚本需在未来提交前单独审阅。此前评审材料里的历史排名和旧实现说明也需在最终送审前核对。
+
+## 当前候选与风险
+
+当前版本为 47d。正式验证以完整盘和独立六套件为准。前两版 47、47b 与 47d 的链接脚本不同。47 在 BusyBox 遍历目录时两个架构均触碰 64 KiB 内核启动栈保护页。不要直接交付旧版性能内核或只挑内联参数。47d 同步扩大启动栈为 256 KiB，保留原保护页。用户初始栈和专用陷入栈大小未改。47c 虽解决启动栈问题，仍在 LA64 iperf 中失败。47d 对 try_install_cow_pages 的两次迭代都限制为已验证的 count 页，保留队列后缀。将来改动零拷贝收包时复测短接收跨分块的情况。
+
+- 代码集中在 config/cargo.toml、kernel/linker.ld.in、kernel/src/main.rs、arch/riscv64/entry.S、user_elf.rs、mm/user*.rs 和 fs/ramfs.rs。编译 LLVM 内联阈值 7000，未提高指令集要求。启动器构造环境时统一配置 glibc 单 arena、tcache_count 4096、mxfast 0。显式 execve 按调用者的环境传递。代价包括镜像、编译时间、栈和缓存内存。保留组委会复核空间，不把通用设置说成官方已认可。
+- 每块 64 条软件页记录，与 512 个硬件末级页表槽分开。跨软件块必须使用真实 L0 槽号，不能再拿 CHUNK_SIZE 做页表掩码。匿名缺页批次不得跨软件块。堆记录增长到 2048 页且需扩容时尝试按上限预留元数据，失败后仍仅需满足当次增长。元数据容量不赋予用户访问权限。若出现内核堆压力，先隔离测试 reserve_growth。
+- 源码树摘要 `364672e95c2dd5bff93b3d5cea5143c2bfbe26cb815f21fea3c2b3ce82f2b47d`。config/cargo.toml 摘要 `da6152408131a82dea6ca86fc6d31cfa76e82fbabd8df8e1c866b63cd52cad21`。kernel/linker.ld.in 摘要 `1889dde5673dfa158d8661fb1c7e20d418d929ef5be21b62ce74dee1f61ad2f8`。/tmp/gens47/phase46b.tar 仅备份旧内核源码和 cargo.toml，未含链接脚本。复查时解到空目录对比，勿覆盖用户工作区。
+
+## 怎样复核与继续开发
+
+从仓库根目录运行下面的命令。先检查未暂存、已暂存和新文件，分别核对 kernel/src 及 config/cargo.toml 摘要。原始证据位于隔离机 p40.ki2XI2tf 的 full47d、perf47d、probe47d、stack47d、timer47d。连接参数仅见本机配置，禁止写入文档、Git 或输出。完整盘的两份串口日志在 full47d/out/24g-s1-{loongarch64,riscv64}.serial.log。下方 LOG 指向复制到本机后去掉 24g-s1- 前缀的文件所在目录。临时目录可能被回收，缺失时按 [Phase 47](stages/2026-12-27-phase47-total.md) 重跑。公开判分器为本机受信任的比赛资料副本。
+
+```bash
+git status --short
+git diff --cached | sha256sum
+find kernel/src -type f -print0 | sort -z | xargs -0 sha256sum | sha256sum
+sha256sum config/cargo.toml kernel/linker.ld.in
+cargo fmt --all -- --check
+cargo test --lib --config config/cargo.toml --offline --locked
+python3 -B -m unittest discover -s tests/regression
+JUDGE=../oscomp-2027/04-往年测例/autotest-for-oskernel/kernel/judge
+LOG=/tmp/phase40-check.fBffTTQh/full47d
+python3 -B scripts/replay-judges.py "$JUDGE" "$LOG/loongarch64.serial.log" "$LOG/riscv64.serial.log"
+```
+
+在两个架构各跑一次默认完整盘，再跑独立性能计划。复算独立计划时使用 --perf-only。需要逐行比较时，用 --json 指定仓库外的新文件。scripts/perf-score.py 的加权指数不能代替该口径。完整盘用未修改的 config/boot-plan*.conf。在独立副本运行 make all 和官方 QEMU 参数，保留两盘只读、完整启动和关机、两端各 24 组、资源回收、公开判分和 clean make all 摘要复核。临时快速计划会覆盖副本的启动配置，勿在主树运行。后续改动重新复核双架构 Clippy、堆打洞与写时复制、真实定时器、长参数和功能原始结果。不要只报单轮最好值。
+
+---
+
+以下为历史资料，旧版执行建议已由上述合规边界和验证口径取代。
+
+# 历史换手（2026-12-26，Run 22 `74aaec8` 官网实测 `2815.1168` 登顶第 1 名归档检查点）
 
 同一 WSL 工作树 `<repo>`，`HEAD = origin/main = github/main = 74aaec8`（Phase 39 机制 3 已按用户授权拆分为 `1d899e8`、`6b426d1`、`74aaec8` 推送至 `origin/main` 与 `github/main`），暂存区为空；**官网 Run 22（`74aaec8`）成绩归档与过程文档同步改动留在未提交工作树**，预存未跟踪文件 `72`、`73` 保持原样，无在途后台任务。未经用户明确授权不得执行 `git add`/`git commit`/`git push`。
 

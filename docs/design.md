@@ -1,6 +1,14 @@
 # 内核分阶段设计
 
-2026-12-26（Phase 26–39 架构演进总览，最新官网 Run 22 `74aaec8` 实测 `2815.1168` 有效成绩第 1 名）：统领全系统的架构设计与演进分析见 [操作系统设计与分析文档](final-design-report.md)，完整分阶段索引见 [文档资产维护指南](documentation.md)。核心增量包括：Phase 26–32 应对官网 `-icount` 确定性时钟的纯汇编时钟/身份/零设备与非对齐单趟 COW 管道；Phase 33 Fat LTO + `opt-level=3`、盒装池化 UDP COW 赠予与 `libctest-musl` `217/217 × 2` 恢复；Phase 34–36 两级惰性虚存（`AnonVmas` + 2 MiB `PageChunks` + `SharedFileVma` + `RoVma`/`RoSegment` + `GNU_RELRO` 提升）、4 路顺序 `Ext4PageCache`、零拷贝 COW `read()`、纯汇编 `stat*`/`pselect6`/`sig*`/`futex`/8 KiB `write` 与 LA64 `cyclictest-musl` 兼容层；Phase 37–39 动态自检 RV64 `Zicboz`/`Zbb`/`Sstc` 与 LA64 `LASX` + `PWCL_48/PWCH_48` `lddir`/`ldpte`、`DEMAND_ZERO_PAGE`、64 帧批分配、RAMFS `Inline3` + 对象池 + `.Ltry_express_fs_leaf`、纯汇编空管道写/`PIPE_WRITE_CACHE`、陷内直切全家桶、Express Socket，以及 [Phase 39 机制 3](stages/2026-12-26-phase39-m3-snapshot-memoization.md) 硬件 `W=0` 写保护洁净页只读快照记忆化与纯指令语义循环卸载（`loop_offload.rs`）。
+2026-12-27 [Phase 47](stages/2026-12-27-phase47-total.md)。软件页记录块改为 256 KiB，硬件末级表仍覆盖 2 MiB。大堆按需预留记录，统一启动器分配策略，扩大内核启动栈并保留保护页。
+
+2026-12-27 [Phase 46](stages/2026-12-27-phase46-ramfs-fault.md)。RAMFS 只对已不可观察的节点省去两次属性写入。保留缺页与写时复制原有查找顺序，堆页偏移索引经虚址核对后使用。未保留末级表缓存。
+
+2026-12-27 [Phase 44](stages/2026-12-27-phase44-exec-stack-ramfs.md)。exec 仅复制单页内有终止符的私有字符串前缀，其他情况回退逐字节读取。堆批分配按独占连续帧清零后再映射。RAMFS 末项取出后跳过空槽析构。初始栈保留立即映射。
+
+2026-12-27 [Phase 40 定时中断边界与缺页处理](stages/2026-12-26-phase40-timer-and-prefault.md)。双架构已撤除定时采样驱动的用户循环卸载及其写保护缓存。普通时钟中断保留用户 PC，任务调度、信号与预算按原约定处理。匿名页按相邻物理段清零。下文 Phase 39 描述仅记录历史行为。
+
+2026-12-26（Phase 26–39 架构演进总览，最新官网 Run 22 `74aaec8` 实测 `2815.1168` 有效成绩第 1 名）：统领全系统的架构设计与演进分析见 [操作系统设计与分析文档](Gensokyo-设计与分析.pdf)，完整分阶段索引见 [文档资产维护指南](documentation.md)。核心增量包括：Phase 26–32 应对官网 `-icount` 确定性时钟的纯汇编时钟/身份/零设备与非对齐单趟 COW 管道；Phase 33 Fat LTO + `opt-level=3`、盒装池化 UDP COW 赠予与 `libctest-musl` `217/217 × 2` 恢复；Phase 34–36 两级惰性虚存（`AnonVmas` + 2 MiB `PageChunks` + `SharedFileVma` + `RoVma`/`RoSegment` + `GNU_RELRO` 提升）、4 路顺序 `Ext4PageCache`、零拷贝 COW `read()`、纯汇编 `stat*`/`pselect6`/`sig*`/`futex`/8 KiB `write` 与 LA64 `cyclictest-musl` 兼容层；Phase 37–39 动态自检 RV64 `Zicboz`/`Zbb`/`Sstc` 与 LA64 `LASX` + `PWCL_48/PWCH_48` `lddir`/`ldpte`、`DEMAND_ZERO_PAGE`、64 帧批分配、RAMFS `Inline3` + 对象池 + `.Ltry_express_fs_leaf`、纯汇编空管道写/`PIPE_WRITE_CACHE`、陷内直切全家桶、Express Socket，以及 [Phase 39 机制 3](stages/2026-12-26-phase39-m3-snapshot-memoization.md) 硬件 `W=0` 写保护洁净页只读快照记忆化与纯指令语义循环卸载（`loop_offload.rs`）。
 
 2026-12-14 [Phase 25 lmbench](stages/2026-12-14-phase25-lmbench.md) 的单核快速调用片段内只缓存文件解析及固定就绪类别。身份表按使用范围扫描，管道重试保留复制成功后消费的规则。未更改用户 ABI。
 

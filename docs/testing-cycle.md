@@ -2,7 +2,7 @@
 
 ## 当前五层质量门禁与确定性性能回归体系（2026-12-26，Phase 39）
 
-经过 39 个阶段的持续演进，本项目已形成完整的五层自动化验证闭环（详见 [操作系统设计与分析文档](final-design-report.md) 第九章）：
+经过 39 个阶段的持续演进，本项目已形成完整的五层自动化验证闭环（详见 [操作系统设计与分析文档](Gensokyo-设计与分析.pdf) 第九章）：
 
 1. **L1 静态格式与编译门禁**：`cargo +nightly-2025-05-20 fmt --all --check` + 6 组双架构 `clippy -- -D warnings`（`riscv64imac` / `loongarch64-softfloat` × `default` / `contest` / `disk-suite` 全 0 告警）。
 2. **L2 宿主算法单测**：`cargo test --lib --config config/cargo.toml --offline --locked`（**400 / 400 PASS**，覆盖页表、帧池、堆、两级惰性虚存、硬件 `W=0` 快照与双架构指令解码/BMH、COW、文件系统、调度与信号）。
