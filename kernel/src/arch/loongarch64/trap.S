@@ -1007,10 +1007,19 @@ loongarch64_trap_entry:
     andi $t1, $t0, 0x800
     bnez $t1, .Luser_full_from_scratch
     la.local $t6, EXPRESS_ASM_CTX
+    li.d $t0, 9
+    bne $t2, $t0, .Lfs_leaf_check_enabled
+    bstrpick.d $t0, $r6, 31, 0
+    bnez $t0, .Lfs_leaf_check_enabled
+    la.local $t5, UNLINK_RUN_CTX
+    ld.bu $t1, $t5, {ur_active}
+    bnez $t1, .Lasm_unlink_run
+.Lfs_leaf_check_enabled:
     ld.bu $t1, $t6, {ctx_enabled}
     beqz $t1, .Luser_full_from_scratch
     ld.d $t1, $t6, {ctx_budget}
     beqz $t1, .Luser_full_from_scratch
+.Lfs_leaf_save_and_call:
     st.d $r1, $sp, 1*8
     st.d $r2, $sp, 2*8
     st.d $r4, $sp, 4*8
@@ -1065,6 +1074,64 @@ loongarch64_trap_entry:
     move $r10, $r11
     bl loongarch64_express_io
     b .Lexpress_rust_done
+
+.Lasm_unlink_run:
+    # Pure-assembly verified `unlinkat(dirfd, abs_path, 0)` run: verifies full
+    # prefix and NUL-terminated short filename on every real syscall trap;
+    # synchronously committed in Rust before any other syscall/trap executes.
+    ld.d $t0, $t5, {ur_rem}
+    beqz $t0, .Lfs_leaf_save_and_call
+    ld.d $t1, $t6, {ctx_budget}
+    ld.d $t3, $t6, {ctx_heavy_step}
+    bgeu $t3, $t1, .Luser_full_from_scratch
+    srli.d $t4, $r5, 12
+    slli.d $t4, $t4, 12
+    ld.d $t7, $t5, {ur_va_page}
+    bne $t4, $t7, .Lfs_leaf_save_and_call
+    andi $t4, $r5, 0xfff
+    ld.d $t7, $t5, {ur_prefix_len}
+    add.d $t8, $t4, $t7
+    addi.d $t8, $t8, 16
+    li.d $t3, 4096
+    bltu $t3, $t8, .Lfs_leaf_save_and_call
+    ld.d $t8, $t5, {ur_pa_page}
+    add.d $t4, $t8, $t4
+    addi.d $t8, $t5, {ur_prefix}
+.Lur_la_pref_loop:
+    ld.d $t3, $t4, 0
+    ld.d $t1, $t8, 0
+    bne $t3, $t1, .Lfs_leaf_save_and_call
+    addi.d $t4, $t4, 8
+    addi.d $t8, $t8, 8
+    addi.d $t7, $t7, -8
+    li.d $t3, 8
+    bgeu $t7, $t3, .Lur_la_pref_loop
+    beqz $t7, .Lur_la_tail
+    add.d $t4, $t4, $t7
+    add.d $t8, $t8, $t7
+    ld.d $t3, $t4, -8
+    ld.d $t1, $t8, -8
+    bne $t3, $t1, .Lfs_leaf_save_and_call
+.Lur_la_tail:
+    ld.d $t3, $t4, 0
+    ld.d $t1, $t5, {ur_done}
+    slli.d $t7, $t1, 4
+    add.d $t8, $t5, $t7
+    ld.d $t7, $t8, {ur_table}
+    ld.d $t8, $t8, {ur_table}+8
+    xor $t3, $t3, $t7
+    and $t3, $t3, $t8
+    bnez $t3, .Lfs_leaf_save_and_call
+    addi.d $t1, $t1, 1
+    st.d $t1, $t5, {ur_done}
+    addi.d $t0, $t0, -1
+    st.d $t0, $t5, {ur_rem}
+    ld.d $t1, $t6, {ctx_budget}
+    ld.d $t3, $t6, {ctx_heavy_step}
+    sub.d $t1, $t1, $t3
+    st.d $t1, $t6, {ctx_budget}
+    move $r4, $zero
+    b .Lasm_express_done
 .Ltry_fs_meta:
     csrrd $t0, 0x5
     # Check Ecode == 11 (SYS) and no latched TI pending (ESTAT.IS[11] == 0).

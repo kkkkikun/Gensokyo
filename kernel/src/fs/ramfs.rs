@@ -2690,6 +2690,177 @@ impl Handle {
         Some(())
     }
 
+    /// Pre-scan consecutive recyclable short-name (`1..=7` B) regular files
+    /// starting at `dir.unlink_hint` for the pure-assembly `unlinkat` run
+    /// (`UNLINK_RUN_CTX`). Does NOT mutate any directory or quota state; each
+    /// entry's `[expected_word, mask]` is later verified byte-for-byte on each
+    /// real `unlinkat` trap, and only the actually verified prefix is committed
+    /// by [`Self::commit_express_unlink_run`].
+    ///
+    /// # Safety
+    /// Sole hart with SIE=0 and no active borrow of directory contents.
+    #[inline]
+    pub unsafe fn scan_express_unlink_run(&self, out: &mut [[u64; 2]]) -> Option<(usize, usize)> {
+        let dir_node = &self.0;
+        let Contents::Directory(dir) = (unsafe { &*dir_node.contents.as_ptr() }) else {
+            return None;
+        };
+        if dir.live_count <= 2 {
+            return None;
+        }
+        let quota = &*dir_node.quota;
+        if !quota.cache_enabled.get() || !matches!(quota.source, PageSource::Frames(..)) {
+            return None;
+        }
+        let cache = unsafe { &*quota.node_cache.as_ptr() };
+        let cache_room = NODE_CACHE_CAP
+            .min(cache.capacity())
+            .saturating_sub(cache.len());
+        let start_hint = dir.unlink_hint as usize;
+        let max_by_live = dir.live_count - 1;
+        let max_by_entries = dir.entries.len().saturating_sub(start_hint);
+        let limit = out
+            .len()
+            .min(cache_room)
+            .min(max_by_live)
+            .min(max_by_entries);
+        if limit < 2 {
+            return None;
+        }
+        let mut frame_room = FRAME_CACHE_CAP.saturating_sub(quota.total_cached_frames());
+        let mut count = 0usize;
+        while count < limit {
+            let entry_ref = match unsafe { dir.entries.get_unchecked(start_hint + count) } {
+                Some(e) => e,
+                None => break,
+            };
+            let EntryName::Inline(iname) = &entry_ref.name else {
+                break;
+            };
+            let n = iname.len();
+            if n == 0 || n > 7 {
+                break;
+            }
+            let target_node = &entry_ref.node.0;
+            if target_node.kind != Kind::File
+                || target_node.mappings.get() != 0
+                || Rc::strong_count(target_node) != 1
+                || Rc::weak_count(target_node) != 0
+            {
+                break;
+            }
+            let Contents::File(data_check) = (unsafe { &*target_node.contents.as_ptr() }) else {
+                break;
+            };
+            if data_check.has_cow_pages || data_check.has_shared_pages {
+                break;
+            }
+            let cur_pages = match &data_check.pages {
+                FilePages::Empty => 0usize,
+                FilePages::Inline { len, .. } => usize::from(*len),
+                FilePages::Multi { .. } => break,
+            };
+            if cur_pages > frame_room {
+                break;
+            }
+            frame_room -= cur_pages;
+            let mask = u64::MAX >> ((7 - n) * 8);
+            unsafe {
+                *out.get_unchecked_mut(count) = [iname.first_word(), mask];
+            }
+            count += 1;
+        }
+        if count < 2 {
+            None
+        } else {
+            Some((start_hint, count))
+        }
+    }
+
+    /// Commit `count` consecutive pre-validated and trap-verified unlinks
+    /// starting at `start_hint`. Must be called synchronously before any other
+    /// syscall, interrupt, signal, or slice exit can observe the directory.
+    ///
+    /// # Safety
+    /// Sole hart with SIE=0, no active borrow of directory contents, and
+    /// `start_hint..start_hint + count` was just validated by
+    /// [`Self::scan_express_unlink_run`] with zero intervening FS mutations.
+    #[inline]
+    pub unsafe fn commit_express_unlink_run(&self, start_hint: usize, count: usize) {
+        if count == 0 {
+            return;
+        }
+        let dir_node = &self.0;
+        let Contents::Directory(dir) = (unsafe { &mut *dir_node.contents.as_ptr() }) else {
+            return;
+        };
+        let quota = &*dir_node.quota;
+        let cache = unsafe { &mut *quota.node_cache.as_ptr() };
+        let mut cache_len = cache.len();
+        let buckets_non_empty = !dir.buckets.is_empty();
+        let bmask = if buckets_non_empty {
+            dir.buckets.len() - 1
+        } else {
+            0
+        };
+        let mut freed_pages = 0usize;
+        let mut tombstones_added = 0usize;
+        let end = start_hint + count;
+        for hint in start_hint..end {
+            let slot = unsafe { dir.entries.get_unchecked_mut(hint) };
+            let entry_ref = unsafe { slot.as_ref().unwrap_unchecked() };
+            let pos = entry_ref.bucket_slot as usize;
+            let mut rc = unsafe { core::ptr::read(&entry_ref.node.0) };
+            unsafe { core::ptr::write(slot, None) };
+            if buckets_non_empty {
+                if unsafe { *dir.buckets.get_unchecked((pos + 1) & bmask) } == 0 {
+                    unsafe { *dir.buckets.get_unchecked_mut(pos) = 0 };
+                } else {
+                    unsafe { *dir.buckets.get_unchecked_mut(pos) = BUCKET_TOMBSTONE };
+                    tombstones_added += 1;
+                }
+            }
+            let node = unsafe { Rc::get_mut(&mut rc).unwrap_unchecked() };
+            if let Contents::File(data) = node.contents.get_mut() {
+                if let FilePages::Inline { len, stashed, .. } = &mut data.pages {
+                    let cur = usize::from(*len);
+                    if cur != 0 {
+                        *stashed += *len;
+                        *len = 0;
+                        freed_pages += cur;
+                    }
+                }
+                data.length = 0;
+            }
+            node.pooled.set(true);
+            unsafe {
+                cache.as_mut_ptr().add(cache_len).write(rc);
+            }
+            cache_len += 1;
+        }
+        unsafe { cache.set_len(cache_len) };
+        dir.live_count -= count;
+        dir.tombstones += tombstones_added;
+        if end == dir.entries.len() {
+            unsafe { dir.entries.set_len(start_hint) };
+        } else if start_hint < dir.first_free {
+            dir.first_free = start_hint;
+        }
+        dir.unlink_hint = end as u32;
+        if freed_pages != 0 {
+            quota
+                .bytes
+                .set(quota.bytes.get().wrapping_sub(freed_pages << 12));
+            quota
+                .stashed_frames
+                .set(quota.stashed_frames.get() + freed_pages);
+        }
+        quota.nodes.set(quota.nodes.get().wrapping_sub(count));
+        let now = quota.now.get();
+        dir_node.mtime.set(now);
+        dir_node.ctime.set(now);
+    }
+
     /// Zero-call leaf file creation for the hot `lat_fs` `benchmark_mk` path:
     /// requires a pre-validated, pre-packed `name` (`1 <= n <= 8`), an
     /// already-built directory hash table with `< 50%` load, sequential

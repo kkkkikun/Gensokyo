@@ -1194,6 +1194,7 @@ impl Drop for FastFileGuard {
         unsafe {
             let ctx = &mut *FAST_FILE_CTX.0.get();
             let asm = &mut *crate::user::EXPRESS_ASM_CTX.0.get();
+            flush_unlink_run_if_active(ctx, asm, false);
             ctx.files = core::ptr::null_mut();
             ctx.pool = core::ptr::null();
             ctx.fs = core::ptr::null_mut();
@@ -4139,6 +4140,38 @@ unsafe fn express_pipe_io(
     ExpressResult::FALLBACK
 }
 
+/// Synchronously commit any trap-verified unlinks buffered in `UNLINK_RUN_CTX`
+/// and optionally restore `EXPRESS_ASM_CTX.enabled = 1` when remaining inside
+/// the active slice.
+#[inline(always)]
+unsafe fn flush_unlink_run_if_active(
+    ctx: &mut FastFileCtx,
+    asm: &mut crate::user::ExpressAsmCtx,
+    restore_enabled: bool,
+) {
+    #[cfg(not(feature = "perf-profile"))]
+    {
+        let ur = &mut *crate::user::UNLINK_RUN_CTX.0.get();
+        if ur.active != 0 {
+            let start_hint = ur.start_hint;
+            let done = ur.done;
+            ur.active = 0;
+            ur.rem = 0;
+            ur.done = 0;
+            if done != 0 {
+                crate::file::Files::commit_unlink_run(&ctx.cache, start_hint, done);
+                asm.stat_valid = 0;
+                ctx.non_pipe_caches_dirty = true;
+            }
+            if restore_enabled && !ctx.files.is_null() && ctx.no_hooks && ctx.rt_deadline == 0 {
+                asm.enabled = 1;
+            }
+        }
+    }
+    #[cfg(feature = "perf-profile")]
+    let _ = (ctx, asm, restore_enabled);
+}
+
 /// Direct 1-hop zero-call express leaf for `unlinkat(dirfd, path, 0)`
 /// (`lmbench lat_fs` `benchmark_rm`) invoked directly from `trap.S`
 /// `.Ltry_express_fs_leaf`. Returns `FALLBACK` on any miss so `trap.S` reloads
@@ -4147,24 +4180,31 @@ unsafe fn express_pipe_io(
 #[inline(always)]
 pub fn try_express_unlink(path_va: usize) -> ExpressResult {
     // SAFETY: sole hart, SIE=0; invoked solely from `trap.S` `.Ltry_express_fs_leaf`
-    // after `asm.enabled == 1` has verified `!ctx.files.is_null()`, `ctx.no_hooks`,
-    // `ctx.rt_deadline == 0`, and `asm.budget > 0`.
+    // after `asm.enabled == 1` (or `UNLINK_RUN_CTX.active == 1`) has verified
+    // `!ctx.files.is_null()`, `ctx.no_hooks`, `ctx.rt_deadline == 0`, and `asm.budget > 0`.
     unsafe {
+        let ctx = &mut *FAST_FILE_CTX.0.get();
+        let asm = &mut *crate::user::EXPRESS_ASM_CTX.0.get();
+        flush_unlink_run_if_active(ctx, asm, true);
         #[cfg(feature = "disk-suite")]
         if crate::arch::watchdog::has_fatal_alarm() {
             return ExpressResult::FALLBACK;
         }
         #[cfg(not(feature = "perf-profile"))]
         {
-            let ctx = &mut *FAST_FILE_CTX.0.get();
-            let asm = &mut *crate::user::EXPRESS_ASM_CTX.0.get();
-            if ctx.fs_leaf_ok {
+            if ctx.fs_leaf_ok && asm.enabled != 0 && asm.budget != 0 {
                 ctx.non_pipe_caches_dirty = true;
                 let files = &*ctx.files;
                 let space = &*ctx.space;
                 if let Some(v) = files.try_express_unlinkat_leaf(space, path_va, &ctx.cache) {
                     asm.stat_valid = 0;
                     asm.budget = asm.budget.saturating_sub(ctx.shared_heavy_cost);
+                    if asm.budget > asm.heavy_step {
+                        let ur = &mut *crate::user::UNLINK_RUN_CTX.0.get();
+                        if crate::file::Files::try_arm_unlink_run(&ctx.cache, ur) {
+                            asm.enabled = 0;
+                        }
+                    }
                     return ExpressResult::handled(v);
                 }
             }
@@ -4296,6 +4336,8 @@ pub fn try_express_io(
     // are non-null only while `FastFileGuard` is live on `run_family`'s stack.
     unsafe {
         let asm = &mut *crate::user::EXPRESS_ASM_CTX.0.get();
+        let ctx = &mut *FAST_FILE_CTX.0.get();
+        flush_unlink_run_if_active(ctx, asm, true);
         #[cfg(feature = "disk-suite")]
         {
             if asm.enabled == 0 {
@@ -4310,7 +4352,6 @@ pub fn try_express_io(
             }
         }
         let prof_t0 = crate::perf_prof::now();
-        let ctx = &mut *FAST_FILE_CTX.0.get();
         if ctx.rt_deadline != 0 && crate::arch::time::ticks() >= ctx.rt_deadline {
             return ExpressResult::FALLBACK;
         }

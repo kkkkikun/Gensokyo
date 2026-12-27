@@ -4014,6 +4014,58 @@ impl<'a> Files<'a> {
         Some(0)
     }
 
+    /// Pre-scan consecutive recyclable files in the cached pure-RAMFS parent
+    /// directory and arm `UNLINK_RUN_CTX` for the pure-assembly `unlinkat` fast
+    /// path. Only arms for absolute prefixes (`8..=128` B, starting with `'/'`,
+    /// where POSIX `unlinkat` ignores `dirfd`).
+    #[cfg(not(feature = "perf-profile"))]
+    #[inline]
+    pub(crate) fn try_arm_unlink_run(
+        cache: &SliceCache,
+        ur: &mut crate::user::UnlinkRunAsmCtx,
+    ) -> bool {
+        let Some(pd) = cache.parent_dir.as_ref() else {
+            return false;
+        };
+        let plen = pd.len + 1;
+        if !(8..=128).contains(&plen) || pd.bytes[0] != b'/' || cache.path_page.1 == usize::MAX {
+            return false;
+        }
+        // SAFETY: sole hart, SIE=0; `pd.handle` is a validated pure-RAMFS directory.
+        let Some((start_hint, count)) =
+            (unsafe { pd.handle.scan_express_unlink_run(&mut ur.table) })
+        else {
+            return false;
+        };
+        ur.prefix[..plen].copy_from_slice(&pd.bytes[..plen]);
+        ur.prefix_len = plen;
+        ur.va_page = cache.path_page.1;
+        ur.pa_page = cache.path_page.2;
+        ur.start_hint = start_hint;
+        ur.rem = count;
+        ur.done = 0;
+        ur.active = 1;
+        true
+    }
+
+    /// Synchronously commit `done` trap-verified unlinks in the cached parent
+    /// directory before any other syscall, fault, signal, or slice exit runs.
+    #[cfg(not(feature = "perf-profile"))]
+    #[inline]
+    pub(crate) fn commit_unlink_run(cache: &SliceCache, start_hint: usize, done: usize) {
+        if done == 0 {
+            return;
+        }
+        if let Some(pd) = cache.parent_dir.as_ref() {
+            // SAFETY: sole hart, SIE=0; `start_hint..start_hint + done` was
+            // validated by `scan_express_unlink_run` with zero intervening FS
+            // mutations while `EXPRESS_ASM_CTX.enabled == 0`.
+            unsafe {
+                pd.handle.commit_express_unlink_run(start_hint, done);
+            }
+        }
+    }
+
     /// Direct zero-copy express `unlinkat(dirfd, path, 0)` when `path` hits
     /// `cache.parent_dir` (99% of `lat_fs` `benchmark_rm` calls). Avoids
     /// 256-byte stack path copies, `split_fast_parent`, and `dyn FileSystem`

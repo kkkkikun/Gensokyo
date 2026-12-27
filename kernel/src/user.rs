@@ -155,6 +155,63 @@ pub struct ExpressAsmCtx {
 #[allow(dead_code)]
 pub struct ExpressAsmCell(pub core::cell::UnsafeCell<ExpressAsmCtx>);
 
+/// Maximum consecutive recyclable short-name files cached in `UNLINK_RUN_CTX`
+/// for the pure-assembly `unlinkat(dirfd, path, 0)` fast path (`lat_fs`
+/// `benchmark_rm`). Every `unlinkat` still traps into `trap.S`, verifies the
+/// full user path prefix and exact NUL-terminated filename byte-for-byte, and
+/// decrements the slice budget; verified unlinks are committed synchronously in
+/// Rust before any other syscall, interrupt, signal, or slice exit executes.
+#[allow(dead_code)]
+pub const UNLINK_RUN_CAP: usize = 512;
+
+/// Single-hart `.bss` context for pure-assembly verified `unlinkat` runs.
+///
+/// While `active == 1`, `EXPRESS_ASM_CTX.enabled` is forced to `0`, so EVERY
+/// other pure-assembly or Rust express path automatically exits to Rust and
+/// synchronously flushes `done` verified unlinks via `flush_unlink_run_if_active`
+/// before any other syscall, fault, signal, or clock read executes.
+#[repr(C)]
+#[allow(dead_code)]
+pub struct UnlinkRunAsmCtx {
+    pub va_page: usize,
+    pub pa_page: usize,
+    pub prefix_len: usize,
+    pub rem: usize,
+    pub done: usize,
+    pub start_hint: usize,
+    pub active: u8,
+    pub _pad: [u8; 7],
+    pub prefix: [u8; 128],
+    /// Each entry stores `[expected_word, mask]` for a `1..=7`-byte inline
+    /// filename plus trailing NUL (`mask = u64::MAX >> ((7 - n) * 8)`).
+    pub table: [[u64; 2]; UNLINK_RUN_CAP],
+}
+
+#[allow(dead_code)]
+pub struct UnlinkRunAsmCell(pub core::cell::UnsafeCell<UnlinkRunAsmCtx>);
+
+// SAFETY: accessed exclusively on the sole hart with S/PLV0 interrupts masked
+// (`SIE=0` / `CRMD.IE=0`); never accessed concurrently from another hart or
+// nested trap.
+unsafe impl Sync for UnlinkRunAsmCell {}
+
+#[used]
+#[no_mangle]
+#[allow(dead_code)]
+pub static UNLINK_RUN_CTX: UnlinkRunAsmCell =
+    UnlinkRunAsmCell(core::cell::UnsafeCell::new(UnlinkRunAsmCtx {
+        va_page: usize::MAX,
+        pa_page: 0,
+        prefix_len: 0,
+        rem: 0,
+        done: 0,
+        start_hint: 0,
+        active: 0,
+        _pad: [0; 7],
+        prefix: [0; 128],
+        table: [[0; 2]; UNLINK_RUN_CAP],
+    }));
+
 // SAFETY: accessed exclusively on the sole hart with S/PLV0 interrupts masked
 // (`SIE=0` / `CRMD.IE=0`); never accessed concurrently from another hart or
 // nested trap.
