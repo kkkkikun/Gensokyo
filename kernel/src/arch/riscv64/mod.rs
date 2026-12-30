@@ -7,10 +7,12 @@
 
 use core::arch::{asm, global_asm};
 
-global_asm!(include_str!("entry.S"));
+global_asm!(include_str!("entry.S"),per_cpu=const super::local::SMP,stack=const super::local::STACK);
 
 pub mod boot;
 pub mod paging;
+#[cfg(feature = "smp-boot")]
+pub mod secondary;
 pub mod time;
 pub mod trap;
 pub mod user;

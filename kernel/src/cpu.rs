@@ -1,4 +1,4 @@
-//! Sole-hart CPU interval sampling. SIE stays off, no nested supervisor
+//! Per-CPU interval sampling. SIE stays off, no nested supervisor
 //! handler touches this state, and all functions finish before U reentry.
 //! Atomics avoid references/unsafe; they do not make this an SMP accountant.
 //! U/S boundaries are sampled at Rust entry/return, including small assembly
@@ -6,10 +6,10 @@
 use core::sync::atomic::{AtomicU64, AtomicU8, Ordering::Relaxed};
 use gensokyo::task::accounting::Cpu;
 use gensokyo::task::accounting::{Phase, Session};
-static PHASE: AtomicU8 = AtomicU8::new(0);
-static STAMP: AtomicU64 = AtomicU64::new(0);
-static USER: AtomicU64 = AtomicU64::new(0);
-static SYSTEM: AtomicU64 = AtomicU64::new(0);
+static PHASE: gensokyo::boot::CpuLocal<AtomicU8> = gensokyo::cpu_local!(AtomicU8::new(0));
+static STAMP: gensokyo::boot::CpuLocal<AtomicU64> = gensokyo::cpu_local!(AtomicU64::new(0));
+static USER: gensokyo::boot::CpuLocal<AtomicU64> = gensokyo::cpu_local!(AtomicU64::new(0));
+static SYSTEM: gensokyo::boot::CpuLocal<AtomicU64> = gensokyo::cpu_local!(AtomicU64::new(0));
 fn load() -> Session {
     Session {
         phase: match PHASE.load(Relaxed) {

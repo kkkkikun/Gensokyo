@@ -20,10 +20,12 @@ use crate::user::UserEnd;
 
 const STIE: usize = 1 << 5;
 const SIE: usize = 1 << 1;
-static OWNED: AtomicBool = AtomicBool::new(false);
-static DEADLINE: AtomicU64 = AtomicU64::new(0);
-static ALARM_DEADLINE: AtomicU64 = AtomicU64::new(0);
-static CURRENT_FATAL_ALARM: AtomicU64 = AtomicU64::new(0);
+static OWNED: gensokyo::boot::CpuLocal<AtomicBool> = gensokyo::cpu_local!(AtomicBool::new(false));
+static DEADLINE: gensokyo::boot::CpuLocal<AtomicU64> = gensokyo::cpu_local!(AtomicU64::new(0));
+static ALARM_DEADLINE: gensokyo::boot::CpuLocal<AtomicU64> =
+    gensokyo::cpu_local!(AtomicU64::new(0));
+static CURRENT_FATAL_ALARM: gensokyo::boot::CpuLocal<AtomicU64> =
+    gensokyo::cpu_local!(AtomicU64::new(0));
 
 static SSTC_READY: AtomicBool = AtomicBool::new(false);
 
@@ -34,7 +36,7 @@ pub fn init_sstc(dtb_has_sstc: bool) -> bool {
     dtb_has_sstc
 }
 
-/// Not Send/Sync: this guard owns the timer of the only running hart.
+/// Not Send/Sync: this guard owns the timer of the calling hart.
 pub struct Budget {
     prior_sie: usize,
     _hart: PhantomData<*mut ()>,

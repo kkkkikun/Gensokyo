@@ -3525,7 +3525,7 @@ impl<'a> Files<'a> {
                         if count > 65536 || a[1].checked_add(count).is_none() {
                             return None;
                         }
-                        if count >= PAGE_SIZE {
+                        if !cfg!(feature = "serial-dispatch") && count >= PAGE_SIZE {
                             // SAFETY: family-scoped pipe drops before FramePool in `process::run`.
                             match unsafe { pipe.try_read_cow(space, a[1], count) } {
                                 Ok(Some(n)) => return Some(n as i64),
@@ -3718,7 +3718,9 @@ impl<'a> Files<'a> {
                         if count > 65536 || a[1].checked_add(count).is_none() {
                             return None;
                         }
-                        if count >= gensokyo::pipe::COW_MIN_BYTES {
+                        if !cfg!(feature = "serial-dispatch")
+                            && count >= gensokyo::pipe::COW_MIN_BYTES
+                        {
                             // SAFETY: family-scoped pipe drops before FramePool in `process::run`.
                             match unsafe { pipe.try_write_cow(space, a[1], count) } {
                                 Ok(Some(n)) => return Some(n as i64),
@@ -6275,7 +6277,7 @@ impl<'a> Files<'a> {
                 if a[2] > isize::MAX as usize {
                     return Err(-22);
                 }
-                if a[2] >= PAGE_SIZE {
+                if !cfg!(feature = "serial-dispatch") && a[2] >= PAGE_SIZE {
                     // SAFETY: family-scoped pipe drops before FramePool in `process::run`.
                     match unsafe { pipe.try_read_cow(space, a[1], a[2].min(CAPACITY)) } {
                         Ok(Some(n)) => return Ok(n),
@@ -6379,7 +6381,9 @@ impl<'a> Files<'a> {
                 }
                 return Ok(copied);
             }
-            if pipe.is_reader() {
+            // Named FIFOs opened O_RDWR are both readable and writable.
+            // Validate the requested direction for write and writev.
+            if !pipe.is_writer() {
                 return Err(-9);
             }
             let vector = request.number == 66;
@@ -6411,7 +6415,10 @@ impl<'a> Files<'a> {
             if !pipe.has_readers() {
                 return Err(-32);
             }
-            if !vector && total >= gensokyo::pipe::COW_MIN_BYTES {
+            if !cfg!(feature = "serial-dispatch")
+                && !vector
+                && total >= gensokyo::pipe::COW_MIN_BYTES
+            {
                 // SAFETY: family-scoped pipe drops before FramePool in `process::run`.
                 match unsafe { pipe.try_write_cow(space, a[1], total.min(CAPACITY)) } {
                     Ok(Some(n)) => return Ok(n),

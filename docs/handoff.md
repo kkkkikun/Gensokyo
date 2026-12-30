@@ -1,4 +1,97 @@
-# 最新换手（2026-12-27，Phase 47，总分优先）
+# 最新换手（2026-12-30，Phase 54 → Phase 55）
+
+**接手基线是当前工作区的 Phase 54。** 面向 2027 国赛，下一步是在受控条件下让两个独立用户任务真正并行。RV64、LA64 均已完成副核启动、每核中断与双向通信。四核完整盘通过时，用户任务仍全部由引导核运行。Phase 55 尚未开始。
+
+## 先保护工作区
+
+|层次|核对结果|接手注意|
+|---|---|---|
+|分支和 HEAD|`main`，`a045edfe6cac3f9a132d78517c50289fa6d563b3`|单独检出该提交缺少后续成果|
+|暂存区|51H，24 个路径|保留用户原有暂存边界。部分路径同时有后续未暂存修改|
+|工作区|Phase 52–54，含未跟踪的源码、脚本、测试和文档|交接副本必须包含新文件。普通 diff、仅导出索引或复制 HEAD 都会缺件|
+|其他未跟踪文件|`72`、`73`|交接前已存在，归属未确认，保持原样|
+
+从仓库根目录在 WSL 执行以下只读核对。若摘要已变化，先查明新增工作，保留现场。未经用户授权不要暂存、提交、推送、清理工作树或重置索引。
+
+```bash
+git status --short -uall
+git rev-parse HEAD
+git diff --cached --stat
+git diff --stat
+git ls-files -s | sha256sum
+find kernel/src -type f -print0 | sort -z | xargs -0 sha256sum | sha256sum
+```
+
+- 索引摘要为 `2d8f48d7058df6b1fac63a5ca8878322a9867b46eff9e85ec847b9e9e6ce1b20`。
+- 最终 `kernel/src` 摘要为 `18849b71af44a9cf50fb211752bd7a17d0ef28b6d03e53ed8580a13db3ef63ab`，不覆盖 Cargo 特性、构建配置和脚本。移机前另核对这些文件。原始日志、镜像、凭据和个人连接配置不入 Git。
+- 历史记录中的旧 HEAD、暂存状态、排名与送测目标均只对当时有效。当前开发以本节为准。保留通用内核语义，不根据测例名称或用户 PC 改写测例流程，不篡改计时与输出。
+
+## 按调用路径接手
+
+|先看哪里|当前职责与边界|
+|---|---|
+|[51H](stages/2026-12-29-phase51-vm-pipe.md) · [Phase 52](stages/2026-12-29-phase52-dispatch.md)|保留既有内存、管道与 RAMFS 优化。52 拆开调度入口并修复可读写 FIFO 的写权限判断。避免把诊断特性 `serial-dispatch` 当成发布配置|
+|[process.rs](../kernel/src/process.rs) 的 `run`、`Family`、`DirectSwitchState` → [策略](../kernel/src/task/dispatch.rs) → [进入和返回](../kernel/src/process/dispatch.rs)|陷阱内可直接交接线程。最初选中的槽和实际返回槽可能不同，计费、身份清理和回收必须跟随实际执行者|
+|[Phase 53](stages/2026-12-30-phase53-secondary.md) · [拓扑](../kernel/src/boot/topology.rs) → [启动会话](../kernel/src/smp.rs)|逻辑 0 是实际引导核，硬件 ID 可非零。最多 8 核，副核独占 16 KiB 启动栈。一次冷启动只有一个代次，停驻确认不授权复用栈或槽|
+|[Phase 54](stages/2026-12-30-phase54-local-irq.md) · [每核头部](../kernel/src/arch/local.rs) → [启动中断](../kernel/src/smp/irq.rs) → 两端 `trap.S`、`user.S`|每核另有 32 KiB 陷阱栈和 4 KiB 头部保留区。用户 tp 不可信，先从 sscratch 或 SAVE0 切栈，再恢复内核 tp。启动向量只处理物理寻址阶段的内核中断，不能承接用户陷阱|
+|[所有权表](design/single-hart-ownership.md) · [用户入口](../kernel/src/user.rs) · [当前身份](../kernel/src/task/current.rs)|身份、计费、看门狗和 FP 借用已按核隔离。Family、活动用户空间与返回结果、快捷通道、页表变更、设备和回收仍依赖唯一执行者|
+
+**不要直接从副核调用 `process::run`。** 当前副核在启动握手后停驻，仅接受关机唤醒。启动期 IPI 探针一次只允许一个未完成请求，未验证通用跨核调度队列。LA 引导核跳过副核 ROM，必须显式启用 CORE_EN 动作 0。若定时器正常但第一轮回复超时，先核对接收使能和清中断顺序。
+
+## 验收基线与定位证据
+
+下表为最终完整盘的本地复算。两架构各 24 组工作负载和资源回收检查通过，五套功能判分与 51H、52D、Phase 53 一致。沿用功能 2094 折算，不能当作官网成绩。基线已有的 basic 非零退出和 iperf 内层超时仍在。
+
+|构建|性能分|折算总分|用途|
+|---|---:|---:|---|
+|Phase 53 默认|701.714935|2795.714935|上一阶段对照|
+|Phase 54 默认 `contest`，单核|701.715560|2795.715560|后续默认回归基线|
+|Phase 54 `contest,smp-boot`，四核|701.603883|2795.603883|实验开销基线，低 0.111677 分|
+
+**保留两种性能口径。** 默认完整盘较 Phase 53 高约 0.0006 分。另做的三组性能专用盘配对，52D 与最终版合计中位数为 701.690035 和 701.678506，后者低 0.011529 分，三次均低。两组构建各自对照的可执行段、可写段均一致，只读差异定位到 Rust 源码行号。尚无证据证明稳定退化，不能报告逐项零回退。四核实验版尚无用户并行收益。
+
+在原 WSL 环境中，证据位于仓库外的 `~/os54-run/`。优先读下表中的最终目录，`full54` 和 `full54smp` 是布局调整前的实验。更早的证据在 `~/os52-run/` 和 `~/os53-run/`。原多核计划在仓库上一级的 `Gensokyo-51H-2027-SMP.md`，移机时可能不随仓库出现。
+
+|最终证据|应看到什么|
+|---|---|
+|`gate-layout`、`gate.sh`、`check`|默认与 serial-dispatch 各 404 个 Rust 测试，两种 SMP 构建各 407 个。Python 42 项，Clippy 12 组|
+|`phase54verifyirq/status`、`logs/`|双端 1/2/4/8 核各 20 次冷启动，共 160 次。每核 3 次定时器中断。双核和四核逐个副核各 10 万次往返，合计 80 万次。用户态探针和嵌套异常通过|
+|`phase54verify/status`、`logs/`|双端四种核数的 pthread、单核 RAMFS 与管道、四核浮点探针通过。未验证副核运行用户态或跨核 FP 迁移|
+|`final54/out/`、`final54smp/out/`、`summary-final54`|核对 status、串口 SHA-256 和判分结果。已有日志可在证据目录运行 `bash full.sh final54 final54smp` 复算，依赖本机公开判分工具和历史目录|
+|`perf54match*/out/`、`summary-matches`、`match.py`|最终三组配对，勿和 `perf54pair*` 初版结果混用|
+
+## 复现顺序
+
+使用 nightly-2025-05-20、QEMU 10.0.2 virt 和 1 GiB 内存。完整盘使用只读发行盘、单线程 icount 与用户网络，冷启动使用多线程 TCG。具体参数、镜像哈希与失败记录见 [Phase 54 记录](stages/2026-12-30-phase54-local-irq.md)。下列构建和探针会覆盖内核产物，在包含未跟踪源码的隔离副本中执行。宿主需要两端工具链及探针依赖。
+
+```bash
+set -e
+cargo fmt --all -- --check
+cargo test --lib --config config/cargo.toml --offline --locked --features smp-boot
+python3 -B -m unittest discover -s tests/regression -p 'test_*.py'
+make all FEATURES=smp-boot
+python3 -B scripts/smp-boot-probe.py --rounds 20
+bash scripts/smp-irq-probe.sh
+make all FEATURES=contest,smp-boot
+bash scripts/dispatch-probe.sh
+PTHREAD_PREBUILT=1 PTHREAD_CPUS=8 bash scripts/pthread-probe.sh
+QEMU_SMP=4 FP_FEATURES=contest,smp-boot bash scripts/fp-probe.sh
+QEMU_SMP=4 FP_FEATURES=contest,smp-boot bash scripts/la-fp-probe.sh
+make all FEATURES=contest
+```
+
+最后一行恢复默认构建，不会自动跑完整盘。启动结果必须同时看串口事件、PANIC、帧边界和资源回收，单看 QEMU 退出码可能把主动故障当成成功。
+
+## Phase 55 建议从这里开始（未实施）
+
+1. **先做可单测的执行权状态机。** 用槽号和代次标识线程，记录运行 CPU。测试重复领取、错误 CPU 归还、过期回复、退出后复用和超时。验收条件是同代线程最多只有一个执行者，迟到回复无法污染新任务。
+2. **固定现场和映射。** 由引导核预先建立两份独立地址空间，固定上下文和页表根。先审计 `ACTIVE_USER_SPACE`、`ACTIVE_CONTEXT_DST`、`USER_OUTCOME`、`ActiveRoots`、LA refill 暂存及快捷入口。运行中禁止移动槽、改映射或回收页帧。单独评估每个全局借用，不能只靠打开 `serial-dispatch`。
+3. **只开放一个有界实验。** 两个固定核分别执行独立的 CPU 任务，先使用普通陷阱路径，不迁移、不借页、不在副核操作共享文件和设备。副核只返回保存好的现场和事件，引导核处理资源变更。没有可靠的停止确认就中止实验并保留资源。
+4. **用证据证明并行。** 记录两个不同 TID、逻辑核号、代次、同一时基上的重叠执行区间、各自的抢占和计算校验值。两端都要核对退出、页帧和堆回收，并重新跑默认与实验配置。保留默认单核回退入口和失败日志。
+
+---
+
+# 历史换手（2026-12-27，Phase 47，总分优先）
 
 ## 验收快照
 

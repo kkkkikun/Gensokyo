@@ -1,5 +1,13 @@
 # AI 使用记录
 
+2026-12-30 OpenAI Codex 核对工作区、暂存摘要与已有验证记录，整理 [Phase 54 换手](handoff.md)。本次只更新文档，未重新运行内核测试。
+
+2026-12-30 [Phase 54](stages/2026-12-30-phase54-local-irq.md)。OpenAI Codex 实现两端每核存储、汇编入口、启动中断测试和验证脚本，分析 LA 引导核 IPI 接收问题。开发者未声明独立掌握，改动未提交。
+
+2026-12-30 [Phase 53](stages/2026-12-30-phase53-secondary.md)。OpenAI Codex 核对 SBI 和 QEMU 设备行为，实现 CPU 拓扑、两端汇编入口、握手与探针，运行隔离验证并记录限制。未提交。
+
+2026-12-29 [Phase 52](stages/2026-12-29-phase52-dispatch.md)。OpenAI Codex 核对暂存基线，梳理所有权，拆分调度路径，开发探针与检查，修正 FIFO 权限判断并执行双端复算。未提交。
+
 2026-12-29 [Phase 51](stages/2026-12-29-phase51-vm-pipe.md)。OpenAI Codex 在用户授权的原工作区应用此前的未提交改动，设计缺页和管道实验、编写回归探针、执行复算并整理证据。未提交或推送。
 
 2026-12-28 [Phase 50](stages/2026-12-28-phase50-ramfs-paths.md)。OpenAI Codex 在独立副本编写内核候选与用户探针、运行诊断及回归、复算并记录结果。未提交或送测。

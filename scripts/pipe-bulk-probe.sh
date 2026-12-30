@@ -43,6 +43,7 @@ for arch in rv la; do
     [[ $(grep -aFc 'BULK PASS' "$serial") == 2 ]]
     grep -aFq '/musl/basic/bulkperf: exited=0' "$serial"
     grep -aE '^BULK .* [0-9]+ us' "$serial"
+    grep -aFq "FIFO PASS" "$serial"
     grep -aFq '/musl/basic/bulkcheck: exited=0' "$serial"
     grep -aFq 'Gensokyo: boot ok' "$serial"
     sha256sum --check "$work/$arch.sha256"

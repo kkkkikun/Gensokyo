@@ -1,3 +1,4 @@
+# SMP: trusted stack top = sp + frame_size. Never index by user tp.
 # RISC-V 64 unified S-mode trap entry (`stvec` Direct mode) and pure-assembly
 # express syscall lanes.
 #
@@ -976,7 +977,11 @@ riscv64_trap_entry:
     csrr t1, sscratch
     sd t1, 2*8(sp)
     csrw sscratch, zero
+    .if {per_cpu}
+    addi t1, sp, {frame_size}+{cpu_entry}
+    .else
     la t1, RISCV64_USER_ENTRY_CONTEXT
+    .endif
     ld t1, 0(t1)
     ld gp, {kernel_gp}(t1)
     ld tp, {kernel_tp}(t1)
@@ -1987,7 +1992,11 @@ riscv64_trap_entry:
     csrr t1, sscratch
     sd t1, 2*8(sp)
     csrw sscratch, zero
+    .if {per_cpu}
+    addi t1, sp, {frame_size}+{cpu_entry}
+    .else
     la t1, RISCV64_USER_ENTRY_CONTEXT
+    .endif
     ld t1, 0(t1)
     ld gp, {kernel_gp}(t1)
     ld tp, {kernel_tp}(t1)
@@ -2084,7 +2093,11 @@ riscv64_trap_entry:
     sd t0, {stval}(sp)
     csrr t0, sscratch
     sd t0, 2*8(sp)
+    .if {per_cpu}
+    addi t1, sp, {frame_size}+{cpu_entry}
+    .else
     la t1, RISCV64_USER_ENTRY_CONTEXT
+    .endif
     ld t1, 0(t1)
     ld gp, {kernel_gp}(t1)
     ld tp, {kernel_tp}(t1)
@@ -2177,7 +2190,11 @@ riscv64_trap_entry:
     sd t0, {stval}(sp)
     csrr t0, sscratch
     sd t0, 2*8(sp)
+    .if {per_cpu}
+    addi t1, sp, {frame_size}+{cpu_entry}
+    .else
     la t1, RISCV64_USER_ENTRY_CONTEXT
+    .endif
     ld t1, 0(t1)
     ld gp, {kernel_gp}(t1)
     ld tp, {kernel_tp}(t1)

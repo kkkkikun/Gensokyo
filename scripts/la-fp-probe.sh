@@ -36,7 +36,7 @@ loongarch64-linux-gnu-readelf -h "$directory/fp_fork.elf" >"$directory/fp_fork.r
 loongarch64-linux-gnu-objdump -d -M no-aliases "$directory/fp_fork.elf" >"$directory/fp_fork.disassembly.txt"
 loongarch64-linux-gnu-objdump -d -M no-aliases "$directory/fp_state.elf" >"$directory/fp_state.disassembly.txt"
 
-bash scripts/build.sh loongarch64 release contest
+bash scripts/build.sh loongarch64 release "${FP_FEATURES:-contest}"
 image="$PWD/$directory/disk.img"
 dd if=/dev/zero of="$image" bs=4096 count=4096 status=none
 mke2fs -t ext4 -b 4096 -F "$image" 4096 >"$directory/mkfs.log" 2>&1

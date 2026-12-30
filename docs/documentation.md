@@ -1,5 +1,13 @@
 # 文档资产维护指南
 
+2026-12-30 [最新换手](handoff.md) 汇总 51H 暂存边界、Phase 52–54 工作区、双端验证与 Phase 55 准入条件。
+
+2026-12-30 [Phase 54](stages/2026-12-30-phase54-local-irq.md)。记录每核陷阱栈、TLS 与浮点状态、定时器、双向 IPI 压力测试和两套完整盘。
+
+2026-12-30 [Phase 53](stages/2026-12-30-phase53-secondary.md)。双端 1、2、4、8 核冷启动、pthread 负载、故障注入及默认完整盘对照。
+
+2026-12-29 [Phase 52](stages/2026-12-29-phase52-dispatch.md)。单核所有权表、调度拆分、双架构配置对照与独立 FIFO 回归。
+
 2026-12-29 [Phase 51](stages/2026-12-29-phase51-vm-pipe.md)。赛后原仓库集成、双架构批量缺页及管道验证，含失败实验与复现方法。
 
 2026-12-28 [Phase 50](stages/2026-12-28-phase50-ramfs-paths.md)。双架构 RAMFS 调用链、九版筛选、路径探针及 2799 分预算。

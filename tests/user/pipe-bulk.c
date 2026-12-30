@@ -88,7 +88,33 @@ static void sample(int fd,unsigned char *p,int write) {
 
 #endif
 
+#ifndef MEASURE
+// An O_RDWR named FIFO has both capabilities. Exercise the vector
+// syscall too, so success cannot depend on the single-byte fast path.
+static void check_fifo(void) {
+    const char *path="/tmp/dispatch.fifo";
+    char bytes[3]={0};
+    long iov[]={ (long)"b",1,(long)"c",1 };
+    CHECK(call(33,-100,(long)path,010600,0)==0);
+    long fd=call(56,-100,(long)path,2|04000,0);
+    CHECK(fd>=0);
+    CHECK(call(64,fd,(long)"a",1,0)==1);
+    CHECK(call(66,fd,(long)iov,2,0)==2);
+    CHECK(call(63,fd,(long)bytes,3,0)==3);
+    CHECK(bytes[0]=='a' && bytes[1]=='b' && bytes[2]=='c');
+    long ro=call(56,-100,(long)path,04000,0);
+    CHECK(ro>=0 && call(66,ro,(long)iov,2,0)==-9);
+    CHECK(call(57,ro,0,0,0)==0);
+    CHECK(call(57,fd,0,0,0)==0);
+    CHECK(call(35,-100,(long)path,0,0)==0);
+    out("FIFO PASS\n");
+}
+#endif
+
 void _start(void) {
+#ifndef MEASURE
+    check_fifo();
+#endif
     int fd[2],status=-1;
     CHECK(call(59,(long)fd,0,0,0)==0);
     long pid=call(220,17,0,0,0);

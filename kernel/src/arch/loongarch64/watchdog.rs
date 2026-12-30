@@ -17,12 +17,14 @@ use crate::user::UserEnd;
 
 const CRMD_IE: usize = 1 << 2;
 const ECFG_TI: usize = 1 << 11;
-static OWNED: AtomicBool = AtomicBool::new(false);
-static DEADLINE: AtomicU64 = AtomicU64::new(0);
-static ALARM_DEADLINE: AtomicU64 = AtomicU64::new(0);
-static CURRENT_FATAL_ALARM: AtomicU64 = AtomicU64::new(0);
+static OWNED: gensokyo::boot::CpuLocal<AtomicBool> = gensokyo::cpu_local!(AtomicBool::new(false));
+static DEADLINE: gensokyo::boot::CpuLocal<AtomicU64> = gensokyo::cpu_local!(AtomicU64::new(0));
+static ALARM_DEADLINE: gensokyo::boot::CpuLocal<AtomicU64> =
+    gensokyo::cpu_local!(AtomicU64::new(0));
+static CURRENT_FATAL_ALARM: gensokyo::boot::CpuLocal<AtomicU64> =
+    gensokyo::cpu_local!(AtomicU64::new(0));
 
-/// Not `Send`/`Sync`: this guard owns the single hart's core timer.
+/// Not `Send`/`Sync`: this guard owns the calling CPU's timer.
 pub struct Budget {
     prior_ecfg: usize,
     _hart: PhantomData<*mut ()>,
@@ -95,7 +97,7 @@ pub fn arm(duration: &Timespec) -> Result<Budget, &'static str> {
         return Err("watchdog is already owned");
     }
     DEADLINE.store(deadline, Ordering::Release);
-    super::user::LOONGARCH64_USER_PRMD.store(
+    super::user::prmd().store(
         super::user::USER_PRMD | super::user::PRMD_PIE,
         Ordering::Release,
     );
@@ -211,7 +213,7 @@ impl Drop for Budget {
             asm!("csrwr $zero, 0x4", options(nomem, nostack));
         }
         disable_timer();
-        super::user::LOONGARCH64_USER_PRMD.store(super::user::USER_PRMD, Ordering::Release);
+        super::user::prmd().store(super::user::USER_PRMD, Ordering::Release);
         DEADLINE.store(0, Ordering::Release);
         ALARM_DEADLINE.store(0, Ordering::Relaxed);
         CURRENT_FATAL_ALARM.store(0, Ordering::Relaxed);

@@ -1,5 +1,11 @@
 # 参考来源
 
+2026-12-30 [Phase 54](stages/2026-12-30-phase54-local-irq.md)。沿用 Phase 53 的 SBI、QEMU 10.0.2 与架构寄存器依据。另对照 [SBI TIME](https://github.com/riscv-non-isa/riscv-sbi-doc/blob/master/src/ext-time.adoc) 和仓库已有 watchdog 的定时器协议。LA 核间中断以 [QEMU CORE_SET_OFF 与 CORE_EN_OFF](https://github.com/qemu/qemu/blob/v10.0.2/hw/intc/loongson_ipi_common.c) 核对。未复制外部实现。
+
+2026-12-30 [Phase 53](stages/2026-12-30-phase53-secondary.md)。RV64 依据 [SBI HSM](https://github.com/riscv-non-isa/riscv-sbi-doc/blob/master/src/ext-hsm.adoc) 和 [IPI](https://github.com/riscv-non-isa/riscv-sbi-doc/blob/master/src/ext-ipi.adoc)。LA64 依据 QEMU v10.0.2 的 [ROM 引导](https://github.com/qemu/qemu/blob/v10.0.2/hw/loongarch/boot.c)、[IOCSR 与 IPI](https://github.com/qemu/qemu/blob/v10.0.2/hw/intc/loongson_ipi_common.c) 和 [virt 设备](https://github.com/qemu/qemu/blob/v10.0.2/hw/loongarch/virt.c)，CPUID 位宽对照 [Linux v6.14 头文件](https://github.com/torvalds/linux/blob/v6.14/arch/loongarch/include/asm/loongarch.h)。仅核对协议和寄存器定义，独立编写实现，未移植源码。
+
+2026-12-29 [Phase 52](stages/2026-12-29-phase52-dispatch.md)。本轮基于仓库现有调度、管道与测试实现。使用原有 QEMU 及公开判分工具复算，未引入第三方实现。
+
 2026-12-29 [Phase 51](stages/2026-12-29-phase51-vm-pipe.md)。沿用 Phase 50 的 Yukix 性能分项对照和公开判分器。本阶段基于本仓库的页表、写时复制与等待者交接实现，未移植第三方源码。
 
 2026-12-28 [Phase 50](stages/2026-12-28-phase50-ramfs-paths.md)。对照 [Yukix d0dcb89](https://gitlab.eduxiji.net/T2026181239913629/oskernel2026-t2026181239913629/-/tree/d0dcb89d41ee35e6e9175c1f72920cb2302d2efd) 的 RAMFS、trap.S、管道、网络及匿名页设计。未复制对方代码。

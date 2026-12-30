@@ -24,7 +24,13 @@ for arch in "$@"; do
     "${arch}-linux-gnu-gcc" -O2 -ffreestanding -fno-builtin -fno-stack-protector \
         -nostdlib -nostartfiles -static -no-pie "${flags[@]}" -Wl,--build-id=none \
         -T "$script" tests/user/pthread_clone.c -o "$output/probe.elf"
-    bash scripts/build.sh "$arch" release contest
+    # Phase 52 also runs this ABI check against a previously verified
+    # kernel pair. Never silently rebuild over the selected diagnostics.
+    case "${PTHREAD_PREBUILT:-0}" in
+        0) bash scripts/build.sh "$arch" release contest ;;
+        1) test -s "$kernel" ;;
+        *) echo "PTHREAD_PREBUILT must be 0 or 1" >&2; exit 2 ;;
+    esac
     image="$PWD/$output/disk.img"
     truncate -s 16M "$image"
     mke2fs -t ext4 -b 4096 -F "$image" >"$output/mkfs.log" 2>&1
@@ -33,7 +39,7 @@ for arch in "$@"; do
     debugfs -w -f "$output/debugfs.commands" "$image" >"$output/debugfs.log" 2>&1
     sha256sum "$kernel" "$output/probe.elf" "$image" >"$output/inputs.sha256"
     before=$(sha256sum "$image" | cut -d ' ' -f 1)
-    env DISK="$image" INITRD= QEMU_SMP=1 MEMORY=1G QEMU_DISK_READONLY=1 \
+    env DISK="$image" INITRD= QEMU_SMP="${PTHREAD_CPUS:-1}" MEMORY=1G QEMU_DISK_READONLY=1 \
         timeout --foreground --kill-after=2s 30s bash scripts/run.sh "$arch" >"$output/serial.log" 2>&1
     [[ "$(sha256sum "$image" | cut -d ' ' -f 1)" == "$before" ]]
     python3 -B - "$output/serial.log" "$arch" <<'PY'

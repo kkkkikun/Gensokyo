@@ -7,7 +7,7 @@
 //! selected runtime mode (default `contest` disk suite or development probes).
 //!
 //! # Concurrency & Safety Model
-//! The kernel runs single-core (`-smp 1`) with supervisor/PLV0 interrupts
+//! After the isolated boot IRQ test, only the boot CPU runs tasks with interrupts
 //! disabled except for bounded user-mode timer preemption alarms, and always
 //! restores the kernel page table root and audits physical frame / heap
 //! balance upon user program exit.
@@ -19,6 +19,8 @@
 extern crate alloc;
 mod cpu;
 mod entropy;
+#[cfg(feature = "smp-boot")]
+mod smp;
 
 mod arch;
 #[cfg(feature = "block-probe")]
@@ -165,6 +167,8 @@ extern "C" fn rust_main(arg0: usize, arg1: usize, arg2: usize) -> ! {
     // the entry stub/compiler; paging is still off and the firmware data is stable.
     let mut boot_info = unsafe { arch::boot::discover([arg0, arg1, arg2]) }
         .expect("firmware memory discovery failed");
+    #[cfg(feature = "smp-boot")]
+    let secondary_session = smp::Session::start(&mut boot_info, arg0);
     #[cfg(target_arch = "riscv64")]
     {
         #[cfg(feature = "disk-suite")]
@@ -388,6 +392,10 @@ extern "C" fn rust_main(arg0: usize, arg1: usize, arg2: usize) -> ! {
         // The observation failed, so the boot does not announce success.
         Err(failure) => panic!("the ext4 file probe failed: {}", failure),
     }
+
+    // Even deliberate fatal probes must leave no outstanding peer work.
+    #[cfg(feature = "smp-boot")]
+    secondary_session.stop();
 
     #[cfg(feature = "trap-nested")]
     {

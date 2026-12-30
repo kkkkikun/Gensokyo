@@ -15,6 +15,12 @@ _start:
     csrwr $zero, 0x2
     la.local $sp, boot_stack_top
     # Preserve QEMU direct-boot a0=argc, a1=cmdline, a2=EFI system table.
+    # CPU zero owns the first privileged stack. Its index is zeroed by BSS.
+    .if {per_cpu}
+    la.local $tp, CPU_TRAPS
+    li.d $t0, {stack}
+    add.d $tp, $tp, $t0
+    .endif
     bl rust_main
 1:
     idle 0

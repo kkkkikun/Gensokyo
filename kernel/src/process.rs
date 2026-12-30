@@ -1,11 +1,14 @@
-//! Bounded cooperative process and thread family, run by the bootstrap on one hart.
+//! A single runner owns each process family, its table and all user slices.
+//! Processes own address spaces, files and signal actions. Threads own their
+//! saved register context, signal mask, TLS and robust-futex state.
 //!
-//! All queue, address-space copying, wait writes, and thread creation happen
-//! after a slice has restored kernel roots and cleared the active-space
-//! borrow. Processes own user address spaces, open descriptors, and signal
-//! actions; threads of one process share those process resources while owning
-//! distinct register contexts, kernel stacks/TLS pointers, signal masks, and
-//! thread-local robust futex state.
+//! A trap may switch to a peer before returning to the loop. The runner
+//! must unpublish both guards, then account the actual returning slot.
+//! Cached roots can outlive a slice, but not their owning address space.
+//! See dispatch for handoff boundaries and task::dispatch for pure policy.
+
+mod dispatch;
+use gensokyo::task::dispatch as policy;
 
 use alloc::vec::Vec;
 
@@ -1031,7 +1034,8 @@ impl FastFileGuard {
         #[cfg(not(feature = "disk-suite"))]
         let fatal_alarm = false;
         let asm_enabled = u8::from(
-            !files.is_null()
+            !cfg!(feature = "serial-dispatch")
+                && !files.is_null()
                 && no_hooks
                 && budget > 0
                 && !fatal_alarm
@@ -10334,17 +10338,6 @@ pub fn run<'pool, 'storage>(
     family.proc_high = 1;
     family.thread_high = 1;
     let mut cursor = 0usize;
-    // A syscall event is an ownership boundary, not necessarily a voluntary
-    // scheduling point. Bound consecutive completed calls to avoid both
-    // excessive interleaving/context switches and syscall-loop starvation.
-    const CALL_QUANTUM_SOLO: usize = 4096;
-    const CALL_QUANTUM_SINGLE: usize = 2048;
-    const CALL_QUANTUM_PAIR: usize = 896;
-    // Align multi-process pure-asm RAM-file bursts (`iozone -t 4` 1024-2048
-    // sequential/random/stride calls + setup, ~2.4 ms < Linux CFS 4 ms min
-    // granularity) while keeping heavy/socket/pipe/memory fairness at 64 calls (3072 / 48).
-    const CALL_QUANTUM_SHARED: usize = 3072;
-    const CALL_QUANTUM_CONTENDED: usize = 16;
     let mut completed_calls = 0usize;
     // Bound chains of fresh threads so recursive clone cannot indefinitely
     // displace ordinary runnable peers at the round-robin cursor.
@@ -10378,12 +10371,7 @@ pub fn run<'pool, 'storage>(
     let mut any_waiters = false;
     let mut any_rt_waiters = false;
     let mut any_child_wait = false;
-    let mut rt_slots = [0u16; 64];
-    let mut rt_len = 0usize;
-    let mut rt_overflow = false;
-    let mut rt_sibling_slots = [0u16; 32];
-    let mut rt_sibling_len = 0usize;
-    let mut rt_proc_ready = false;
+    let mut rt = dispatch::RealtimeIndex::new();
     let mut rt_dl_saved: Option<u64> = None;
     let mut other_fast_turns: u8 = 0;
     // Non-preemptible kernel-window reservation before an active
@@ -10410,55 +10398,20 @@ pub fn run<'pool, 'storage>(
                 return Ok(family.result(end));
             }
             let now = crate::arch::time::ticks();
-            // O(RT) fast-dispatch: when live RT threads (e.g. cyclictest P:99)
-            // exist alongside hundreds of SCHED_OTHER background tasks (e.g.
-            // hackbench), check only the RT list first so an RT wakeup skips
-            // scanning 400+ non-RT threads/processes.
+            // A complete real-time index can dispatch an eligible worker
+            // without rescanning every background task.
             let mut fast_rt_selected: Option<usize> = None;
             let mut rt_dl_min: Option<u64> = None;
             let timers_clear_now = !any_timers || min_timer_deadline.is_some_and(|dl| now < dl);
-            if rt_len > 0 && !rt_overflow && timers_clear_now {
-                let mut best_rt_prio = 0i32;
-                let mut has_rt_sleep = false;
-                for &slot in &rt_slots[..rt_len] {
-                    let ridx = slot as usize;
-                    let Some(t) = family.threads[ridx].as_mut() else {
-                        continue;
-                    };
-                    if t.sched_priority <= 0 {
-                        continue;
-                    }
-                    if let State::ClockSleeping(sleep) = t.state {
-                        if now >= sleep.deadline {
-                            t.state = State::Ready;
-                        } else {
-                            has_rt_sleep = true;
-                            rt_dl_min =
-                                Some(rt_dl_min.map_or(sleep.deadline, |d| d.min(sleep.deadline)));
-                        }
-                    } else if !matches!(t.state, State::Ready) {
-                        has_rt_sleep = true;
-                    }
-                    if matches!(t.state, State::Ready) && t.sched_priority > best_rt_prio {
-                        if let Some(p) = family.processes[t.proc_idx].as_ref() {
-                            if p.stopped_signal.is_none()
-                                && p.signals.pending_mask() == 0
-                                && t.signals.pending_mask() == 0
-                            {
-                                best_rt_prio = t.sched_priority;
-                                fast_rt_selected = Some(ridx);
-                            }
-                        }
-                    }
-                }
-                if let Some(ridx) = fast_rt_selected {
+            if !rt.is_empty() && rt.complete() && timers_clear_now {
+                let has_rt_sleep;
+                (fast_rt_selected, rt_dl_min, has_rt_sleep) = rt.poll_workers(&mut family, now);
+                if fast_rt_selected.is_some() {
                     any_rt_waiters = has_rt_sleep;
                     let wake_dl = [rt_dl_min, min_timer_deadline].into_iter().flatten().min();
                     rt_dl_saved = rt_dl_min;
                     #[cfg(feature = "disk-suite")]
                     crate::arch::watchdog::publish_alarm(wake_dl, None);
-                    // Selected directly in O(rt_len).
-                    let _ = ridx;
                 } else if has_rt_sleep
                     && rt_dl_min.is_some_and(|dl| dl > now && dl - now <= RT_GUARD_TICKS)
                 {
@@ -10491,12 +10444,12 @@ pub fn run<'pool, 'storage>(
                     .into_iter()
                     .flatten()
                     .min();
-                    // O(rt_sibling_len) priority dispatch for co-process helpers of an
+                    // O(siblings) priority dispatch for co-process helpers of an
                     // active RT process (e.g. cyclictest main thread & newly spawned
                     // T:1..7 before they call sched_setscheduler): avoids O(400) scans
                     // that would trip RT_GUARD_TICKS under -icount and livelock T:1..7.
-                    if rt_sibling_len > 0 {
-                        for &slot in &rt_sibling_slots[..rt_sibling_len] {
+                    if !rt.siblings().is_empty() {
+                        for &slot in rt.siblings() {
                             let sidx = slot as usize;
                             let Some(t) = family.threads[sidx].as_ref() else {
                                 continue;
@@ -10518,7 +10471,7 @@ pub fn run<'pool, 'storage>(
                         }
                     }
                     if fast_rt_selected.is_none()
-                        && !rt_proc_ready
+                        && !rt.sibling_ready()
                         && !family.wait_event_dirty
                         && family.zombie_count == 0
                         && other_fast_turns < 8
@@ -11006,7 +10959,7 @@ pub fn run<'pool, 'storage>(
                                         && !has_ipc_wait
                                         && !has_random_wait
                                         && rt_earliest_deadline.is_none()
-                                        && rt_len == 0
+                                        && rt.is_empty()
                                         && !any_timers
                                     {
                                         break;
@@ -11058,22 +11011,6 @@ pub fn run<'pool, 'storage>(
                 if family.proc_high == 0 {
                     break;
                 }
-                // Single fused pass over active threads for priority selection,
-                // runnable count, RT waiter detection, and earliest wake deadline.
-                let bound = family.thread_high;
-                // A fatal signal delivered after reap_orphans can retire the
-                // last thread while its zombie still holds a process slot.
-                // Re-enter the reap pass before computing a circular index.
-                if bound == 0 {
-                    continue;
-                }
-                let start = cursor % bound;
-                let mut best_prio = i32::MIN;
-                let mut selected: Option<usize> = None;
-                let mut ready_count = 0usize;
-                let mut rt_waiter = false;
-                #[cfg(feature = "disk-suite")]
-                let mut waiter_earliest: Option<u64> = None;
                 let direct_handoff = file_woke.filter(|_| {
                     !any_ready_in_scan
                         && !has_file_deadlines
@@ -11081,92 +11018,24 @@ pub fn run<'pool, 'storage>(
                         && !has_ipc_wait
                         && !has_random_wait
                         && rt_earliest_deadline.is_none()
-                        && rt_len == 0
+                        && rt.is_empty()
                         && !any_timers
                 });
-                if let Some(woke) = direct_handoff {
-                    selected = Some(woke);
-                    ready_count = 1;
-                    rt_sibling_len = 0;
-                    rt_proc_ready = false;
-                } else {
-                    rt_len = 0;
-                    rt_overflow = false;
-                    rt_sibling_len = 0;
-                    rt_proc_ready = false;
-                    for offset in 0..bound {
-                        let idx = (start + offset) % bound;
-                        let Some(thread) = family.threads[idx].as_ref() else {
-                            continue;
-                        };
-                        let in_rt_proc = rt_procs_len > 0
-                            && rt_procs[..rt_procs_len].contains(&(thread.proc_idx as u16));
-                        if thread.sched_priority > 0 {
-                            if rt_len < rt_slots.len() {
-                                rt_slots[rt_len] = idx as u16;
-                                rt_len += 1;
-                            } else {
-                                rt_overflow = true;
-                            }
-                        } else if in_rt_proc && rt_sibling_len < rt_sibling_slots.len() {
-                            rt_sibling_slots[rt_sibling_len] = idx as u16;
-                            rt_sibling_len += 1;
-                        }
-                        if matches!(thread.state, State::Ready) {
-                            ready_count += 1;
-                            if in_rt_proc && thread.sched_priority == 0 {
-                                rt_proc_ready = true;
-                            }
-                            let eff_prio = if thread.sched_priority > 0 {
-                                thread.sched_priority + 1
-                            } else if in_rt_proc || (!thread.started && startup_turns < 4) {
-                                // Co-process threads of an active RT process (e.g.
-                                // cyclictest spawning/joining sibling RT workers) and
-                                // newly spawned contended threads run ahead of
-                                // SCHED_OTHER background stress while staying strictly
-                                // below all RT priorities.
-                                1
-                            } else {
-                                0
-                            };
-                            if family.processes[thread.proc_idx]
-                                .as_ref()
-                                .is_some_and(|p| p.stopped_signal.is_none())
-                                && eff_prio > best_prio
-                            {
-                                best_prio = eff_prio;
-                                selected = Some(idx);
-                            }
-                        } else {
-                            if thread.sched_priority > 0 {
-                                rt_waiter = true;
-                            }
-                            #[cfg(feature = "disk-suite")]
-                            {
-                                let dl = match thread.state {
-                                    State::ClockSleeping(sleep) => Some(sleep.deadline),
-                                    State::SignalWaiting(wait) => wait.deadline,
-                                    State::FileWaiting(_, deadline) => deadline,
-                                    State::IpcWaiting(_, deadline) => deadline,
-                                    State::FutexWaiting {
-                                        deadline: Some(deadline),
-                                        ..
-                                    } => Some(deadline),
-                                    State::Polling {
-                                        timeout: Some(timeout),
-                                        ..
-                                    } => Some(timeout.deadline),
-                                    _ => None,
-                                };
-                                if let Some(d) = dl {
-                                    waiter_earliest =
-                                        Some(waiter_earliest.map_or(d, |cur| cur.min(d)));
-                                }
-                            }
-                        }
-                    }
-                }
-                let Some(index) = selected else {
+                let Some(dispatch::Selected {
+                    index,
+                    best_prio,
+                    ready_count,
+                    rt_waiter,
+                    #[cfg(feature = "disk-suite")]
+                    waiter_earliest,
+                }) = rt.select(
+                    &family,
+                    cursor,
+                    startup_turns,
+                    &rt_procs[..rt_procs_len],
+                    direct_handoff,
+                )
+                else {
                     // Every thread can be blocked. Kernel IRQs stay disabled, so poll
                     // wait conditions, sleep deadlines and the budget at the loop head.
                     core::hint::spin_loop();
@@ -11198,27 +11067,15 @@ pub fn run<'pool, 'storage>(
                     // that pass and dispatch. An intervening exit can only cause
                     // a harmless early wakeup.
                     let timer_earliest = min_timer_deadline;
-                    // Cache the global preemption slice deadline so rapid thread
-                    // handoffs do not reprogram the hardware timer (SBI ecall on
-                    // RV64 / CSR_TCFG on LA64) on every switch, while ensuring a
-                    // newly scheduled worker always has at least half a quantum left.
-                    let slice_deadline = if ready_count > 1 {
-                        let half_quantum = slice_quantum.map_or(0, |q| q / 2);
-                        let need_new = active_slice_deadline.is_none_or(|d| {
-                            now >= d
-                                || (last_slice_thread != Some(index)
-                                    && d.saturating_sub(now) < half_quantum)
-                        });
-                        if need_new {
-                            active_slice_deadline = slice_quantum.map(|q| now.saturating_add(q));
-                            last_slice_thread = Some(index);
-                        }
-                        active_slice_deadline
-                    } else {
-                        active_slice_deadline = None;
-                        last_slice_thread = None;
-                        None
-                    };
+                    (active_slice_deadline, last_slice_thread) = policy::slice(
+                        ready_count,
+                        index,
+                        now,
+                        slice_quantum,
+                        active_slice_deadline,
+                        last_slice_thread,
+                    );
+                    let slice_deadline = active_slice_deadline;
                     let earliest = [
                         timer_earliest,
                         waiter_earliest,
@@ -11351,27 +11208,11 @@ pub fn run<'pool, 'storage>(
                 .and_then(|id| id.parent())
                 .map_or(0, ProcessId::get)
         };
-        // SAFETY: slots do not mutate while U runs, space/files/fs/context stay
-        // live, the single hart is in non-interruptible S mode, and both
-        // `FastFileGuard` and `ActiveRoots` clear all active borrows before
-        // `run_family` resumes touching `family` or `filesystem`.
-        const CALL_QUANTUM_SHARED_RT: usize = 896;
-        let has_rt = rt_len > 0 || any_rt_waiters;
-        let quantum_limit = if ready_snapshot > 8 {
-            CALL_QUANTUM_CONTENDED
-        } else if ready_snapshot > 2 {
-            if has_rt {
-                CALL_QUANTUM_SHARED_RT
-            } else {
-                CALL_QUANTUM_SHARED
-            }
-        } else if ready_snapshot == 2 {
-            CALL_QUANTUM_PAIR
-        } else if any_waiters {
-            CALL_QUANTUM_SINGLE
-        } else {
-            CALL_QUANTUM_SOLO
-        };
+        let (quantum_limit, shared_heavy_cost) = policy::quantum(
+            ready_snapshot,
+            !rt.is_empty() || any_rt_waiters,
+            any_waiters,
+        );
         let remaining = quantum_limit.saturating_sub(completed_calls);
         // When RT threads are sleeping, bound SCHED_OTHER fast batching with an
         // explicit `rt_deadline` check on every fast/express syscall so background
@@ -11397,27 +11238,19 @@ pub fn run<'pool, 'storage>(
                 !(*files_pointer).has_fast_specials(),
             )
         };
-        // Regular RAM-file express I/O (~0.8 us/call) charges 1 unit under
-        // `CALL_QUANTUM_SHARED` (3072 when no RT tasks exist; 896 when RT tasks
-        // exist to keep `cyclictest` preemption tight), while heavier syscalls
-        // charge 48 (or 14 under RT) so both preserve exact 64-call fairness.
-        let shared_heavy_cost = if ready_snapshot > 2 && ready_snapshot <= 8 {
-            if has_rt {
-                14
-            } else {
-                48
-            }
-        } else {
-            1
-        };
+        // Diagnostic mode still permits bounded Rust operations on the
+        // current thread. Only the scheduler may hand off to a peer.
+        let allow_direct = !cfg!(feature = "serial-dispatch");
         let mut fast_fs_view = filesystem_view(&mut filesystem);
-        let can_direct_switch = rt_len == 0
+        let can_direct_switch = allow_direct
+            && rt.is_empty()
             && !any_rt_waiters
             && !family.wait_event_dirty
             && ready_snapshot <= 1
             && !is_fresh_entry
             && fast_budget > 0;
-        let can_thread_ops = rt_len == 0
+        let can_thread_ops = allow_direct
+            && rt.is_empty()
             && !any_rt_waiters
             && !any_waiters
             && !any_timers
@@ -11495,23 +11328,17 @@ pub fn run<'pool, 'storage>(
             };
             let slice_t0 = crate::perf_prof::now();
             crate::perf_prof::record_sched(slice_t0.wrapping_sub(sched_t0));
-            let ev = if !is_fresh_entry {
-                unsafe {
-                    let fam = &mut *switch_state.family;
-                    fam.resumptions = fam.resumptions.saturating_add(1);
-                    fam.active_roots.resume_user(space_pointer, context_ptr)
-                }
-            } else {
-                unsafe {
-                    let fam = &*switch_state.family;
-                    fam.active_roots.enter_user_slice(
-                        space_pointer,
-                        context_ptr,
-                        entry.pc,
-                        entry.stack,
-                        0,
-                    )
-                }
+            // SAFETY: the suspended loop owns this family, selected space
+            // and saved context. Only the scoped trap handlers can use them
+            // until return. Neither guard nor its stack storage moves here.
+            let ev = unsafe {
+                dispatch::enter(
+                    switch_state.family,
+                    space_pointer,
+                    context_ptr,
+                    is_fresh_entry,
+                    &entry,
+                )
             };
             crate::perf_prof::record_slice(crate::perf_prof::now().wrapping_sub(slice_t0));
             let consumed = fast_budget.saturating_sub(fast_guard.remaining_budget());
@@ -11542,78 +11369,20 @@ pub fn run<'pool, 'storage>(
             was_started = switched.started;
             cursor = switch_state.cursor;
         }
-        let (prof_evt_kind, prof_slow_nr) = match &event {
-            UserEvent::File { request, .. } => (
-                Some(crate::perf_prof::EventKind::File),
-                Some(request.number),
-            ),
-            UserEvent::Memory { request, .. } => (
-                Some(crate::perf_prof::EventKind::Memory),
-                Some(request.number),
-            ),
-            UserEvent::PageFault { .. } => {
-                (Some(crate::perf_prof::EventKind::PageFaultOther), None)
-            }
-            UserEvent::Fork { .. } => (Some(crate::perf_prof::EventKind::Fork), Some(220)),
-            UserEvent::Wait { .. } => (Some(crate::perf_prof::EventKind::Wait), Some(260)),
-            UserEvent::Process { request, .. } => (
-                Some(crate::perf_prof::EventKind::Process),
-                Some(request.number),
-            ),
-            UserEvent::Thread { request, .. } => (
-                Some(crate::perf_prof::EventKind::Thread),
-                Some(request.number),
-            ),
-            UserEvent::Signal { request, .. } => (
-                Some(crate::perf_prof::EventKind::Signal),
-                Some(request.number),
-            ),
-            UserEvent::Yielded => (Some(crate::perf_prof::EventKind::Yielded), Some(124)),
-            UserEvent::Stopped(_) | UserEvent::ExitThread(_) => (None, None),
-        };
+        let (prof_evt_kind, prof_slow_nr) = dispatch::profile(&event);
         let event_t0 = crate::perf_prof::now();
-        let fast_continue_event = matches!(
-            event,
-            UserEvent::File { .. } | UserEvent::Memory { .. } | UserEvent::PageFault { .. }
-        );
-        let keep_identity_on_self_resume = fast_continue_event
-            || matches!(
-                &event,
-                UserEvent::Thread { request } if request.number == crate::syscall::SYS_FUTEX
-            )
-            || matches!(
-                &event,
-                UserEvent::Fork { flags, .. } if flags & crate::syscall::CLONE_THREAD != 0
-            );
+        let dispatch::ReturnPolicy {
+            fast_continue_event,
+            keep_identity_on_self_resume,
+            keep_slice_cursor,
+            reset_background,
+        } = dispatch::classify(&event, family.thread_high);
         if !keep_identity_on_self_resume {
             user_identity_clear();
         }
-        // `nanosleep`/`clock_nanosleep` only parks the caller and never alters
-        // `rt_slots`, zombies, or pipe/socket waiters; keep `other_fast_turns`
-        // so RT wakeups do not force a ~150 us O(N) full scan every cycle.
-        if !fast_continue_event
-            && !matches!(event, UserEvent::Yielded)
-            && !matches!(
-                &event,
-                UserEvent::Thread { request }
-                    if matches!(
-                        request.number,
-                        crate::syscall::SYS_NANOSLEEP | crate::syscall::SYS_CLOCK_NANOSLEEP
-                    )
-            )
-        {
+        if reset_background {
             other_fast_turns = 16;
         }
-        // Under heavy contention a thread creator keeps only the remainder of
-        // its existing quantum so spawned RT setup threads and RT wakeups run
-        // promptly; on lightly loaded workloads keep normal clone scheduling.
-        let keep_slice_cursor = matches!(&event, UserEvent::Fork { flags, .. }
-            if flags & crate::syscall::CLONE_THREAD != 0 && family.thread_high > 32)
-            || fast_continue_event
-            || matches!(
-                event,
-                UserEvent::Process { .. } | UserEvent::Thread { .. } | UserEvent::Signal { .. }
-            );
         match event {
             UserEvent::Process { request } => {
                 let [a0, a1, a2] = request.args;
@@ -11922,7 +11691,7 @@ pub fn run<'pool, 'storage>(
                     }
                 }
                 if blocked_untimed
-                    && rt_len == 0
+                    && rt.is_empty()
                     && !any_waiters
                     && !any_timers
                     && (1..=32).contains(&ready_snapshot)
@@ -11976,7 +11745,7 @@ pub fn run<'pool, 'storage>(
                     }
                 } else if !blocked_any
                     && woke_count == 0
-                    && rt_len == 0
+                    && rt.is_empty()
                     && !any_waiters
                     && !any_timers
                     && !family.wait_event_dirty
@@ -12272,15 +12041,7 @@ pub fn run<'pool, 'storage>(
                                                 } else {
                                                     t.sched_priority = prio;
                                                     if prio > 0 {
-                                                        let slot = tidx as u16;
-                                                        if !rt_slots[..rt_len].contains(&slot) {
-                                                            if rt_len < rt_slots.len() {
-                                                                rt_slots[rt_len] = slot;
-                                                                rt_len += 1;
-                                                            } else {
-                                                                rt_overflow = true;
-                                                            }
-                                                        }
+                                                        rt.note_worker(tidx as u16);
                                                     }
                                                     0
                                                 }
@@ -12301,15 +12062,7 @@ pub fn run<'pool, 'storage>(
                                             t.sched_policy = base | reset;
                                             t.sched_priority = prio;
                                             if prio > 0 {
-                                                let slot = tidx as u16;
-                                                if !rt_slots[..rt_len].contains(&slot) {
-                                                    if rt_len < rt_slots.len() {
-                                                        rt_slots[rt_len] = slot;
-                                                        rt_len += 1;
-                                                    } else {
-                                                        rt_overflow = true;
-                                                    }
-                                                }
+                                                rt.note_worker(tidx as u16);
                                                 for (sidx, st) in family.threads
                                                     [..family.thread_high]
                                                     .iter()
@@ -12318,14 +12071,8 @@ pub fn run<'pool, 'storage>(
                                                     if let Some(st) = st {
                                                         if st.proc_idx == tproc
                                                             && st.sched_priority == 0
-                                                            && rt_sibling_len
-                                                                < rt_sibling_slots.len()
-                                                            && !rt_sibling_slots[..rt_sibling_len]
-                                                                .contains(&(sidx as u16))
                                                         {
-                                                            rt_sibling_slots[rt_sibling_len] =
-                                                                sidx as u16;
-                                                            rt_sibling_len += 1;
+                                                            rt.note_sibling(sidx as u16);
                                                         }
                                                     }
                                                 }
@@ -14556,7 +14303,7 @@ pub fn run<'pool, 'storage>(
             }
             UserEvent::ExitThread(code) => {
                 if let Some(woken_idx) = family.exit_thread(index, code) {
-                    if rt_len == 0
+                    if rt.is_empty()
                         && !any_timers
                         && !family.wait_event_dirty
                         && family.zombie_count == 0
@@ -14580,7 +14327,7 @@ pub fn run<'pool, 'storage>(
                     }
                 } else {
                     ready_snapshot = ready_snapshot.saturating_sub(1);
-                    if rt_len == 0
+                    if rt.is_empty()
                         && !any_waiters
                         && !any_timers
                         && !family.wait_event_dirty
@@ -14732,13 +14479,13 @@ pub fn run<'pool, 'storage>(
                 child_tid,
                 tls,
             } => {
-                rt_proc_ready = true;
+                rt.note_fork();
                 if flags & crate::syscall::CLONE_THREAD != 0 {
                     if let Some(child_slot) =
                         family.spawn_thread(index, stack, flags, parent_tid, child_tid, tls)
                     {
-                        if rt_len > 0 {
-                            let is_rt_proc = rt_slots[..rt_len].iter().any(|&s| {
+                        if !rt.is_empty() {
+                            let is_rt_proc = rt.workers().iter().any(|&s| {
                                 family.threads[s as usize]
                                     .as_ref()
                                     .is_some_and(|t| t.proc_idx == proc_idx && t.sched_priority > 0)
@@ -14748,11 +14495,8 @@ pub fn run<'pool, 'storage>(
                                     if family.threads[s as usize]
                                         .as_ref()
                                         .is_some_and(|t| t.sched_priority == 0)
-                                        && rt_sibling_len < rt_sibling_slots.len()
-                                        && !rt_sibling_slots[..rt_sibling_len].contains(&s)
                                     {
-                                        rt_sibling_slots[rt_sibling_len] = s;
-                                        rt_sibling_len += 1;
+                                        rt.note_sibling(s);
                                     }
                                 }
                             }
@@ -14850,7 +14594,7 @@ pub fn run<'pool, 'storage>(
                 crate::perf_prof::record_slow_syscall(nr, dt);
             }
         }
-        // O(rt_len) check that every tracked RT thread is still sleeping well
+        // O(workers) check that every tracked RT thread is still sleeping well
         // before its wakeup deadline so background SCHED_OTHER threads (e.g.
         // 400 hackbench workers during cyclictest) avoid 100us 3-pass scans.
         let rt_all_sleeping = |now_t: u64, slots: &[u16], threads: &[Option<Thread>]| -> bool {
@@ -14881,16 +14625,12 @@ pub fn run<'pool, 'storage>(
                 }
                 let timers_clear = !any_timers
                     || min_timer_deadline.is_some_and(|dl| crate::cpu::last_stamp() < dl);
-                let rt_bg_clear = rt_len > 0
-                    && !rt_overflow
+                let rt_bg_clear = !rt.is_empty()
+                    && rt.complete()
                     && timers_clear
                     && current_prio == 0
-                    && !rt_proc_ready
-                    && rt_all_sleeping(
-                        crate::arch::time::ticks(),
-                        &rt_slots[..rt_len],
-                        &family.threads,
-                    );
+                    && !rt.sibling_ready()
+                    && rt_all_sleeping(crate::arch::time::ticks(), rt.workers(), &family.threads);
                 if fast_continue_event
                     && timers_clear
                     && (!any_waiters || rt_bg_clear)
@@ -14928,21 +14668,22 @@ pub fn run<'pool, 'storage>(
                     }
                     _ => false,
                 });
-            let handoff_rt_ok = if rt_len == 0 {
+            let handoff_rt_ok = if rt.is_empty() {
                 ready_snapshot <= 1 && direct_io_handoffs < 1024
             } else {
-                !rt_overflow
+                rt.complete()
                     && !any_timers
                     && current_prio == 0
-                    && !rt_proc_ready
+                    && !rt.sibling_ready()
                     && direct_io_handoffs < 16
-                    && rt_all_sleeping(
-                        crate::arch::time::ticks(),
-                        &rt_slots[..rt_len],
-                        &family.threads,
-                    )
+                    && rt_all_sleeping(crate::arch::time::ticks(), rt.workers(), &family.threads)
             };
-            if current_blocked && handoff_rt_ok && timers_clear && !family.wait_event_dirty {
+            if !cfg!(feature = "serial-dispatch")
+                && current_blocked
+                && handoff_rt_ok
+                && timers_clear
+                && !family.wait_event_dirty
+            {
                 if let Some(target_idx) = gensokyo::pipe::take_io_wake_hint() {
                     if target_idx != index && target_idx < family.thread_high {
                         enum HandoffKind {
@@ -15034,28 +14775,17 @@ pub fn run<'pool, 'storage>(
                 }
             }
         }
-        if fast_resume != Some(index) {
-            if keep_identity_on_self_resume {
-                user_identity_clear();
-            }
-            if cpu_active {
-                let delta = if let Some(stamp) = handoff_stamp {
-                    crate::cpu::finish_at(stamp)
-                } else {
-                    crate::cpu::finish()
-                };
-                cpu_active = false;
-                if let Some(thread) = family.threads[index].as_mut() {
-                    thread.own_cpu.add(delta);
-                }
-                if let Some(process) = family.processes[proc_idx].as_mut() {
-                    process.usage.own.add(delta);
-                }
-            }
-        }
+        dispatch::retire(
+            &mut family,
+            index,
+            proc_idx,
+            fast_resume,
+            keep_identity_on_self_resume,
+            &mut cpu_active,
+            handoff_stamp,
+        );
     }
-    let result = family.result(family.root_end.expect("family root ended"));
-    drop(family);
+    let result = dispatch::reap(family);
     assert!(
         open_files.live_descriptions() == 0,
         "family leaked open files"

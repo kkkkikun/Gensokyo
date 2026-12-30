@@ -22,6 +22,8 @@ struct Node<'a> {
     in_reserved: bool,
     chosen: bool,
     cpus: bool,
+    #[cfg(feature = "smp-boot")]
+    cpu: bool,
     cpu_child: bool,
     seen_child: bool,
     dynamic_reservation: bool,
@@ -81,6 +83,8 @@ impl Node<'_> {
         in_reserved: false,
         chosen: false,
         cpus: false,
+        #[cfg(feature = "smp-boot")]
+        cpu: false,
         cpu_child: false,
         seen_child: false,
         dynamic_reservation: false,
@@ -138,6 +142,8 @@ pub fn parse(bytes: &[u8], address: usize) -> Result<BootInfo, BootError> {
         entropy: None,
         ram: Regions::default(),
         reserved: Regions::default(),
+        #[cfg(feature = "smp-boot")]
+        cpus: super::topology::Cpus::default(),
         dtb: Region::from_size(address, total)?,
         initrd: None,
         timebase: None,
@@ -236,6 +242,24 @@ pub fn parse(bytes: &[u8], address: usize) -> Result<BootInfo, BootError> {
                 let node = stack[depth];
                 if !node.enabled {
                     continue;
+                }
+                #[cfg(feature = "smp-boot")]
+                if node.cpu_child && node.cpu {
+                    // CPU reg encodes one hardware ID without a size.
+                    // Reject the entire launch map without breaking memory discovery.
+                    let cells = node.reg_address_cells;
+                    let id = node
+                        .reg
+                        .filter(|reg| {
+                            !node.ambiguous
+                                && node.reg_size_cells == 0
+                                && (1..=2).contains(&cells)
+                                && reg.len() == cells * 4
+                        })
+                        .and_then(|reg| read_cells(reg, 0, cells));
+                    if id.is_none_or(|id| info.cpus.insert(id).is_err()) {
+                        info.cpus.invalid = true;
+                    }
                 }
                 if node.cpu_child && node.cpu_isa_seen {
                     isa_cpus_seen += 1;
@@ -418,6 +442,8 @@ pub fn parse(bytes: &[u8], address: usize) -> Result<BootInfo, BootError> {
                         node.size_cells_seen = true;
                     }
                     b"device_type" => match c_string(value) {
+                        #[cfg(feature = "smp-boot")]
+                        b"cpu" => node.cpu = true,
                         b"memory" => node.memory = true,
                         b"pci" => {
                             if node.pci_device_type_seen {
@@ -806,6 +832,36 @@ mod tests {
     use super::*;
     use std::vec::Vec;
 
+    #[cfg(feature = "smp-boot")]
+    #[test]
+    fn cpu_map_filters_disabled_and_rejects_incomplete_ids() {
+        for malformed in [false, true] {
+            let mut tree = Dtb::new(2, 2);
+            tree.memory(0x8000_0000, 0x1000_0000, true);
+            tree.begin(b"cpus");
+            tree.property(b"#address-cells", &1u32.to_be_bytes());
+            tree.property(b"#size-cells", &0u32.to_be_bytes());
+            for id in [3u32, 2, 1, 0] {
+                tree.begin(std::format!("cpu@{id}").as_bytes());
+                tree.property(b"device_type", b"cpu\0");
+                if id == 2 {
+                    tree.property(b"status", b"disabled\0");
+                }
+                if id != 1 || !malformed {
+                    tree.property(b"reg", &id.to_be_bytes());
+                }
+                tree.end();
+            }
+            tree.end();
+            let mut info = parse(&tree.finish(&[]), 0x8f00_0000).unwrap();
+            assert!(info.cpus.order(2).is_err());
+            if malformed {
+                assert!(info.cpus.order(3).is_err());
+            } else {
+                assert_eq!(info.cpus.order(3).unwrap(), &[3, 0, 1]);
+            }
+        }
+    }
     struct Dtb {
         structure: Vec<u8>,
         strings: Vec<u8>,

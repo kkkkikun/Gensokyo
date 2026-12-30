@@ -130,6 +130,7 @@ pub const TRAP_STACK_SIZE: usize = 32768;
 
 #[repr(align(16))]
 #[allow(dead_code)]
+#[cfg(not(feature = "smp-boot"))]
 pub struct TrapStack(pub [u8; TRAP_STACK_SIZE]);
 
 /// Private stack for traps taken in user mode.
@@ -138,6 +139,7 @@ pub struct TrapStack(pub [u8; TRAP_STACK_SIZE]);
 /// only (`U=0`).
 #[used]
 #[no_mangle]
+#[cfg(not(feature = "smp-boot"))]
 pub static mut RISCV64_TRAP_STACK: TrapStack = TrapStack([0; TRAP_STACK_SIZE]);
 
 /// Thread pointer the kernel uses while it handles a trap.
@@ -147,11 +149,13 @@ pub static mut RISCV64_TRAP_STACK: TrapStack = TrapStack([0; TRAP_STACK_SIZE]);
 /// `tp` is restored when the program continues.
 #[used]
 #[no_mangle]
+#[cfg(not(feature = "smp-boot"))]
 pub static mut RISCV64_KERNEL_THREAD_POINTER: usize = 0;
 
 /// Kernel stack pointer saved by `riscv64_enter_user` for the unwind path.
 #[used]
 #[no_mangle]
+#[cfg(not(feature = "smp-boot"))]
 pub static mut RISCV64_USER_ENTRY_CONTEXT: usize = 0;
 
 /// Non-zero while the currently running user slice has loaded live hardware FP
@@ -159,6 +163,7 @@ pub static mut RISCV64_USER_ENTRY_CONTEXT: usize = 0;
 /// `global_asm!` (`user.S`); all Rust accesses must be volatile under fat LTO.
 #[used]
 #[no_mangle]
+#[cfg(not(feature = "smp-boot"))]
 pub static mut RISCV64_USER_FP_ENABLED: usize = 0;
 
 /// Non-zero if the currently running user slice triggered a lazy FP trap
@@ -166,6 +171,7 @@ pub static mut RISCV64_USER_FP_ENABLED: usize = 0;
 /// when they only execute FP stores like `glibc` `_setjmp` (`fsd`).
 #[used]
 #[no_mangle]
+#[cfg(not(feature = "smp-boot"))]
 pub static mut RISCV64_USER_FP_TRAPPED: usize = 0;
 
 /// Live pointer to the immutable `UserContext` backing the current
@@ -175,6 +181,7 @@ pub static mut RISCV64_USER_FP_TRAPPED: usize = 0;
 /// Written by `global_asm!` (`user.S`); all Rust accesses must be volatile under fat LTO.
 #[used]
 #[no_mangle]
+#[cfg(not(feature = "smp-boot"))]
 pub static mut RISCV64_USER_FP_SOURCE: usize = 0;
 
 /// Offset of the saved kernel status inside the kernel context.
@@ -186,6 +193,12 @@ pub const CONTEXT_TP_OFFSET: usize = 120;
 
 global_asm!(
     include_str!("user.S"),
+    per_cpu=const super::super::local::SMP,
+    cpu_entry=const core::mem::offset_of!(super::super::local::Header,entry),
+    cpu_fp_enabled=const core::mem::offset_of!(super::super::local::Header,fp_enabled),
+    cpu_fp_trapped=const core::mem::offset_of!(super::super::local::Header,fp_trapped),
+    cpu_fp_source=const core::mem::offset_of!(super::super::local::Header,fp_source),
+
     trap_stack_size = const TRAP_STACK_SIZE,
     context_status = const CONTEXT_STATUS_OFFSET,
     context_gp = const CONTEXT_GP_OFFSET,
@@ -248,10 +261,9 @@ unsafe extern "C" {
 pub(super) unsafe fn capture_trap_fp_fast(
     sstatus: &mut usize,
 ) -> (crate::signal_frame::TrapFpRef, bool) {
-    let fp_live = unsafe { core::ptr::addr_of!(RISCV64_USER_FP_ENABLED).read_volatile() != 0 };
+    let fp_live = unsafe { fp_enabled().read_volatile() != 0 };
     if !fp_live {
-        let src = unsafe { core::ptr::addr_of!(RISCV64_USER_FP_SOURCE).read_volatile() }
-            as *const UserContext;
+        let src = unsafe { fp_source().read_volatile() } as *const UserContext;
         if src.is_null() {
             return (crate::signal_frame::TrapFpRef::ZERO, false);
         }
@@ -282,9 +294,8 @@ pub(super) unsafe fn capture_trap_fp(
 ) -> (crate::signal_frame::TrapFpRef, bool) {
     // SAFETY: sole hart with SIE=0; volatile loads/stores observe writes made
     // by `global_asm!` (`user.S`) under fat LTO.
-    let fp_live = unsafe { core::ptr::addr_of!(RISCV64_USER_FP_ENABLED).read_volatile() != 0 };
-    let src =
-        unsafe { core::ptr::addr_of!(RISCV64_USER_FP_SOURCE).read_volatile() } as *mut UserContext;
+    let fp_live = unsafe { fp_enabled().read_volatile() != 0 };
+    let src = unsafe { fp_source().read_volatile() } as *mut UserContext;
     if fp_live && (*sstatus & SSTATUS_FS_MASK) == SSTATUS_FS_DIRTY && !src.is_null() {
         unsafe {
             riscv64_save_user_fp(
@@ -292,7 +303,7 @@ pub(super) unsafe fn capture_trap_fp(
                 core::ptr::addr_of_mut!((*src).fcsr),
             );
             (*src).fp_enabled = 3;
-            core::ptr::addr_of_mut!(RISCV64_USER_FP_ENABLED).write_volatile(0);
+            fp_enabled().write_volatile(0);
         }
         *sstatus &= !SSTATUS_FS_MASK;
         let saved = unsafe { &*src };
@@ -336,12 +347,11 @@ pub(super) unsafe fn capture_trap_fp(
     not(feature = "user-probe")
 ))]
 pub(super) unsafe fn park_user_fp_for_switch(sstatus: &mut usize) -> bool {
-    let fp_live = unsafe { core::ptr::addr_of!(RISCV64_USER_FP_ENABLED).read_volatile() != 0 };
+    let fp_live = unsafe { fp_enabled().read_volatile() != 0 };
     if !fp_live && (*sstatus & SSTATUS_FS_MASK) == 0 {
         return false;
     }
-    let src =
-        unsafe { core::ptr::addr_of!(RISCV64_USER_FP_SOURCE).read_volatile() } as *mut UserContext;
+    let src = unsafe { fp_source().read_volatile() } as *mut UserContext;
     if fp_live && !src.is_null() {
         if (*sstatus & SSTATUS_FS_MASK) == SSTATUS_FS_DIRTY {
             unsafe {
@@ -356,8 +366,8 @@ pub(super) unsafe fn park_user_fp_for_switch(sstatus: &mut usize) -> bool {
         }
     }
     unsafe {
-        core::ptr::addr_of_mut!(RISCV64_USER_FP_ENABLED).write_volatile(0);
-        core::ptr::addr_of_mut!(RISCV64_USER_FP_TRAPPED).write_volatile(0);
+        fp_enabled().write_volatile(0);
+        fp_trapped().write_volatile(0);
     }
     *sstatus &= !SSTATUS_FS_MASK;
     true
@@ -384,10 +394,9 @@ pub(super) unsafe fn switch_user_fp_for_switch(
     sstatus: &mut usize,
     next: *const UserContext,
 ) -> bool {
-    let fp_live = unsafe { core::ptr::addr_of!(RISCV64_USER_FP_ENABLED).read_volatile() != 0 };
+    let fp_live = unsafe { fp_enabled().read_volatile() != 0 };
     if fp_live && (*sstatus & SSTATUS_FS_MASK) == SSTATUS_FS_DIRTY {
-        let src = unsafe { core::ptr::addr_of!(RISCV64_USER_FP_SOURCE).read_volatile() }
-            as *mut UserContext;
+        let src = unsafe { fp_source().read_volatile() } as *mut UserContext;
         if !src.is_null() {
             unsafe {
                 riscv64_save_user_fp(
@@ -399,8 +408,8 @@ pub(super) unsafe fn switch_user_fp_for_switch(
         }
     }
     unsafe {
-        core::ptr::addr_of_mut!(RISCV64_USER_FP_SOURCE).write_volatile(next as usize);
-        core::ptr::addr_of_mut!(RISCV64_USER_FP_TRAPPED).write_volatile(0);
+        fp_source().write_volatile(next as usize);
+        fp_trapped().write_volatile(0);
     }
     if !next.is_null() && unsafe { (*next).fp_enabled >= 2 } {
         unsafe { riscv64_restore_user_fp(next) };
@@ -409,7 +418,7 @@ pub(super) unsafe fn switch_user_fp_for_switch(
         *sstatus = (*sstatus & !SSTATUS_FS_MASK) | SSTATUS_FS_CLEAN;
         true
     } else {
-        unsafe { core::ptr::addr_of_mut!(RISCV64_USER_FP_ENABLED).write_volatile(0) };
+        unsafe { fp_enabled().write_volatile(0) };
         if (*sstatus & SSTATUS_FS_MASK) != 0 {
             *sstatus &= !SSTATUS_FS_MASK;
             true
@@ -431,10 +440,9 @@ pub(super) unsafe fn switch_user_fp_for_switch(
     not(feature = "user-probe")
 ))]
 pub(super) unsafe fn save_user_fp_for_clone(sstatus: &mut usize) -> bool {
-    let fp_live = unsafe { core::ptr::addr_of!(RISCV64_USER_FP_ENABLED).read_volatile() != 0 };
+    let fp_live = unsafe { fp_enabled().read_volatile() != 0 };
     if fp_live && (*sstatus & SSTATUS_FS_MASK) == SSTATUS_FS_DIRTY {
-        let src = unsafe { core::ptr::addr_of!(RISCV64_USER_FP_SOURCE).read_volatile() }
-            as *mut UserContext;
+        let src = unsafe { fp_source().read_volatile() } as *mut UserContext;
         if !src.is_null() {
             unsafe {
                 riscv64_save_user_fp(
@@ -466,8 +474,8 @@ pub(super) unsafe fn save_user_fp_for_clone(sstatus: &mut usize) -> bool {
 pub(super) unsafe fn set_user_fp_source_for_clone(next: *const UserContext) {
     // SAFETY: sole hart with SIE=0; volatile writes synchronize with `user.S`.
     unsafe {
-        core::ptr::addr_of_mut!(RISCV64_USER_FP_SOURCE).write_volatile(next as usize);
-        core::ptr::addr_of_mut!(RISCV64_USER_FP_TRAPPED).write_volatile(0);
+        fp_source().write_volatile(next as usize);
+        fp_trapped().write_volatile(0);
     }
 }
 
@@ -488,15 +496,15 @@ pub(super) unsafe fn discard_user_fp_for_exit(
     next: *const UserContext,
 ) -> bool {
     unsafe {
-        core::ptr::addr_of_mut!(RISCV64_USER_FP_SOURCE).write_volatile(next as usize);
-        core::ptr::addr_of_mut!(RISCV64_USER_FP_TRAPPED).write_volatile(0);
+        fp_source().write_volatile(next as usize);
+        fp_trapped().write_volatile(0);
     }
     if !next.is_null() && unsafe { (*next).fp_enabled >= 2 } {
         unsafe { riscv64_restore_user_fp(next) };
         *sstatus = (*sstatus & !SSTATUS_FS_MASK) | SSTATUS_FS_CLEAN;
         true
     } else {
-        unsafe { core::ptr::addr_of_mut!(RISCV64_USER_FP_ENABLED).write_volatile(0) };
+        unsafe { fp_enabled().write_volatile(0) };
         if (*sstatus & SSTATUS_FS_MASK) != 0 {
             *sstatus &= !SSTATUS_FS_MASK;
             true
@@ -508,9 +516,8 @@ pub(super) unsafe fn discard_user_fp_for_exit(
 
 pub(super) unsafe fn activate_user_fp() -> usize {
     // SAFETY: sole hart with SIE=0; volatile accesses observe `user.S` writes.
-    unsafe { core::ptr::addr_of_mut!(RISCV64_USER_FP_TRAPPED).write_volatile(1) };
-    let src = unsafe { core::ptr::addr_of!(RISCV64_USER_FP_SOURCE).read_volatile() }
-        as *const UserContext;
+    unsafe { fp_trapped().write_volatile(1) };
+    let src = unsafe { fp_source().read_volatile() } as *const UserContext;
     if !src.is_null() && unsafe { (*src).fp_enabled != 0 } {
         unsafe { riscv64_restore_user_fp(src) };
         SSTATUS_FS_CLEAN
@@ -529,7 +536,7 @@ pub(super) unsafe fn activate_user_fp() -> usize {
 /// `dst` must point to valid, aligned, exclusively writable `UserContext` memory.
 pub(super) unsafe fn snapshot_user_fp_in_place(sstatus: usize, dst: *mut UserContext) {
     // SAFETY: sole hart with SIE=0; volatile loads observe `user.S` writes under fat LTO.
-    let fp_live = unsafe { core::ptr::addr_of!(RISCV64_USER_FP_ENABLED).read_volatile() != 0 };
+    let fp_live = unsafe { fp_enabled().read_volatile() != 0 };
     if fp_live && (sstatus & SSTATUS_FS_MASK) == SSTATUS_FS_DIRTY {
         unsafe {
             riscv64_save_user_fp(
@@ -540,9 +547,8 @@ pub(super) unsafe fn snapshot_user_fp_in_place(sstatus: usize, dst: *mut UserCon
         }
         return;
     }
-    let trapped = unsafe { core::ptr::addr_of!(RISCV64_USER_FP_TRAPPED).read_volatile() != 0 };
-    let src = unsafe { core::ptr::addr_of!(RISCV64_USER_FP_SOURCE).read_volatile() }
-        as *const UserContext;
+    let trapped = unsafe { fp_trapped().read_volatile() != 0 };
+    let src = unsafe { fp_source().read_volatile() } as *const UserContext;
     if core::ptr::eq(src, dst) {
         // In-place fast path: `dst.fregisters` and `dst.fcsr` already hold the
         // saved FP snapshot; only update adaptive hysteresis in `fp_enabled`.
@@ -621,4 +627,56 @@ pub unsafe fn resume_user(context: *const UserContext) -> UserEvent {
     crate::cpu::user();
     unsafe { riscv64_resume_user(context) };
     crate::user::take_outcome()
+}
+
+#[inline(always)]
+pub(super) fn fp_source() -> *mut usize {
+    #[cfg(not(feature = "smp-boot"))]
+    {
+        core::ptr::addr_of_mut!(RISCV64_USER_FP_SOURCE)
+    }
+    #[cfg(feature = "smp-boot")]
+    // SAFETY: project only the aligned field of this CPU's permanent header.
+    unsafe {
+        core::ptr::addr_of_mut!((*super::super::local::header()).fp_source)
+    }
+}
+
+#[inline(always)]
+pub(super) fn fp_enabled() -> *mut usize {
+    #[cfg(not(feature = "smp-boot"))]
+    {
+        core::ptr::addr_of_mut!(RISCV64_USER_FP_ENABLED)
+    }
+    #[cfg(feature = "smp-boot")]
+    // SAFETY: project only the aligned field of this CPU's permanent header.
+    unsafe {
+        core::ptr::addr_of_mut!((*super::super::local::header()).fp_enabled)
+    }
+}
+
+#[inline(always)]
+pub(super) fn fp_trapped() -> *mut usize {
+    #[cfg(not(feature = "smp-boot"))]
+    {
+        core::ptr::addr_of_mut!(RISCV64_USER_FP_TRAPPED)
+    }
+    #[cfg(feature = "smp-boot")]
+    // SAFETY: project only the aligned field of this CPU's permanent header.
+    unsafe {
+        core::ptr::addr_of_mut!((*super::super::local::header()).fp_trapped)
+    }
+}
+
+#[inline(always)]
+#[cfg(any(feature = "disk-suite", feature = "user-probe"))]
+pub(super) fn trap_base() -> usize {
+    #[cfg(not(feature = "smp-boot"))]
+    {
+        core::ptr::addr_of!(RISCV64_TRAP_STACK) as usize
+    }
+    #[cfg(feature = "smp-boot")]
+    {
+        super::super::local::header() as usize - TRAP_STACK_SIZE
+    }
 }

@@ -25,6 +25,7 @@
 pub mod accounting;
 pub mod cred;
 pub mod current;
+pub mod dispatch;
 pub mod resource;
 pub mod signal;
 pub mod thread;

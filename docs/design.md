@@ -1,5 +1,11 @@
 # 内核分阶段设计
 
+2026-12-30 [Phase 54](stages/2026-12-30-phase54-local-irq.md)。[每核状态边界](design/single-hart-ownership.md) 和启动中断验证。普通调度仍只在引导核运行。
+
+2026-12-30 [Phase 53](stages/2026-12-30-phase53-secondary.md)。双架构副核分栈、逻辑编号与上线停驻协议。调度和回收仍由引导核独占。
+
+2026-12-29 [Phase 52](stages/2026-12-29-phase52-dispatch.md)。[单核执行权和对象生存期](design/single-hart-ownership.md) 记录实时扫描、用户进入、事件分类、结算与回收边界。
+
 2026-12-29 [Phase 51](stages/2026-12-29-phase51-vm-pipe.md)。原工作区接入 49G 和 50K。匿名与堆缺页复用末级页表提示，管道以私有页保护验证重复传输，保持单核约束。
 
 2026-12-28 [Phase 50](stages/2026-12-28-phase50-ramfs-paths.md)。目录表限额回收、路径跨页验证与同级目录查找。保留多核与缓存占用边界。

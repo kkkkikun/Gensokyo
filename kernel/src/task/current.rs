@@ -6,7 +6,7 @@
 //! without the trap handler needing a pointer into the task table.
 //!
 //! The holder is a set of atomics instead of a lock, because this stage runs
-//! one user program at a time on one core with interrupts disabled. That
+//! one user program per CPU at a time with interrupts disabled. That
 //! execution model, and not the atomics, is what keeps the identity consistent:
 //! the publisher and the reader cannot interleave, so a reader sees the
 //! PID, parent, group and session that belong together. These atomics are not a
@@ -21,14 +21,14 @@ use core::sync::atomic::{AtomicU32, Ordering};
 
 use super::{ProcessId, ProcessIdentity};
 
-/// The identifier of the running process, or zero if no process runs.
-static CURRENT_PID: AtomicU32 = AtomicU32::new(0);
-static CURRENT_TID: AtomicU32 = AtomicU32::new(0);
+// The identifier of the running process, or zero if no process runs.
+static CURRENT_PID: crate::boot::CpuLocal<AtomicU32> = crate::cpu_local!(AtomicU32::new(0));
+static CURRENT_TID: crate::boot::CpuLocal<AtomicU32> = crate::cpu_local!(AtomicU32::new(0));
 
-/// The identifier of the parent of the running process, or zero if it has none.
-static CURRENT_PARENT: AtomicU32 = AtomicU32::new(0);
-static CURRENT_GROUP: AtomicU32 = AtomicU32::new(0);
-static CURRENT_SESSION: AtomicU32 = AtomicU32::new(0);
+// The identifier of the parent of the running process, or zero if it has none.
+static CURRENT_PARENT: crate::boot::CpuLocal<AtomicU32> = crate::cpu_local!(AtomicU32::new(0));
+static CURRENT_GROUP: crate::boot::CpuLocal<AtomicU32> = crate::cpu_local!(AtomicU32::new(0));
+static CURRENT_SESSION: crate::boot::CpuLocal<AtomicU32> = crate::cpu_local!(AtomicU32::new(0));
 
 /// Publish the identity of the process that starts running.
 pub fn publish(identity: ProcessIdentity) {

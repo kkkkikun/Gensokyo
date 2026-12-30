@@ -22,6 +22,12 @@ _start:
     la sp, boot_stack_top
     # Preserve OpenSBI a0=hart ID and a1=DTB; no third boot argument on RV.
     li a2, 0
+    # CPU zero owns the first privileged stack. Its index is zeroed by BSS.
+    .if {per_cpu}
+    la tp, CPU_TRAPS
+    li t0, {stack}
+    add tp, tp, t0
+    .endif
     call rust_main
 1:
     wfi

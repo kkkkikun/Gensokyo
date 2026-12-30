@@ -1,3 +1,4 @@
+# SMP: kernel tp addresses the header immediately above the trap stack.
 .section .text.user, "ax"
 # Save kernel callee-saved + reserved ABI registers and CRMD onto the active
 # kernel stack so loongarch64_unwind_to_kernel can resume after a user slice ends.
@@ -23,7 +24,11 @@
     st.d $t0, $sp, {context_crmd}
     st.d $r21, $sp, {context_r21}
     st.d $r2, $sp, {context_tp}
+    .if {per_cpu}
+    addi.d $t0, $tp, {cpu_entry}
+    .else
     la.local $t0, LOONGARCH64_USER_ENTRY_CONTEXT
+    .endif
     st.d $sp, $t0, 0
 .endm
 
@@ -82,20 +87,36 @@ loongarch64_enter_user:
     save_kernel_context
     # Set exception return address (ERA = 0x6) and fixed PLV3 PRMD (0x1).
     csrwr $a0, 0x6
+    .if {per_cpu}
+    addi.d $t0, $tp, {cpu_prmd}
+    .else
     la.local $t0, LOONGARCH64_USER_PRMD
+    .endif
     ld.d $t0, $t0, 0
     csrwr $t0, 0x1
     # Defer scalar FP activation (`EUEN=0`) until the task executes its first
     # FP instruction (`FPD` exception). Hardware FP state is already scrubbed.
     csrwr $zero, 0x2
+    .if {per_cpu}
+    addi.d $t0, $tp, {cpu_fp_enabled}
+    .else
     la.local $t0, LOONGARCH64_USER_FP_ENABLED
+    .endif
     st.d $zero, $t0, 0
+    .if {per_cpu}
+    addi.d $t0, $tp, {cpu_fp_source}
+    .else
     la.local $t0, LOONGARCH64_USER_FP_SOURCE
+    .endif
     st.d $zero, $t0, 0
     # Arm SAVE0 (0x30) with the top of the trusted kernel trap stack while in PLV3.
+    .if {per_cpu}
+    move $t0, $tp
+    .else
     la.local $t0, LOONGARCH64_TRAP_STACK
     li.d $t1, {trap_stack_size}
     add.d $t0, $t0, $t1
+    .endif
     csrwr $t0, 0x30
     # Hold user stack and first argument across full GPR scrub.
     move $t0, $a1
@@ -143,19 +164,35 @@ loongarch64_resume_user:
     move $r20, $a0
     ld.d $t0, $r20, {user_pc}
     csrwr $t0, 0x6
+    .if {per_cpu}
+    addi.d $t0, $tp, {cpu_prmd}
+    .else
     la.local $t0, LOONGARCH64_USER_PRMD
+    .endif
     ld.d $t0, $t0, 0
     csrwr $t0, 0x1
     # On-demand lazy scalar FP: EUEN is already 0 in PLV0. Record `context` in
     # LOONGARCH64_USER_FP_SOURCE and enter PLV3 with EUEN=0 so slices that run
     # no FP instructions pay zero FP loads, saves, scrubs, or EUEN CSR writes.
+    .if {per_cpu}
+    addi.d $t1, $tp, {cpu_fp_enabled}
+    .else
     la.local $t1, LOONGARCH64_USER_FP_ENABLED
+    .endif
     st.d $zero, $t1, 0
+    .if {per_cpu}
+    addi.d $t1, $tp, {cpu_fp_source}
+    .else
     la.local $t1, LOONGARCH64_USER_FP_SOURCE
+    .endif
     st.d $r20, $t1, 0
+    .if {per_cpu}
+    move $t0, $tp
+    .else
     la.local $t0, LOONGARCH64_TRAP_STACK
     li.d $t1, {trap_stack_size}
     add.d $t0, $t0, $t1
+    .endif
     csrwr $t0, 0x30
     # $r20 ($t8) remains the context base until the final load. No PLV0
     # instruction dereferences $sp ($r3) after restoring the user stack value.
@@ -196,15 +233,27 @@ loongarch64_resume_user:
 .globl loongarch64_unwind_to_kernel
 .type loongarch64_unwind_to_kernel, @function
 loongarch64_unwind_to_kernel:
+    .if {per_cpu}
+    addi.d $t0, $tp, {cpu_entry}
+    .else
     la.local $t0, LOONGARCH64_USER_ENTRY_CONTEXT
+    .endif
     ld.d $sp, $t0, 0
     # Restore kernel CRMD, reserved $r21/$tp, scrub FP only if activated, and clear SAVE0.
     csrwr $zero, 0x30
     # Clear borrowed UserContext pointer; scrub FP and reset EUEN only if this
     # slice loaded live FP state (otherwise EUEN is already 0).
+    .if {per_cpu}
+    addi.d $t0, $tp, {cpu_fp_source}
+    .else
     la.local $t0, LOONGARCH64_USER_FP_SOURCE
+    .endif
     st.d $zero, $t0, 0
+    .if {per_cpu}
+    addi.d $t0, $tp, {cpu_fp_enabled}
+    .else
     la.local $t0, LOONGARCH64_USER_FP_ENABLED
+    .endif
     ld.d $t1, $t0, 0
     beqz $t1, .Lunwind_fp_done
     st.d $zero, $t0, 0
@@ -240,7 +289,11 @@ loongarch64_init_user_fp:
     zero_user_fp
     # Leave EUEN.FPE=1 active for the returning PLV3 slice (PLV0 kernel is
     # compiled soft-float; unwind_to_kernel clears EUEN=0 on slice end).
+    .if {per_cpu}
+    addi.d $t0, $tp, {cpu_fp_enabled}
+    .else
     la.local $t0, LOONGARCH64_USER_FP_ENABLED
+    .endif
     li.d $t1, 1
     st.d $t1, $t0, 0
     jirl $zero, $r1, 0
@@ -304,7 +357,11 @@ loongarch64_restore_user_fp:
     fld.d $f30, $a0, {user_fregisters}+30*8
     fld.d $f31, $a0, {user_fregisters}+31*8
     # Leave EUEN.FPE=1 active for the returning PLV3 slice; unwind clears EUEN=0.
+    .if {per_cpu}
+    addi.d $t0, $tp, {cpu_fp_enabled}
+    .else
     la.local $t0, LOONGARCH64_USER_FP_ENABLED
+    .endif
     li.d $t1, 1
     st.d $t1, $t0, 0
     jirl $zero, $r1, 0

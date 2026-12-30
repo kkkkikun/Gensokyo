@@ -1,5 +1,11 @@
 # 验证与调试记录
 
+2026-12-30 [Phase 54](stages/2026-12-30-phase54-local-irq.md)。LA 四核的定时器成功后，逻辑 1 首个 IPI 往返超时。QEMU 的副核 ROM 会写 CORE_EN，引导核绕过这一步，设备仅在 status 与 en 有交集时拉高中断。安装阶段为两端通信的每个 LA 核显式使能动作 0 后，四核重试及压力测试通过。未改测例或放宽超时。
+
+2026-12-30 [Phase 53](stages/2026-12-30-phase53-secondary.md)。所有权检查首次拒绝未登记的 SECONDARY_STACKS，现已记录。另在隔离副本验证副核缺席和超限时的中止路径。
+
+2026-12-29 [Phase 52](stages/2026-12-29-phase52-dispatch.md)。对照配置复现读写 FIFO 写入 EBADF。普通管道分支把可读当成不可写，现对 write 和 writev 检查 is_writer。阶段记录保留错误配置与超时证据。
+
 2026-12-29 [Phase 51](stages/2026-12-29-phase51-vm-pipe.md)。部分翻译失败要先废弃旧键。短命写保护导致密集写入退化，固定工作量对照与退避策略见阶段记录。
 
 2026-12-28 [Phase 50](stages/2026-12-28-phase50-ramfs-paths.md)。连续删除因参数换页反复扫描后缀。按真实映射续验，记录短名、目录代次、退化项和全盘验证。

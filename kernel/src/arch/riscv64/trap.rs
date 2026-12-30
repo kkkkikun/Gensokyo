@@ -192,6 +192,9 @@ extern "C" fn riscv64_express_close(a0: usize) -> ExpressReturn {
 
 global_asm!(
     include_str!("trap.S"),
+    per_cpu=const super::super::local::SMP,
+    cpu_entry=const core::mem::offset_of!(super::super::local::Header,entry),
+
     frame_size = const size_of::<TrapFrame>(),
     sstatus = const offset_of!(TrapFrame, sstatus),
     sepc = const offset_of!(TrapFrame, sepc),
@@ -445,8 +448,8 @@ pub fn last_user_trap() -> Option<UserTrapRecord> {
 ))]
 #[inline(always)]
 fn fast_signal_resume_guard(frame: &TrapFrame, resume_code: usize) -> usize {
-    static FAST_SIG_WATCHDOG_STRIDE: core::sync::atomic::AtomicU8 =
-        core::sync::atomic::AtomicU8::new(0);
+    static FAST_SIG_WATCHDOG_STRIDE: gensokyo::boot::CpuLocal<core::sync::atomic::AtomicU8> =
+        gensokyo::cpu_local!(core::sync::atomic::AtomicU8::new(0));
     let tick = FAST_SIG_WATCHDOG_STRIDE.load(core::sync::atomic::Ordering::Relaxed);
     FAST_SIG_WATCHDOG_STRIDE.store(tick.wrapping_add(1), core::sync::atomic::Ordering::Relaxed);
     if tick == 0 {
@@ -568,7 +571,7 @@ fn handle_user_trap(frame: &mut TrapFrame) -> usize {
     let code = frame.scause & !(1usize << (usize::BITS - 1));
     #[cfg(feature = "disk-suite")]
     if interrupt && code == 5 {
-        let stack = core::ptr::addr_of!(super::user::RISCV64_TRAP_STACK) as *const u8 as usize;
+        let stack = super::user::trap_base();
         let address = frame as *const TrapFrame as usize;
         assert!(
             address >= stack
@@ -597,7 +600,7 @@ fn handle_user_trap(frame: &mut TrapFrame) -> usize {
     }
     #[cfg(feature = "user-probe")]
     {
-        let stack = core::ptr::addr_of!(super::user::RISCV64_TRAP_STACK) as *const u8 as usize;
+        let stack = super::user::trap_base();
         let frame_address = frame as *const TrapFrame as usize;
         crate::println!(
             "Gensokyo: user trap frame={:#x} trap-stack={:#x}..{:#x} interrupted-sp={:#x} cause={}",
@@ -650,7 +653,7 @@ fn handle_user_trap(frame: &mut TrapFrame) -> usize {
                         &mut frame.sepc,
                         request,
                         pre_wait,
-                        core::ptr::addr_of_mut!(super::user::RISCV64_USER_FP_SOURCE),
+                        super::user::fp_source(),
                         || {
                             fs_changed = super::user::park_user_fp_for_switch(&mut frame.sstatus);
                         },
@@ -799,8 +802,8 @@ fn handle_user_trap(frame: &mut TrapFrame) -> usize {
         // check synchronously after releasing the user-space borrow.
         #[cfg(feature = "disk-suite")]
         {
-            static FAST_WATCHDOG_STRIDE: core::sync::atomic::AtomicU8 =
-                core::sync::atomic::AtomicU8::new(0);
+            static FAST_WATCHDOG_STRIDE: gensokyo::boot::CpuLocal<core::sync::atomic::AtomicU8> =
+                gensokyo::cpu_local!(core::sync::atomic::AtomicU8::new(0));
             let check_watchdog = match outcome {
                 SyscallOutcome::Return(value) if value != -4 => {
                     let tick = FAST_WATCHDOG_STRIDE.load(core::sync::atomic::Ordering::Relaxed);

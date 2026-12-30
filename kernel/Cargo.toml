@@ -20,6 +20,13 @@ axfs_vfs = { version = "=0.1.2", optional = true }
 axerrno = { version = "=0.1.0", optional = true }
 
 [features]
+# QEMU virt secondary startup and parking only. No parallel task execution.
+smp-boot = []
+# Repeat the boot-only sequenced IPI handshake 100,000 times per peer.
+smp-irq-probe = ["smp-boot"]
+# Diagnostic single-hart runner: take the normal scheduler path instead of
+# assembly batches and direct peer handoffs. Does not enable SMP.
+serial-dispatch = []
 # Trusted component probe only; this does not enable writable user mounts.
 ramfs-probe = ["dep:axfs_ramfs", "dep:axfs_vfs", "dep:axerrno"]
 # Development policy: one /tmp RAM mount per program family, shared by its

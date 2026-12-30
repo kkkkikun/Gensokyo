@@ -1,3 +1,4 @@
+# SMP: kernel tp addresses the header immediately above the trap stack.
 .section .text.user, "ax"
 .macro save_kernel_context
     # Save the kernel context so a user exit can return to this caller. The
@@ -21,7 +22,11 @@
     sd t1, {context_status}(sp)
     sd gp, {context_gp}(sp)
     sd tp, {context_tp}(sp)
+    .if {per_cpu}
+    addi t0, tp, {cpu_entry}
+    .else
     la t0, RISCV64_USER_ENTRY_CONTEXT
+    .endif
     sd sp, 0(t0)
 .endm
 
@@ -80,17 +85,33 @@ riscv64_enter_user:
     # initialization until the task actually executes its first FP instruction.
     li t1, {user_sstatus_off}
     csrw sstatus, t1
+    .if {per_cpu}
+    addi t1, tp, {cpu_fp_enabled}
+    .else
     la t1, RISCV64_USER_FP_ENABLED
+    .endif
     sd zero, 0(t1)
+    .if {per_cpu}
+    addi t1, tp, {cpu_fp_trapped}
+    .else
     la t1, RISCV64_USER_FP_TRAPPED
+    .endif
     sd zero, 0(t1)
+    .if {per_cpu}
+    addi t1, tp, {cpu_fp_source}
+    .else
     la t1, RISCV64_USER_FP_SOURCE
+    .endif
     sd zero, 0(t1)
     # Arm the user trap stack: while the CPU is in user mode, sscratch holds
     # the top of the private kernel trap stack.
+    .if {per_cpu}
+    mv t1, tp
+    .else
     la t1, RISCV64_TRAP_STACK
     li t2, {trap_stack_size}
     add t1, t1, t2
+    .endif
     csrw sscratch, t1
     # Keep the user stack pointer and the first argument in registers that the
     # clearing below does not touch.
@@ -150,20 +171,36 @@ riscv64_resume_user:
     # Adaptive on-demand lazy FPU: cool (1) or unused (0) contexts enter with
     # FS=Off (zero FP loads/saves/scrubs/CSR writes); hot (2) contexts (e.g.
     # glibc pthread threads running _setjmp) eagerly restore FP with FS=Clean.
+    .if {per_cpu}
+    addi t1, tp, {cpu_fp_trapped}
+    .else
     la t1, RISCV64_USER_FP_TRAPPED
+    .endif
     sd zero, 0(t1)
+    .if {per_cpu}
+    addi t1, tp, {cpu_fp_source}
+    .else
     la t1, RISCV64_USER_FP_SOURCE
+    .endif
     sd t6, 0(t1)
     ld t1, {user_fp_enabled}(t6)
     li t2, 2
     bgeu t1, t2, .Lresume_fp_hot
+    .if {per_cpu}
+    addi t1, tp, {cpu_fp_enabled}
+    .else
     la t1, RISCV64_USER_FP_ENABLED
+    .endif
     sd zero, 0(t1)
     li t0, {user_sstatus_off}
     csrw sstatus, t0
     j .Lresume_gprs
 .Lresume_fp_hot:
+    .if {per_cpu}
+    addi t1, tp, {cpu_fp_enabled}
+    .else
     la t1, RISCV64_USER_FP_ENABLED
+    .endif
     li t2, 1
     sd t2, 0(t1)
     li t0, {user_sstatus_clean}
@@ -207,9 +244,13 @@ riscv64_resume_user:
     .option pop
     csrw sstatus, t0
 .Lresume_gprs:
+    .if {per_cpu}
+    mv t0, tp
+    .else
     la t0, RISCV64_TRAP_STACK
     li t1, {trap_stack_size}
     add t0, t0, t1
+    .endif
     csrw sscratch, t0
     # t6 is the context base until the final load. SP is only a saved user
     # integer; after restoring it, no S-mode instruction addresses via SP.
@@ -253,11 +294,23 @@ riscv64_resume_user:
 riscv64_unwind_to_kernel:
     # Clear the borrowed UserContext pointer and scrub hardware user FP state
     # only if this slice loaded live FP state.
+    .if {per_cpu}
+    addi t0, tp, {cpu_fp_source}
+    .else
     la t0, RISCV64_USER_FP_SOURCE
+    .endif
     sd zero, 0(t0)
+    .if {per_cpu}
+    addi t0, tp, {cpu_fp_trapped}
+    .else
     la t0, RISCV64_USER_FP_TRAPPED
+    .endif
     sd zero, 0(t0)
+    .if {per_cpu}
+    addi t0, tp, {cpu_fp_enabled}
+    .else
     la t0, RISCV64_USER_FP_ENABLED
+    .endif
     ld t1, 0(t0)
     beqz t1, .Lunwind_fp_done
     sd zero, 0(t0)
@@ -268,7 +321,11 @@ riscv64_unwind_to_kernel:
     # Restore the kernel context saved by riscv64_enter_user and return to the
     # kernel continuation point. The user root is still active here; the caller
     # restores the kernel root before it drops the user mappings.
+    .if {per_cpu}
+    addi t0, tp, {cpu_entry}
+    .else
     la t0, RISCV64_USER_ENTRY_CONTEXT
+    .endif
     ld sp, 0(t0)
     # Restore the kernel status (FS=Off), gp and tp, so the continuation point
     # is not left with the privilege level or register state of the user task.
@@ -306,7 +363,11 @@ riscv64_init_user_fp:
     zero_user_fp
     li t0, {sstatus_fs_mask}
     csrc sstatus, t0
+    .if {per_cpu}
+    addi t0, tp, {cpu_fp_enabled}
+    .else
     la t0, RISCV64_USER_FP_ENABLED
+    .endif
     li t1, 1
     sd t1, 0(t0)
     ret
@@ -358,7 +419,11 @@ riscv64_restore_user_fp:
     .option pop
     li t0, {sstatus_fs_mask}
     csrc sstatus, t0
+    .if {per_cpu}
+    addi t0, tp, {cpu_fp_enabled}
+    .else
     la t0, RISCV64_USER_FP_ENABLED
+    .endif
     li t1, 1
     sd t1, 0(t0)
     ret

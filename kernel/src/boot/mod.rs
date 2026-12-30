@@ -1,6 +1,8 @@
 //! Bounded boot memory maps. No heap, device access, or address translation here.
 
 mod fdt;
+#[cfg(feature = "smp-boot")]
+pub mod topology;
 
 pub use fdt::parse as parse_dtb;
 
@@ -218,6 +220,8 @@ pub struct PciHostBridge {
 
 #[derive(Debug)]
 pub struct BootInfo {
+    #[cfg(feature = "smp-boot")]
+    pub cpus: topology::Cpus,
     /// Opaque, non-cloneable boot seed. Debug output never prints its bytes.
     pub entropy: Option<crate::random::Seed>,
     pub ram: Regions<MAX_RAM_REGIONS>,
@@ -372,6 +376,8 @@ mod tests {
             entropy: None,
             ram: Regions::default(),
             reserved: Regions::default(),
+            #[cfg(feature = "smp-boot")]
+            cpus: topology::Cpus::default(),
             dtb: Region::default(),
             initrd: None,
             timebase: None,
@@ -447,6 +453,8 @@ mod tests {
             entropy: None,
             ram: Regions::default(),
             reserved: Regions::default(),
+            #[cfg(feature = "smp-boot")]
+            cpus: topology::Cpus::default(),
             dtb: Region::default(),
             initrd: None,
             timebase: None,
@@ -488,4 +496,28 @@ mod tests {
             .iter()
             .any(|r| r.contains(0) || r.contains(0x11000)));
     }
+}
+
+/// Keep the original static declaration order and ABI on a single CPU.
+#[cfg(not(feature = "smp-boot"))]
+pub type CpuLocal<T> = T;
+#[cfg(feature = "smp-boot")]
+pub use topology::Local as CpuLocal;
+
+/// Expand only the initializer. Moving the static items themselves into
+/// a macro also changes placement of hot globals in single-CPU images.
+#[macro_export]
+macro_rules! cpu_local {
+    ($initial:expr) => {{
+        #[cfg(not(feature = "smp-boot"))]
+        {
+            $initial
+        }
+        #[cfg(feature = "smp-boot")]
+        {
+            $crate::boot::topology::Local(
+                [const { $crate::boot::topology::Line($initial) }; $crate::boot::topology::LIMIT],
+            )
+        }
+    }};
 }

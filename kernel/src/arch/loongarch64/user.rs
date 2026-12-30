@@ -16,7 +16,7 @@ use crate::user::UserEvent;
 /// Fixed PLV3 entry/resume policy written to `CSR_PRMD (0x1)`:
 /// `PPLV = 3` (PLV3 user mode), `PIE = 0` (interrupts disabled), `PWE = 0`.
 /// Checked against LoongArch Reference Manual Vol. 1 Section 7.4 (`PRMD`).
-pub(super) const USER_PRMD: usize = 3;
+pub(crate) const USER_PRMD: usize = 3;
 
 /// `CSR_PRMD.PIE` (`1 << 2`), set in `LOONGARCH64_USER_PRMD` only while a
 /// timed run owns the architectural timer (`TI`) watchdog. PLV0 `CRMD.IE` stays `0`.
@@ -30,6 +30,7 @@ pub(super) const CSR_EUEN_FPE: usize = 1;
 /// (`3`) whenever no single-owner timer watchdog is armed, and temporarily
 /// enables `PRMD.PIE` (`7`) only while `watchdog::Budget` is active.
 #[no_mangle]
+#[cfg(not(feature = "smp-boot"))]
 pub static LOONGARCH64_USER_PRMD: AtomicUsize = AtomicUsize::new(USER_PRMD);
 
 const _: () = assert!(size_of::<AtomicUsize>() == size_of::<usize>());
@@ -139,16 +140,19 @@ pub const TRAP_STACK_SIZE: usize = 32768;
 
 #[repr(align(16))]
 #[allow(dead_code)]
+#[cfg(not(feature = "smp-boot"))]
 pub struct TrapStack(pub [u8; TRAP_STACK_SIZE]);
 
 /// Private kernel stack for traps taken in PLV3 user mode.
 #[used]
 #[no_mangle]
+#[cfg(not(feature = "smp-boot"))]
 pub static mut LOONGARCH64_TRAP_STACK: TrapStack = TrapStack([0; TRAP_STACK_SIZE]);
 
 /// Saved kernel continuation `$sp` captured by `save_kernel_context` for unwind.
 #[used]
 #[no_mangle]
+#[cfg(not(feature = "smp-boot"))]
 pub static mut LOONGARCH64_USER_ENTRY_CONTEXT: usize = 0;
 
 /// Non-zero while the active PLV3 slice has loaded live scalar FP state
@@ -156,6 +160,7 @@ pub static mut LOONGARCH64_USER_ENTRY_CONTEXT: usize = 0;
 /// Written by `global_asm!` (`user.S`); all Rust accesses must be volatile under fat LTO.
 #[used]
 #[no_mangle]
+#[cfg(not(feature = "smp-boot"))]
 pub static mut LOONGARCH64_USER_FP_ENABLED: usize = 0;
 
 /// Live pointer to the immutable `UserContext` backing the current
@@ -163,6 +168,7 @@ pub static mut LOONGARCH64_USER_FP_ENABLED: usize = 0;
 /// Written by `global_asm!` (`user.S`); all Rust accesses must be volatile under fat LTO.
 #[used]
 #[no_mangle]
+#[cfg(not(feature = "smp-boot"))]
 pub static mut LOONGARCH64_USER_FP_SOURCE: usize = 0;
 
 /// Offset of saved kernel `CRMD` inside the 128-byte continuation frame.
@@ -174,6 +180,12 @@ pub const CONTEXT_TP_OFFSET: usize = 104;
 
 global_asm!(
     include_str!("user.S"),
+    per_cpu=const super::super::local::SMP,
+    cpu_entry=const core::mem::offset_of!(super::super::local::Header,entry),
+    cpu_prmd=const core::mem::offset_of!(super::super::local::Header,prmd),
+    cpu_fp_enabled=const core::mem::offset_of!(super::super::local::Header,fp_enabled),
+    cpu_fp_source=const core::mem::offset_of!(super::super::local::Header,fp_source),
+
     trap_stack_size = const TRAP_STACK_SIZE,
     context_crmd = const CONTEXT_CRMD_OFFSET,
     context_r21 = const CONTEXT_R21_OFFSET,
@@ -201,7 +213,7 @@ unsafe extern "C" {
 pub(super) fn user_fp_enabled() -> bool {
     // SAFETY: sole hart in PLV0 with interrupts disabled; volatile load sees
     // stores performed by `global_asm!` (`user.S`) under fat LTO.
-    unsafe { core::ptr::addr_of!(LOONGARCH64_USER_FP_ENABLED).read_volatile() != 0 }
+    unsafe { fp_enabled().read_volatile() != 0 }
 }
 
 /// Lazily activate scalar FP on the slice's first `FPD` trap: restores saved
@@ -235,8 +247,7 @@ pub(super) fn user_fp_enabled() -> bool {
 ))]
 pub(super) unsafe fn capture_trap_fp_fast() -> crate::signal_frame::TrapFpRef {
     if !user_fp_enabled() {
-        let src = unsafe { core::ptr::addr_of!(LOONGARCH64_USER_FP_SOURCE).read_volatile() }
-            as *const UserContext;
+        let src = unsafe { fp_source().read_volatile() } as *const UserContext;
         if src.is_null() {
             return crate::signal_frame::TrapFpRef::ZERO;
         }
@@ -266,8 +277,7 @@ pub(super) unsafe fn capture_trap_fp_fast() -> crate::signal_frame::TrapFpRef {
 /// `LOONGARCH64_USER_FP_SOURCE` must be null or point to the active thread's
 /// live `UserContext` for the duration of the returned reference.
 pub(super) unsafe fn capture_trap_fp() -> crate::signal_frame::TrapFpRef {
-    let src = unsafe { core::ptr::addr_of!(LOONGARCH64_USER_FP_SOURCE).read_volatile() }
-        as *mut UserContext;
+    let src = unsafe { fp_source().read_volatile() } as *mut UserContext;
     if user_fp_enabled() && !src.is_null() {
         unsafe {
             loongarch64_save_user_fp(
@@ -276,7 +286,7 @@ pub(super) unsafe fn capture_trap_fp() -> crate::signal_frame::TrapFpRef {
                 core::ptr::addr_of_mut!((*src).fcc),
             );
             (*src).fp_enabled = 1;
-            core::ptr::addr_of_mut!(LOONGARCH64_USER_FP_ENABLED).write_volatile(0);
+            fp_enabled().write_volatile(0);
         }
         let saved = unsafe { &*src };
         return crate::signal_frame::TrapFpRef {
@@ -316,8 +326,7 @@ pub(super) unsafe fn park_user_fp_for_switch() {
     if !user_fp_enabled() {
         return;
     }
-    let src = unsafe { core::ptr::addr_of!(LOONGARCH64_USER_FP_SOURCE).read_volatile() }
-        as *mut UserContext;
+    let src = unsafe { fp_source().read_volatile() } as *mut UserContext;
     if !src.is_null() {
         unsafe {
             loongarch64_save_user_fp(
@@ -326,7 +335,7 @@ pub(super) unsafe fn park_user_fp_for_switch() {
                 core::ptr::addr_of_mut!((*src).fcc),
             );
             (*src).fp_enabled = 1;
-            core::ptr::addr_of_mut!(LOONGARCH64_USER_FP_ENABLED).write_volatile(0);
+            fp_enabled().write_volatile(0);
         }
     }
 }
@@ -350,8 +359,7 @@ pub(super) unsafe fn park_user_fp_for_switch() {
 ))]
 pub(super) unsafe fn switch_user_fp_for_switch(next: *const UserContext) {
     if user_fp_enabled() {
-        let src = unsafe { core::ptr::addr_of!(LOONGARCH64_USER_FP_SOURCE).read_volatile() }
-            as *mut UserContext;
+        let src = unsafe { fp_source().read_volatile() } as *mut UserContext;
         if !src.is_null() {
             unsafe {
                 loongarch64_save_user_fp(
@@ -364,12 +372,12 @@ pub(super) unsafe fn switch_user_fp_for_switch(next: *const UserContext) {
         }
     }
     unsafe {
-        core::ptr::addr_of_mut!(LOONGARCH64_USER_FP_SOURCE).write_volatile(next as usize);
+        fp_source().write_volatile(next as usize);
     }
     if !next.is_null() && unsafe { (*next).fp_enabled != 0 } {
         unsafe { loongarch64_restore_user_fp(next) };
     } else {
-        unsafe { core::ptr::addr_of_mut!(LOONGARCH64_USER_FP_ENABLED).write_volatile(0) };
+        unsafe { fp_enabled().write_volatile(0) };
     }
 }
 
@@ -386,8 +394,7 @@ pub(super) unsafe fn switch_user_fp_for_switch(next: *const UserContext) {
 ))]
 pub(super) unsafe fn save_user_fp_for_clone() {
     if user_fp_enabled() {
-        let src = unsafe { core::ptr::addr_of!(LOONGARCH64_USER_FP_SOURCE).read_volatile() }
-            as *mut UserContext;
+        let src = unsafe { fp_source().read_volatile() } as *mut UserContext;
         if !src.is_null() {
             unsafe {
                 loongarch64_save_user_fp(
@@ -418,7 +425,7 @@ pub(super) unsafe fn save_user_fp_for_clone() {
 pub(super) unsafe fn set_user_fp_source_for_clone(next: *const UserContext) {
     // SAFETY: sole hart with CRMD.IE=0; volatile write synchronizes with `user.S`.
     unsafe {
-        core::ptr::addr_of_mut!(LOONGARCH64_USER_FP_SOURCE).write_volatile(next as usize);
+        fp_source().write_volatile(next as usize);
     }
 }
 
@@ -436,14 +443,14 @@ pub(super) unsafe fn set_user_fp_source_for_clone(next: *const UserContext) {
 ))]
 pub(super) unsafe fn discard_user_fp_for_exit(next: *const UserContext) {
     unsafe {
-        core::ptr::addr_of_mut!(LOONGARCH64_USER_FP_SOURCE).write_volatile(next as usize);
+        fp_source().write_volatile(next as usize);
     }
     if !next.is_null() && unsafe { (*next).fp_enabled != 0 } {
         unsafe { loongarch64_restore_user_fp(next) };
     } else if user_fp_enabled() {
         unsafe {
             core::arch::asm!("csrwr $zero, 0x2", options(nostack));
-            core::ptr::addr_of_mut!(LOONGARCH64_USER_FP_ENABLED).write_volatile(0);
+            fp_enabled().write_volatile(0);
         }
     }
 }
@@ -456,8 +463,7 @@ pub(super) unsafe fn discard_user_fp_for_exit(next: *const UserContext) {
 /// Sole hart in PLV0 with interrupts disabled while handling a PLV3 FPD trap;
 /// `LOONGARCH64_USER_FP_SOURCE` must be null or point to a valid `UserContext`.
 pub(super) unsafe fn activate_user_fp() {
-    let src = unsafe { core::ptr::addr_of!(LOONGARCH64_USER_FP_SOURCE).read_volatile() }
-        as *const UserContext;
+    let src = unsafe { fp_source().read_volatile() } as *const UserContext;
     if !src.is_null() && unsafe { (*src).fp_enabled != 0 } {
         unsafe { loongarch64_restore_user_fp(src) };
     } else {
@@ -484,8 +490,7 @@ pub(super) unsafe fn snapshot_user_fp_in_place(dst: *mut UserContext) {
         }
         return;
     }
-    let src = unsafe { core::ptr::addr_of!(LOONGARCH64_USER_FP_SOURCE).read_volatile() }
-        as *const UserContext;
+    let src = unsafe { fp_source().read_volatile() } as *const UserContext;
     if core::ptr::eq(src, dst) {
         // In-place fast path: `dst` already holds any saved FP state and `fp_enabled`.
         return;
@@ -534,4 +539,56 @@ pub unsafe fn resume_user(context: *const UserContext) -> UserEvent {
     // active mappings until return.
     unsafe { loongarch64_resume_user(context) };
     crate::user::take_outcome()
+}
+
+#[inline(always)]
+pub(super) fn fp_source() -> *mut usize {
+    #[cfg(not(feature = "smp-boot"))]
+    {
+        core::ptr::addr_of_mut!(LOONGARCH64_USER_FP_SOURCE)
+    }
+    #[cfg(feature = "smp-boot")]
+    // SAFETY: project only the aligned field of this CPU's permanent header.
+    unsafe {
+        core::ptr::addr_of_mut!((*super::super::local::header()).fp_source)
+    }
+}
+
+#[inline(always)]
+pub(super) fn fp_enabled() -> *mut usize {
+    #[cfg(not(feature = "smp-boot"))]
+    {
+        core::ptr::addr_of_mut!(LOONGARCH64_USER_FP_ENABLED)
+    }
+    #[cfg(feature = "smp-boot")]
+    // SAFETY: project only the aligned field of this CPU's permanent header.
+    unsafe {
+        core::ptr::addr_of_mut!((*super::super::local::header()).fp_enabled)
+    }
+}
+
+#[inline(always)]
+#[cfg(any(feature = "disk-suite", feature = "user-probe"))]
+pub(super) fn trap_base() -> usize {
+    #[cfg(not(feature = "smp-boot"))]
+    {
+        core::ptr::addr_of!(LOONGARCH64_TRAP_STACK) as usize
+    }
+    #[cfg(feature = "smp-boot")]
+    {
+        super::super::local::header() as usize - TRAP_STACK_SIZE
+    }
+}
+
+#[cfg(feature = "disk-suite")]
+pub(super) fn prmd() -> &'static AtomicUsize {
+    #[cfg(not(feature = "smp-boot"))]
+    {
+        &LOONGARCH64_USER_PRMD
+    }
+    #[cfg(feature = "smp-boot")]
+    // SAFETY: permanent, aligned atomic. Only this CPU writes with interrupts masked.
+    unsafe {
+        &(*super::super::local::header()).prmd
+    }
 }

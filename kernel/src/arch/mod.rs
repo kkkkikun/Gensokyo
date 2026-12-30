@@ -5,6 +5,7 @@
 //! while keeping ISA-specific CSR layouts, page-table formats, and assembly
 //! routines isolated inside `arch/{riscv64,loongarch64}/`.
 
+pub(crate) mod local;
 #[cfg(target_arch = "riscv64")]
 mod riscv64;
 #[cfg(target_arch = "riscv64")]

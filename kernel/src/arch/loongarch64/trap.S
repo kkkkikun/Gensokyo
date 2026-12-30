@@ -1,9 +1,10 @@
+# SMP: trusted stack top = sp + frame_size. Never index by user tp.
 .section .text.trap, "ax"
 .balign 4096
 .globl loongarch64_trap_entry
 .type loongarch64_trap_entry, @function
 # Contract: CSR_SAVE0 (0x30) is zero while executing in PLV0 (kernel), and holds
-# the top of LOONGARCH64_TRAP_STACK while executing in PLV3 (user mode). Swapping
+# the top of the active CPU trap stack while executing in PLV3 (user mode). Swapping
 # $sp with SAVE0 distinguishes kernel traps ($sp becomes 0 -> restore $sp) from
 # user traps ($sp switches to the private kernel trap stack without trusting $sp).
 loongarch64_trap_entry:
@@ -1039,7 +1040,11 @@ loongarch64_trap_entry:
     csrrd $t1, 0x30
     st.d $t1, $sp, 3*8
     csrwr $zero, 0x30
+    .if {per_cpu}
+    addi.d $t1, $sp, {frame_size}+{cpu_entry}
+    .else
     la.local $t1, LOONGARCH64_USER_ENTRY_CONTEXT
+    .endif
     ld.d $t1, $t1, 0
     ld.d $r21, $t1, {kernel_r21}
     ld.d $r2, $t1, {kernel_tp}
@@ -1981,7 +1986,11 @@ loongarch64_trap_entry:
     csrrd $t1, 0x30
     st.d $t1, $sp, 3*8
     csrwr $zero, 0x30
+    .if {per_cpu}
+    addi.d $t1, $sp, {frame_size}+{cpu_entry}
+    .else
     la.local $t1, LOONGARCH64_USER_ENTRY_CONTEXT
+    .endif
     ld.d $t1, $t1, 0
     ld.d $r21, $t1, {kernel_r21}
     ld.d $r2, $t1, {kernel_tp}
@@ -2076,7 +2085,11 @@ loongarch64_trap_entry:
     st.d $t0, $sp, {prmd}
     csrrd $t0, 0x30
     st.d $t0, $sp, 3*8
+    .if {per_cpu}
+    addi.d $t1, $sp, {frame_size}+{cpu_entry}
+    .else
     la.local $t1, LOONGARCH64_USER_ENTRY_CONTEXT
+    .endif
     ld.d $t1, $t1, 0
     ld.d $r21, $t1, {kernel_r21}
     ld.d $r2, $t1, {kernel_tp}
@@ -2173,7 +2186,11 @@ loongarch64_trap_entry:
     st.d $t0, $sp, {prmd}
     csrrd $t0, 0x30
     st.d $t0, $sp, 3*8
+    .if {per_cpu}
+    addi.d $t1, $sp, {frame_size}+{cpu_entry}
+    .else
     la.local $t1, LOONGARCH64_USER_ENTRY_CONTEXT
+    .endif
     ld.d $t1, $t1, 0
     ld.d $r21, $t1, {kernel_r21}
     ld.d $r2, $t1, {kernel_tp}
@@ -2194,7 +2211,11 @@ loongarch64_trap_entry:
     ld.d $t0, $sp, {era}
     csrwr $t0, 0x6
     ld.d $t1, $sp, {prmd}
+    .if {per_cpu}
+    addi.d $t0, $sp, {frame_size}+{cpu_prmd}
+    .else
     la.local $t0, LOONGARCH64_USER_PRMD
+    .endif
     ld.d $t0, $t0, 0
     beq $t0, $t1, 3f
     csrwr $t0, 0x1
