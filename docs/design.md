@@ -1,5 +1,7 @@
 # 内核分阶段设计
 
+2026-12-30 标量 `pread64(67)`/`pwrite64(68)` 慢路径对齐 Linux 语义（见 [定位文件 IO 更新](design/positioned-io.md)），并发布 [2027 全国赛开发路线图](roadmap-2027-national.md)。
+
 2026-12-30 [Phase 54](stages/2026-12-30-phase54-local-irq.md)。[每核状态边界](design/single-hart-ownership.md) 和启动中断验证。普通调度仍只在引导核运行。
 
 2026-12-30 [Phase 53](stages/2026-12-30-phase53-secondary.md)。双架构副核分栈、逻辑编号与上线停驻协议。调度和回收仍由引导核独占。

@@ -1,5 +1,7 @@
 # 文档资产维护指南
 
+2026-12-30 新增 [2027 全国赛开发路线图](roadmap-2027-national.md)（并从 [roadmap.md](roadmap.md) 顶部链接）；更新 [定位文件 IO 设计](design/positioned-io.md)、[调试记录](debug-log.md) 与 `.github/workflows/ci-fast.yml`（补齐 Python 回归、`smp-boot` 单测/Clippy/探针、`ramfs-path`/`pipe-bulk` 探针及 `proc-stat-probe.sh` 失败诊断输出）。
+
 2026-12-30 [最新换手](handoff.md) 汇总 51H 暂存边界、Phase 52–54 工作区、双端验证与 Phase 55 准入条件。
 
 2026-12-30 [Phase 54](stages/2026-12-30-phase54-local-irq.md)。记录每核陷阱栈、TLS 与浮点状态、定时器、双向 IPI 压力测试和两套完整盘。

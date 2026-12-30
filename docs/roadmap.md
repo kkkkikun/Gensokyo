@@ -1,5 +1,7 @@
 # Gensokyo 比赛内核开发路线与演进总览
 
+> **2027 全国赛最新路线图**：见 [docs/roadmap-2027-national.md](roadmap-2027-national.md)（基于 `5e6eb69` / Phase 54，覆盖多核 SMP、可读写 ext4 + 8 GiB、Debian/BuildStorm、真实网络栈与 KeyDB、双物理开发板及现场赛与答辩复核准备）。
+
 ## 终态里程碑总结（Phase 0 – Phase 39，2026-12-26）
 
 原定四周路线（11 月下旬至 12 月 27 日）已全部超额完成，并推进至 **Phase 39**：
