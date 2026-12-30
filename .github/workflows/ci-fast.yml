@@ -61,15 +61,26 @@ jobs:
           restore-keys: |
             cargo-target-fast-
 
-      - name: Run fmt, host unit tests, and dual-arch default clippy
-        run: make check
+      - name: Run fmt, host unit tests, Python regressions, and dual-arch default clippy
+        run: |
+          make check
+          cargo +nightly-2025-05-20 test --lib --config config/cargo.toml --offline --locked --features smp-boot
+          python3 -B -m unittest discover -s tests/regression -p 'test_*.py'
 
-      - name: Run dual-arch contest clippy
+      - name: Run dual-arch contest and SMP clippy
         run: |
           cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked \
             --target riscv64imac-unknown-none-elf --features contest -- -D warnings
           cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked \
             --target loongarch64-unknown-none-softfloat --features contest -- -D warnings
+          cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked \
+            --target riscv64imac-unknown-none-elf --features smp-boot -- -D warnings
+          cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked \
+            --target loongarch64-unknown-none-softfloat --features smp-boot -- -D warnings
+          cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked \
+            --target riscv64imac-unknown-none-elf --features contest,smp-boot -- -D warnings
+          cargo +nightly-2025-05-20 clippy --config config/cargo.toml --offline --locked \
+            --target loongarch64-unknown-none-softfloat --features contest,smp-boot -- -D warnings
 
       - name: Build release contest kernels and auxiliary disks
         run: make all
@@ -93,6 +104,8 @@ jobs:
             "bash scripts/positioned-probe.sh"
             "bash scripts/positioned-vector-probe.sh"
             "bash scripts/fd-probe.sh"
+            "bash scripts/ramfs-path-probe.sh"
+            "bash scripts/pipe-bulk-probe.sh"
           )
           status=0
           for cmd in "${probes[@]}"; do
@@ -106,6 +119,16 @@ jobs:
               status=1
             fi
           done
+          echo "=== Running: SMP boot probe (smp-boot, 2 rounds) ==="
+          if make all FEATURES=smp-boot >"logs/ci-fast/smp_boot_build.log" 2>&1 \
+             && python3 -B scripts/smp-boot-probe.py --rounds 2 >"logs/ci-fast/smp_boot_probe.log" 2>&1; then
+            echo "PASS: smp-boot-probe (2 rounds)"
+          else
+            echo "FAIL: smp-boot-probe (2 rounds)"
+            tail -n 80 "logs/ci-fast/smp_boot_build.log" || true
+            tail -n 80 "logs/ci-fast/smp_boot_probe.log" || true
+            status=1
+          fi
           # Rebuild unmodified contest artifacts after feature probes
           make all
           exit "$status"

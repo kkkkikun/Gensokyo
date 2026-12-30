@@ -7952,24 +7952,11 @@ impl<'a> Files<'a> {
             )
             .map(|n| n as i64);
         }
-        let filesystem = fs.as_deref_mut().ok_or(-19)?;
-        let size = filesystem.metadata(&node).map_err(fs_error)?.1.size;
-        let want = a[2]
-            .min(4096)
-            .min(size.saturating_sub(offset as u64) as usize);
-        if want == 0 {
-            return Ok(0);
-        }
-        space.check_writable(a[1], want).map_err(|_| -14)?;
-        let mut bytes = [0; 4096];
-        let got = filesystem
-            .read_at(&node, offset as u64, &mut bytes[..want])
-            .map_err(fs_error)?;
-        if got > want {
-            return Err(-5);
-        }
-        space.copy_to_user(a[1], &bytes[..got]).map_err(|_| -14)?;
-        Ok(got as i64)
+        // Delegate regular/non-device pread64 to `read_file` so slow-path and
+        // express-path semantics both match Linux: multi-page transfers up to
+        // MAX_RW_COUNT, partial return on a mid-buffer page fault, and EFAULT
+        // only when zero bytes were copied, without touching f_pos.
+        Self::read_file(fs, space, &node, offset as u64, a[1], a[2]).map(|n| n as i64)
     }
 
     fn for_each_iov(
@@ -8484,7 +8471,10 @@ impl<'a> Files<'a> {
         }
         // Linux pwrite with O_APPEND appends despite its explicit offset,
         // but still leaves f_pos unchanged (documented Linux/POSIX difference).
-        let scalar_write = request.number == crate::syscall::SYS_WRITE;
+        // Both scalar write(2) and pwrite64(2) support multi-page transfers up
+        // to MAX_RW_COUNT and stop at user page boundaries so a later fault
+        // returns the committed prefix (Linux generic_perform_write semantics).
+        let scalar_write = matches!(request.number, crate::syscall::SYS_WRITE | 68);
         let limit = if scalar_write {
             MAX_RW_COUNT
         } else {

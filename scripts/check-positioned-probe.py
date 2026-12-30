@@ -4,7 +4,7 @@ import re,sys
 from resource_accounting import namespace_heap_verified
 text=Path(sys.argv[1]).read_text(encoding="utf-8")
 assert namespace_heap_verified(text)
-for marker in ("POSITIONED bytes/offset/mode/stream/append/disk OK","POSITIONED fault rollback and bounded short IO OK","POSITIONED fork shared description invariants OK","POSITIONED PROBE COMPLETE"):
+for marker in ("POSITIONED bytes/offset/mode/stream/append/disk OK","POSITIONED fault partial IO and multi-page IO OK","POSITIONED fork shared description invariants OK","POSITIONED PROBE COMPLETE"):
  assert text.count(marker+"\n")==1,marker
 assert not any(s in text for s in ("POSITIONED FAIL","Gensokyo: PANIC:","Gensokyo: TRAP "))
 assert "disk suite result: /musl/basic/positioned_probe: exited=0" in text

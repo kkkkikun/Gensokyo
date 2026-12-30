@@ -25,3 +25,10 @@ pwrite的O_APPEND采用man-pages记录的Linux行为：实际写EOF，即使给�
 mount审查：原basic请求/dev/vda2+vfat，既有ext4读取/RAM overlay不足以满足；本轮保留mount/umount失败，不空返成功。
 
 后续定位向量扩展已另见[设计](positioned-vector-io.md)；本页“无preadv/pwritev”描述标量阶段当时边界，当前69/70能力及证据按扩展阶段记录，不将两阶段测试混作同一快照。
+
+## 2026-12-30 Linux 语义对齐更新
+
+后期性能优化（Phase 34）已将 `dispatch_fast_io` 中的标量 `pread64(67)`/`pwrite64(68)` 扩展到多页（`<= 1 MiB`）且按页边界返回已拷贝前缀，但慢路径 `positioned_io` 与 `write_file` 仍遗留 4096 B 截断及 `check_writable` 预检，导致快慢路径语义分裂并与旧版 `tests/user/positioned.c` 冲突。现已统一对齐 Linux 规范：
+- `positioned_io` 常规文件读直接委托 `read_file`，`write_file` 将 `SYS_PWRITE64(68)` 纳入 `scalar_write`；
+- 快慢路径（`contest` 与 `contest,serial-dispatch`）均支持 `MAX_RW_COUNT` 多页传输、在跨越 `PROT_NONE`/未映射页边界时返回已成功传输的前缀字节数，仅当第 0 字节即缺页时返回 `-EFAULT`，并始终保持 `description.offset` 不变；
+- 同步更新 `tests/user/positioned.c` 与 `scripts/check-positioned-probe.py` 校验上述 Linux 语义。

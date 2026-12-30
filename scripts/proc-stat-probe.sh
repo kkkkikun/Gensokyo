@@ -42,7 +42,20 @@ from resource_accounting import namespace_heap_verified
 
 text = Path(sys.argv[1]).read_text()
 arch = sys.argv[2]
-assert "PROC STAT FAIL" not in text and "Gensokyo: PANIC:" not in text
+def fail_context():
+    hits = [
+        line for line in text.splitlines()
+        if any(k in line for k in ("PROC STAT FAIL", "PANIC:", "TRAP ", "exited=", "Exited("))
+    ]
+    tail = text.splitlines()[-40:]
+    return (
+        f"arch={arch}\n"
+        + "=== matched failure lines ===\n"
+        + "\n".join(hits[-20:])
+        + "\n=== serial tail ===\n"
+        + "\n".join(tail)
+    )
+assert "PROC STAT FAIL" not in text and "Gensokyo: PANIC:" not in text, fail_context()
 assert text.count("PROC STAT R S Z AND REAP OK\n") == 1
 assert text.count("PROC PARENT WAIT S OK\n") == 1
 assert text.count("Gensokyo: realtime clock anchored to RTC\n") == 1

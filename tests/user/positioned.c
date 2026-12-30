@@ -34,10 +34,13 @@ __attribute__((noreturn))void _start(void){
  long disk=open("/sample.bin",0);require(pread(disk,b,3,2)==3&&eq(b,"cde",3),"real disk read_at");checkpos(disk,0);call(57,disk,0,0,0);
  out("POSITIONED bytes/offset/mode/stream/append/disk OK\n");
  long memory=call(222,0,8192,3,0x22);require(memory>0&&call(226,memory+4096,4096,0,0)==0,"fault boundary");unsigned char*tail=(void*)(memory+4096-2);tail[0]=0x55;tail[1]=0x66;
- require(pread(fd,tail,4,0)==-14&&tail[0]==0x55&&tail[1]==0x66,"read preflight no partial output");
- require(pwrite(fd,tail,4,0)==-14&&pread(fd,b,4,0)==4&&eq(b,"abcd",4),"write copyin before mutation");checkpos(fd,2);require(call(215,memory,8192,0,0)==0,"unmap");
- for(int i=0;i<6000;i++)large[i]='q';long largefd=open("/tmp/positioned-large",0xc2);require(largefd>=0,"large create");require(pwrite(largefd,large,6000,0)==4096,"bounded short write");checkpos(largefd,0);require(pread(largefd,readback,6000,0)==4096&&eq(large,readback,4096),"bounded short read");call(57,largefd,0,0,0);
- out("POSITIONED fault rollback and bounded short IO OK\n");
+ require(pread(fd,(void*)(memory+4096),4,0)==-14,"read fault at start returns EFAULT");
+ require(pread(fd,tail,4,0)==2&&tail[0]=='a'&&tail[1]=='b',"read partial prefix on mid-buffer fault");checkpos(fd,2);
+ require(pwrite(fd,(void*)(memory+4096),4,0)==-14&&pread(fd,b,4,0)==4&&eq(b,"abcd",4),"write fault at start leaves file unchanged");
+ tail[0]='P';tail[1]='Q';require(pwrite(fd,tail,4,0)==2&&pread(fd,b,4,0)==4&&eq(b,"PQcd",4),"write partial prefix on mid-buffer fault");
+ require(pwrite(fd,"ab",2,0)==2,"restore prefix after partial write");checkpos(fd,2);require(call(215,memory,8192,0,0)==0,"unmap");
+ for(int i=0;i<6000;i++)large[i]='q';long largefd=open("/tmp/positioned-large",0xc2);require(largefd>=0,"large create");require(pwrite(largefd,large,6000,0)==6000,"multi-page write");checkpos(largefd,0);require(pread(largefd,readback,6000,0)==6000&&eq(large,readback,6000),"multi-page read");call(57,largefd,0,0,0);
+ out("POSITIONED fault partial IO and multi-page IO OK\n");
  long child=call(220,17,0,0,0);require(child>=0,"fork");if(!child){require(pwrite(duplicate,"K",1,0)==1&&pread(fd,b,1,0)==1&&b[0]=='K',"child positioned IO");checkpos(fd,2);end(0);}int status;require(call(260,child,(long)&status,0,0)==child&&status==0,"reap child");checkpos(fd,2);require(pread(fd,b,1,0)==1&&b[0]=='K',"shared file content across fork");
  out("POSITIONED fork shared description invariants OK\nPOSITIONED PROBE COMPLETE\n");end(0);
 }

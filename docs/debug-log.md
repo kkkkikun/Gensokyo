@@ -1,5 +1,7 @@
 # 验证与调试记录
 
+2026-12-30 CI 门禁排查与 Linux 定位 I/O 语义对齐（基于 `5e6eb69`，未提交）。GitHub `CI Fast Gate`（Run `52699816367`）中 `make check`、双架构 Clippy、`make all` 及 13/15 核心探针通过，仅两项历史遗留探针失败：(1) `scripts/positioned-probe.sh` 本地复现 `POSITIONED FAIL read preflight no partial output`，根因为 `file.rs` 快路径 `dispatch_fast_io` 已对跨页 `pread64(67)`/`pwrite64(68)` 走多页部分读/写，而慢路径 `positioned_io`/`write_file` 仍保留 4096 B 截断与预检，且旧版 `tests/user/positioned.c` 仍断言 4096 B 截断和回滚。现将慢路径统一委托 `read_file` 并将 `68` 纳入 `scalar_write`，快慢路径均对齐 Linux 多页传输与跨页缺页返回已传前缀语义，并同步更新 `positioned.c` 与 `check-positioned-probe.py`；本地已通过 `fmt`、默认 404 / `smp-boot` 407 Rust 单测、42 项 Python 回归、10 组双架构 Clippy `-D warnings`、`positioned-probe`（`contest` 快路径与 `contest,serial-dispatch` 慢路径均通过）及双架构 `smp-boot-probe --rounds 2`。(2) `scripts/proc-stat-probe.sh` 在 CI 上 RV64 通过、LA64 在第 10 行抛出裸 `AssertionError` 吞掉了具体失败行，已在脚本中补充失败行与串口尾部诊断输出；因本机 WSL 未装 `loongarch64-linux-gnu-gcc`，LA64 具体失败点待推送 CI 或容器复现后跟进定位。
+
 2026-12-30 [Phase 54](stages/2026-12-30-phase54-local-irq.md)。LA 四核的定时器成功后，逻辑 1 首个 IPI 往返超时。QEMU 的副核 ROM 会写 CORE_EN，引导核绕过这一步，设备仅在 status 与 en 有交集时拉高中断。安装阶段为两端通信的每个 LA 核显式使能动作 0 后，四核重试及压力测试通过。未改测例或放宽超时。
 
 2026-12-30 [Phase 53](stages/2026-12-30-phase53-secondary.md)。所有权检查首次拒绝未登记的 SECONDARY_STACKS，现已记录。另在隔离副本验证副核缺席和超限时的中止路径。
