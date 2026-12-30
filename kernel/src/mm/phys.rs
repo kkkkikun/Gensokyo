@@ -2316,6 +2316,40 @@ unsafe fn zero_aligned_256(dst: *mut u8, bulk: usize) {
     let end = unsafe { dst.add(bulk) };
     unsafe {
         if LOONGARCH64_LASX_ENABLED.load(Ordering::Relaxed) != 0 {
+            // Whole-page zeroing is the common anonymous fault case.
+            // Use a 2 KiB stride so every 32-byte store fits the signed
+            // displacement. The same EUEN and scalar f0 convention as the
+            // smaller loop below applies. The pointer is advanced only
+            // after the last store in each exclusively owned block.
+            if bulk.is_multiple_of(2048) {
+                core::arch::asm!(
+                    "csrrd {euen}, 0x2",
+                    "li.d {tmp}, 7",
+                    "csrwr {tmp}, 0x2",
+                    "beqz {euen}, 1f",
+                    "movfr2gr.d {save}, $f0",
+                    "1:",
+                    "xvxor.v $xr0, $xr0, $xr0",
+                    "2:",
+                    ".irp off, 0, 32, 64, 96, 128, 160, 192, 224, 256, 288, 320, 352, 384, 416, 448, 480, 512, 544, 576, 608, 640, 672, 704, 736, 768, 800, 832, 864, 896, 928, 960, 992, 1024, 1056, 1088, 1120, 1152, 1184, 1216, 1248, 1280, 1312, 1344, 1376, 1408, 1440, 1472, 1504, 1536, 1568, 1600, 1632, 1664, 1696, 1728, 1760, 1792, 1824, 1856, 1888, 1920, 1952, 1984, 2016",
+                    "xvst $xr0, {d}, \\off",
+                    ".endr",
+                    "addi.d {d}, {d}, 2016",
+                    "addi.d {d}, {d}, 32",
+                    "bltu {d}, {end}, 2b",
+                    "beqz {euen}, 3f",
+                    "movgr2fr.d $f0, {save}",
+                    "3:",
+                    "csrwr {euen}, 0x2",
+                    d = inout(reg) dst => _,
+                    end = in(reg) end,
+                    euen = out(reg) _,
+                    tmp = out(reg) _,
+                    save = out(reg) _,
+                    options(nostack),
+                );
+                return;
+            }
             core::arch::asm!(
                 "csrrd {euen}, 0x2",
                 "li.d {tmp}, 7",

@@ -159,6 +159,19 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
         Ok(())
     }
 
+    /// Exact heap intersection in sorted record indices. mmap traffic
+    /// above the last heap page needs no binary searches. A hole still
+    /// requires both lower bounds, independent of the current byte break.
+    #[inline]
+    fn heap_window(&self, address: usize, end: usize) -> (usize, usize) {
+        let Some(h) = &self.heap else { return (0, 0) };
+        if h.pages.last().is_none_or(|p| p.address < address) {
+            return (h.pages.len(), h.pages.len());
+        }
+        let lo = h.pages.partition_point(|p| p.address < address);
+        (lo, lo + h.pages[lo..].partition_point(|p| p.address < end))
+    }
+
     /// Apply Linux `madvise(2)` semantics on a page-aligned mapped range at
     /// the inactive root. When `dontneed` is true (`MADV_DONTNEED`), zero
     /// private anonymous pages (excluding `signal_restorer`); always validate
@@ -494,14 +507,16 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
             self.materialize_aux_vmas_in(address, end)?;
         }
         let count = rounded / PAGE_SIZE;
-        let (hlo, hhi) = self.heap.as_ref().map_or((0, 0), |h| {
-            (
-                h.pages.partition_point(|p| p.address < address),
-                h.pages.partition_point(|p| p.address < end),
-            )
-        });
-        let non_anon = self.pages.count_non_anon_in_range(address, end);
-        if self.anon_vmas.covered_pages(address, end) + non_anon + (hhi - hlo) != count {
+        let (hlo, hhi) = self.heap_window(address, end);
+        // Heap, anonymous VMAs and non-anonymous records are disjoint.
+        // A completely covered private range cannot contain a file page.
+        let private = self.anon_vmas.covered_pages(address, end) + (hhi - hlo);
+        let non_anon = if private == count {
+            0
+        } else {
+            self.pages.count_non_anon_in_range(address, end)
+        };
+        if private + non_anon != count {
             return Err(UserError::NotMapped);
         }
         if free_advice {
@@ -809,6 +824,9 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
                     match &page.frame {
                         UserFrame::Private(frame) => (true, Some(frame.address()), None),
                         UserFrame::Cow(rc) if Rc::strong_count(rc) == 1 => {
+                            // The in-place discard bypasses the normal COW
+                            // write fault. Retire any private-span proof.
+                            self.clear_tlb_cache();
                             (true, Some(rc.address()), None)
                         }
                         UserFrame::Cow(_) => (true, None, Some((page.mapped, page.permissions))),
@@ -2977,12 +2995,7 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
     pub unsafe fn unmap_region(&mut self, address: usize, length: usize) -> Result<(), UserError> {
         let end = Self::vm_range(address, length)?;
         self.check_restorer_overlap(address, end)?;
-        let (hlo, hhi) = self.heap.as_ref().map_or((0, 0), |h| {
-            (
-                h.pages.partition_point(|p| p.address < address),
-                h.pages.partition_point(|p| p.address < end),
-            )
-        });
+        let (hlo, hhi) = self.heap_window(address, end);
         let (has_shared, has_ro) = if self.aux_vmas.is_none() {
             (false, false)
         } else {
@@ -3759,12 +3772,7 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
         // O(1) unmaterialized `AnonVma` fast path (e.g. `pthread_create`
         // `mprotect(PROT_NONE -> RW)` on freshly reserved lazy thread stacks):
         // zero per-page scans, zero PTE/TLB work.
-        let (hlo, hhi) = self.heap.as_ref().map_or((0, 0), |h| {
-            (
-                h.pages.partition_point(|p| p.address < address),
-                h.pages.partition_point(|p| p.address < end),
-            )
-        });
+        let (hlo, hhi) = self.heap_window(address, end);
         let covered = self.anon_vmas.covered_pages(address, end)
             + self.pages.count_non_anon_in_range(address, end)
             + (hhi - hlo);
@@ -4667,6 +4675,112 @@ mod tests {
     }
 
     #[test]
+    fn dense_fault_batches_stop_at_chunk_end_and_frame_exhaustion() {
+        for capacity in [36, 96] {
+            let mut bitmap = [0u64; 2];
+            with_test_arena(capacity, &mut bitmap, |pool, ram, ktables, kstore| {
+                let free = pool.free_frames();
+                let mut space = UserAddressSpace::new(Format::Sv39, pool, ram).unwrap();
+                space.share_kernel_half(ktables, kstore).unwrap();
+                let at = |i: usize| MMAP_BASE + i * PAGE_SIZE;
+                space
+                    .anon_vmas
+                    .insert_disjoint(AnonVma {
+                        start: at(0),
+                        end: at(68),
+                        permissions: Permissions {
+                            user: true,
+                            ..Permissions::RW
+                        },
+                        locked: false,
+                        lock_onfault: false,
+                    })
+                    .unwrap();
+                // Force several vector growths in the same chunk.
+                for i in [0, 1, 2, 6, 22] {
+                    assert_eq!(
+                        space.resolve_access_fault(at(i), false, true, false, true),
+                        Ok(true)
+                    );
+                }
+                if capacity == 96 {
+                    assert!(space.mapping_at(at(37)).is_some());
+                    assert!(space.mapping_at(at(38)).is_none());
+                    assert_eq!(
+                        space.resolve_access_fault(at(38), false, true, false, true),
+                        Ok(true)
+                    );
+                    assert!(space.mapping_at(at(53)).is_some());
+                    assert!(space.mapping_at(at(54)).is_none());
+                    assert_eq!(
+                        space.resolve_access_fault(at(54), false, true, false, true),
+                        Ok(true)
+                    );
+                    assert!(space.mapping_at(at(63)).is_some());
+                    assert!(space.mapping_at(at(64)).is_none());
+                } else {
+                    assert_eq!(pool.free_frames(), 0);
+                    assert!(space.mapping_at(at(22)).is_some());
+                    assert!(space.mapping_at(at(37)).is_none());
+                }
+                let mut byte = [0xff];
+                space.copy_from_user(at(22), &mut byte).unwrap();
+                assert_eq!(byte, [0]);
+                drop(space);
+                assert_eq!(pool.free_frames(), free);
+            });
+        }
+    }
+
+    #[test]
+    fn anonymous_fault_appends_then_fills_a_gap_without_replacing_the_suffix() {
+        let mut bitmap = [0u64; 1];
+        with_test_arena(48, &mut bitmap, |pool, ram, ktables, kstore| {
+            let free = pool.free_frames();
+            {
+                let mut space = UserAddressSpace::new(Format::Sv39, pool, ram).unwrap();
+                space.share_kernel_half(ktables, kstore).unwrap();
+                let start = MMAP_BASE;
+                // Host map_region eagerly allocates. Seed the same untouched
+                // anonymous interval as a lazy user mapping in production.
+                space
+                    .anon_vmas
+                    .insert_disjoint(AnonVma {
+                        start,
+                        end: start + 14 * PAGE_SIZE,
+                        permissions: Permissions {
+                            user: true,
+                            ..Permissions::RW
+                        },
+                        locked: false,
+                        lock_onfault: false,
+                    })
+                    .unwrap();
+                let at = |i: usize| start + i * PAGE_SIZE;
+                for i in [0, 1, 2, 12, 6] {
+                    assert_eq!(
+                        space.resolve_access_fault(at(i), false, true, false, true),
+                        Ok(true)
+                    );
+                    space.copy_to_user(at(i), &[i as u8 + 1]).unwrap();
+                }
+                for i in 0..13 {
+                    let mut v = [0xff];
+                    space.copy_from_user(at(i), &mut v).unwrap();
+                    let expected = if [0, 1, 2, 12, 6].contains(&i) {
+                        i as u8 + 1
+                    } else {
+                        0
+                    };
+                    assert_eq!(v, [expected]);
+                }
+                assert!(space.mapping_at(at(13)).is_none());
+            }
+            assert_eq!(pool.free_frames(), free);
+        });
+    }
+
+    #[test]
     fn madvise_dontneed_zeroes_private_anon_and_rejects_unmapped() {
         let mut bitmap = [0u64; 1];
         with_test_arena(32, &mut bitmap, |pool, ram, ktables, kstore| {
@@ -4804,6 +4918,50 @@ mod tests {
             assert_eq!(pool.free_frames() + space.store.pages.len(), baseline);
             drop(space);
             assert_eq!(pool.free_frames(), baseline);
+        });
+    }
+
+    #[test]
+    fn protected_private_span_rejects_holes_and_invalidates_on_writes() {
+        let mut bitmap = [0u64; 1];
+        with_test_arena(40, &mut bitmap, |pool, ram, _, _| {
+            let free = pool.free_frames();
+            let mut space = UserAddressSpace::new(Format::Sv39, pool, ram).unwrap();
+            let base = MMAP_BASE + CHUNK_SIZE - PAGE_SIZE;
+            // SAFETY: new inactive root, vacant private span, no aliases.
+            unsafe {
+                space
+                    .map_anonymous_private_free(base, 3 * PAGE_SIZE, Permissions::RW)
+                    .unwrap()
+            };
+            assert!(!space.protect_private_span(base + 1, 1, true));
+            let old = space.tlb_tag();
+            assert!(!space.protect_private_span(base, 4, true));
+            assert_ne!(space.tlb_tag(), old);
+            assert!(space.needs_tlb_flush());
+            assert!(space.protect_private_span(base, 3, true));
+            let tag = space.tlb_tag();
+            let before = pool.free_frames();
+            space
+                .copy_to_user(base + PAGE_SIZE - 1, &[0x21, 0x36])
+                .unwrap();
+            assert_ne!(space.tlb_tag(), tag);
+            assert_eq!(pool.free_frames(), before);
+            assert!(space.protect_private_span(base, 3, false));
+            let tag = space.tlb_tag();
+            assert!(space.resolve_cow_fault(base + 2 * PAGE_SIZE).unwrap());
+            assert_ne!(space.tlb_tag(), tag);
+            assert!(space.protect_private_span(base, 3, true));
+            let tag = space.tlb_tag();
+            space.madvise_range(base, PAGE_SIZE, true).unwrap();
+            assert_ne!(space.tlb_tag(), tag);
+            let mut bytes = [0xff; 2];
+            space
+                .copy_from_user(base + PAGE_SIZE - 1, &mut bytes)
+                .unwrap();
+            assert_eq!(bytes, [0, 0x36]);
+            drop(space);
+            assert_eq!(pool.free_frames(), free);
         });
     }
 
@@ -5056,7 +5214,21 @@ mod tests {
                 assert!(child.check_writable(ro_va, 8).is_err());
 
                 // Child write fault breaks COW with a fresh physical frame; parent stays intact.
-                assert_eq!(child.resolve_cow_fault(rw_va), Ok(true));
+                let tag = child.tlb_tag();
+                assert_eq!(
+                    child.resolve_access_fault(ro_va, false, true, false, true),
+                    Ok(false)
+                );
+                assert_eq!(
+                    child.resolve_access_fault(rw_va, false, true, false, false),
+                    Ok(false)
+                );
+                assert_eq!(child.tlb_tag(), tag);
+                assert_eq!(
+                    child.resolve_access_fault(rw_va, false, true, false, true),
+                    Ok(true)
+                );
+                assert_ne!(child.tlb_tag(), tag);
                 assert!(child.take_tlb_dirty());
                 assert_ne!(
                     parent.mapping_at(rw_va).unwrap().physical,

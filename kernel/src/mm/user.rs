@@ -2894,6 +2894,70 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
         Ok(child)
     }
 
+    /// Track a previously copied private span with the existing COW write
+    /// barrier. No extra frame reference is retained. A write by the kernel
+    /// or user must break COW and rotate the address-space tag. In-place
+    /// discard of a unique COW page must rotate it as well.
+    ///
+    /// Sole hart, no outstanding user slices. The caller must invalidate
+    /// direct translations and flush pending TLB work even on failure.
+    /// A partially protected span is valid but proves no content equality.
+    pub fn protect_private_span(&mut self, start: usize, pages: usize, writable: bool) -> bool {
+        if self.use_shadow_tables()
+            || pages == 0
+            || !start.is_multiple_of(PAGE_SIZE)
+            || pages
+                .checked_mul(PAGE_SIZE)
+                .is_none_or(|len| validate_user_range(start, len).is_err())
+        {
+            return false;
+        }
+        let mut cursor = (usize::MAX, PhysAddr(0));
+        // Invalidate before the first fallible downgrade. Already protected
+        // pages retain logical permissions but never get a writable PTE here.
+        self.mark_tlb_dirty();
+        for i in 0..pages {
+            let va = start + i * PAGE_SIZE;
+            let page = if let Some(page) = self.pages.get_mut(va) {
+                page
+            } else if let Some(heap) = self.heap.as_mut() {
+                let Some(index) = heap.fault_index(va) else {
+                    return false;
+                };
+                &mut heap.pages[index]
+            } else {
+                return false;
+            };
+            if !page.mapped
+                || !page.visible()
+                || !page.permissions.user
+                || page.permissions.device
+                || !page.permissions.read
+                || (writable && !page.permissions.write)
+            {
+                return false;
+            }
+            match page.frame {
+                UserFrame::Cow(_) => {}
+                UserFrame::Private(_) => {
+                    if Self::promote_private_cow_page(
+                        page,
+                        &mut self.tables,
+                        &mut self.store,
+                        &mut self.tlb_dirty,
+                        &mut cursor,
+                    )
+                    .is_err()
+                    {
+                        return false;
+                    }
+                }
+                _ => return false,
+            }
+        }
+        true
+    }
+
     /// Cold path: promote a `UserFrame::Private` page to shared `Cow` and
     /// downgrade its parent PTE to read-only using an L0 table cache across
     /// contiguous 2 MiB ranges.
@@ -3698,8 +3762,11 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
                         user: true,
                         ..Permissions::RW
                     };
-                    while cursor < last {
-                        heap.pages.push(UserPage {
+                    // reserve_growth allocated the entire validated range.
+                    // Initialize in place and publish its length only once.
+                    let old = heap.pages.len();
+                    for slot in &mut heap.pages.spare_capacity_mut()[..needed] {
+                        slot.write(UserPage {
                             address: cursor,
                             frame: UserFrame::Reserved,
                             permissions: perms,
@@ -3711,6 +3778,9 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
                         });
                         cursor += PAGE_SIZE;
                     }
+                    // SAFETY: exactly needed reserved records were written,
+                    // with no backing frame, following the sorted old tail.
+                    unsafe { heap.pages.set_len(old + needed) };
                 }
             } else {
                 may_add_frames = needed != 0;
@@ -4280,28 +4350,44 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
         phys: PhysAddr,
         perms: Permissions,
     ) -> Result<PhysAddr, PageError> {
+        Self::install_fault_leaf(&mut self.tables, &mut self.store, va, phys, perms)
+    }
+
+    /// Single-page faults and the first page of a batch use the same
+    /// root-local L0 hint. Borrow only the paging fields so unpublished
+    /// records in the chunk vector remain exclusively owned by the caller.
+    #[inline]
+    fn install_fault_leaf(
+        tables: &mut PageTables,
+        store: &mut OwnedTableStore<'pool, 'storage>,
+        va: usize,
+        phys: PhysAddr,
+        perms: Permissions,
+    ) -> Result<PhysAddr, PageError> {
         debug_assert!(va.is_multiple_of(PAGE_SIZE));
         let key = va / L0_SPAN;
-        let (tag, idx) = self.store.last_l0;
+        let (tag, idx) = store.last_l0;
         if key == usize::from(tag) && tag != u16::MAX {
-            let table = self.store.pages[usize::from(idx)].address();
+            let table = store.pages[usize::from(idx)].address();
             let slot = (va % L0_SPAN) / PAGE_SIZE;
-            self.tables
-                .map_l0_slot(&mut self.store, table, slot, phys, perms)?;
+            // SAFETY: the matching tag identifies the same 2 MiB range in
+            // this root. The table comes from a live handle in this store's
+            // append-only vector, so both operations have the same ownership
+            // proof. The slot is in 0..512. No concurrent page-table edits
+            // occur on the sole hart between the read and the write.
+            if unsafe { store.read_slot_verified(table, slot) } & 1 != 0 {
+                return Err(PageError::AlreadyMapped);
+            }
+            let entry = tables.encode_l0_leaf(phys, perms)?;
+            unsafe { store.write_slot_verified(table, slot, entry) };
             return Ok(table);
         }
-        let table = self
-            .tables
-            .map_page_l0(&mut self.store, VirtAddr(va), phys, perms)?;
+        let table = tables.map_page_l0(store, VirtAddr(va), phys, perms)?;
         if key < usize::from(u16::MAX)
-            && self.store.pages.len() <= usize::from(u16::MAX)
-            && self
-                .store
-                .pages
-                .last()
-                .is_some_and(|p| p.address() == table)
+            && store.pages.len() <= usize::from(u16::MAX)
+            && store.pages.last().is_some_and(|p| p.address() == table)
         {
-            self.store.last_l0 = (key as u16, (self.store.pages.len() - 1) as u16);
+            store.last_l0 = (key as u16, (store.pages.len() - 1) as u16);
         }
         Ok(table)
     }
@@ -4309,8 +4395,8 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
     /// Resolve a demand-zero or lazy-fork page fault at `address`.
     ///
     /// Uses a verified L0 page-table cursor (`encode_l0_leaf` + `write_slot_verified`)
-    /// and stack-staged insertion into the 256 KiB `PageChunk` so sequential demand
-    /// faults perform zero intermediate `Vec` allocations and zero `owns()` scans.
+    /// and stages tail insertions in the 256 KiB chunk's own vector when
+    /// possible. Interior insertions and allocation failure use scratch space.
     pub fn resolve_demand_fault(
         &mut self,
         address: usize,
@@ -4318,25 +4404,54 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
         write: bool,
         exec: bool,
     ) -> Result<bool, UserError> {
+        self.resolve_access_fault(address, read, write, exec, false)
+    }
+
+    /// Resolve one trapped access. A store fault may also mean a present
+    /// write-protected COW page. Defer the extra COW lookup until a real
+    /// COW record is found. A successful break always rotates the TLB tag.
+    pub fn resolve_access_fault(
+        &mut self,
+        address: usize,
+        read: bool,
+        write: bool,
+        exec: bool,
+        allow_mapped_cow: bool,
+    ) -> Result<bool, UserError> {
         let page_va = address & !(PAGE_SIZE - 1);
         // Heap records and page chunks are disjoint. An address inside the
         // heap window alone is not a hit: holes can have other mappings.
         if let Some(idx) = self.heap.as_ref().and_then(|h| h.fault_index(page_va)) {
-            return self.resolve_heap_fault(idx, page_va, read, write, exec);
+            return self.resolve_heap_fault(idx, page_va, read, write, exec, allow_mapped_cow);
         }
         // 1. Check materialized pages in `self.pages` (lazy-forked `!mapped` page).
-        if let Some(page) = self.pages.get(page_va) {
+        // Reuse the exact lower bound for the next demand-zero run. A
+        // missing chunk has no resident neighbours in this block.
+        let chunk_base = page_va & CHUNK_MASK;
+        let chunk = self
+            .pages
+            .chunk_index(chunk_base)
+            .ok()
+            .map(|ci| &self.pages.as_slice()[ci]);
+        let position = chunk.map_or(Err(0), |c| c.find_index(page_va));
+        if let (Some(c), Ok(index)) = (chunk, position) {
+            let page = &c.pages[index];
             if (!page.permissions.read && !page.permissions.write && !page.permissions.execute)
                 || (read && !page.permissions.read)
                 || (write && !page.permissions.write)
                 || (exec && !page.permissions.execute)
                 || page.beyond_eof
-                || page.mapped
             {
                 return Ok(false);
             }
-            if write && page.permissions.write && matches!(page.frame, UserFrame::Cow(_)) {
+            if write
+                && (!page.mapped || allow_mapped_cow)
+                && matches!(page.frame, UserFrame::Cow(_))
+            {
                 return self.resolve_cow_fault(page_va);
+            }
+            if page.mapped {
+                return Ok(false);
             }
             let Some(phys) = page.frame.address() else {
                 return Ok(false);
@@ -4376,47 +4491,42 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
             {
                 return Ok(false);
             }
-            let chunk_base = page_va & CHUNK_MASK;
+
             let chunk_end = chunk_base + CHUNK_SIZE;
             let vma_bound = vma.end.min(chunk_end);
-            // Require 2 consecutive prior mapped pages (`prev1 && prev2`) before
-            // prefaulting 4 pages so adjacent-block header/footer touches across
-            // coalesced `AnonVma`s (`musl-la` `mallocng` `b_malloc_big1/2`) never
-            // falsely trigger 4..16-page zeroing; sustained sequential scans
-            // (>= 4 prior pages mapped) ramp to 16 pages.
-            let prev1 = page_va > vma.start
-                && self
-                    .pages
-                    .get(page_va - PAGE_SIZE)
-                    .is_some_and(|p| p.mapped);
-            let prev2 = prev1
-                && page_va >= vma.start + 2 * PAGE_SIZE
-                && self
-                    .pages
-                    .get(page_va - 2 * PAGE_SIZE)
-                    .is_some_and(|p| p.mapped);
-            let mut limit = if prev2 && !vma.lock_onfault {
-                let prev4 = page_va >= vma.start + 4 * PAGE_SIZE
-                    && self
-                        .pages
-                        .get(page_va - 4 * PAGE_SIZE)
-                        .is_some_and(|p| p.mapped);
-                let cap = if prev4 { 16 } else { 4 };
-                ((vma_bound - page_va) / PAGE_SIZE).min(cap)
-            } else {
-                1usize
-            };
-            // Stop strictly before any already-materialized page in this chunk.
-            if limit > 1 {
-                if let Ok(ci) = self.pages.chunk_index(chunk_base) {
-                    let chunk = &self.pages.as_slice()[ci];
-                    let next_idx = chunk.pages.partition_point(|p| p.address < page_va);
-                    if let Some(existing) = chunk.pages.get(next_idx) {
-                        if existing.address < page_va + limit * PAGE_SIZE {
-                            limit = (existing.address - page_va) / PAGE_SIZE;
-                        }
-                    }
+            // Avoid speculative zeroing on sparse accesses. Two preceding
+            // mapped pages allow a four-page batch, then ramp to 16.
+            let next = position.unwrap_or_else(|index| index);
+            // The two immediately preceding pages must occupy adjacent
+            // slots if they are present in this chunk. A gap cannot count
+            // as sequential access. At chunk boundaries use the general
+            // lookup to preserve the same prefetch policy.
+            let previous = |distance: usize| {
+                if page_va < vma.start + distance * PAGE_SIZE {
+                    return false;
                 }
+                let va = page_va - distance * PAGE_SIZE;
+                if va < chunk_base {
+                    return self.pages.get(va).is_some_and(|p| p.mapped);
+                }
+                chunk
+                    .and_then(|c| c.pages.get(next.wrapping_sub(distance)))
+                    .is_some_and(|p| p.address == va && p.mapped)
+            };
+            let mut limit = 1;
+            if !vma.lock_onfault && previous(1) && previous(2) {
+                // Page -3 can be absent even when -4 exists, so a failed
+                // direct check for -4 still needs an exact address lookup.
+                let prev4 = previous(4)
+                    || (page_va >= vma.start + 4 * PAGE_SIZE
+                        && self
+                            .pages
+                            .get(page_va - 4 * PAGE_SIZE)
+                            .is_some_and(|p| p.mapped));
+                let end = chunk
+                    .and_then(|c| c.pages.get(next))
+                    .map_or(vma_bound, |p| vma_bound.min(p.address));
+                limit = ((end - page_va) / PAGE_SIZE).min(if prev4 { 16 } else { 4 });
             }
             if limit == 0 {
                 return Ok(false);
@@ -4711,6 +4821,7 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
         read: bool,
         write: bool,
         exec: bool,
+        allow_mapped_cow: bool,
     ) -> Result<bool, UserError> {
         let (lazy_existing, perms) = {
             let page = &self.heap.as_ref().expect("heap").pages[idx];
@@ -4722,10 +4833,13 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
             {
                 return Ok(false);
             }
+            if write
+                && (!page.mapped || allow_mapped_cow)
+                && matches!(page.frame, UserFrame::Cow(_))
+            {
+                return self.resolve_cow_fault(page_va);
+            }
             if !page.mapped && !matches!(page.frame, UserFrame::Reserved) {
-                if write && page.permissions.write && matches!(page.frame, UserFrame::Cow(_)) {
-                    return self.resolve_cow_fault(page_va);
-                }
                 let Some(phys) = page.frame.address() else {
                     return Ok(false);
                 };
@@ -4835,10 +4949,30 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
         locked: bool,
         limit: usize,
     ) -> Result<bool, UserError> {
-        let mut staged: [core::mem::MaybeUninit<UserPage<'pool, 'storage>>; 64] =
+        let mut scratch: [core::mem::MaybeUninit<UserPage<'pool, 'storage>>; 64] =
             [const { core::mem::MaybeUninit::uninit() }; 64];
+        // Stage sequential faults directly in the existing vector. The
+        // length stays unchanged until all retained PTEs are installed.
+        // Interior insertions, new chunks and probe allocations use scratch.
+        let mut append = None;
+        let staged: &mut [_];
         let mut got = 0usize;
         if cfg!(not(feature = "user-probe")) {
+            if let Ok(ci) = self.pages.chunk_index(chunk_base) {
+                let pages = &mut self.pages.as_mut_slice()[ci].pages;
+                if pages.last().is_none_or(|p| p.address < page_va)
+                    // Reserve before allocating frames, so a growing tail
+                    // can be initialized in place too. On failure the
+                    // scratch path can still fit a partial allocation.
+                    && pages.try_reserve(limit).is_ok()
+                {
+                    append = Some(pages);
+                }
+            }
+            staged = match &mut append {
+                Some(pages) => &mut pages.spare_capacity_mut()[..limit],
+                None => &mut scratch[..],
+            };
             let pool = self.store.pool;
             let ram = self.store.ram;
             // Consolidate adjacent frames without requiring a contiguous allocation.
@@ -4876,6 +5010,7 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
             // partial allocations, before any frame becomes visible to users.
             unsafe { phys::zero_identity(ram, base, bytes) };
         } else {
+            staged = &mut scratch[..];
             let first = self.allocate_user_frame()?;
             staged[0].write(UserPage {
                 address: page_va,
@@ -4910,20 +5045,22 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
             .frame
             .address()
             .expect("private frame");
-        let l0_table =
-            match self
-                .tables
-                .map_page_l0(&mut self.store, VirtAddr(page_va), phys0, perms)
-            {
-                Ok(tbl) => tbl,
-                Err(err) => {
-                    for item in &mut staged[..got] {
-                        // SAFETY: `staged[..got]` is initialized and not yet inserted.
-                        unsafe { item.assume_init_drop() };
-                    }
-                    return Err(UserError::Page(err));
+        let l0_table = match Self::install_fault_leaf(
+            &mut self.tables,
+            &mut self.store,
+            page_va,
+            phys0,
+            perms,
+        ) {
+            Ok(tbl) => tbl,
+            Err(err) => {
+                for item in &mut staged[..got] {
+                    // SAFETY: `staged[..got]` is initialized and not yet inserted.
+                    unsafe { item.assume_init_drop() };
                 }
-            };
+                return Err(UserError::Page(err));
+            }
+        };
         let l0_verified = self.store.verify_owned_table(l0_table).is_ok();
         let leaf_flags = if l0_verified {
             self.tables.l0_leaf_flags(perms).ok()
@@ -4973,22 +5110,30 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
         if mapped_count > 1 && l0_ptr.is_some() {
             core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::Release);
         }
-        // SAFETY: `staged[..mapped_count]` is initialized, strictly sorted,
-        // disjoint from existing chunk entries, and lies in `chunk_base`.
-        if let Err(err) = unsafe {
-            self.pages.insert_uninit_slice_in_chunk(
-                chunk_base,
-                &mut staged,
-                mapped_count,
-                self.aux_vmas.as_deref_mut().map(|a| &mut a.spare_chunk_vec),
-            )
-        } {
-            for item in &mut staged[..mapped_count] {
-                // SAFETY: initialized above and ownership stayed with us on Err.
-                let page = unsafe { item.assume_init_read() };
-                let _ = self.tables.unmap(&mut self.store, VirtAddr(page.address));
+        if let Some(pages) = append {
+            // SAFETY: the spare slice held at least limit records. Only
+            // the initialized, mapped prefix transfers to the vector. Its
+            // addresses follow the old tail and every new page is anonymous.
+            // Unmapped handles were dropped above; no allocation intervened.
+            unsafe { pages.set_len(pages.len() + mapped_count) };
+        } else {
+            // SAFETY: `scratch[..mapped_count]` is initialized, strictly sorted,
+            // disjoint from existing chunk entries, and lies in `chunk_base`.
+            if let Err(err) = unsafe {
+                self.pages.insert_uninit_slice_in_chunk(
+                    chunk_base,
+                    &mut scratch,
+                    mapped_count,
+                    self.aux_vmas.as_deref_mut().map(|a| &mut a.spare_chunk_vec),
+                )
+            } {
+                for item in &mut scratch[..mapped_count] {
+                    // SAFETY: initialized above and ownership stayed with us on Err.
+                    let page = unsafe { item.assume_init_read() };
+                    let _ = self.tables.unmap(&mut self.store, VirtAddr(page.address));
+                }
+                return Err(err);
             }
-            return Err(err);
         }
         let last_mapped_va = page_va + (mapped_count - 1) * PAGE_SIZE;
         #[cfg(target_arch = "loongarch64")]
@@ -5072,9 +5217,7 @@ impl<'pool, 'storage> UserAddressSpace<'pool, 'storage> {
         // SAFETY: `hframes[0]` was initialized above.
         let phys = unsafe { hframes[0].assume_init_ref() }.address();
         let mut l0_table =
-            match self
-                .tables
-                .map_page_l0(&mut self.store, VirtAddr(page_va), phys, perms)
+            match Self::install_fault_leaf(&mut self.tables, &mut self.store, page_va, phys, perms)
             {
                 Ok(tbl) => tbl,
                 Err(err) => {

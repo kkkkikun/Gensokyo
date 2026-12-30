@@ -2340,6 +2340,19 @@ unsafe fn express_unlink_fast(
         ) {
             asm.stat_valid = 0;
             asm.budget = asm.budget.saturating_sub(ctx.shared_heavy_cost);
+            // A successful parent change has just looked up the first
+            // child and refreshed the private pathname translation. Reuse
+            // those checks to prepare the new directory without requiring
+            // another trip through the Rust leaf. No entry is removed here.
+            #[cfg(not(feature = "perf-profile"))]
+            if v == 0 && ctx.fs_leaf_ok && asm.enabled != 0 && asm.budget > asm.heavy_step {
+                // SAFETY: the caller flushed the previous run before taking
+                // any slice borrows. Sole hart, interrupts disabled.
+                let ur = unsafe { &mut *crate::user::UNLINK_RUN_CTX.0.get() };
+                if crate::file::Files::try_arm_unlink_run(&ctx.cache, ur) {
+                    asm.enabled = 0;
+                }
+            }
             crate::perf_prof::record_fast_syscall(
                 35,
                 crate::perf_prof::now().wrapping_sub(prof_t0),
@@ -4140,6 +4153,24 @@ unsafe fn express_pipe_io(
     ExpressResult::FALLBACK
 }
 
+/// Publish verified unlinks before a fault can replace the pathname page
+/// or a signal handler / ordinary syscall can observe directory contents.
+#[inline(always)]
+pub(crate) fn finish_unlinks_on_user_trap() {
+    #[cfg(not(feature = "perf-profile"))]
+    // SAFETY: both user trap entries run with interrupts off on the sole
+    // hart, before borrowing any slice state. Only a live guard arms limit.
+    unsafe {
+        if (*crate::user::UNLINK_RUN_CTX.0.get()).limit != 0 {
+            flush_unlink_run_if_active(
+                &mut *FAST_FILE_CTX.0.get(),
+                &mut *crate::user::EXPRESS_ASM_CTX.0.get(),
+                true,
+            );
+        }
+    }
+}
+
 /// Synchronously commit any trap-verified unlinks buffered in `UNLINK_RUN_CTX`
 /// and optionally restore `EXPRESS_ASM_CTX.enabled = 1` when remaining inside
 /// the active slice.
@@ -4152,11 +4183,10 @@ unsafe fn flush_unlink_run_if_active(
     #[cfg(not(feature = "perf-profile"))]
     {
         let ur = &mut *crate::user::UNLINK_RUN_CTX.0.get();
-        if ur.active != 0 {
+        if ur.limit != 0 {
             let start_hint = ur.start_hint;
             let done = ur.done;
-            ur.active = 0;
-            ur.rem = 0;
+            ur.limit = 0;
             ur.done = 0;
             if done != 0 {
                 crate::file::Files::commit_unlink_run(&ctx.cache, start_hint, done);
@@ -4180,11 +4210,30 @@ unsafe fn flush_unlink_run_if_active(
 #[inline(always)]
 pub fn try_express_unlink(path_va: usize) -> ExpressResult {
     // SAFETY: sole hart, SIE=0; invoked solely from `trap.S` `.Ltry_express_fs_leaf`
-    // after `asm.enabled == 1` (or `UNLINK_RUN_CTX.active == 1`) has verified
+    // after `asm.enabled == 1` (or `UNLINK_RUN_CTX.limit != 0`) has verified
     // `!ctx.files.is_null()`, `ctx.no_hooks`, `ctx.rt_deadline == 0`, and `asm.budget > 0`.
     unsafe {
         let ctx = &mut *FAST_FILE_CTX.0.get();
         let asm = &mut *crate::user::EXPRESS_ASM_CTX.0.get();
+        #[cfg(not(feature = "perf-profile"))]
+        {
+            let ur = &mut *crate::user::UNLINK_RUN_CTX.0.get();
+            // Only the flags-zero unlink entry can arrive here with a
+            // live cursor. Keep the same deadline and budget as trap.S.
+            #[cfg(feature = "disk-suite")]
+            let alarm = crate::arch::watchdog::has_fatal_alarm();
+            #[cfg(not(feature = "disk-suite"))]
+            let alarm = false;
+            if ur.done < ur.limit
+                && !alarm
+                && asm.budget > asm.heavy_step
+                && crate::file::Files::retry_unlink_run(&*ctx.space, path_va, &mut ctx.cache, ur)
+                    .is_some()
+            {
+                asm.budget -= asm.heavy_step;
+                return ExpressResult::handled(0);
+            }
+        }
         flush_unlink_run_if_active(ctx, asm, true);
         #[cfg(feature = "disk-suite")]
         if crate::arch::watchdog::has_fatal_alarm() {
@@ -4253,7 +4302,7 @@ pub fn try_express_openat(path_va: usize, flags: usize, mode: usize) -> ExpressR
                     flags as u32,
                     mode as u32,
                     ctx.nofile,
-                    &ctx.cache,
+                    &mut ctx.cache,
                     ctx.create_write_hint,
                 ) {
                     prearm_express_ram_fd(
@@ -4555,11 +4604,18 @@ pub fn try_fast_signal_syscall(request: crate::syscall::SignalRequest) -> Option
 const BULK_PIPE_MAX_PAGES: usize = 16;
 
 /// Stack-resident page-base cache for direct in-trap mismatched-offset bulk
-/// pipe rendezvous (`lmbench bw_pipe`: 64 KiB writer offset 0 -> reader offset
-/// 128). Every entry is keyed by `(proc_idx, incarnation, tlb_tag, va, pages)`
+/// pipe rendezvous. Every entry is keyed by `(proc_idx, incarnation, tlb_tag, va, pages)`
 /// so process exit, slot reuse, `munmap`, `mprotect`, `fork` COW, and `brk`
 /// shrink automatically invalidate stale translations.
 struct BulkPipeCache {
+    /// On a protected hit neither array is a writable capability. The
+    /// two tags certify equality for this exact pair of private ranges.
+    protected: bool,
+    // Retry less often when protection fails or is immediately broken.
+    // These counters never certify equality or bypass a translation check.
+    reuse_streak: u8,
+    cooldown: u16,
+    delay: u16,
     src_proc: u16,
     src_pages: u8,
     src_incarnation: usize,
@@ -4575,8 +4631,155 @@ struct BulkPipeCache {
 }
 
 impl BulkPipeCache {
+    fn back_off(&mut self) {
+        self.protected = false;
+        self.src_pages = 0;
+        self.dst_pages = 0;
+        // A series of successful reuses amortized the protection work.
+        // Start the next burst with a short observation window. Only
+        // repeated short-lived protections justify exponential backoff.
+        if self.reuse_streak >= 8 {
+            self.delay = 0;
+        }
+        self.reuse_streak = 0;
+        self.delay = self.delay.saturating_mul(4).clamp(32, 4096);
+        self.cooldown = self.delay;
+    }
+
+    /// Transfer a whole number of aligned source pages to an unaligned
+    /// destination. Both syscall directions use the same translation rules.
+    /// The caller has verified distinct processes, the actual waiting peer,
+    /// lengths and capacity. Queue and scheduling effects remain with it.
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    fn transfer(
+        &mut self,
+        family: &mut Family<'_, '_, '_, '_>,
+        from: usize,
+        src: usize,
+        to: usize,
+        dst: usize,
+        pages: usize,
+        active: usize,
+    ) -> bool {
+        const PAGE: usize = gensokyo::mm::paging::PAGE_SIZE;
+        let off = dst & (PAGE - 1);
+        if pages == 0 || pages > BULK_PIPE_MAX_PAGES || off == 0 || !src.is_multiple_of(PAGE) {
+            return false;
+        }
+        let Ok([Some(writer), Some(reader)]) = family.processes.get_disjoint_mut([from, to]) else {
+            return false;
+        };
+        let (Some(source), Some(target)) = (writer.space.as_mut(), reader.space.as_mut()) else {
+            return false;
+        };
+        let src_hit = self.src_proc == from as u16
+            && self.src_incarnation == writer.incarnation
+            && self.src_tag == source.tlb_tag()
+            && self.src_va == src
+            && usize::from(self.src_pages) == pages;
+        let dst_hit = self.dst_proc == to as u16
+            && self.dst_incarnation == reader.incarnation
+            && self.dst_tag == target.tlb_tag()
+            && self.dst_va == dst
+            && usize::from(self.dst_pages) == pages;
+        if self.protected {
+            if src_hit && dst_hit {
+                // Both private byte ranges still have their post-copy
+                // protections. No write or remap could preserve both tags.
+                self.reuse_streak = self.reuse_streak.saturating_add(1);
+                return true;
+            }
+            // A protected destination is read-only. Never use its old
+            // physical bases on a miss, even if only the source changed.
+            self.back_off();
+        }
+        if !src_hit || self.src_pages == 0 {
+            // On a partial translation failure no old key can match a
+            // mixture of old and new physical addresses.
+            self.src_pages = 0;
+            for i in 0..pages {
+                let Some(base) = source.resolve_private_read_page(src + i * PAGE, PAGE) else {
+                    return false;
+                };
+                self.src_bases[i] = base & !(PAGE - 1);
+            }
+            self.src_proc = from as u16;
+            self.src_incarnation = writer.incarnation;
+            self.src_tag = source.tlb_tag();
+            self.src_va = src;
+            self.src_pages = pages as u8;
+        }
+        if !dst_hit || self.dst_pages == 0 {
+            self.dst_pages = 0;
+            let mut cursor = gensokyo::mm::user::UserL0Cursor::new();
+            for i in 0..=pages {
+                let va = if i == 0 { dst } else { dst - off + i * PAGE };
+                let len = if i == 0 {
+                    PAGE - off
+                } else if i == pages {
+                    off
+                } else {
+                    PAGE
+                };
+                let Some(base) = cursor.resolve_private_write_page_base(target, va, len) else {
+                    if active == to && target.needs_tlb_flush() {
+                        flush_pending_tlb(target);
+                    }
+                    return false;
+                };
+                self.dst_bases[i] = base;
+            }
+            if active == to && target.needs_tlb_flush() {
+                flush_pending_tlb(target);
+            }
+            self.dst_proc = to as u16;
+            self.dst_incarnation = reader.incarnation;
+            self.dst_tag = target.tlb_tag();
+            self.dst_va = dst;
+            self.dst_pages = pages as u8;
+        }
+        // SAFETY: single hart with interrupts off. Every source page and
+        // both destination fragments were validated. Writable private
+        // frames in a distinct address space cannot alias a source frame.
+        unsafe {
+            gensokyo::mm::phys::copy_pages_offset(
+                self.src_bases.as_ptr(),
+                self.dst_bases.as_ptr(),
+                pages,
+                off,
+            )
+        };
+        if self.cooldown != 0 {
+            self.cooldown -= 1;
+        } else if src_hit && dst_hit {
+            // Only protect repeated transfers, after a real completed copy.
+            // Failure is harmless: keep the bytes and forget both arrays.
+            self.protected = source.protect_private_span(src, pages, false)
+                && target.protect_private_span(dst - off, pages + 1, true);
+            if self.protected {
+                self.src_tag = source.tlb_tag();
+                self.dst_tag = target.tlb_tag();
+            } else {
+                self.back_off();
+            }
+            invalidate_express_user_pages_global();
+            if source.needs_tlb_flush() {
+                flush_pending_tlb(source);
+            }
+            if target.needs_tlb_flush() {
+                flush_pending_tlb(target);
+            }
+        }
+        true
+    }
+
     const fn new() -> Self {
         Self {
+            protected: false,
+            reuse_streak: 0,
+            cooldown: 0,
+            delay: 0,
             src_proc: u16::MAX,
             src_pages: 0,
             src_incarnation: 0,
@@ -4875,7 +5078,7 @@ unsafe fn try_in_trap_bulk_pipe_switch(
         if a_off == 0 {
             return false;
         }
-        let (a_desc_ptr, a_shared_id, a_cap, b_idx, a_incarnation) = {
+        let (a_desc_ptr, a_shared_id, a_cap, b_idx) = {
             let Some(ap) = family.processes[a_proc_idx].as_ref() else {
                 return false;
             };
@@ -4901,18 +5104,12 @@ unsafe fn try_in_trap_bulk_pipe_switch(
             else {
                 return false;
             };
-            (
-                ptr,
-                pipe.shared_id(),
-                pipe.capacity(),
-                waiter,
-                ap.incarnation,
-            )
+            (ptr, pipe.shared_id(), pipe.capacity(), waiter)
         };
         if b_idx == a_idx || b_idx >= family.thread_high {
             return false;
         }
-        let (b_proc_idx, b_req, b_incarnation) = {
+        let (b_proc_idx, b_req) = {
             let Some(bt) = family.threads[b_idx].as_ref() else {
                 return false;
             };
@@ -4969,7 +5166,7 @@ unsafe fn try_in_trap_bulk_pipe_switch(
             if !b_pipe.is_writer() || b_pipe.shared_id() != a_shared_id {
                 return false;
             }
-            (bt.proc_idx, req, bp.incarnation)
+            (bt.proc_idx, req)
         };
         let b_buf = b_req.args[1];
         let b_cnt = b_req.args[2];
@@ -4977,89 +5174,10 @@ unsafe fn try_in_trap_bulk_pipe_switch(
         let take_pages = b_cnt / PAGE;
         let cache = unsafe { &mut *dctx.bulk_pipe_cache };
 
-        // Resolve/cache Writer B's `take_pages` readable user pages.
-        {
-            let b_space = family.processes[b_proc_idx]
-                .as_ref()
-                .and_then(|p| p.space.as_ref())
-                .expect("b space");
-            let b_tag = b_space.tlb_tag();
-            if cache.src_proc != b_proc_idx as u16
-                || cache.src_incarnation != b_incarnation
-                || cache.src_tag != b_tag
-                || cache.src_va != b_buf
-                || usize::from(cache.src_pages) != take_pages
-            {
-                for i in 0..take_pages {
-                    let va = b_buf + i * PAGE;
-                    let Some(pa_rw) = b_space.resolve_private_read_page(va, PAGE) else {
-                        return false;
-                    };
-                    cache.src_bases[i] = pa_rw & !(PAGE - 1);
-                }
-                cache.src_proc = b_proc_idx as u16;
-                cache.src_incarnation = b_incarnation;
-                cache.src_tag = b_space.tlb_tag();
-                cache.src_va = b_buf;
-                cache.src_pages = take_pages as u8;
-            }
-        }
-        // Resolve/cache Reader A's `take_pages + 1` private-writable user pages.
-        {
-            let a_space = family.processes[a_proc_idx]
-                .as_mut()
-                .and_then(|p| p.space.as_mut())
-                .expect("a space");
-            let a_tag = a_space.tlb_tag();
-            if cache.dst_proc != a_proc_idx as u16
-                || cache.dst_incarnation != a_incarnation
-                || cache.dst_tag != a_tag
-                || cache.dst_va != a_buf
-                || usize::from(cache.dst_pages) != take_pages
-            {
-                let first_chunk = PAGE - a_off;
-                let mut cursor = gensokyo::mm::user::UserL0Cursor::new();
-                let Some(d0) = cursor.resolve_private_write_page_base(a_space, a_buf, first_chunk)
-                else {
-                    return false;
-                };
-                cache.dst_bases[0] = d0;
-                let a_page0 = a_buf & !(PAGE - 1);
-                for i in 1..take_pages {
-                    let va = a_page0 + i * PAGE;
-                    let Some(di) = cursor.resolve_private_write_page_base(a_space, va, PAGE) else {
-                        return false;
-                    };
-                    cache.dst_bases[i] = di;
-                }
-                let last_va = a_page0 + take_pages * PAGE;
-                let Some(dlast) = cursor.resolve_private_write_page_base(a_space, last_va, a_off)
-                else {
-                    return false;
-                };
-                cache.dst_bases[take_pages] = dlast;
-                if a_space.needs_tlb_flush() {
-                    flush_pending_tlb(a_space);
-                }
-                cache.dst_proc = a_proc_idx as u16;
-                cache.dst_incarnation = a_incarnation;
-                cache.dst_tag = a_space.tlb_tag();
-                cache.dst_va = a_buf;
-                cache.dst_pages = take_pages as u8;
-            }
-        }
-
-        // Stream all `take_pages` directly from Writer B's readable RAM pages
-        // into Reader A's exclusively writable (`refcount == 1`) RAM pages.
-        // SAFETY: `a_proc_idx != b_proc_idx` and `dst_bases[0..=take_pages]`
-        // are private-writable (`refcount == 1`), strictly disjoint from `src_bases`.
-        unsafe {
-            gensokyo::mm::phys::copy_pages_offset(
-                cache.src_bases.as_ptr(),
-                cache.dst_bases.as_ptr(),
-                take_pages,
-                a_off,
-            );
+        if !cache.transfer(
+            family, b_proc_idx, b_buf, a_proc_idx, a_buf, take_pages, a_proc_idx,
+        ) {
+            return false;
         }
 
         // Commit: clear waiter, complete Reader A (`Ready`, ret = `b_cnt`),
@@ -5297,7 +5415,7 @@ unsafe fn try_in_trap_bulk_pipe_switch(
     if dctx.bulk_ready_peer.is_some() {
         return false;
     }
-    let (a_desc_ptr, a_shared_id, b_idx, a_incarnation) = {
+    let (a_desc_ptr, a_shared_id, b_idx) = {
         let Some(ap) = family.processes[a_proc_idx].as_ref() else {
             return false;
         };
@@ -5324,12 +5442,12 @@ unsafe fn try_in_trap_bulk_pipe_switch(
         let Some(waiter) = pipe.peek_read_waiter() else {
             return false;
         };
-        (ptr, pipe.shared_id(), waiter, ap.incarnation)
+        (ptr, pipe.shared_id(), waiter)
     };
     if b_idx == a_idx || b_idx >= family.thread_high {
         return false;
     }
-    let (b_proc_idx, b_req, b_incarnation) = {
+    let (b_proc_idx, b_req) = {
         let Some(bt) = family.threads[b_idx].as_ref() else {
             return false;
         };
@@ -5343,8 +5461,7 @@ unsafe fn try_in_trap_bulk_pipe_switch(
             return false;
         }
         let b_buf = req.args[1];
-        let b_off = b_buf & (PAGE - 1);
-        if b_off == 0 || b_buf.checked_add(a_cnt).is_none() {
+        if b_buf.is_multiple_of(PAGE) || b_buf.checked_add(a_cnt).is_none() {
             return false;
         }
         let b_fd = req.args[0] as u32 as i32;
@@ -5381,95 +5498,17 @@ unsafe fn try_in_trap_bulk_pipe_switch(
         if !b_pipe.is_reader() || b_pipe.shared_id() != a_shared_id {
             return false;
         }
-        (bt.proc_idx, req, bp.incarnation)
+        (bt.proc_idx, req)
     };
     let take_pages = a_cnt / PAGE;
     let b_buf = b_req.args[1];
-    let b_off = b_buf & (PAGE - 1);
     let b_fd = b_req.args[0] as u32 as i32;
     let cache = unsafe { &mut *dctx.bulk_pipe_cache };
 
-    // Resolve/cache Writer A's `take_pages` readable user pages.
-    {
-        let a_space = family.processes[a_proc_idx]
-            .as_ref()
-            .and_then(|p| p.space.as_ref())
-            .expect("a space");
-        let a_tag = a_space.tlb_tag();
-        if cache.src_proc != a_proc_idx as u16
-            || cache.src_incarnation != a_incarnation
-            || cache.src_tag != a_tag
-            || cache.src_va != a_buf
-            || usize::from(cache.src_pages) != take_pages
-        {
-            for i in 0..take_pages {
-                let va = a_buf + i * PAGE;
-                let Some(pa_rw) = a_space.resolve_private_read_page(va, PAGE) else {
-                    return false;
-                };
-                cache.src_bases[i] = pa_rw & !(PAGE - 1);
-            }
-            cache.src_proc = a_proc_idx as u16;
-            cache.src_incarnation = a_incarnation;
-            cache.src_tag = a_space.tlb_tag();
-            cache.src_va = a_buf;
-            cache.src_pages = take_pages as u8;
-        }
-    }
-    // Resolve/cache Reader B's `take_pages + 1` private-writable user pages.
-    {
-        let b_space = family.processes[b_proc_idx]
-            .as_mut()
-            .and_then(|p| p.space.as_mut())
-            .expect("b space");
-        let b_tag = b_space.tlb_tag();
-        if cache.dst_proc != b_proc_idx as u16
-            || cache.dst_incarnation != b_incarnation
-            || cache.dst_tag != b_tag
-            || cache.dst_va != b_buf
-            || usize::from(cache.dst_pages) != take_pages
-        {
-            let first_chunk = PAGE - b_off;
-            let mut cursor = gensokyo::mm::user::UserL0Cursor::new();
-            let Some(b0) = cursor.resolve_private_write_page_base(b_space, b_buf, first_chunk)
-            else {
-                return false;
-            };
-            cache.dst_bases[0] = b0;
-            let b_page0 = b_buf & !(PAGE - 1);
-            for i in 1..take_pages {
-                let va = b_page0 + i * PAGE;
-                let Some(bi) = cursor.resolve_private_write_page_base(b_space, va, PAGE) else {
-                    return false;
-                };
-                cache.dst_bases[i] = bi;
-            }
-            let last_va = b_page0 + take_pages * PAGE;
-            let Some(blast) = cursor.resolve_private_write_page_base(b_space, last_va, b_off)
-            else {
-                return false;
-            };
-            cache.dst_bases[take_pages] = blast;
-            cache.dst_proc = b_proc_idx as u16;
-            cache.dst_incarnation = b_incarnation;
-            cache.dst_tag = b_space.tlb_tag();
-            cache.dst_va = b_buf;
-            cache.dst_pages = take_pages as u8;
-        }
-    }
-
-    // Stream all `take_pages` directly from A's validated readable RAM pages
-    // into B's validated private-writable (refcount == 1) RAM pages.
-    // SAFETY: `a_proc_idx != b_proc_idx` and every `dst_bases[0..=take_pages]`
-    // is exclusively owned (`refcount == 1`), so source and destination ranges
-    // are strictly disjoint on the sole hart with SIE=0; `0 < b_off < PAGE`.
-    unsafe {
-        gensokyo::mm::phys::copy_pages_offset(
-            cache.src_bases.as_ptr(),
-            cache.dst_bases.as_ptr(),
-            take_pages,
-            b_off,
-        );
+    if !cache.transfer(
+        family, a_proc_idx, a_buf, b_proc_idx, b_buf, take_pages, a_proc_idx,
+    ) {
+        return false;
     }
 
     // Commit point: clear waiter, complete A's write (`Ready`, ret = `a_cnt`),
@@ -7213,26 +7252,23 @@ pub fn try_fast_page_fault(fault: crate::user::UserFault) -> bool {
         };
         let space = &mut *ctx.space;
         let tag_before = space.tlb_tag();
-        let cow_resolved =
-            try_cow && matches!(space.resolve_cow_fault(fault.fault_address), Ok(true));
-        let demand_resolved = !cow_resolved
-            && matches!(
-                space.resolve_demand_fault(
-                    fault.fault_address,
-                    read_fault,
-                    write_fault,
-                    exec_fault,
-                ),
-                Ok(true)
-            );
-        if cow_resolved || demand_resolved {
+        if matches!(
+            space.resolve_access_fault(
+                fault.fault_address,
+                read_fault,
+                write_fault,
+                exec_fault,
+                try_cow
+            ),
+            Ok(true)
+        ) {
             // A COW break or demand-zero (`AnonVma`/`Reserved`) materialization
             // replaces the frame backing `fault_address` (or a cached
             // `DEMAND_ZERO_PAGE` entry); clear cached user-page translations so
             // express I/O never observes stale frames or stale zero pages.
             asm.dz_va_lo = 0;
             asm.dz_va_hi = 0;
-            if cow_resolved || space.tlb_tag() != tag_before {
+            if space.tlb_tag() != tag_before {
                 invalidate_express_user_pages(ctx, asm);
             }
             flush_pending_tlb(space);

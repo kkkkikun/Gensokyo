@@ -1,5 +1,11 @@
 # 文档资产维护指南
 
+2026-12-29 [Phase 51](stages/2026-12-29-phase51-vm-pipe.md)。赛后原仓库集成、双架构批量缺页及管道验证，含失败实验与复现方法。
+
+2026-12-28 [Phase 50](stages/2026-12-28-phase50-ramfs-paths.md)。双架构 RAMFS 调用链、九版筛选、路径探针及 2799 分预算。
+
+2026-12-28 [Phase 49](stages/2026-12-28-phase49-ramfs-anon.md)。独立副本七组对照、双架构验证和复现入口。
+
 > **核心交付文档入口**：[README](../README.md) · [操作系统设计与分析文档](Gensokyo-设计与分析.pdf) · [AI 工具使用说明](ai-usage-report.md) · [官网成绩对照](performance-scores.md) · [调试与验证日志](debug-log.md) · [参考与开源来源](references.md) · [评测环境](evaluation-environment.md) · [最新换手记录](handoff.md)
 
 2026-12-27 [Phase 47](stages/2026-12-27-phase47-total.md)。总分优先的分配器与软件页记录实验，启动栈故障、复算工具和[换手入口](handoff.md)。

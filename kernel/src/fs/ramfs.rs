@@ -108,6 +108,9 @@ struct Quota {
     cache_enabled: Cell<bool>,
     frame_cache: RefCell<Vec<(NonNull<u8>, OwnedFrames<'static, 'static>)>>,
     node_cache: RefCell<Vec<Rc<Node>>>,
+    /// Empty, reset tables only. No handles, weak parents or inode identity
+    /// may survive retirement. Bound both table count and backing sizes.
+    dir_cache: RefCell<Vec<DirContents>>,
 }
 
 impl Quota {
@@ -203,6 +206,7 @@ impl Quota {
 
     fn drain_caches(&self) {
         self.cache_enabled.set(false);
+        drop(core::mem::take(&mut *self.dir_cache.borrow_mut()));
         let nodes = core::mem::take(&mut *self.node_cache.borrow_mut());
         drop(nodes);
         let frames = core::mem::take(&mut *self.frame_cache.borrow_mut());
@@ -1074,7 +1078,7 @@ struct Entry {
     bucket_slot: u32,
 }
 
-const DIR_HASH_THRESHOLD: usize = 16;
+const DIR_HASH_THRESHOLD: usize = 8;
 const BUCKET_TOMBSTONE: u32 = u32::MAX;
 
 #[inline(never)]
@@ -1329,6 +1333,15 @@ impl DirContents {
 
     #[inline(never)]
     fn reserve_entry_grow(&mut self) -> Result<()> {
+        // At the transition from linear to indexed storage, amortize the
+        // next growth up to the index load limit. Tiny directories keep
+        // ordinary Vec growth. Failure retries the minimum reservation.
+        if self.entries.len() >= DIR_HASH_THRESHOLD && self.entries.len() < 128 {
+            let extra = 128 - self.entries.len();
+            if self.entries.try_reserve_exact(extra).is_ok() {
+                return Ok(());
+            }
+        }
         self.entries.try_reserve(1).map_err(|_| Error::NoMemory)
     }
 
@@ -1566,7 +1579,31 @@ impl Drop for Node {
                 v.recycle_all(&self.quota);
                 cap
             }
-            Contents::Directory(_) | Contents::Symlink(_) | Contents::Fifo => 0,
+            Contents::Directory(dir) => {
+                // A detached directory can outlive rmdir through an open fd.
+                // Reuse storage only at final release, never at detach time.
+                if self.quota.cache_enabled.get()
+                    && dir.entries.is_empty()
+                    && dir.live_count == 0
+                    && dir.entries.capacity() <= 128
+                    && !dir.buckets.is_empty()
+                    && dir.buckets.capacity() <= 256
+                    && dir.tombstones == 0
+                {
+                    // clear_empty resets all buckets before releasing the
+                    // last entry. Empty rebuilt tables also start zeroed.
+                    debug_assert!(dir.buckets.iter().all(|&b| b == 0));
+                    let mut pool = self.quota.dir_cache.borrow_mut();
+                    if pool.len() < 32 && pool.try_reserve(1).is_ok() {
+                        let mut table = core::mem::take(dir);
+                        table.first_free = usize::MAX;
+                        table.unlink_hint = 0;
+                        pool.push(table);
+                    }
+                }
+                0
+            }
+            Contents::Symlink(_) | Contents::Fifo => 0,
         };
         self.quota.bytes.set(
             self.quota
@@ -2705,7 +2742,7 @@ impl Handle {
         let Contents::Directory(dir) = (unsafe { &*dir_node.contents.as_ptr() }) else {
             return None;
         };
-        if dir.live_count <= 2 {
+        if dir.live_count < 2 {
             return None;
         }
         let quota = &*dir_node.quota;
@@ -2717,7 +2754,7 @@ impl Handle {
             .min(cache.capacity())
             .saturating_sub(cache.len());
         let start_hint = dir.unlink_hint as usize;
-        let max_by_live = dir.live_count - 1;
+        let max_by_live = dir.live_count;
         let max_by_entries = dir.entries.len().saturating_sub(start_hint);
         let limit = out
             .len()
@@ -2797,7 +2834,11 @@ impl Handle {
         let quota = &*dir_node.quota;
         let cache = unsafe { &mut *quota.node_cache.as_ptr() };
         let mut cache_len = cache.len();
-        let buckets_non_empty = !dir.buckets.is_empty();
+        // Only actual, verified deletions count. When the entire live set
+        // disappears no probe chain survives. Clear the index once instead
+        // of repairing it for each deleted name.
+        let empty = count == dir.live_count;
+        let buckets_non_empty = !empty && !dir.buckets.is_empty();
         let bmask = if buckets_non_empty {
             dir.buckets.len() - 1
         } else {
@@ -2810,6 +2851,9 @@ impl Handle {
             let slot = unsafe { dir.entries.get_unchecked_mut(hint) };
             let entry_ref = unsafe { slot.as_ref().unwrap_unchecked() };
             let pos = entry_ref.bucket_slot as usize;
+            // SAFETY: scan accepted only inline names (no destructor), unique
+            // files and enough cache slots. Move each Rc once and invalidate
+            // its source before publishing the enlarged cache.
             let mut rc = unsafe { core::ptr::read(&entry_ref.node.0) };
             unsafe { core::ptr::write(slot, None) };
             if buckets_non_empty {
@@ -2840,13 +2884,17 @@ impl Handle {
         }
         unsafe { cache.set_len(cache_len) };
         dir.live_count -= count;
-        dir.tombstones += tombstones_added;
-        if end == dir.entries.len() {
-            unsafe { dir.entries.set_len(start_hint) };
-        } else if start_hint < dir.first_free {
-            dir.first_free = start_hint;
+        if empty {
+            dir.clear_empty();
+        } else {
+            dir.tombstones += tombstones_added;
+            if end == dir.entries.len() {
+                unsafe { dir.entries.set_len(start_hint) };
+            } else if start_hint < dir.first_free {
+                dir.first_free = start_hint;
+            }
+            dir.unlink_hint = end as u32;
         }
-        dir.unlink_hint = end as u32;
         if freed_pages != 0 {
             quota
                 .bytes
@@ -2917,7 +2965,7 @@ impl Handle {
             return None;
         }
         let insert_slot = if blen == 0 {
-            // Small directory (`< 16` entries, e.g. first 16 files of each `lat_fs`
+            // Small directory (up to the indexing threshold in each
             // subdir): verify no duplicate inline in 1 aligned word compare per entry.
             let mut idx = 0usize;
             while idx < elen {
@@ -2936,17 +2984,12 @@ impl Handle {
         } else {
             let mask = blen - 1;
             let mut slot = hash_dir_name_word(name_word, n) & mask;
+            // A never-used bucket ends the probe immediately. Keep the
+            // collision loop out of the common empty-slot branch.
+            // SAFETY: the hash is masked by the power-of-two table size.
+            let mut raw = unsafe { *dir.buckets.get_unchecked(slot) };
             let mut first_tomb = usize::MAX;
-            loop {
-                // SAFETY: `blen` is a non-zero power of two and `slot <= mask`.
-                let raw = unsafe { *dir.buckets.get_unchecked(slot) };
-                if raw == 0 {
-                    break if first_tomb != usize::MAX {
-                        first_tomb
-                    } else {
-                        slot
-                    };
-                }
+            while raw != 0 {
                 if raw == BUCKET_TOMBSTONE {
                     if first_tomb == usize::MAX {
                         first_tomb = slot;
@@ -2964,6 +3007,13 @@ impl Handle {
                     }
                 }
                 slot = (slot + 1) & mask;
+                // SAFETY: masking wraps the next probe inside this table.
+                raw = unsafe { *dir.buckets.get_unchecked(slot) };
+            }
+            if first_tomb == usize::MAX {
+                slot
+            } else {
+                first_tomb
             }
         };
         // Commit point: every precondition passed; zero cold calls below.
@@ -3556,6 +3606,7 @@ impl RamFs {
             cache_enabled: Cell::new(cache_enabled),
             frame_cache: RefCell::new(Vec::new()),
             node_cache: RefCell::new(Vec::new()),
+            dir_cache: RefCell::new(Vec::new()),
         })
         .map_err(|_| Error::NoMemory)?;
         let root = Self::allocate(&quota, None, 1, Kind::Directory, 0o755)?;
@@ -3658,7 +3709,9 @@ impl RamFs {
             pooled: Cell::new(false),
             contents: RefCell::new(match kind {
                 Kind::File => Contents::File(FileData::default()),
-                Kind::Directory => Contents::Directory(DirContents::default()),
+                Kind::Directory => {
+                    Contents::Directory(quota.dir_cache.borrow_mut().pop().unwrap_or_default())
+                }
                 Kind::Symlink => Contents::Symlink(Vec::new()),
                 Kind::Fifo => Contents::Fifo,
             }),
@@ -5521,6 +5574,37 @@ mod tests {
                 assert_eq!(pool.free_frames() + fs.retained_frames(), baseline);
                 assert!(fs.retained_frames() > 0);
             }
+            // A mismatch or interrupt may stop a run after any prefix.
+            // The suffix must remain searchable through the original buckets.
+            for name in &names {
+                let h = fs.create(&dir, name, Kind::File, 0o600).unwrap();
+                fs.write_at(&h, 0, b"live").unwrap();
+            }
+            let mut records = [[0u64; 2]; 40];
+            for (first, take) in [(0, 13), (13, 27)] {
+                // SAFETY: single-threaded, no outstanding borrows or FS mutation
+                // between validation and commit. Check each deleted key and NUL.
+                let (hint, available) =
+                    unsafe { dir.scan_express_unlink_run(&mut records) }.unwrap();
+                assert_eq!(available, names.len() - first);
+                for (name, [word, mask]) in names[first..].iter().zip(records).take(take) {
+                    let mut bytes = [0; 8];
+                    bytes[..name.len()].copy_from_slice(name);
+                    assert_eq!(word, u64::from_le_bytes(bytes));
+                    assert_eq!(mask, u64::MAX >> (8 * (7 - name.len())));
+                }
+                // SAFETY: the exact validated prefix above still owns its slots.
+                unsafe { dir.commit_express_unlink_run(hint, take) };
+                for (i, name) in names.iter().enumerate() {
+                    assert_eq!(fs.lookup(&dir, name).is_ok(), i >= first + take);
+                }
+                assert_eq!(fs.usage().nodes, 2 + names.len() - first - take);
+                assert_eq!(
+                    fs.usage().data_capacity,
+                    (names.len() - first - take) * FRAME_SIZE
+                );
+            }
+            assert_eq!(pool.free_frames() + fs.retained_frames(), baseline);
             // A live handle blocks recycling. After it closes, the private
             // pooled node can be reused only with fresh identity and timestamps.
             let old = fs.create(&dir, b"old", Kind::File, 0o600).unwrap();
@@ -5604,6 +5688,22 @@ mod tests {
             assert_eq!(fs.usage().nodes, 2);
             assert_eq!(fs.usage().data_capacity, 0);
             assert_eq!(pool.free_frames() + fs.retained_frames(), baseline);
+            // An open directory handle postpones table reuse. After final
+            // release even previously hashed names must be absent.
+            let old_inode = dir.0.inode;
+            fs.remove(&root, b"sub", Kind::Directory).unwrap();
+            assert!(fs.quota.dir_cache.borrow().is_empty());
+            assert_eq!(fs.read_dir(&dir).unwrap().len(), 2);
+            drop(dir);
+            assert_eq!(fs.quota.dir_cache.borrow().len(), 1);
+            let fresh = fs.create(&root, b"fresh", Kind::Directory, 0o700).unwrap();
+            assert!(fs.quota.dir_cache.borrow().is_empty());
+            assert_ne!(fresh.0.inode, old_inode);
+            for name in &names {
+                assert!(matches!(fs.lookup(&fresh, name), Err(Error::NotFound)));
+                fs.create(&fresh, name, Kind::File, 0o600).unwrap();
+            }
+            assert_eq!(fs.read_dir(&fresh).unwrap().len(), names.len() + 2);
         }
         // `RamFs::drop` drains `node_cache` and `frame_cache` completely.
         assert_eq!(pool.free_frames(), baseline);

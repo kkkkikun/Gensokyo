@@ -1,5 +1,11 @@
 # 参考来源
 
+2026-12-29 [Phase 51](stages/2026-12-29-phase51-vm-pipe.md)。沿用 Phase 50 的 Yukix 性能分项对照和公开判分器。本阶段基于本仓库的页表、写时复制与等待者交接实现，未移植第三方源码。
+
+2026-12-28 [Phase 50](stages/2026-12-28-phase50-ramfs-paths.md)。对照 [Yukix d0dcb89](https://gitlab.eduxiji.net/T2026181239913629/oskernel2026-t2026181239913629/-/tree/d0dcb89d41ee35e6e9175c1f72920cb2302d2efd) 的 RAMFS、trap.S、管道、网络及匿名页设计。未复制对方代码。
+
+2026-12-28 [Phase 49](stages/2026-12-28-phase49-ramfs-anon.md)。参考 [Yukix](https://gitlab.eduxiji.net/T2026181239913629/oskernel2026-t2026181239913629) d0dcb89 同盘分项差距确定方向。沿用本项目实现与 Phase 48 测试环境，未移植对方源码。
+
 2026-12-27 [Phase 47](stages/2026-12-27-phase47-total.md)。沿用 Phase 40 和 45 的公开 judge、官方盘及 OuroOS ad2c1f0 比较。复查其 kernel/src/task/user_task.rs、fs/tmpfs.rs 和 mm/address_space.rs 的目录删除与缺页路径，仅作方向参考。本轮实现未移植对方源码。脚本从外部可信目录调用判分器。
 
 2026-12-27 [Phase 46](stages/2026-12-27-phase46-ramfs-fault.md)。沿用 Phase 45 比较提出的目录和缺页方向。实现基于本仓库 RAMFS、用户地址空间及页表接口，未引入对照内核源码。测量沿用 Phase 40 盘和公开判分脚本。

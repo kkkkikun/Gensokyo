@@ -903,6 +903,11 @@ riscv64_trap_entry:
     j .Lasm_copy_done
 
 .Lcheck_id_sys:
+    # Unlink runs still check the full syscall number and enter
+    # the same cause, flag and budget guards as the LUT path.
+    li t1, 35
+    li t0, 9
+    beq a7, t1, .Ltry_express_fs_leaf
     # Keep 3-insn identity check (172..=178) first so `Simple syscall` stays minimal,
     # then O(1) LUT dispatch for non-I/O syscalls (< 296): 0 = full trap,
     # 1 = Rust express, 2 = pure-asm rt_sigprocmask(135),
@@ -951,7 +956,7 @@ riscv64_trap_entry:
     slli t0, a2, 32
     bnez t0, .Lfs_leaf_check_enabled
     la t5, UNLINK_RUN_CTX
-    lbu t1, {ur_active}(t5)
+    ld t1, {ur_limit}(t5)
     bnez t1, .Lasm_unlink_run
 .Lfs_leaf_check_enabled:
     lbu t1, {ctx_enabled}(t6)
@@ -1014,29 +1019,60 @@ riscv64_trap_entry:
     j .Lexpress_rust_done
 
 .Lasm_unlink_run:
-    # Pure-assembly verified `unlinkat(dirfd, abs_path, 0)` run: verifies full
-    # prefix and NUL-terminated short filename on every real syscall trap;
-    # synchronously committed in Rust before any other syscall/trap executes.
-    ld t0, {ur_rem}(t5)
-    beqz t0, .Lfs_leaf_save_and_call
+    # t1 holds the nonzero limit. Only done advances after a verified
+    # syscall, including the final one. The next full entry commits it.
+    # Unsigned subtraction excludes addresses below the page as well as
+    # offsets lacking room for the prefix and both aligned tail loads.
+    ld t0, {ur_done}(t5)
+    bgeu t0, t1, .Lfs_leaf_save_and_call
     ld t1, {ctx_budget}(t6)
     ld t3, {ctx_heavy_step}(t6)
     bleu t1, t3, .Luser_full_from_scratch
-    srli t4, a1, 12
-    slli t4, t4, 12
     ld a5, {ur_va_page}(t5)
-    bne t4, a5, .Lfs_leaf_save_and_call
-    sub t4, a1, t4
+    sub t4, a1, a5
+    ld t3, {ur_max_offset}(t5)
+    bgtu t4, t3, .Lfs_leaf_save_and_call
     ld a5, {ur_prefix_len}(t5)
-    add a6, t4, a5
-    addi a6, a6, 16
-    li t3, 4096
-    bgtu a6, t3, .Lfs_leaf_save_and_call
     ld a6, {ur_pa_page}(t5)
     add t4, a6, t4
     addi a6, t5, {ur_prefix}
     andi t3, t4, 7
-    bnez t3, .Lur_rv_pref_byte
+    bnez t3, .Lur_rv_merge
+    # Four aligned comparisons per 32-byte block. Each mismatch
+    # still falls through to a full path lookup with the original args.
+    li t3, 32
+    bltu a5, t3, .Lur_rv_short
+.Lur_rv_block:
+    .irp off, 0, 8, 16, 24
+    ld t3, \off(t4)
+    ld t1, \off(a6)
+    bne t3, t1, .Lfs_leaf_save_and_call
+    .endr
+    addi t4, t4, 32
+    addi a6, a6, 32
+    addi a5, a5, -32
+    li t3, 32
+    bgeu a5, t3, .Lur_rv_block
+    beqz a5, .Lur_rv_tail
+    li t3, 8
+    bltu a5, t3, .Lur_rv_partial
+.Lur_rv_short:
+    # Compare complete pairs before the last 0..15 prefix bytes.
+    # Both pointers are aligned; t2 and the user argument slots stay intact.
+    li t3, 16
+    bltu a5, t3, .Lur_rv_pref_qword
+    ld t3, 0(t4)
+    ld t1, 0(a6)
+    bne t3, t1, .Lfs_leaf_save_and_call
+    ld t3, 8(t4)
+    ld t1, 8(a6)
+    bne t3, t1, .Lfs_leaf_save_and_call
+    addi t4, t4, 16
+    addi a6, a6, 16
+    addi a5, a5, -16
+    beqz a5, .Lur_rv_tail
+    li t3, 8
+    bltu a5, t3, .Lur_rv_partial
 .Lur_rv_pref_qword:
     ld t3, 0(t4)
     ld t1, 0(a6)
@@ -1044,17 +1080,61 @@ riscv64_trap_entry:
     addi t4, t4, 8
     addi a6, a6, 8
     addi a5, a5, -8
-    li t3, 8
-    bgeu a5, t3, .Lur_rv_pref_qword
     beqz a5, .Lur_rv_tail
-.Lur_rv_pref_byte:
-    lbu t3, 0(t4)
-    lbu t1, 0(a6)
-    bne t3, t1, .Lfs_leaf_save_and_call
-    addi t4, t4, 1
-    addi a6, a6, 1
-    addi a5, a5, -1
-    bnez a5, .Lur_rv_pref_byte
+.Lur_rv_partial:
+    # Both pointers are still aligned. The page check covers an extra
+    # 16 bytes and the 128-byte prefix buffer ends on a word boundary.
+    # Compare the remaining 1..7 bytes, excluding all filename bytes.
+    ld t3, 0(t4)
+    ld t1, 0(a6)
+    xor t1, t1, t3
+    slli a6, a5, 3
+    neg a6, a6
+    sll t1, t1, a6
+    bnez t1, .Lfs_leaf_save_and_call
+    add t4, t4, a5
+    j .Lur_rv_tail
+    # For an unaligned absolute path merge consecutive aligned words.
+    # Both loads stay on the checked page (16 bytes beyond prefix).
+    # t2 still denotes unlink, so every mismatch preserves Rust fallback.
+.Lur_rv_merge:
+    andi t0, t4, -8
+    ld t1, 0(t0)
+    ld t0, 8(t0)
+    andi t3, t4, 7
+    slli t3, t3, 3
+    srl t1, t1, t3
+    neg t3, t3
+    sll t0, t0, t3
+    or t1, t1, t0
+    ld t0, 0(a6)
+    bne t1, t0, .Lfs_leaf_save_and_call
+    addi t4, t4, 8
+    addi a6, a6, 8
+    addi a5, a5, -8
+    li t3, 8
+    bgeu a5, t3, .Lur_rv_merge
+    ld t0, {ur_done}(t5)
+    beqz a5, .Lur_rv_tail
+    # Merge the remaining 1..7 prefix bytes as above. The page
+    # guard covers two words; mask off the leaf before comparing.
+    andi t0, t4, -8
+    ld t1, 0(t0)
+    ld t0, 8(t0)
+    andi t3, t4, 7
+    slli t3, t3, 3
+    srl t1, t1, t3
+    neg t3, t3
+    sll t0, t0, t3
+    or t1, t1, t0
+    ld t0, 0(a6)
+    xor t1, t1, t0
+    slli t3, a5, 3
+    neg t3, t3
+    sll t1, t1, t3
+    bnez t1, .Lfs_leaf_save_and_call
+    add t4, t4, a5
+    ld t0, {ur_done}(t5)
 .Lur_rv_tail:
     andi a5, t4, 7
     andi a6, t4, -8
@@ -1068,18 +1148,15 @@ riscv64_trap_entry:
     sll t1, t1, a6
     or t3, t3, t1
 .Lur_rv_tail_cmp:
-    ld t1, {ur_done}(t5)
-    slli a5, t1, 4
+    slli a5, t0, 4
     add a6, t5, a5
     ld a5, {ur_table}(a6)
     ld a6, {ur_table}+8(a6)
     xor t3, t3, a5
     and t3, t3, a6
     bnez t3, .Lfs_leaf_save_and_call
-    addi t1, t1, 1
-    sd t1, {ur_done}(t5)
-    addi t0, t0, -1
-    sd t0, {ur_rem}(t5)
+    addi t0, t0, 1
+    sd t0, {ur_done}(t5)
     ld t1, {ctx_budget}(t6)
     ld t3, {ctx_heavy_step}(t6)
     sub t1, t1, t3

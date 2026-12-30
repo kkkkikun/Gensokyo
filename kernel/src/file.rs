@@ -65,6 +65,9 @@ struct SliceParentDir {
     sgid: bool,
     handle: gensokyo::fs::ramfs::Handle,
     shared_path: Option<Rc<Vec<u8>>>,
+    /// Validated independently through the VFS, including mount checks.
+    /// Cleared with the child on rmdir, slice end or namespace change.
+    ancestor: Option<(usize, gensokyo::fs::ramfs::Handle)>,
 }
 
 type ResolvedParentDir<'a> = (
@@ -106,6 +109,16 @@ impl SliceParentDir {
             .is_some_and(|s| s.len == dir_path.len() && &s.bytes[..s.len] == dir_path);
         if !hit {
             let (handle, sgid) = fs.resolve_pure_ram_dir(dir_path)?;
+            // Only a pure ancestor with no nested mounts can provide
+            // direct siblings. The leaf lookup above remains authoritative.
+            let ancestor = dir_path
+                .iter()
+                .rposition(|&b| b == b'/')
+                .filter(|&n| n > 1)
+                .and_then(|n| {
+                    fs.resolve_pure_ram_dir(&dir_path[..n])
+                        .map(|(parent, _)| (n, parent))
+                });
             let mut bytes = [0u8; 128];
             bytes[..dir_path.len()].copy_from_slice(dir_path);
             // Store trailing `'/'` at `bytes[len]` so `match_user_leaf_abs`
@@ -119,6 +132,7 @@ impl SliceParentDir {
                 handle,
                 sgid,
                 shared_path: None,
+                ancestor,
             });
         }
         let entry = slot.as_mut()?;
@@ -316,6 +330,37 @@ impl SliceParentDir {
         if rem < 2 {
             return None;
         }
+        if rem >= 8 {
+            // SAFETY: the entire word is readable on the validated page.
+            // RV64 uses aligned loads even for an unaligned leaf pointer.
+            #[cfg(target_arch = "riscv64")]
+            let word = unsafe {
+                let shift = (ptr as usize & 7) * 8;
+                let base = (ptr as usize & !7) as *const u64;
+                if shift == 0 {
+                    *base
+                } else {
+                    (*base >> shift) | (*base.add(1) << (64 - shift))
+                }
+            };
+            #[cfg(not(target_arch = "riscv64"))]
+            let word = unsafe { ptr.cast::<u64>().read_unaligned() };
+            // Borrow propagation can mark bytes above the first NUL,
+            // never bytes below it. Ignore all bytes after the terminator.
+            let zeros = |x: u64| x.wrapping_sub(0x0101_0101_0101_0101) & !x & 0x8080_8080_8080_8080;
+            let nul = zeros(word);
+            if nul != 0 {
+                let n = (nul.trailing_zeros() / 8) as usize;
+                if n == 0 {
+                    return None;
+                }
+                let w = word & ((1u64 << (8 * n)) - 1);
+                if zeros(w ^ 0x2f2f_2f2f_2f2f_2f2f) != 0 || w == 0x2e || w == 0x2e2e {
+                    return None;
+                }
+                return Some((w, n));
+            }
+        }
         let lim = rem.min(9);
         let mut w = 0u64;
         let mut i = 0usize;
@@ -369,6 +414,33 @@ impl SliceParentDir {
             return self.match_user_leaf_rel(src, dirfd, cwd_validated);
         }
         self.match_user_leaf_abs(src)
+    }
+
+    /// Match an absolute sibling without another walk from the root.
+    /// The old cached path may still be referenced by open descriptors,
+    /// so drop only our Rc and rebuild the spelling for the new child.
+    #[inline(never)]
+    fn sibling_leaf<'s>(&mut self, src: &'s [u8], cwd: &[u8]) -> Option<&'s [u8]> {
+        let (n, parent) = self.ancestor.as_ref()?;
+        let start = *n + 1;
+        let rest = src.strip_prefix(&self.bytes[..start])?;
+        let slash = rest.iter().position(|&b| b == b'/' || b == 0)?;
+        let len = start + slash;
+        if slash == 0 || rest[0] == b'.' || rest[slash] != b'/' || len >= self.bytes.len() {
+            return None;
+        }
+        let leaf = Self::scan_clean_leaf(&rest[slash + 1..])?;
+        let (child, sgid) = parent.lookup_clean_dir_child(&rest[..slash])?;
+        if sgid {
+            return None;
+        }
+        self.bytes[start..=len].copy_from_slice(&rest[..=slash]);
+        self.len = len;
+        self.rel_off = Self::compute_rel_off(&self.bytes[..len], cwd);
+        self.shared_path = None;
+        self.sgid = sgid;
+        self.handle = child;
+        Some(leaf)
     }
 
     #[inline(never)]
@@ -4014,6 +4086,54 @@ impl<'a> Files<'a> {
         Some(0)
     }
 
+    /// Retry the next checked unlink when the argument moved to another
+    /// user page. The directory is still frozen. Only read existing private
+    /// mappings, never fault in a page or perform any filesystem operation.
+    /// A mismatch leaves the cursor and translation cache unchanged.
+    #[cfg(not(feature = "perf-profile"))]
+    #[inline(never)]
+    pub(crate) fn retry_unlink_run(
+        space: &UserAddressSpace<'_, '_>,
+        path: usize,
+        cache: &mut SliceCache,
+        ur: &mut crate::user::UnlinkRunAsmCtx,
+    ) -> Option<()> {
+        if path == 0 || ur.done >= ur.limit || cache.path_page.0 != space.tlb_tag() {
+            return None;
+        }
+        let [word, mask] = ur.table[ur.done];
+        let bytes = word.to_le_bytes();
+        let name = &bytes[..mask.count_ones() as usize / 8];
+        let prefix = &ur.prefix[..ur.prefix_len];
+        let size = prefix.len() + name.len();
+        let head = size.min(PAGE_SIZE - (path & (PAGE_SIZE - 1)));
+        let mut page = cache.path_page;
+        let first = Self::cached_user_path_slice(space, path, head, &mut page)?;
+        let split = head.min(prefix.len());
+        if first[..split] != prefix[..split] || first[split..] != name[..head - split] {
+            return None;
+        }
+        if head < size {
+            let rest = Self::cached_user_path_slice(
+                space,
+                path.checked_add(head)?,
+                size - head,
+                &mut page,
+            )?;
+            let remaining = &prefix[split..];
+            if !rest.starts_with(remaining) || rest[remaining.len()..] != name[head - split..] {
+                return None;
+            }
+        }
+        // Both spans including the NUL matched. Retain the last page as
+        // a hint only; trap.S checks the next pointer and full contents.
+        cache.path_page = page;
+        ur.va_page = page.1;
+        ur.pa_page = page.2;
+        ur.done += 1;
+        Some(())
+    }
+
     /// Pre-scan consecutive recyclable files in the cached pure-RAMFS parent
     /// directory and arm `UNLINK_RUN_CTX` for the pure-assembly `unlinkat` fast
     /// path. Only arms for absolute prefixes (`8..=128` B, starting with `'/'`,
@@ -4042,9 +4162,11 @@ impl<'a> Files<'a> {
         ur.va_page = cache.path_page.1;
         ur.pa_page = cache.path_page.2;
         ur.start_hint = start_hint;
-        ur.rem = count;
+        // The next trap validates the unsigned distance from va_page.
+        // Keep both aligned word loads of an unaligned leaf on this page.
+        ur.max_offset = PAGE_SIZE - plen - 16;
         ur.done = 0;
-        ur.active = 1;
+        ur.limit = count;
         true
     }
 
@@ -4086,10 +4208,13 @@ impl<'a> Files<'a> {
         if !locks_empty || !no_hooks || !no_specials || self.cred.fsuid != 0 || path_va == 0 {
             return None;
         }
-        let pd = cache.parent_dir.as_ref()?;
+        let pd = cache.parent_dir.as_mut()?;
         let max_in_page = (PAGE_SIZE - (path_va & (PAGE_SIZE - 1))).min(256);
         let src = Self::cached_user_path_slice(space, path_va, max_in_page, &mut cache.path_page)?;
-        let Some(name) = pd.match_user_leaf(src, dirfd, cache.cwd_validated) else {
+        let Some(name) = pd
+            .match_user_leaf(src, dirfd, cache.cwd_validated)
+            .or_else(|| pd.sibling_leaf(src, &self.cwd))
+        else {
             if max_in_page < 256 {
                 return Self::try_express_unlinkat_cross_page(space, dirfd, path_va, src, cache);
             }
@@ -4186,10 +4311,8 @@ impl<'a> Files<'a> {
         }
     }
 
-    /// Zero-call leaf `openat(dirfd, path, O_CREAT|..., mode)` for the 99% hot
-    /// `lat_fs` `benchmark_mk` path: hits cached `parent_dir` (with `shared_path`
-    /// already populated), cached `path_page`, empty `cache.path`, `peek_vacant_hit`,
-    /// and `express_open_create_file_hit` with zero non-tail calls or spills.
+    /// Create under an already validated absolute parent. A changed user
+    /// page may need a translation before the first mutation.
     #[cfg(not(feature = "perf-profile"))]
     #[inline(always)]
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
@@ -4201,7 +4324,7 @@ impl<'a> Files<'a> {
         flags: u32,
         mode_arg: u32,
         nofile: usize,
-        cache: &SliceCache,
+        cache: &mut SliceCache,
         promote_hint: bool,
     ) -> Option<(
         usize,
@@ -4237,23 +4360,36 @@ impl<'a> Files<'a> {
         {
             return None;
         }
-        let pd = cache.parent_dir.as_ref()?;
+        let pd = cache.parent_dir.as_mut()?;
         if pd.sgid {
             return None;
         }
-        let parent_rc = pd.shared_path.as_ref()?;
-        let va_page = path_va & !(PAGE_SIZE - 1);
-        let page_off = path_va & (PAGE_SIZE - 1);
-        if cache.path_page.1 != va_page || cache.path_page.0 != space.tlb_tag() {
-            return None;
+        let rem = PAGE_SIZE - (path_va & (PAGE_SIZE - 1));
+        // Resolve a changed argument page once. The user cannot run between
+        // this read and descriptor publication on the sole hart. Near the
+        // boundary the ordinary two-page path remains responsible for misses.
+        let src = Self::cached_user_path_slice(space, path_va, rem.min(256), &mut cache.path_page)?;
+        // SAFETY: src lies wholly within the validated private page.
+        let (name_word, n) = if let Some((tail, len)) =
+            unsafe { pd.match_user_prefix_abs(src.as_ptr(), src.len()) }
+        {
+            // SAFETY: the tail is inside src and len is its remaining size.
+            unsafe { SliceParentDir::scan_pack_clean_leaf_le8(tail, len)? }
+        } else {
+            // A child change is uncommon. Only clean short names can be
+            // installed here, and no inode or fd has been reserved yet.
+            let name = pd.sibling_leaf(src, &self.cwd)?;
+            if name.len() > 8 {
+                return None;
+            }
+            let mut bytes = [0; 8];
+            bytes[..name.len()].copy_from_slice(name);
+            (u64::from_le_bytes(bytes), name.len())
+        };
+        if pd.shared_path.is_none() {
+            pd.ensure_shared_path_cold()?;
         }
-        let sptr = (cache.path_page.2 + page_off) as *const u8;
-        let rem = PAGE_SIZE - page_off;
-        // SAFETY: `cache.path_page` matches `va_page` and live `space.tlb_tag()`;
-        // `sptr..sptr + rem` is validated readable user RAM inside one 4 KiB page.
-        let (tail_ptr, tail_rem) = unsafe { pd.match_user_prefix_abs(sptr, rem)? };
-        let (name_word, n) =
-            unsafe { SliceParentDir::scan_pack_clean_leaf_le8(tail_ptr, tail_rem)? };
+        let parent_rc = pd.shared_path.as_ref()?;
         // SAFETY: sole hart, SIE=0, no active `RefCell` borrow on `pool.slots`.
         let (fd, pool_idx) = unsafe { self.table.peek_vacant_hit(pool, nofile)? };
         let mode = mode_arg & 0o7777 & !self.umask;
@@ -4354,7 +4490,10 @@ impl<'a> Files<'a> {
         }
         let max_in_page = (PAGE_SIZE - (path_va & (PAGE_SIZE - 1))).min(256);
         let src = Self::cached_user_path_slice(space, path_va, max_in_page, &mut cache.path_page)?;
-        let Some(name) = pd.match_user_leaf(src, dirfd, cache.cwd_validated) else {
+        let Some(name) = pd
+            .match_user_leaf(src, dirfd, cache.cwd_validated)
+            .or_else(|| pd.sibling_leaf(src, &self.cwd))
+        else {
             if max_in_page < 256 {
                 return self.try_express_openat_cross_page(
                     pool, space, dirfd, path_va, src, flags, mode_arg, nofile, cache,

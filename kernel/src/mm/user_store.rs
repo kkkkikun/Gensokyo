@@ -989,6 +989,9 @@ pub(super) struct PageChunks<'pool, 'storage> {
     chunks: Vec<PageChunk<'pool, 'storage>>,
     /// Count of `anonymous == false` pages stored across all chunks.
     non_anon_pages: u32,
+    /// Index only. Inserting or removing chunks can shift every position.
+    /// Always recheck the current key before using this single-hart hint.
+    recent: core::cell::Cell<u32>,
 }
 
 impl<'pool, 'storage> PageChunks<'pool, 'storage> {
@@ -996,6 +999,7 @@ impl<'pool, 'storage> PageChunks<'pool, 'storage> {
         Self {
             chunks: Vec::new(),
             non_anon_pages: 0,
+            recent: core::cell::Cell::new(0),
         }
     }
 
@@ -1045,7 +1049,15 @@ impl<'pool, 'storage> PageChunks<'pool, 'storage> {
 
     #[inline]
     pub fn chunk_index(&self, base: usize) -> Result<usize, usize> {
-        self.chunks.binary_search_by_key(&base, |c| c.base)
+        let hint = self.recent.get() as usize;
+        if self.chunks.get(hint).is_some_and(|c| c.base == base) {
+            return Ok(hint);
+        }
+        let pos = self.chunks.binary_search_by_key(&base, |c| c.base);
+        // On a miss the insertion point is a useful hint for the newly
+        // materialized chunk. It may be out of bounds until insertion.
+        self.recent.set(pos.unwrap_or_else(|i| i) as u32);
+        pos
     }
 
     #[inline]
@@ -1320,7 +1332,23 @@ impl<'pool, 'storage> PageChunks<'pool, 'storage> {
                     if idx == chunk.pages.len() {
                         chunk.pages.push(page);
                     } else {
-                        chunk.pages.insert(idx, page);
+                        // Shift from the end by one whole record. Each
+                        // nonoverlapping typed copy preserves padding and
+                        // pointer provenance; no handle is cloned or dropped.
+                        let pages = &mut chunk.pages;
+                        let old_len = pages.len();
+                        // SAFETY: find_index gave idx < old_len, reserve
+                        // above guarantees old_len + 1 slots. All sources
+                        // remain live until copied, each old slot is then
+                        // overwritten once. No fallible calls during the move.
+                        unsafe {
+                            let base = pages.as_mut_ptr();
+                            for i in (idx..old_len).rev() {
+                                core::ptr::copy_nonoverlapping(base.add(i), base.add(i + 1), 1);
+                            }
+                            base.add(idx).write(page);
+                            pages.set_len(old_len + 1);
+                        }
                     }
                     if non_anon {
                         self.non_anon_pages += 1;
@@ -1802,6 +1830,25 @@ impl<'pool, 'storage> PageChunks<'pool, 'storage> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chunk_hint_rechecks_shifted_and_removed_entries() {
+        let mut index = PageChunks::new();
+        for base in [0, CHUNK_SIZE, 2 * CHUNK_SIZE] {
+            index.chunks.push(PageChunk {
+                base,
+                pages: Vec::new(),
+            });
+        }
+        assert_eq!(index.chunk_index(CHUNK_SIZE), Ok(1));
+        index.chunks.remove(0);
+        assert_eq!(index.chunk_index(CHUNK_SIZE), Ok(0));
+        assert_eq!(index.chunk_index(2 * CHUNK_SIZE), Ok(1));
+        index.chunks.pop();
+        assert_eq!(index.chunk_index(2 * CHUNK_SIZE), Err(1));
+        assert_eq!(index.chunk_index(0), Err(0));
+        assert_eq!(index.chunk_index(CHUNK_SIZE), Ok(0));
+    }
 
     fn rw() -> Permissions {
         Permissions {

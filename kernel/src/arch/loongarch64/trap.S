@@ -963,6 +963,11 @@ loongarch64_trap_entry:
     b .Lasm_copy_aligned_128
 
 .Lcheck_id_sys:
+    # Unlink runs still check the full syscall number and enter
+    # the same cause, flag and budget guards as the LUT path.
+    li.d $t1, 35
+    li.d $t0, 9
+    beq $r11, $t1, .Ltry_express_fs_leaf
     # Keep 3-insn identity check (172..=178) first so `Simple syscall` stays minimal,
     # then O(1) LUT dispatch for non-I/O syscalls (< 296): 0 = full trap,
     # 1 = Rust express, 2 = pure-asm rt_sigprocmask(135),
@@ -1012,7 +1017,7 @@ loongarch64_trap_entry:
     bstrpick.d $t0, $r6, 31, 0
     bnez $t0, .Lfs_leaf_check_enabled
     la.local $t5, UNLINK_RUN_CTX
-    ld.bu $t1, $t5, {ur_active}
+    ld.d $t1, $t5, {ur_limit}
     bnez $t1, .Lasm_unlink_run
 .Lfs_leaf_check_enabled:
     ld.bu $t1, $t6, {ctx_enabled}
@@ -1076,37 +1081,61 @@ loongarch64_trap_entry:
     b .Lexpress_rust_done
 
 .Lasm_unlink_run:
-    # Pure-assembly verified `unlinkat(dirfd, abs_path, 0)` run: verifies full
-    # prefix and NUL-terminated short filename on every real syscall trap;
-    # synchronously committed in Rust before any other syscall/trap executes.
-    ld.d $t0, $t5, {ur_rem}
-    beqz $t0, .Lfs_leaf_save_and_call
+    # t1 holds the nonzero limit. Only done advances after a verified
+    # syscall, including the final one. The next full entry commits it.
+    # Unsigned subtraction excludes addresses below the page as well as
+    # offsets lacking room for the prefix and both aligned tail loads.
+    ld.d $t0, $t5, {ur_done}
+    bgeu $t0, $t1, .Lfs_leaf_save_and_call
     ld.d $t1, $t6, {ctx_budget}
     ld.d $t3, $t6, {ctx_heavy_step}
     bgeu $t3, $t1, .Luser_full_from_scratch
-    srli.d $t4, $r5, 12
-    slli.d $t4, $t4, 12
     ld.d $t7, $t5, {ur_va_page}
-    bne $t4, $t7, .Lfs_leaf_save_and_call
-    andi $t4, $r5, 0xfff
+    sub.d $t4, $r5, $t7
+    ld.d $t8, $t5, {ur_max_offset}
+    bltu $t8, $t4, .Lfs_leaf_save_and_call
     ld.d $t7, $t5, {ur_prefix_len}
-    add.d $t8, $t4, $t7
-    addi.d $t8, $t8, 16
-    li.d $t3, 4096
-    bltu $t3, $t8, .Lfs_leaf_save_and_call
     ld.d $t8, $t5, {ur_pa_page}
     add.d $t4, $t8, $t4
     addi.d $t8, $t5, {ur_prefix}
-.Lur_la_pref_loop:
+    # Compare four words at a time inside the same checked span.
+    li.d $t3, 32
+    bltu $t7, $t3, .Lur_la_short
+.Lur_la_block:
+    .irp off, 0, 8, 16, 24
+    ld.d $t3, $t4, \off
+    ld.d $t1, $t8, \off
+    bne $t3, $t1, .Lfs_leaf_save_and_call
+    .endr
+    addi.d $t4, $t4, 32
+    addi.d $t8, $t8, 32
+    addi.d $t7, $t7, -32
+    li.d $t3, 32
+    bgeu $t7, $t3, .Lur_la_block
+    beqz $t7, .Lur_la_tail
+.Lur_la_short:
+    # Compare 16 bytes per iteration. For a short last block the
+    # final overlapping word ends exactly at the slash. Initial length
+    # >= 8 and the two validated ranges both cover this word.
+    li.d $t3, 16
+    bltu $t7, $t3, .Lur_la_last
     ld.d $t3, $t4, 0
     ld.d $t1, $t8, 0
     bne $t3, $t1, .Lfs_leaf_save_and_call
-    addi.d $t4, $t4, 8
-    addi.d $t8, $t8, 8
-    addi.d $t7, $t7, -8
-    li.d $t3, 8
-    bgeu $t7, $t3, .Lur_la_pref_loop
+    ld.d $t3, $t4, 8
+    ld.d $t1, $t8, 8
+    bne $t3, $t1, .Lfs_leaf_save_and_call
+    addi.d $t4, $t4, 16
+    addi.d $t8, $t8, 16
+    addi.d $t7, $t7, -16
     beqz $t7, .Lur_la_tail
+.Lur_la_last:
+    li.d $t3, 8
+    bgeu $t3, $t7, .Lur_la_overlap
+    ld.d $t3, $t4, 0
+    ld.d $t1, $t8, 0
+    bne $t3, $t1, .Lfs_leaf_save_and_call
+.Lur_la_overlap:
     add.d $t4, $t4, $t7
     add.d $t8, $t8, $t7
     ld.d $t3, $t4, -8
@@ -1114,18 +1143,15 @@ loongarch64_trap_entry:
     bne $t3, $t1, .Lfs_leaf_save_and_call
 .Lur_la_tail:
     ld.d $t3, $t4, 0
-    ld.d $t1, $t5, {ur_done}
-    slli.d $t7, $t1, 4
+    slli.d $t7, $t0, 4
     add.d $t8, $t5, $t7
     ld.d $t7, $t8, {ur_table}
     ld.d $t8, $t8, {ur_table}+8
     xor $t3, $t3, $t7
     and $t3, $t3, $t8
     bnez $t3, .Lfs_leaf_save_and_call
-    addi.d $t1, $t1, 1
-    st.d $t1, $t5, {ur_done}
-    addi.d $t0, $t0, -1
-    st.d $t0, $t5, {ur_rem}
+    addi.d $t0, $t0, 1
+    st.d $t0, $t5, {ur_done}
     ld.d $t1, $t6, {ctx_budget}
     ld.d $t3, $t6, {ctx_heavy_step}
     sub.d $t1, $t1, $t3

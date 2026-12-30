@@ -166,7 +166,7 @@ pub const UNLINK_RUN_CAP: usize = 512;
 
 /// Single-hart `.bss` context for pure-assembly verified `unlinkat` runs.
 ///
-/// While `active == 1`, `EXPRESS_ASM_CTX.enabled` is forced to `0`, so EVERY
+/// While `limit != 0`, `EXPRESS_ASM_CTX.enabled` is forced to `0`, so EVERY
 /// other pure-assembly or Rust express path automatically exits to Rust and
 /// synchronously flushes `done` verified unlinks via `flush_unlink_run_if_active`
 /// before any other syscall, fault, signal, or clock read executes.
@@ -176,11 +176,12 @@ pub struct UnlinkRunAsmCtx {
     pub va_page: usize,
     pub pa_page: usize,
     pub prefix_len: usize,
-    pub rem: usize,
+    /// Immutable validated extent. Only done advances on a successful trap.
+    pub limit: usize,
     pub done: usize,
     pub start_hint: usize,
-    pub active: u8,
-    pub _pad: [u8; 7],
+    /// Last admissible byte offset for the entire checked path window.
+    pub max_offset: usize,
     pub prefix: [u8; 128],
     /// Each entry stores `[expected_word, mask]` for a `1..=7`-byte inline
     /// filename plus trailing NUL (`mask = u64::MAX >> ((7 - n) * 8)`).
@@ -203,11 +204,10 @@ pub static UNLINK_RUN_CTX: UnlinkRunAsmCell =
         va_page: usize::MAX,
         pa_page: 0,
         prefix_len: 0,
-        rem: 0,
+        limit: 0,
         done: 0,
         start_hint: 0,
-        active: 0,
-        _pad: [0; 7],
+        max_offset: 0,
         prefix: [0; 128],
         table: [[0; 2]; UNLINK_RUN_CAP],
     }));

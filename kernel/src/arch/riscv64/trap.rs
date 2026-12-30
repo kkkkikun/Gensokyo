@@ -55,6 +55,8 @@ const FALLBACK_FULL: usize = 3;
 
 #[no_mangle]
 extern "C" fn riscv64_fast_sig_trap(frame: &mut TrapFrame) -> usize {
+    #[cfg(any(feature = "user-elf", feature = "disk-elf"))]
+    crate::process::finish_unlinks_on_user_trap();
     #[cfg(all(
         any(feature = "user-elf", feature = "disk-elf"),
         not(feature = "user-probe")
@@ -244,9 +246,9 @@ global_asm!(
     ur_va_page = const offset_of!(crate::user::UnlinkRunAsmCtx, va_page),
     ur_pa_page = const offset_of!(crate::user::UnlinkRunAsmCtx, pa_page),
     ur_prefix_len = const offset_of!(crate::user::UnlinkRunAsmCtx, prefix_len),
-    ur_rem = const offset_of!(crate::user::UnlinkRunAsmCtx, rem),
+    ur_limit = const offset_of!(crate::user::UnlinkRunAsmCtx, limit),
     ur_done = const offset_of!(crate::user::UnlinkRunAsmCtx, done),
-    ur_active = const offset_of!(crate::user::UnlinkRunAsmCtx, active),
+    ur_max_offset = const offset_of!(crate::user::UnlinkRunAsmCtx, max_offset),
     ur_prefix = const offset_of!(crate::user::UnlinkRunAsmCtx, prefix),
     ur_table = const offset_of!(crate::user::UnlinkRunAsmCtx, table),
     ctx_proc_sig_pending_ptr = const offset_of!(crate::user::ExpressAsmCtx, proc_sig_pending_ptr),
@@ -560,6 +562,8 @@ fn try_in_trap_fault_signal(frame: &mut TrapFrame, fault: UserFault) -> Option<u
 /// delivery. Expired budgets and other exceptions end it and return to the
 /// kernel, which reclaims the user mappings after restoring the kernel root.
 fn handle_user_trap(frame: &mut TrapFrame) -> usize {
+    #[cfg(any(feature = "user-elf", feature = "disk-elf"))]
+    crate::process::finish_unlinks_on_user_trap();
     let interrupt = frame.scause >> (usize::BITS - 1) != 0;
     let code = frame.scause & !(1usize << (usize::BITS - 1));
     #[cfg(feature = "disk-suite")]
