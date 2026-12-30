@@ -41,6 +41,10 @@ defaults:
   run:
     shell: bash
 
+permissions:
+  contents: read
+  packages: read
+
 jobs:
   build:
     name: Build Contest Kernels & Aux Disks
@@ -49,7 +53,11 @@ jobs:
     outputs:
       matrix: ${{ steps.set-matrix.outputs.matrix }}
     container:
-      image: docker.educg.net/cg/os-contest@sha256:8d501be54f4d8391d53037ef4d0dba7463115d1ea796c8f157d5d07a87af8d58
+      # Bit-for-bit mirror of docker.educg.net/cg/os-contest@sha256:8d501be5...
+      image: ghcr.io/kkkkikun/os-contest@sha256:8d501be54f4d8391d53037ef4d0dba7463115d1ea796c8f157d5d07a87af8d58
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
 
     steps:
       - name: Compute target architecture matrix
@@ -139,7 +147,11 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 75
     container:
-      image: docker.educg.net/cg/os-contest@sha256:8d501be54f4d8391d53037ef4d0dba7463115d1ea796c8f157d5d07a87af8d58
+      # Bit-for-bit mirror of docker.educg.net/cg/os-contest@sha256:8d501be5...
+      image: ghcr.io/kkkkikun/os-contest@sha256:8d501be54f4d8391d53037ef4d0dba7463115d1ea796c8f157d5d07a87af8d58
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
     strategy:
       fail-fast: false
       matrix:

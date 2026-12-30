@@ -1,6 +1,8 @@
 # AI 使用记录
 
-2026-12-30 Antigravity（Gemini）根据 CI Run `52705273241` 诊断日志定位 LA64 `proc-stat-probe.sh` 失败根因（`/etc/la-sched-compat.so` 占 2 页未计入 `RootState::new` 预留额致 `256 MiB` 单文件配额 `-ENOSPC`），实现 `la_sched_compat::SEEDED_CAPACITY` 对齐修复与单测补充并完成本地门禁验证；改动留在未提交工作区，待用户授权提交与推送验证 CI 全绿。
+2026-12-30 Antigravity（Gemini）按用户授权新增并触发 `.github/workflows/mirror-contest-image.yml`（`22f65fa`，Run `52750371950`）将官方评测容器逐字节镜像至 GHCR，并更新 `ci-fast.yml` 与 `ci-official.yml` 使用该固定 digest（改动留在未提交工作区待用户授权）。
+
+2026-12-30 Antigravity（Gemini）根据 CI Run `52705273241` 诊断日志定位 LA64 `proc-stat-probe.sh` 失败根因（`/etc/la-sched-compat.so` 占 2 页未计入 `RootState::new` 预留额致 `256 MiB` 单文件配额 `-ENOSPC`），实现 `la_sched_compat::SEEDED_CAPACITY` 对齐修复与单测补充并完成本地门禁验证（已提交 `6ea0753` 并经 Run `52739036969` Attempt 2 全部 18 项探针全绿通过）。
 
 2026-12-30 Antigravity（Gemini）完成 51H 与 Phase 52–54 分笔提交并按用户授权推送至 `github`（`d4ddbae`、`5e6eb69`），排查 GitHub `CI Fast Gate` 失败原因，将 `pread64`/`pwrite64` 慢路径及 `positioned.c` 对齐 Linux 规范，补齐 `proc-stat-probe.sh` 失败诊断与 `ci-fast.yml` 的回归/SMP 门禁，运行本地静态检查与探针回归，并结合 2026 国赛实题与技术方案整理 [2027 全国赛开发路线图](roadmap-2027-national.md)（已提交 `52a36c2`、`b374373` 并推送至 `github`）。
 

@@ -18,13 +18,21 @@ defaults:
   run:
     shell: bash
 
+permissions:
+  contents: read
+  packages: read
+
 jobs:
   fast-gate:
     name: Build, Unit Tests, Clippy & Lightweight Probes
     runs-on: ubuntu-latest
     timeout-minutes: 25
     container:
-      image: docker.educg.net/cg/os-contest@sha256:8d501be54f4d8391d53037ef4d0dba7463115d1ea796c8f157d5d07a87af8d58
+      # Bit-for-bit mirror of docker.educg.net/cg/os-contest@sha256:8d501be5...
+      image: ghcr.io/kkkkikun/os-contest@sha256:8d501be54f4d8391d53037ef4d0dba7463115d1ea796c8f157d5d07a87af8d58
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
 
     steps:
       - name: Checkout repository
