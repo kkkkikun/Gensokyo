@@ -20,6 +20,8 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 const ELF_SIZE: usize = 0x1100;
+/// Page-aligned RAMFS byte charge occupied by `/etc/la-sched-compat.so`.
+pub const SEEDED_CAPACITY: usize = ELF_SIZE.div_ceil(crate::mm::FRAME_SIZE) * crate::mm::FRAME_SIZE;
 const TEXT_OFFSET: usize = 0x0100;
 const DYNSYM_OFFSET: usize = 0x0200;
 const DYNSTR_OFFSET: usize = 0x0300;
@@ -332,5 +334,7 @@ mod tests {
         // Verify R_LARCH_64 relocation targets GOT slot 0x1000 for symbol 5.
         assert_eq!(read_u64(&elf, RELA_OFFSET), GOT_OFFSET as u64);
         assert_eq!(read_u64(&elf, RELA_OFFSET + 8), (5u64 << 32) | 2u64);
+        assert_eq!(SEEDED_CAPACITY, 2 * crate::mm::FRAME_SIZE);
+        assert!(elf.len() <= SEEDED_CAPACITY);
     }
 }

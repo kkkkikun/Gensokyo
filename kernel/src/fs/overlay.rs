@@ -80,12 +80,20 @@ impl RootState {
             // jitter) to the frame pool. Heap-only fixtures keep the smaller
             // defaults and never reserve this budget.
             // Include 12 KiB (3 pages) for seeded /etc/passwd, /etc/group, and
-            // /etc/kconfig so user workloads retain the full 256 MiB frame quota.
-            // Keep `file_bytes == 256 MiB` matching available `statfs` space so
+            // /etc/kconfig — plus the 8 KiB (2 pages) `/etc/la-sched-compat.so`
+            // shim seeded on LoongArch64 — so user workloads retain the full
+            // 256 MiB frame quota on both architectures. Keep
+            // `file_bytes == 256 MiB` matching available `statfs` space so
             // single-file writers sized from `f_bavail` (e.g. LTP `fsync02`)
-            // never hit `EFBIG` below reported free capacity.
+            // never hit `EFBIG` below reported free capacity and LA64's
+            // 256 MiB per-file quota probe never hits `ENOSPC`.
+            const SEEDED_ETC_BYTES: usize = if cfg!(target_arch = "loongarch64") {
+                12288 + crate::la_sched_compat::SEEDED_CAPACITY
+            } else {
+                12288
+            };
             limits.nodes = 65536;
-            limits.data_capacity = 256 * 1024 * 1024 + 12288;
+            limits.data_capacity = 256 * 1024 * 1024 + SEEDED_ETC_BYTES;
             limits.file_bytes = 256 * 1024 * 1024;
         }
         Ok(Self {
